@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
   approvalInput,
   approvalRequiresExpand,
@@ -48,6 +49,22 @@ function createInput(id: string, prompt = "你好"): CreateSessionInput {
     git: false,
     prompt,
   };
+}
+
+/** 构造一条主线程 SDK transcript 消息，供补回滚截断点的用例使用。 */
+function sdkMessage(
+  type: "user" | "assistant",
+  uuid: string,
+  content: unknown,
+): SessionMessage {
+  return {
+    type,
+    uuid,
+    session_id: "sdk-1",
+    message: { role: type, content },
+    parent_tool_use_id: null,
+    parent_agent_id: null,
+  } as SessionMessage;
 }
 
 function waitUntil(condition: () => boolean, timeout = 1000): Promise<void> {
@@ -2050,3 +2067,109 @@ test("prl-role：目录不存在时不会先踢掉其它会话的空闲 query", 
 });
 
 
+
+test("repairForkPoints：回显缺失时按 transcript 补回 forkPoint，补全后不再重读", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: false,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+    });
+    store.create({ ...createInput("s1", "第一问"), sdkUuid: "u1" });
+    store.apply("s1", { type: "system", subtype: "init", uuid: "init-1", session_id: "sdk-1" });
+    store.addUserMessage("s1", "第二问", [], "u2");
+    let reads = 0;
+    runtime.sdkSessionMessages = async () => {
+      reads += 1;
+      return [
+        sdkMessage("user", "u1", "第一问"),
+        sdkMessage("assistant", "a1", []),
+        sdkMessage("user", "u2", "第二问"),
+      ];
+    };
+
+    await runtime.repairForkPoints("s1");
+    const messages = store.require("s1").messages;
+    assert.equal(messages[0]?.forkPoint, ROOT_FORK_POINT);
+    assert.equal(messages[1]?.forkPoint, "a1");
+
+    // 已经补全：再次调用（例如每次打开会话）不再读 transcript。
+    await runtime.repairForkPoints("s1");
+    assert.equal(reads, 1);
+    assert.equal(store.require("s1").messages[1]?.forkPoint, "a1");
+    await store.flush();
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("repairForkPoints：transcript 里没有的消息保持原样，且同一状态不重复读", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: false,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+    });
+    store.create({ ...createInput("s1", "第一问"), sdkUuid: "u1" });
+    store.apply("s1", { type: "system", subtype: "init", uuid: "init-1", session_id: "sdk-1" });
+    let reads = 0;
+    runtime.sdkSessionMessages = async () => {
+      reads += 1;
+      return [
+        sdkMessage("assistant", "a1", []),
+      ];
+    };
+
+    await runtime.repairForkPoints("s1");
+    assert.equal(store.require("s1").messages[0]?.forkPoint, undefined);
+    await runtime.repairForkPoints("s1");
+    assert.equal(reads, 1);
+    await store.flush();
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("repairForkPoints：打开会话时的读失败不挡住轮次结束后的强制补全", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: false,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+    });
+    store.create({ ...createInput("s1", "第一问"), sdkUuid: "u1" });
+    store.apply("s1", { type: "system", subtype: "init", uuid: "init-1", session_id: "sdk-1" });
+    // 新 SDK 会话的 transcript 还没落盘时打开会话会读失败。
+    let reading = 0;
+    runtime.sdkSessionMessages = async () => {
+      reading += 1;
+      if (reading === 1) throw new Error("找不到 SDK 会话 transcript");
+      return [sdkMessage("user", "u1", "第一问")];
+    };
+
+    await runtime.repairForkPoints("s1");
+    assert.equal(store.require("s1").messages[0]?.forkPoint, undefined);
+    // 同一状态下的普通调用被失败指纹挡住，不再读文件。
+    await runtime.repairForkPoints("s1");
+    assert.equal(reading, 1);
+    assert.equal(store.require("s1").messages[0]?.forkPoint, undefined);
+    // 轮次结束/停止后的强制补全必须再读一次并补上。
+    await runtime.repairForkPoints("s1", { force: true });
+    assert.equal(store.require("s1").messages[0]?.forkPoint, ROOT_FORK_POINT);
+    await store.flush();
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

@@ -755,6 +755,34 @@ export class Store {
   }
 
   /**
+   * 只补齐用户消息缺失的 forkPoint，别的字段一律不动。
+   *
+   * 回显晚到或没到（停止/抢占）时，消息会一直没有回滚截断点；运行结束和打开
+   * 会话时按 SDK transcript 补回来。按当前会话状态逐条重查，已补过或刚被别的
+   * 路径写上指针的条目跳过，重复调用不会覆盖。updatedAt 保持不变：补指针不是
+   * 用户操作，不应把会话在列表里顶到最前。
+   */
+  setForkPoints(id: string, points: ReadonlyArray<{ id: string; forkPoint: string }>): boolean {
+    if (points.length === 0) return false;
+    const current = this.get(id);
+    if (!current) return false;
+    const byId = new Map(points.map((point) => [point.id, point.forkPoint]));
+    let changed = false;
+    const messages = current.messages.map((item) => {
+      const forkPoint = byId.get(item.id);
+      if (!forkPoint || item.role !== "user" || !item.sdkUuid || item.forkPoint !== undefined) {
+        return item;
+      }
+      changed = true;
+      return { ...item, forkPoint };
+    });
+    if (!changed) return false;
+    // 补指针不是一次运行状态变化，跳过 commit 的时长补丁。
+    this.commit({ ...current, messages }, { skipRunTimeFixup: true });
+    return true;
+  }
+
+  /**
    * 新建一个由分叉产生的会话：保留到目标消息为止的前缀，父会话不变。
    *
    * 新会话不排队、本轮视为已完成，等用户继续发送；消息/指针由调用方从 SDK

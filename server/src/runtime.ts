@@ -50,6 +50,7 @@ import {
   type TitleSummarizer,
 } from "./session-title.js";
 import { SESSION_MEMORY_SERVER_NAME } from "./session-memory.js";
+import { entriesFromSdkMessages, recoverForkPoints } from "./session-rewind.js";
 import { clip, detectWorkflowSkill, isActivePhase, isAgentActive, type SdkMessage } from "./status.js";
 import type { Store } from "./store.js";
 import type {
@@ -459,6 +460,11 @@ export class Runtime {
   private stopping = new Set<string>();
   /** 用户在「本对话记住」里放行的工具：sessionId -> toolName 集合。 */
   private remembered = new Map<string, Set<string>>();
+  /**
+   * 已经尝试过补回滚截断点的状态指纹。transcript 里找不到对应条目时不再每次
+   * 打开会话都重读文件；消息或 SDK 会话变化后指纹不同，会再试一次。
+   */
+  private repairAttempts = new Map<string, string>();
   /** 每个会话当前 query 启动时用的配置，用于检测中途改动。 */
   private runConfigs = new Map<string, RunConfig>();
   /** 配置变了、需要让当前 query 收尾后重启的会话。 */
@@ -1272,6 +1278,68 @@ export class Runtime {
   }
 
   /**
+   * 按 SDK transcript 补回缺失的回滚截断点（forkPoint）。
+   *
+   * user 回显要等 CLI 把 prompt 写进 transcript 后才发出；这一轮在回显前被停止
+   * 或被新消息抢占时，本地消息会一直没有 forkPoint，气泡之后既不能回滚重发也
+   * 打不开编辑。这里在每轮结束、停止之后和打开会话时，用本地保存的 sdkUuid
+   * 精确对齐 transcript，补回截断点；SDK 没取走过的消息找不到条目，保持原样。
+   *
+   * 每轮结束与停止后的调用都幂等：只填空指针，已写过的条目不动。
+   *
+   * `force` 用于轮次结束/停止后这次确定要补的时机：打开会话时可能因为新 SDK
+   * 会话的 transcript 还没落盘而读失败，失败指纹不能让随后成功的读取被跳过。
+   */
+  async repairForkPoints(id: string, options: { force?: boolean } = {}): Promise<void> {
+    if (this.deps.fake) return;
+    const session = this.store.get(id);
+    if (!session || !session.claudeSessionId) return;
+    const missing = session.messages.filter(
+      (item) => item.role === "user" && Boolean(item.sdkUuid) && item.forkPoint === undefined,
+    );
+    if (missing.length === 0) {
+      this.repairAttempts.delete(id);
+      return;
+    }
+    // transcript 里没有的消息重试也补不上：状态不变时不重复读文件。
+    const fingerprint = [
+      session.claudeSessionId,
+      session.messages.length,
+      missing.at(-1)?.id ?? "",
+    ].join(":");
+    if (!options.force && this.repairAttempts.get(id) === fingerprint) return;
+    try {
+      const entries = entriesFromSdkMessages(
+        await this.sdkSessionMessages(session.claudeSessionId, session.cwd),
+      );
+      // 读文件期间会话可能又被推进过：按最新消息重新计算要补哪些条目。
+      const latest = this.store.get(id);
+      if (!latest) return;
+      const points = recoverForkPoints(latest.messages, entries);
+      const recovered = new Set(points.map((point) => point.id));
+      const remaining = latest.messages.filter(
+        (item) => item.role === "user"
+          && Boolean(item.sdkUuid)
+          && item.forkPoint === undefined
+          && !recovered.has(item.id),
+      );
+      this.store.setForkPoints(id, points);
+      if (remaining.length > 0) {
+        // 这些条目 transcript 里也没有，下次消息变化前不再重读。
+        this.repairAttempts.set(
+          id,
+          [latest.claudeSessionId ?? "", latest.messages.length, remaining.at(-1)?.id ?? ""].join(":"),
+        );
+      } else {
+        this.repairAttempts.delete(id);
+      }
+    } catch (error) {
+      this.repairAttempts.set(id, fingerprint);
+      console.warn("[rewind] 无法读取 SDK transcript 补全回滚标记:", error);
+    }
+  }
+
+  /**
    * 读取后台任务当前输出。SDK 0.3.329 运行时提供 getTaskOutput，但类型声明里
    * 没有列出，这里做局部断言后调用；响应里的字段仍是 snake_case。
    */
@@ -1567,6 +1635,9 @@ export class Runtime {
       }
       this.stopping.delete(id);
     }
+    // 停止会丢掉还没回显的 user 消息的 forkPoint；先按 transcript 补回来，
+    // 让停止响应里的消息马上还能被回滚/重发。
+    await this.repairForkPoints(id, { force: true });
   }
 
   /**
@@ -1751,6 +1822,10 @@ export class Runtime {
         // 因并发槽已满暂时起不来时，会话应显示“排队”而不是已停止。
         if (this.store.get(id)) this.store.markQueued(id);
       }
+      // 本轮在回显前结束（停止/抢占/异常）时补回滚截断点；open 会话时还会再补一次。
+      void this.repairForkPoints(id, { force: true }).catch((error) => {
+        console.warn("[rewind] 补全回滚标记失败:", error);
+      });
       this.schedule();
     }
   }

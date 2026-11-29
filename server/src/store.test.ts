@@ -1774,6 +1774,44 @@ test("create/addUserMessage 保存 sdkUuid，并给用户消息写入 at", async
   }
 });
 
+test("setForkPoints 只补缺失的 forkPoint，不覆盖已有值也不改 updatedAt", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    store.create({ ...createInput("s1", "第一问"), sdkUuid: "sdk-1" });
+    store.addUserMessage("s1", "第二问", [], "sdk-2");
+    const before = store.require("s1");
+    const [first, second] = before.messages;
+    assert.ok(first && second);
+    const updatedAt = before.updatedAt;
+    // 回声没到：两条用户消息都没有 forkPoint。
+    assert.equal(first.forkPoint, undefined);
+    assert.equal(second.forkPoint, undefined);
+
+    assert.equal(store.setForkPoints("s1", [
+      { id: first.id, forkPoint: "root" },
+      { id: second.id, forkPoint: "a1" },
+    ]), true);
+    const after = store.require("s1");
+    assert.equal(after.messages[0]?.forkPoint, "root");
+    assert.equal(after.messages[1]?.forkPoint, "a1");
+    // 补指针不是用户操作，列表排序用的 updatedAt 不能被顶到当前时间。
+    assert.equal(after.updatedAt, updatedAt);
+
+    // 已写上的值不会被后来的修复覆盖；没有可补条目时返回 false。
+    assert.equal(store.setForkPoints("s1", [{ id: first.id, forkPoint: "other" }]), false);
+    assert.equal(store.require("s1").messages[0]?.forkPoint, "root");
+
+    await store.flush();
+    const reloaded = new Store(dataDir);
+    assert.equal(reloaded.require("s1").messages[0]?.forkPoint, "root");
+    assert.equal(reloaded.require("s1").messages[1]?.forkPoint, "a1");
+    await reloaded.flush();
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("排队消息固定排在末尾，会立即执行的消息插到它前面", async () => {
   const dataDir = tempDir();
   try {

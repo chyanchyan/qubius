@@ -164,6 +164,48 @@ export function remapForks(
 }
 
 /**
+ * 为缺少 forkPoint 的用户消息从 SDK transcript 补回截断点。
+ *
+ * SDK 要等 prompt 真正写进 transcript 后才回显 user 消息，回显到达前这一轮就被
+ * 停止或被新消息抢占时，forkPoint 不会写入，消息会一直不可回滚（气泡点不开）。
+ * 这里按本地保存的 sdkUuid 精确定位 transcript 条目，取它前一条 chain 条目作为
+ * 截断点。
+ *
+ * 插话后立即停止时，最后一条消息可能还没被 agent 取走、transcript 里没有它；
+ * 这类消息只会出现在已匹配消息之后（队列按顺序消费），截断点就是 transcript
+ * 末尾。前面找不到条目的消息不猜，保持原样。只补空指针，不改已有值。
+ */
+export function recoverForkPoints(
+  messages: TranscriptItem[],
+  entries: ChainEntry[],
+): Array<{ id: string; forkPoint: string }> {
+  const positions = new Map<string, number>();
+  entries.forEach((entry, index) => {
+    if (entry.prompt) positions.set(entry.uuid, index);
+  });
+  // 最后一条能在 transcript 里找到的用户消息：它之后的消息都没被 agent 取走。
+  let lastMatched = -1;
+  messages.forEach((item, index) => {
+    if (item.role === "user" && item.sdkUuid && positions.has(item.sdkUuid)) lastMatched = index;
+  });
+  const tail = entries.at(-1)?.uuid;
+  const recovered: Array<{ id: string; forkPoint: string }> = [];
+  for (const [index, item] of messages.entries()) {
+    if (item.role !== "user" || !item.sdkUuid || item.forkPoint !== undefined) continue;
+    const position = positions.get(item.sdkUuid);
+    if (position !== undefined) {
+      recovered.push({
+        id: item.id,
+        forkPoint: position > 0 ? entries[position - 1].uuid : ROOT_FORK_POINT,
+      });
+    } else if (lastMatched >= 0 && index > lastMatched && tail) {
+      recovered.push({ id: item.id, forkPoint: tail });
+    }
+  }
+  return recovered;
+}
+
+/**
  * 一条本地用户消息和一条 SDK prompt 条目是否对应。
  *
  * 文本必须精确命中某个 text block（或拼接后的整体文本），不能用 endsWith：

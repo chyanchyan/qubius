@@ -36,8 +36,11 @@ async function startHarness(): Promise<Harness> {
   };
   const store = new Store(dataDir);
   const webDist = path.join(base, "web");
-  // SSE 只用到 queueSnapshot；其余 Runtime 方法用不到。
-  const runtime = { queueSnapshot: () => [] } as unknown as Runtime;
+  // SSE 只用到 queueSnapshot 和连上时补回滚截断点的空实现；其余 Runtime 方法用不到。
+  const runtime = {
+    queueSnapshot: () => [],
+    repairForkPoints: async () => {},
+  } as unknown as Runtime;
   const settings = { current: { effort: "high", providers: [], maxConcurrent: 4 } as StoredSettings };
   const server = createAppServer({
     config,

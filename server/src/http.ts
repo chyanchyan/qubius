@@ -1316,6 +1316,9 @@ export function createAppServer(options: {
       const rawSession = url.searchParams.get("session");
       const session = rawSession === null ? null : rawSession.toLowerCase();
       if (session !== null && !ID_RE.test(session)) throw new HttpError(400, "对话 id 无效");
+      // 打开会话时先补一次回滚截断点：被停止/抢占的轮次没有 user 回显，
+      // 消息会一直不可回滚；首帧必须带上修好的状态，气泡才能点。
+      if (session !== null) await ctx.runtime.repairForkPoints(session);
       streamEvents(req, res, store, session, withQueue, currentLimits().historyPage);
       return;
     }
@@ -1861,6 +1864,8 @@ export function createAppServer(options: {
       const action = sessionPath[2] || "";
       if (!action && method === "GET") {
         requireSession(store, id);
+        // 和详情 SSE 一样：先补回滚截断点，再返回带 rewindable 的消息。
+        await ctx.runtime.repairForkPoints(id);
         sendJson(res, 200, { session: withQueue(store.summary(id, true)) });
         return;
       }

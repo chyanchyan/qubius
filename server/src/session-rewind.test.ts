@@ -4,6 +4,7 @@ import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
   entriesFromSdkMessages,
   findUserMessageIndex,
+  recoverForkPoints,
   remapForks,
   ROOT_FORK_POINT,
   sliceBefore,
@@ -188,6 +189,57 @@ test("remapForks：空 transcript 返回空 lastSdkUuid 并清掉全部旧指针
   assert.equal(result.lastSdkUuid, undefined);
   assert.equal(result.messages[0]?.sdkUuid, undefined);
   assert.equal(result.messages[0]?.forkPoint, undefined);
+});
+
+test("recoverForkPoints：按 sdkUuid 从 transcript 补回缺失的截断点", () => {
+  const entries = entriesFromSdkMessages([
+    user("u1", "第一问"),
+    sdk("assistant", "a1", [{ type: "text", text: "回答" }]),
+    user("u2", "第二问"),
+  ]);
+  const messages: TranscriptItem[] = [
+    // 第一条在 transcript 开头，补 root。
+    { id: "m1", role: "user", text: "第一问", sdkUuid: "u1" },
+    { id: "m2", role: "assistant", text: "回答" },
+    // 第二条取前一条 chain 条目。
+    { id: "m3", role: "user", text: "第二问", sdkUuid: "u2" },
+    // 已经有指针的条目不再返回（回声可能比修复晚到，不能覆盖）。
+    { id: "m4", role: "user", text: "第三问", sdkUuid: "u2", forkPoint: "keep" },
+    // 插话后立即停止：还没被 agent 取走，截断点取 transcript 末尾。
+    { id: "m5", role: "user", text: "没发出去", sdkUuid: "gone" },
+  ];
+  assert.deepEqual(recoverForkPoints(messages, entries), [
+    { id: "m1", forkPoint: ROOT_FORK_POINT },
+    { id: "m3", forkPoint: "a1" },
+    { id: "m5", forkPoint: "u2" },
+  ]);
+});
+
+test("recoverForkPoints：transcript 里完全没有对应消息时不做后缀猜测", () => {
+  const entries = entriesFromSdkMessages([
+    user("u1", "第一问"),
+    sdk("assistant", "a1", [{ type: "text", text: "回答" }]),
+    user("u2", "第二问"),
+  ]);
+  const messages: TranscriptItem[] = [
+    // 在已匹配消息之前却找不到条目：可能是 compact 掉了，不能猜。
+    { id: "m1", role: "user", text: "被压缩掉的旧消息", sdkUuid: "gone" },
+    { id: "m2", role: "user", text: "第一问", sdkUuid: "u1" },
+  ];
+  assert.deepEqual(recoverForkPoints(messages, entries), [
+    { id: "m2", forkPoint: ROOT_FORK_POINT },
+  ]);
+});
+
+test("recoverForkPoints：tool_result 条目不是 prompt，不会被当成回显", () => {
+  const entries = entriesFromSdkMessages([
+    user("u1", "问题"),
+    user("t1", [{ type: "tool_result", tool_use_id: "x", content: "结果" }]),
+  ]);
+  const messages: TranscriptItem[] = [
+    { id: "m1", role: "user", text: "问题", sdkUuid: "t1" },
+  ];
+  assert.deepEqual(recoverForkPoints(messages, entries), []);
 });
 
 test("findUserMessageIndex 只认用户消息", () => {
