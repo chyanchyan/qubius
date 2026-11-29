@@ -160,8 +160,11 @@ function formatTime(value: string): string {
 }
 
 function entryLine(entry: SessionMemoryEntry): string {
+  // 0.36 起标题不再限长；工具输出里必须截断，否则一个超长标题就能把索引撑爆。
+  const projectName = clip(entry.projectName, 60);
+  const title = clip(entry.title, 200);
   const lines = [
-    `- ${formatTime(entry.updatedAt)} · ${entry.projectName} · ${entry.title}（id=${entry.id}，${entry.messageCount} 条消息）`,
+    `- ${formatTime(entry.updatedAt)} · ${projectName} · ${title}（id=${entry.id}，${entry.messageCount} 条消息）`,
   ];
   if (entry.summary.trim()) lines.push(`  摘要：${clip(entry.summary, 200)}`);
   if (entry.lastReply.trim()) lines.push(`  最后答复：${entry.lastReply}`);
@@ -353,7 +356,7 @@ export function formatReadResult(
   maxChars = SESSION_MEMORY_DEFAULTS.readChars,
 ): string {
   const header = [
-    `会话：${result.entry.projectName} · ${result.entry.title}`,
+    `会话：${clip(result.entry.projectName, 60)} · ${clip(result.entry.title, 200)}`,
     `id=${result.entry.id}，状态=${result.entry.phase}，更新于 ${formatTime(result.entry.updatedAt)}，共 ${result.total} 条可读消息。`,
     `本次返回第 ${result.offset + 1}-${result.offset + result.messages.length} 条。${UNTRUSTED_NOTE}`,
   ].join("\n");

@@ -4,6 +4,8 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import type { AgyLoginManager } from "./agy-login.js";
+import { BatchWatchManager, BatchWatchStore } from "./batch-watch.js";
 import { DEFAULT_LIMITS, type AppConfig } from "./config.js";
 import { createAppServer } from "./http.js";
 import { Runtime } from "./runtime.js";
@@ -16,7 +18,7 @@ interface Harness {
   close: () => Promise<void>;
 }
 
-async function startHarness(): Promise<Harness> {
+async function startHarness(agyLogin?: AgyLoginManager): Promise<Harness> {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "rc-agy-http-"));
   const dataDir = path.join(base, "data");
   fs.mkdirSync(dataDir, { recursive: true });
@@ -56,6 +58,14 @@ async function startHarness(): Promise<Harness> {
     permission: () => "default",
     secrets: () => [],
   });
+  const batchWatches = new BatchWatchManager({
+    config,
+    store,
+    runtime,
+    settings,
+    watchStore: new BatchWatchStore(dataDir),
+    createReviewSession: async () => ({ id: "review" }),
+  });
   const server = createAppServer({
     config,
     store,
@@ -65,6 +75,8 @@ async function startHarness(): Promise<Harness> {
     permissions: { current: {} },
     repoRoot: base,
     schedules: new ScheduleStore(dataDir),
+    batchWatches,
+    ...(agyLogin ? { agyLogin } : {}),
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address() as AddressInfo;
@@ -88,6 +100,42 @@ function post(url: string, body: unknown): Promise<Response> {
     body: JSON.stringify(body),
   });
 }
+
+test("agy 登录接口：start/complete/cancel 路由", async () => {
+  const calls: string[] = [];
+  const fake = {
+    start: async () => ({ id: "login-1", url: "https://accounts.google.com/auth?x=1" }),
+    complete: async (id: string, code: string) => {
+      calls.push(`${id}:${code}`);
+      return { ok: true, detail: "登录成功" };
+    },
+    cancel: async (id: string) => {
+      calls.push(`cancel:${id}`);
+    },
+  } as unknown as AgyLoginManager;
+  const harness = await startHarness(fake);
+  try {
+    const started = await post(`${harness.url}/api/settings/agy-login`, {});
+    assert.equal(started.status, 200);
+    assert.deepEqual(await started.json(), {
+      id: "login-1",
+      url: "https://accounts.google.com/auth?x=1",
+    });
+
+    const completed = await post(`${harness.url}/api/settings/agy-login/complete`, {
+      id: "login-1",
+      code: "abc",
+    });
+    assert.equal(completed.status, 200);
+    assert.deepEqual(await completed.json(), { ok: true, detail: "登录成功" });
+
+    const cancelled = await post(`${harness.url}/api/settings/agy-login/cancel`, { id: "login-1" });
+    assert.equal(cancelled.status, 200);
+    assert.deepEqual(calls, ["login-1:abc", "cancel:login-1"]);
+  } finally {
+    await harness.close();
+  }
+});
 
 test("createSession：agy 作为对话主接口被拒绝", async () => {
   const harness = await startHarness();
@@ -139,6 +187,23 @@ test("定时任务：provider 为 agy 被拒绝", async () => {
     });
     assert.equal(response.status, 400);
     assert.match(await response.text(), /不能作为对话主接口/);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("批量监听：审核模型为 agy 被拒绝", async () => {
+  const harness = await startHarness();
+  try {
+    const response = await post(`${harness.url}/api/projects/p1/batch-watches`, {
+      sessionIds: ["whatever"],
+      providerId: "agy1",
+      model: "antigravity-pro",
+      effort: "high",
+      actions: { commit: false, mergeMode: "none", push: false, deploy: false },
+    });
+    assert.equal(response.status, 400);
+    assert.match(await response.text(), /审核模型/);
   } finally {
     await harness.close();
   }

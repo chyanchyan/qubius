@@ -464,13 +464,17 @@ export function SettingsPage() {
       const result = await completeAgyLogin(agyLogin.id, agyLoginCode.trim());
       if (mounted.current) {
         setAgyLoginResult(result);
-        if (result.ok) {
-          setAgyLogin(null);
-          setAgyLoginCode("");
-        }
+        // 服务端提交后会移除登录会话（成功或失败都一样），这里同步收起，
+        // 避免用户拿着已失效的 id 反复点「确认登录」。
+        setAgyLogin(null);
+        setAgyLoginCode("");
       }
     } catch (reason) {
-      if (mounted.current) setAgyLoginResult({ ok: false, detail: readableError(reason, "登录失败") });
+      if (mounted.current) {
+        setAgyLoginResult({ ok: false, detail: readableError(reason, "登录失败") });
+        setAgyLogin(null);
+        setAgyLoginCode("");
+      }
     } finally {
       if (mounted.current) setAgyLoginBusy(false);
     }
@@ -804,7 +808,7 @@ export function SettingsPage() {
               <span className="settings-provider-index">配置 {index + 1}</span>
               <span className="settings-provider-name">{provider.name.trim() || "未命名配置"}</span>
               <span className="settings-provider-key" data-on={hasKey}>
-                {hasKey ? "已配置密钥" : "未配置密钥"}
+                {provider.kind === "agy" ? "无需密钥" : hasKey ? "已配置密钥" : "未配置密钥"}
               </span>
             </summary>
             <div className="settings-provider-body">

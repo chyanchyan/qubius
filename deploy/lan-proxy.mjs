@@ -29,9 +29,12 @@ const upstreamPort = Number(process.env.LAN_PROXY_UPSTREAM_PORT || 8787);
 /** 登录表单的提交地址；命名带下划线前缀，避免与上游应用路由冲突。 */
 const LOGIN_PATH = "/__lan_login";
 const SESSION_COOKIE = "qubius_lan_session";
-/** 剩余不足一天时顺手续期，避免每天登录都多一次 Set-Cookie 之外的请求抖动。 */
+/** 剩余不足一天时顺手续期，避免持续使用时刚好在有效期边缘被登出。 */
 const SESSION_RENEW_AFTER_MS = 24 * 60 * 60 * 1000;
 const MAX_LOGIN_BODY = 4 * 1024;
+const LOGIN_BODY_TIMEOUT_MS = 10_000;
+/** 登录后跳转地址的长度上限；过长的 next 只会撑大表单和 Location。 */
+const MAX_NEXT_LENGTH = 2_000;
 
 function loadCredential() {
   const raw = fs.readFileSync(credentialsFile, "utf8").trim();
@@ -139,7 +142,7 @@ const HOP_BY_HOP = new Set([
 
 /**
  * 跨站请求一律拒绝；Origin 白名单只覆盖配置的局域网地址，所以登录 POST 只查
- * Sec-Fetch-Site（凭据在请求体里，携带的不是环境授权，放宽白名单不会引入 CSRF）。
+ * Sec-Fetch-Site，再由 loginOriginAllowed 单独校验 Origin（见下）。
  */
 function sameSite(req, { strictOrigin = true } = {}) {
   if (req.headers["sec-fetch-site"] === "cross-site") return false;
@@ -147,6 +150,38 @@ function sameSite(req, { strictOrigin = true } = {}) {
   const origin = req.headers.origin;
   if (typeof origin === "string" && origin && !allowedOrigins.has(origin)) return false;
   return true;
+}
+
+/**
+ * 登录 POST 的 Origin 校验：白名单里的地址，或与请求 Host 完全一致的来源。
+ * 同站不同端口/子域的表单提交会带上不同于 Host 的 Origin，这里直接拒绝，
+ * 避免恶意页面借浏览器反复提交错误密码、把受害者出口 IP 锁住。
+ * 没有 Origin 的旧客户端（curl、老浏览器）退回 Sec-Fetch-Site 检查。
+ */
+function loginOriginAllowed(req) {
+  const origin = headerValue(req.headers.origin);
+  if (!origin) return true;
+  if (allowedOrigins.has(origin)) return true;
+  try {
+    const target = new URL(origin);
+    const host = headerValue(req.headers.host);
+    return Boolean(host) && target.host === host;
+  } catch {
+    return false;
+  }
+}
+
+/** Basic 认证失败才计入暴力破解；Bearer 等其它方案交给上游，不能锁住 API 客户端。 */
+function isBasicAttempt(req) {
+  const header = req.headers.authorization;
+  return typeof header === "string" && /^Basic\s/i.test(header);
+}
+
+/** 浏览器导航和命令行客户端（没有 Sec-Fetch-Mode）才计入失败。 */
+function countsAsAuthFailure(req) {
+  if (!isBasicAttempt(req)) return false;
+  const mode = headerValue(req.headers["sec-fetch-mode"]).trim().toLowerCase();
+  return !mode || mode === "navigate";
 }
 
 function forwardHeaders(req) {
@@ -200,6 +235,7 @@ function htmlEscape(value) {
 function safeNext(value) {
   if (typeof value !== "string") return "/";
   if (!value.startsWith("/") || value.startsWith("//")) return "/";
+  if (value.length > MAX_NEXT_LENGTH) return "/";
   if (/[\u0000-\u001f\u007f\\]/.test(value)) return "/";
   // Location 头不能带非 ASCII 字符；顺便把空格等编码掉。
   return value.replace(/[^\x21-\x7e]/g, (ch) => encodeURIComponent(ch));
@@ -285,28 +321,62 @@ function servePage(res, status, html, extra = {}) {
   res.end(html);
 }
 
-function readBody(req, limit) {
+class LoginBodyError extends Error {
+  constructor(message, status = 400) {
+    super(message);
+    this.name = "LoginBodyError";
+    this.status = status;
+  }
+}
+
+/**
+ * 读取登录表单请求体：有大小上限和独立超时，客户端中途断开也会收口。
+ * 超限时立刻暂停读取并拒绝，不等一个可能无限长的请求体；调用方回复后
+ * 关闭连接，避免未认证客户端长期占用 socket。
+ */
+function readBody(req, limit, timeoutMs) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
-    let tooLarge = false;
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      req.pause();
+      reject(new LoginBodyError("读取登录请求超时，请重试。", 408));
+    }, timeoutMs);
+    const settle = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
     req.on("data", (chunk) => {
-      // 超限后继续读完再拒绝，直接 destroy 会让后面的错误响应写不出去。
-      if (tooLarge) return;
+      if (settled) return;
       size += chunk.length;
       if (size > limit) {
-        tooLarge = true;
-        chunks.length = 0;
+        req.pause();
+        settle(reject, new LoginBodyError("请求体过大，请重试。", 413));
         return;
       }
       chunks.push(chunk);
     });
-    req.on("end", () => {
-      if (tooLarge) reject(new Error("请求体过大"));
-      else resolve(Buffer.concat(chunks).toString("utf8"));
+    req.on("end", () => settle(resolve, Buffer.concat(chunks).toString("utf8")));
+    req.on("error", (error) => settle(reject, error));
+    req.on("aborted", () => settle(reject, new LoginBodyError("请求已中断，请重试。")));
+    req.on("close", () => {
+      // 正常结束时 complete 为 true；客户端提前断开时才需要收口。
+      if (!req.complete) settle(reject, new LoginBodyError("请求已中断，请重试。"));
     });
-    req.on("error", reject);
   });
+}
+
+/** 登录请求体读取失败后回复并关闭连接；暂停中的请求体不再继续占用 socket。 */
+function failLoginBody(req, res, next, error) {
+  const status = error instanceof LoginBodyError ? error.status : 400;
+  const message = error instanceof LoginBodyError ? error.message : "请求格式不正确，请重试。";
+  res.once("finish", () => req.destroy());
+  servePage(res, status, loginPage({ next, error: message }), { connection: "close" });
 }
 
 /** 浏览器导航（不是 XHR/资源请求）才给登录页，其它请求仍走 401 语义。 */
@@ -340,11 +410,17 @@ function handleLoginPage(req, res, url) {
 
 async function handleLogin(req, res, ip, url) {
   const fallbackNext = safeNext(url.searchParams.get("next"));
+  // 声明长度已经超限时不必等数据；直接拒绝并关闭连接。
+  const declaredLength = Number(headerValue(req.headers["content-length"]));
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_LOGIN_BODY) {
+    failLoginBody(req, res, fallbackNext, new LoginBodyError("请求体过大，请重试。", 413));
+    return;
+  }
   let form;
   try {
-    form = new URLSearchParams(await readBody(req, MAX_LOGIN_BODY));
-  } catch {
-    servePage(res, 400, loginPage({ next: fallbackNext, error: "请求格式不正确，请重试。" }));
+    form = new URLSearchParams(await readBody(req, MAX_LOGIN_BODY, LOGIN_BODY_TIMEOUT_MS));
+  } catch (error) {
+    failLoginBody(req, res, fallbackNext, error);
     return;
   }
 
@@ -398,6 +474,12 @@ const server = http.createServer((req, res) => {
 
   if (isLogin) {
     if (req.method === "POST") {
+      // 登录表单带 Origin 时必须是本站；否则跨站/同站其它端口的页面可以
+      // 借浏览器反复试错，把受害者出口 IP 锁住。
+      if (!loginOriginAllowed(req)) {
+        deny(res, 403, "拒绝跨站请求\n");
+        return;
+      }
       void handleLogin(req, res, ip, url);
       return;
     }
@@ -412,10 +494,10 @@ const server = http.createServer((req, res) => {
   const expiry = sessionExpiry(req);
   const viaBasic = expiry === 0 && basicAuthorized(req);
   if (expiry === 0 && !viaBasic) {
-    // 只有带了 Authorization 却验证失败的请求才算暴力破解尝试。浏览器首屏
-    // 和无凭据的 manifest/图标请求会拿到登录页或 401，不能让它们累计失败，
-    // 否则正常用户刷新几次就会被锁住。
-    if (req.headers.authorization) limiter.fail(ip);
+    // 只有 Basic 方案在导航/命令行请求里失败才算暴力破解尝试。浏览器首屏、
+    // 无凭据的 manifest/图标请求、以及改密后一次加载里批量带旧 Basic 的子资源
+    // 都不能逐个计数，否则正常用户刷新几次就会被锁住；Bearer 等其它方案交给上游。
+    if (countsAsAuthFailure(req)) limiter.fail(ip);
     if (wantsLoginPage(req)) {
       servePage(res, 200, loginPage({ next: safeNext(req.url || "/") }));
       return;
@@ -436,7 +518,7 @@ const server = http.createServer((req, res) => {
   // Cookie 快到期时顺手续期；刚用 Basic 登录成功的请求也种一个长期 Cookie，
   // 这样浏览器输入一次密码后就不用反复弹窗。
   const now = Date.now();
-  const renew = expiry === 0 || expiry - now < sessionMaxAgeMs - SESSION_RENEW_AFTER_MS;
+  const renew = expiry === 0 || expiry - now < SESSION_RENEW_AFTER_MS;
   const setCookie = renew ? sessionCookie(now + sessionMaxAgeMs) : undefined;
 
   const upstream = http.request(

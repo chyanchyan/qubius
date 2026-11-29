@@ -411,6 +411,7 @@ try {
 } catch (error) {
   console.warn(`无法写入 ${shutdownTokenFile}，Windows 部署将退回强制结束进程`, error);
 }
+const agyLogin = new AgyLoginManager();
 const server = createAppServer({
   config,
   store,
@@ -424,7 +425,7 @@ const server = createAppServer({
   push,
   schedules: scheduleStore,
   scheduleRunner,
-  agyLogin: new AgyLoginManager(),
+  agyLogin,
   batchWatches: batchWatchManager,
   setupRequired,
   configFile,
@@ -482,6 +483,7 @@ async function shutdown(signal: string, exitCode: number): Promise<void> {
   // 先停止接收新工作，避免 close 等待期间又开新会话。
   scheduleRunner?.stop();
   batchWatchManager?.stop();
+  agyLogin.cancelAll();
   runtime.beginShutdown();
   console.log(`收到 ${signal}，停止接收新请求`);
   // server.close 只停止接收新连接；SSE 这类长连接必须主动断开，否则会等满宽限。

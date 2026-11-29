@@ -14,6 +14,7 @@ import {
   mergedSessionBranches,
   redactGitCredentials,
   removeWorktree,
+  untrackedText,
 } from "./worktree.js";
 
 function git(cwd: string, ...args: string[]): string {
@@ -35,6 +36,21 @@ function setupRepo(): { base: string; remote: string; work: string } {
   git(work, "remote", "add", "origin", remote);
   return { base, remote, work };
 }
+
+test("untrackedText 把未跟踪文本文件拼成伪 diff，并跳过二进制", async () => {
+  const { base, work } = setupRepo();
+  try {
+    fs.writeFileSync(path.join(work, "new.ts"), "export const x = 1;\n");
+    fs.writeFileSync(path.join(work, "blob.bin"), Buffer.from([0, 1, 2]));
+    const text = await untrackedText(work, true, 10_000);
+    assert.match(text, /未跟踪文件 new\.ts/);
+    assert.match(text, /\+export const x = 1;/);
+    assert.match(text, /blob\.bin（二进制/);
+    assert.equal(await untrackedText(work, false), "");
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
 
 test("mergedSessionBranches 只报告已合入 main 的会话分支", async () => {
   const { base, work } = setupRepo();

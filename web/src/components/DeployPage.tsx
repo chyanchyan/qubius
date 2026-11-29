@@ -2167,8 +2167,8 @@ export function DeployPage() {
                   checked={form.lanEnabled}
                   onChange={(event) => update({ lanEnabled: event.target.checked })}
                 />
-                启用局域网入口（Basic 认证）
-                <Hint text="启用后启动 lan-proxy；部署成功会一次性显示访问地址、用户名、密码和 API 令牌。" />
+                启用局域网入口（登录页 + 30 天免密）
+                <Hint text="启用后启动 lan-proxy；浏览器首次访问显示登录页，登录后默认 30 天免密。部署成功会一次性显示访问地址、用户名、密码和 API 令牌。" />
               </label>
             </div>
             <TextField
@@ -2176,7 +2176,7 @@ export function DeployPage() {
               value={form.lanAuthUser}
               placeholder="qubius"
               disabled={!form.lanEnabled}
-              hint="Basic 认证用户名；不能包含冒号和空白。"
+              hint="局域网登录用户名；不能包含冒号和空白。"
               onChange={(value) => update({ lanAuthUser: value })}
             />
             <TextField

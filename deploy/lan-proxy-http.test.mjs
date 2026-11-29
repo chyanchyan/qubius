@@ -101,7 +101,10 @@ async function withProxy(fn, { credentialsText = "user:pass\n", env = {} } = {})
   const seen = [];
   const upstream = http.createServer((req, res) => {
     seen.push(req.headers);
-    res.writeHead(200, { "content-type": "text/plain" });
+    res.writeHead(200, {
+      "content-type": "text/plain",
+      ...(req.url === "/with-upstream-cookie" ? { "set-cookie": "app=1; Path=/" } : {}),
+    });
     res.end("upstream");
   });
   await new Promise((resolve) => upstream.listen(upstreamPort, "127.0.0.1", resolve));
@@ -115,6 +118,8 @@ async function withProxy(fn, { credentialsText = "user:pass\n", env = {} } = {})
       LAN_PROXY_CREDENTIALS: credentials,
       LAN_PROXY_MAX_FAILURES: "3",
       LAN_PROXY_LOCK_MS: "60000",
+      // 固定默认值，避免开发机/CI 的 LAN_PROXY_SESSION_DAYS 污染断言。
+      LAN_PROXY_SESSION_DAYS: "30",
       ...env,
     },
     stdio: ["ignore", "ignore", "pipe"],
@@ -167,6 +172,8 @@ test("表单登录写入 30 天 Cookie，后续请求直接放行", async () => 
     const authed = await request(port, { headers: { cookie } });
     assert.equal(authed.status, 200);
     assert.equal(authed.body, "upstream");
+    // 刚签发的 Cookie 不需要立刻续期，避免每个请求都带 Set-Cookie。
+    assert.equal(setCookieHeader(authed), undefined);
     // 局域网会话 Cookie 不应该被转发给上游应用。
     assert.equal(seen.at(-1).cookie, undefined);
   });
@@ -191,6 +198,33 @@ test("表单密码错误累计失败并最终锁定", async () => {
     const overLimit = await login(port, "user", "wrong");
     assert.equal(overLimit.status, 429);
     assert.match(overLimit.body, /尝试次数过多/);
+  });
+});
+
+test("登录 POST 的 Origin 与 Host 不一致时 403 且不累计失败", async () => {
+  await withProxy(async ({ port }) => {
+    // same-site 但不同端口：只靠 Sec-Fetch-Site 会放行，Origin 校验必须挡住。
+    for (let index = 0; index < 3; index += 1) {
+      const res = await login(port, "user", "wrong", {
+        origin: `http://127.0.0.1:${port + 1}`,
+      });
+      assert.equal(res.status, 403);
+    }
+    assert.equal((await login(port, "user", "pass")).status, 303);
+  });
+});
+
+test("登录请求体超过上限返回 413，连接可继续使用", async () => {
+  await withProxy(async ({ port }) => {
+    const res = await request(port, {
+      method: "POST",
+      path: "/__lan_login",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: `username=user&password=${"x".repeat(5_000)}`,
+    });
+    assert.equal(res.status, 413);
+    assert.match(res.body, /请求体过大/);
+    assert.equal((await login(port, "user", "pass")).status, 303);
   });
 });
 
@@ -279,6 +313,46 @@ test("Basic 认证仍然可用，并顺带种上长期 Cookie", async () => {
     const res = await request(port, { headers: { authorization: basic("user:pass") } });
     assert.equal(res.status, 200);
     assert.match(setCookieHeader(res), /Max-Age=2592000/);
+  });
+});
+
+test("浏览器子资源带错误 Basic 不累计失败", async () => {
+  await withProxy(async ({ port }) => {
+    // 改密后浏览器缓存旧 Basic，一次页面加载的 CSS/JS/图片会各带一次错误凭据。
+    for (let index = 0; index < 6; index += 1) {
+      const res = await request(port, {
+        headers: {
+          authorization: basic("user:wrong"),
+          "sec-fetch-mode": "cors",
+        },
+      });
+      assert.equal(res.status, 401);
+    }
+    assert.equal((await request(port, { headers: { authorization: basic("user:pass") } })).status, 200);
+  });
+});
+
+test("非 Basic 的 Authorization 不累计失败", async () => {
+  await withProxy(async ({ port }) => {
+    for (let index = 0; index < 6; index += 1) {
+      const res = await request(port, { headers: { authorization: "Bearer nope" } });
+      assert.equal(res.status, 401);
+    }
+    assert.equal((await request(port, { headers: { authorization: basic("user:pass") } })).status, 200);
+  });
+});
+
+test("代理会话 Cookie 与上游 Set-Cookie 合并", async () => {
+  await withProxy(async ({ port }) => {
+    const res = await request(port, {
+      path: "/with-upstream-cookie",
+      headers: { authorization: basic("user:pass") },
+    });
+    assert.equal(res.status, 200);
+    const cookies = res.headers["set-cookie"];
+    assert.ok(Array.isArray(cookies));
+    assert.ok(cookies.some((item) => item.startsWith("qubius_lan_session=")));
+    assert.ok(cookies.some((item) => item.startsWith("app=1")));
   });
 });
 

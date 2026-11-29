@@ -2480,7 +2480,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         <BatchWatchPanel
           projectId={projectId}
           sessions={sessions}
-          providers={settings?.providers ?? []}
+          providers={settings?.providers?.filter((item) => item.kind !== "agy") ?? []}
           defaultProviderId={providerId}
           defaultModel={model}
           defaultEffort={effort}
@@ -3451,8 +3451,15 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
     const providerOptions = (settings?.providers ?? [])
       .filter((item) => item.kind !== "agy")
       .map((item) => ({ value: item.id, label: item.name }));
-    if (!settings || settings.providers.every((item) => item.id !== session.providerId)) {
-      providerOptions.unshift({ value: session.providerId, label: session.providerName || "已删除的接口" });
+    // 会话当前接口可能是已删除的配置，或者被改成了不适合对话的 agy；补一项
+    // 让选择器能显示当前值并提示切换，而不是落回第一个可选项造成错位。
+    if (!settings || !providerOptions.some((item) => item.value === session.providerId)) {
+      providerOptions.unshift({
+        value: session.providerId,
+        label: provider?.kind === "agy"
+          ? `${provider.name}（agy 不支持对话，请切换）`
+          : session.providerName || "已删除的接口",
+      });
     }
     const modelOptions = models.map((item) => ({ value: item, label: item }));
     const changeProvider = (providerId: string) => {

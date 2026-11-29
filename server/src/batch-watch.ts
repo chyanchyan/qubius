@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { writeFileAtomic } from "./atomic-file.js";
 import type { AppConfig, ProjectConfig } from "./config.js";
 import type { FeatureContext, FeatureResult } from "./feature-routes.js";
-import { findProvider, type StoredSettings } from "./settings.js";
+import { findProvider, providerKind, type StoredSettings } from "./settings.js";
 import { isActivePhase } from "./status.js";
 import type { SessionEvent, Store } from "./store.js";
 import { isEffort, type Effort, type Phase, type SessionSummary } from "./types.js";
@@ -1043,6 +1043,10 @@ export async function handleBatchWatchRoutes(ctx: FeatureContext): Promise<Featu
         const providerId = typeof body.providerId === "string" ? body.providerId.trim() : "";
         const provider = findProvider(ctx.settings.current, providerId);
         if (!provider) throw new BatchWatchError(400, "先选择一套审核模型的接口配置");
+        // 监听的整合审核会新建普通对话；agy 只能用于 prl-role 只读角色和讨论。
+        if (providerKind(provider) === "agy") {
+          throw new BatchWatchError(400, "agy 接口只能用于 prl-role 角色和多模型讨论，不能作为监听整合的审核模型");
+        }
         const model = typeof body.model === "string" ? body.model.trim() : "";
         if (!provider.models.includes(model)) throw new BatchWatchError(400, "审核模型不在这套配置里");
         const effort = body.effort === undefined ? ctx.settings.current.effort : body.effort;

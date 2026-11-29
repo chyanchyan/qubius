@@ -85,8 +85,11 @@ export function defaultFindAgy(env: NodeJS.ProcessEnv = process.env): string | u
       if (isExecutableFile(candidate)) return candidate;
     }
   }
-  const local = path.join(os.homedir(), ".local", "bin", "agy");
-  return isExecutableFile(local) ? local : undefined;
+  for (const ext of exts) {
+    const local = path.join(os.homedir(), ".local", "bin", `agy${ext}`);
+    if (isExecutableFile(local)) return local;
+  }
+  return undefined;
 }
 
 /**
@@ -109,6 +112,9 @@ export function defaultAgyRunner(input: AgyRunInput): Promise<AgyRunResult> {
       reject(error);
       return;
     }
+    // 按 UTF-8 解码，避免多字节中文在管道分块边界被拆坏。
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
     let stdout = "";
     let stderr = "";
     let timedOut = false;
@@ -137,7 +143,11 @@ export function defaultAgyRunner(input: AgyRunInput): Promise<AgyRunResult> {
       settled = true;
       if (timer) clearTimeout(timer);
       input.signal.removeEventListener("abort", onAbort);
-      fs.rmSync(cwd, { recursive: true, force: true });
+      try {
+        fs.rmSync(cwd, { recursive: true, force: true });
+      } catch {
+        // 临时目录清理失败不能吞掉结果，否则调用方会一直等。
+      }
       resolve({ stdout, stderr, exitCode: child.exitCode, timedOut, aborted });
     };
 
@@ -173,6 +183,7 @@ export interface AgyResultEnvelope {
   response?: unknown;
   error?: unknown;
   usage?: unknown;
+  denied_actions?: unknown;
 }
 
 /**
@@ -273,6 +284,10 @@ export async function callAgyText(deps: AgyTextDeps, input: AgyTextInput): Promi
   const run = await runner({
     argv: [
       agy,
+      // 只读调用：plan 模式不落盘，禁用 slash/skill 展开，避免把仓库文本里的
+      // 指令当成用户命令执行；进程本身也跑在空临时目录里。
+      "--mode", "plan",
+      "--disable-slash-commands",
       "--input-format", "stream-json",
       "--output-format", "stream-json",
       "--model", input.model,
@@ -297,7 +312,14 @@ export async function callAgyText(deps: AgyTextDeps, input: AgyTextInput): Promi
   const text = typeof result.response === "string" && result.response.trim()
     ? result.response.trim()
     : accumulated.trim();
-  if (!text) throw new Error("agy 没有返回内容");
+  if (!text) {
+    const denied = Array.isArray(result.denied_actions)
+      ? [...new Set(result.denied_actions.filter((item): item is string => typeof item === "string"))]
+      : [];
+    throw new Error(denied.length
+      ? `agy 没有返回内容（被拒绝的操作：${denied.join("、").slice(0, 300)}）`
+      : "agy 没有返回内容");
+  }
   const usage = mapAgyUsage(result.usage);
   return { text, ...(usage ? { usage } : {}) };
 }

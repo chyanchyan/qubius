@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import {
   AgyLoginManager,
@@ -93,6 +95,31 @@ test("start：拿到 URL 前进程退出会报错", async () => {
   proc.stderr.emit("boom");
   proc.emitClose(1);
   await assert.rejects(pending, /提前退出/);
+});
+
+test("start：拿到 URL 前超时会报错并杀掉进程", async () => {
+  const proc = new FakeProcess();
+  let captured: { argv: string[] } | undefined;
+  const manager = new AgyLoginManager({
+    findAgy: () => "/opt/agy",
+    spawn: (args) => {
+      captured = args;
+      return proc;
+    },
+    startTimeoutMs: 10,
+  });
+  await assert.rejects(manager.start(), /启动超时/);
+  assert.ok(captured);
+  assert.equal(proc.killed, true);
+});
+
+test("start：spawn 失败时拒绝而不是抛出未处理错误", async () => {
+  // 使用真实 defaultLoginSpawn；不存在的二进制会触发 child 'error'（ENOENT）。
+  const manager = new AgyLoginManager({
+    findAgy: () => path.join(os.tmpdir(), "qubius-missing-agy", "agy"),
+    startTimeoutMs: 1_000,
+  });
+  await assert.rejects(manager.start(), /启动失败|ENOENT/);
 });
 
 test("start：找不到 agy 时报错", async () => {

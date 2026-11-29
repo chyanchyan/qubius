@@ -244,6 +244,23 @@ test("读取不存在的会话返回 undefined；没有其他会话时最近列�
   assert.match(formatRecentSessions([]), /没有其他未归档会话/);
 });
 
+test("超长标题在索引、最近列表和读取结果里被截断", () => {
+  const longTitle = "很长的标题".repeat(1_000);
+  const store = storeWith([session("s2", { title: longTitle })]);
+  const index = formatMemoryIndex(collectSessionMemory(store, { currentSessionId: "s1" }), 2_000);
+  assert.ok(index);
+  assert.ok(index.length < 2_600);
+  assert.match(index, /…/);
+
+  const recent = formatRecentSessions(collectSessionMemory(store, { currentSessionId: "s1" }));
+  assert.ok(recent.length < 1_000);
+
+  const page = readSessionMemory(store, "s2", { currentSessionId: "s1" });
+  assert.ok(page);
+  const text = formatReadResult(page, 4_000);
+  assert.ok(text.length < 3_000);
+});
+
 test("默认索引条数可被 limit 覆盖", () => {
   const store = storeWith([
     session("s1"),

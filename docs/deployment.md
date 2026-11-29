@@ -83,7 +83,7 @@
 - Markdown 里的外部图片默认显示为“点击加载”，不会在页面打开时自动请求；同源、`data:` 和 `blob:` 图片仍直接显示。
 - lan-proxy 的绑定地址按以下顺序确定：`LAN_PROXY_HOST`（或 `QUBIUS_LAN_HOST`）显式指定 > 自动选择私有/链路本地/CGNAT IPv4（`10/8`、`172.16/12`、`192.168/16`、`100.64/10`、`169.254/16`，优先级依次为 private > CGNAT > 链路本地）。回环、`0.0.0.0`、组播、保留段和公网地址都不会被自动选中；找不到可用地址时启动失败并提示显式设置。显式值必须是合法 IP 或主机名，公网地址会被接受但会打印告警。端口探活和子进程监听使用同一个解析结果，`LAN_PROXY_HOST` 与 `QUBIUS_LAN_HOST` 并存时以 `LAN_PROXY_HOST` 为准。部署页的一次性局域网地址和「重置局域网密码」返回的地址也使用同一套解析；进程环境里没有 `LAN_PROXY_HOST` 时会从部署 env 文件（`QUBIUS_ENV` > `<configDir>/env` > `<repo>/deploy/env`）读取，因此页面/重置/代理三方看到的是同一个地址。
 - lan-proxy 会把原始 `Host` 写入 `X-Forwarded-Host` 再改写成上游回环地址。服务端在请求缺少 `Sec-Fetch-Site` 时回退检查 `Origin`（没有则 `Referer`）：`Origin` 主机在 `allowedHosts` 里，或来源是回环且 `Origin` 主机等于 `X-Forwarded-Host`（即局域网入口改写前的 Host）时放行；`Origin` 为 `null` 或无法解析时拒绝。带有 `Sec-Fetch-Site` 的请求仍只按原有的跨站判断，不会再按 `Origin` 二次校验，避免局域网入口被误杀。
-- lan-proxy 用明文 HTTP 传 Basic 认证，只适合可信局域网；同网段可嗅探密码。默认同一 IP 认证失败 5 次锁定 5 分钟（`LAN_PROXY_MAX_FAILURES` / `LAN_PROXY_LOCK_MS` 可调），跨不可信网络请用 TLS 或 SSH/VPN 隧道。
+- lan-proxy 的登录页、长期 Cookie 和 Basic 凭据都用明文 HTTP 传输，只适合可信局域网；同网段可嗅探密码。默认同一 IP 认证失败 5 次锁定 5 分钟（`LAN_PROXY_MAX_FAILURES` / `LAN_PROXY_LOCK_MS` 可调），跨不可信网络请用 TLS 或 SSH/VPN 隧道。
 - `QUBIUS_GITEA_TOKEN` 只放在本机 env 或调用时导出；`create-repos.sh` 只从环境读取，不打印。
 - 私有仓库的 git 凭据用 credential helper 或 SSH key，不要把 token 拼进仓库 URL。
 

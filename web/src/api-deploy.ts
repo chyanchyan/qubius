@@ -49,7 +49,7 @@ export interface DeployForm {
     requestBodyBytes: number;
     historyPage: number;
   };
-  /** 局域网 Basic 认证入口。 */
+  /** 局域网登录入口（登录表单 + 长期 Cookie，保留 Basic）。 */
   lanEnabled: boolean;
   lanAuthUser: string;
   /** 留空表示沿用已保存的密码；首次启用时自动生成。 */

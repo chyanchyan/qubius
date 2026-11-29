@@ -106,6 +106,8 @@ test("callAgyText：拼接 system prompt，argv 带 --model，stdin 是 stream-j
   assert.equal(result.text, "好");
   assert.ok(captured);
   assert.deepEqual(captured.argv.slice(1), [
+    "--mode", "plan",
+    "--disable-slash-commands",
     "--input-format", "stream-json",
     "--output-format", "stream-json",
     "--model", "antigravity-pro",
@@ -170,6 +172,21 @@ test("callAgyText：空回答报错", async () => {
       }),
     }, input()),
     /没有返回内容/,
+  );
+});
+
+test("callAgyText：空回答带 denied_actions 时说明被拒绝的操作", async () => {
+  await assert.rejects(
+    callAgyText({
+      findAgy: () => "/opt/agy",
+      runner: runner({
+        stdout: stdoutOf([{
+          event: "result",
+          result: { status: "SUCCESS", response: "", denied_actions: ["shell", "edit"] },
+        }]),
+      }),
+    }, input()),
+    /被拒绝的操作：shell、edit/,
   );
 });
 

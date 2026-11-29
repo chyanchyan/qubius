@@ -435,6 +435,62 @@ async function gitText(cwd: string, args: string[]): Promise<string> {
   }
 }
 
+const MAX_UNTRACKED_FILE_BYTES = 200_000;
+const MAX_UNTRACKED_TEXT_CHARS = 30_000;
+
+/**
+ * 把未跟踪文件的内容拼成伪 diff，供没有 Read 工具的只读审核（agy）使用。
+ * `git diff` 只包含已跟踪文件的改动，新建模块/测试不会出现在 patch 里；
+ * 这里按文件大小和总字数设上限，跳过二进制和目录，避免撑爆 prompt。
+ */
+export async function untrackedText(
+  cwd: string,
+  git: boolean,
+  maxChars = MAX_UNTRACKED_TEXT_CHARS,
+): Promise<string> {
+  if (!git) return "";
+  const list = await gitText(cwd, ["ls-files", "--others", "--exclude-standard", "-z"]);
+  const files = list.split("\0").filter(Boolean).slice(0, MAX_UNTRACKED_SHOWN);
+  const chunks: string[] = [];
+  let used = 0;
+  for (const file of files) {
+    if (used >= maxChars) break;
+    const full = path.join(cwd, file);
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(full);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile()) continue;
+    if (stat.size > MAX_UNTRACKED_FILE_BYTES) {
+      const note = `--- 未跟踪文件 ${file}（${Math.ceil(stat.size / 1024)} KiB，过大未展开）`;
+      chunks.push(note);
+      used += note.length;
+      continue;
+    }
+    let data: Buffer;
+    try {
+      data = await fs.promises.readFile(full);
+    } catch {
+      continue;
+    }
+    if (data.includes(0)) {
+      const note = `--- 未跟踪文件 ${file}（二进制，未展开）`;
+      chunks.push(note);
+      used += note.length;
+      continue;
+    }
+    let text = data.toString("utf8");
+    const remaining = maxChars - used;
+    if (text.length > remaining) text = `${text.slice(0, Math.max(0, remaining - 20))}\n… 内容已截断`;
+    const block = [`--- 未跟踪文件 ${file}`, ...text.split("\n").map((line) => `+${line}`)].join("\n");
+    chunks.push(block);
+    used += block.length;
+  }
+  return chunks.join("\n\n");
+}
+
 function clipPatch(patch: string): string {
   const max = 60_000;
   if (patch.length <= max) return patch;

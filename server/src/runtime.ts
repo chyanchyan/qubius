@@ -67,7 +67,7 @@ import type {
   SessionCore,
   WorkflowSkill,
 } from "./types.js";
-import { diffSummary } from "./worktree.js";
+import { diffSummary, untrackedText } from "./worktree.js";
 
 const APPEND_PROMPT = [
   "你在远程开发控制台中工作。",
@@ -837,14 +837,20 @@ export class Runtime {
           previousSummary = clip(developedText, 2_000);
 
           // 子审核：只读工具，审核当前工作区的改动。
-          const diff = formatRoleDiff(await diffSummary(session.cwd, session.git));
+          const subReviewerBinding = roleBindingFor(team, "sub-reviewer");
+          const subReviewerTextOnly =
+            this.deps.providerKindOf?.(subReviewerBinding.providerId) === "agy";
+          const baseDiff = formatRoleDiff(await diffSummary(session.cwd, session.git));
+          // textOnly 没有 Read：把未跟踪文件内容也拼进 diff，否则新建文件不可见。
+          const diff = subReviewerTextOnly
+            ? [baseDiff, await untrackedText(session.cwd, session.git)].filter(Boolean).join("\n\n")
+            : baseDiff;
           this.store.setRoleRunProgress(id, {
             clearActive: true,
             activeRole: "sub-reviewer",
             activeUnit: unit.index,
             round,
           });
-          const subReviewerBinding = roleBindingFor(team, "sub-reviewer");
           const reviewed = await agent({
             role: "sub-reviewer",
             binding: subReviewerBinding,
@@ -856,7 +862,7 @@ export class Runtime {
               round,
               diff,
               issues,
-              textOnly: this.deps.providerKindOf?.(subReviewerBinding.providerId) === "agy",
+              textOnly: subReviewerTextOnly,
             }),
             systemPrompt: roleSystemPrompt("sub-reviewer"),
             preset: false,
@@ -930,8 +936,13 @@ export class Runtime {
         phase: item.phase,
         verdict: item.verdict,
       }));
-      const integrationDiff = formatRoleDiff(await diffSummary(session.cwd, session.git));
       const integrationBinding = roleBindingFor(team, "integration-reviewer");
+      const integrationTextOnly =
+        this.deps.providerKindOf?.(integrationBinding.providerId) === "agy";
+      const baseIntegrationDiff = formatRoleDiff(await diffSummary(session.cwd, session.git));
+      const integrationDiff = integrationTextOnly
+        ? [baseIntegrationDiff, await untrackedText(session.cwd, session.git)].filter(Boolean).join("\n\n")
+        : baseIntegrationDiff;
       const integrated = await agent({
         role: "integration-reviewer",
         binding: integrationBinding,
@@ -941,7 +952,7 @@ export class Runtime {
           topic,
           units,
           diff: integrationDiff,
-          textOnly: this.deps.providerKindOf?.(integrationBinding.providerId) === "agy",
+          textOnly: integrationTextOnly,
         }),
         systemPrompt: roleSystemPrompt("integration-reviewer"),
         preset: false,

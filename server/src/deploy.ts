@@ -1765,9 +1765,10 @@ function generateLanPassword(): string {
 }
 
 /**
- * 合并进程 env 与部署 env 文件里的局域网地址变量：
+ * 合并进程 env 与部署 env 文件里的局域网变量：
  * 进程 env 优先，其次 env 文件（QUBIUS_ENV > configDir/env > repo/deploy/env）。
- * 这样服务端能读到 start-all 没有导出的 LAN_PROXY_HOST。
+ * 这样服务端能读到 start-all 没有导出的 LAN_PROXY_HOST，以及密码重置后
+ * 直接拉起 lan-proxy 时需要的 LAN_PROXY_SESSION_DAYS / 限速参数。
  */
 export function deployLanEnv(
   env: NodeJS.ProcessEnv = process.env,
@@ -1784,8 +1785,11 @@ export function deployLanEnv(
     return { ...env };
   }
   const merged: NodeJS.ProcessEnv = { ...env };
-  for (const key of ["LAN_PROXY_HOST", "QUBIUS_LAN_HOST"]) {
-    if (!nonEmpty(merged[key]) && nonEmpty(stored[key])) merged[key] = stored[key];
+  for (const [key, value] of Object.entries(stored)) {
+    // 地址变量和所有 LAN_PROXY_* 参数都可能只写在 env 文件里；没有导出的
+    // start-all 场景下，密码重置后的代理重启也要沿用同一份配置。
+    if (key !== "QUBIUS_LAN_HOST" && !key.startsWith("LAN_PROXY_")) continue;
+    if (!nonEmpty(merged[key]) && nonEmpty(value)) merged[key] = value;
   }
   return merged;
 }

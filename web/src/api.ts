@@ -745,6 +745,9 @@ export function ensureApiTokenCookie(): void {
 }
 
 const REQUEST_TIMEOUT_MS = 15_000;
+/** agy 登录要等浏览器授权和 token 交换，给服务端的 30s/60s 超时留出余量。 */
+const AGY_START_TIMEOUT_MS = 40_000;
+const AGY_COMPLETE_TIMEOUT_MS = 70_000;
 // 大仓库的 diff、等待 agent 退出的 stop/delete 需要更长时间。
 const LONG_TIMEOUT_MS = 90_000;
 // 最多 4 张图片（base64 后约 27MB），慢网络上传需要更久。
@@ -994,12 +997,17 @@ export interface AgyLoginResult {
 
 /** 起一次 agy 登录，返回需要在浏览器里打开的 Google OAuth 授权 URL。 */
 export function startAgyLogin(signal?: AbortSignal): Promise<AgyLoginStart> {
-  return request("/api/settings/agy-login", { method: "POST" }, signal);
+  return request("/api/settings/agy-login", { method: "POST" }, signal, AGY_START_TIMEOUT_MS);
 }
 
 /** 把浏览器跳转回来的授权码（或完整 URL）交给服务端，完成 agy 登录。 */
 export function completeAgyLogin(id: string, code: string, signal?: AbortSignal): Promise<AgyLoginResult> {
-  return request("/api/settings/agy-login/complete", { method: "POST", body: JSON.stringify({ id, code }) }, signal);
+  return request(
+    "/api/settings/agy-login/complete",
+    { method: "POST", body: JSON.stringify({ id, code }) },
+    signal,
+    AGY_COMPLETE_TIMEOUT_MS,
+  );
 }
 
 export function cancelAgyLogin(id: string, signal?: AbortSignal): Promise<{ ok: boolean }> {

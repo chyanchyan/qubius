@@ -134,6 +134,22 @@ test("defaultRoleTeam：设置缺失时不完整时四个角色都用会话当�
   assert.equal(incomplete.executor.model, "m2");
 });
 
+test("defaultRoleTeam：执行角色回退时跳过 agy", () => {
+  const providers: Provider[] = [
+    { ...provider("a1", "Antigravity", ["g1"]), kind: "agy", baseUrl: "", hasApiKey: false },
+    provider("p1", "接口一", ["m1"]),
+  ];
+  const result = defaultRoleTeam(undefined, providers, {
+    providerId: "gone",
+    model: "nope",
+    effort: "high",
+  });
+  assert.equal(result.orchestrator.providerId, "a1");
+  assert.equal(result.executor.providerId, "p1");
+  assert.equal(result.subReviewer.providerId, "a1");
+  assert.equal(result.integrationReviewer.providerId, "a1");
+});
+
 test("defaultRoleTeam：回退的接口或模型不存在时用第一个接口的第一个模型", () => {
   const providers = [provider("p1", "接口一", ["m1", "m2"]), provider("p2", "接口二", ["n1"])];
   const result = defaultRoleTeam(undefined, providers, {

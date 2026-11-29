@@ -204,7 +204,7 @@ function OptionalSettings({
             disabled={disabled}
             onChange={(event) => onUpdate({ lanEnabled: event.target.checked })}
           />
-          启用局域网入口（Basic 认证）
+          启用局域网入口（登录页 + 30 天免密）
         </label>
         {form.lanEnabled && (
           <>

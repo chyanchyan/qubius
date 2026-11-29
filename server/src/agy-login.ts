@@ -41,6 +41,8 @@ export interface LoginProcess {
   stderr: LoginStream;
   stdin: LoginStdin;
   onClose(listener: (code: number | null) => void): void;
+  /** spawn 失败等进程错误；缺省实现可以不提供。 */
+  onError?(listener: (error: Error) => void): void;
   kill(): void;
 }
 
@@ -50,12 +52,15 @@ export interface AgyLoginDeps {
   findAgy?: AgyFinder;
   spawn?: LoginSpawn;
   env?: NodeJS.ProcessEnv;
+  /** 从启动进程到拿到授权 URL 的时限；超时杀掉进程，避免请求一直挂着。 */
+  startTimeoutMs?: number;
   /** 从拿到 URL 到完成登录的总时限；超时自动取消。 */
   timeoutMs?: number;
   /** 提交授权码后等待进程退出的时限；exchange 通常很快。 */
   completeTimeoutMs?: number;
 }
 
+const DEFAULT_START_TIMEOUT_MS = 30_000;
 const DEFAULT_LOGIN_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_COMPLETE_TIMEOUT_MS = 60_000;
 
@@ -81,12 +86,20 @@ function defaultLoginSpawn(args: { argv: string[]; env: NodeJS.ProcessEnv }): Lo
   });
   child.stdout?.setEncoding("utf8");
   child.stderr?.setEncoding("utf8");
+  // 管道/ stdin 的错误不能变成未处理的 'error' 事件，否则会拖垮整个服务。
+  child.stdin?.on("error", () => {});
+  child.stdout?.on("error", () => {});
+  child.stderr?.on("error", () => {});
+  child.on("error", () => {});
   return {
     stdout: child.stdout as LoginStream,
     stderr: child.stderr as LoginStream,
     stdin: child.stdin as LoginStdin,
     onClose: (listener) => {
       child.on("close", listener);
+    },
+    onError: (listener) => {
+      child.on("error", listener);
     },
     kill: () => {
       try {
@@ -112,7 +125,12 @@ export class AgyLoginManager {
       return Promise.reject(new Error("找不到 agy（Antigravity CLI）。请先安装 Antigravity CLI。"));
     }
     const spawnFn = this.deps.spawn ?? defaultLoginSpawn;
-    const proc = spawnFn({ argv: [agy, "acp", "--login"], env });
+    let proc: LoginProcess;
+    try {
+      proc = spawnFn({ argv: [agy, "acp", "--login"], env });
+    } catch (error) {
+      return Promise.reject(error);
+    }
     const id = randomUUID();
     const entry: ActiveLogin = {
       id,
@@ -126,11 +144,30 @@ export class AgyLoginManager {
     };
 
     return new Promise<AgyLoginStartResult>((resolve, reject) => {
-      proc.stdout.on("data", (chunk) => {
-        entry.stdout += chunk;
+      let startTimer: ReturnType<typeof setTimeout> | undefined;
+      const clearStartTimer = () => {
+        if (!startTimer) return;
+        clearTimeout(startTimer);
+        startTimer = undefined;
+      };
+      startTimer = setTimeout(() => {
         if (entry.status !== "waiting-url") return;
-        const url = extractAgyLoginUrl(entry.stdout);
+        entry.status = "done";
+        clearStartTimer();
+        try {
+          proc.kill();
+        } catch {
+          // 进程可能已经退出。
+        }
+        reject(new Error("agy 登录启动超时：没有拿到授权 URL"));
+      }, this.deps.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS);
+
+      // 授权 URL 可能在 stdout 或 stderr（人读提示与错误输出走 stderr），两处都找。
+      const maybeResolveUrl = () => {
+        if (entry.status !== "waiting-url") return;
+        const url = extractAgyLoginUrl(entry.stdout) ?? extractAgyLoginUrl(entry.stderr);
         if (!url) return;
+        clearStartTimer();
         entry.status = "waiting-code";
         this.active.set(id, entry);
         entry.timer = setTimeout(() => {
@@ -138,11 +175,33 @@ export class AgyLoginManager {
         }, this.deps.timeoutMs ?? DEFAULT_LOGIN_TIMEOUT_MS);
         entry.timer.unref?.();
         resolve({ id, url });
+      };
+
+      proc.stdout.on("data", (chunk) => {
+        entry.stdout += chunk;
+        maybeResolveUrl();
       });
       proc.stderr.on("data", (chunk) => {
         entry.stderr += chunk;
+        maybeResolveUrl();
+      });
+      proc.onError?.((error) => {
+        entry.stderr += `\n${error.message}`;
+        if (entry.status === "waiting-url") {
+          entry.status = "done";
+          clearStartTimer();
+          reject(new Error(`agy 登录进程启动失败：${error.message}`));
+          return;
+        }
+        if (entry.status !== "done") {
+          this.finish(entry, entry.exitCode, {
+            ok: false,
+            detail: `agy 登录进程失败：${error.message}`.slice(-500),
+          });
+        }
       });
       proc.onClose((code) => {
+        clearStartTimer();
         entry.exitCode = code;
         if (entry.status === "waiting-url") {
           entry.status = "done";
@@ -171,15 +230,22 @@ export class AgyLoginManager {
     entry.status = "completing";
     entry.outBaseline = entry.stdout.length;
     entry.errBaseline = entry.stderr.length;
-    entry.proc.stdin.write(`${input}\n`);
-    entry.proc.stdin.end();
-    entry.completeTimer = setTimeout(() => {
-      this.finish(entry, entry.exitCode, { ok: false, detail: "agy 登录超时，请重试" });
-    }, this.deps.completeTimeoutMs ?? DEFAULT_COMPLETE_TIMEOUT_MS);
-    entry.completeTimer.unref?.();
-
     return new Promise<AgyLoginResult>((resolve) => {
       entry.onDone = resolve;
+      try {
+        entry.proc.stdin.write(`${input}\n`);
+        entry.proc.stdin.end();
+      } catch (error) {
+        this.finish(entry, entry.exitCode, {
+          ok: false,
+          detail: `提交授权码失败：${error instanceof Error ? error.message : String(error)}`.slice(-500),
+        });
+        return;
+      }
+      entry.completeTimer = setTimeout(() => {
+        this.finish(entry, entry.exitCode, { ok: false, detail: "agy 登录超时，请重试" });
+      }, this.deps.completeTimeoutMs ?? DEFAULT_COMPLETE_TIMEOUT_MS);
+      entry.completeTimer.unref?.();
     });
   }
 

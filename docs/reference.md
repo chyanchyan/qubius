@@ -47,9 +47,9 @@ curl -H "X-Qubius-Token: $(cat .qubius/data/auth-token)" http://127.0.0.1:8787/a
 
 页面「设置」里可保存多套接口，每套有名称、类型、地址、API key 和该地址上的多个模型名。开对话时选择一套接口、一个模型，再选 effort（`low` / `medium` / `high` / `xhigh` / `max`）。密钥写入 `dataDir/secrets.json`（权限尽量 `0600`），读取接口会返回保存的密钥明文，设置页的输入框默认以圆点隐藏，点眼睛按钮可以查看原文。
 
-接口类型有三种。**Anthropic 兼容**（默认）：地址作为 `ANTHROPIC_BASE_URL` 传给 Agent SDK。**Gemini**：只填 Gemini API key 和模型名；服务端在本机回环地址起一个适配服务，把 Anthropic Messages 请求翻译成 Gemini 原生 `generateContent`（含流式响应、工具调用、图片和 token 用量），再把结果翻译回 Anthropic 格式。Gemini 地址会自动补 `/v1beta`，一般保持默认的 `https://generativelanguage.googleapis.com`。修改接口类型或地址时，留空的密钥会沿用原来的值，不需要重新填写。
+接口类型有三种。**Anthropic 兼容**（默认）：地址作为 `ANTHROPIC_BASE_URL` 传给 Agent SDK。**Gemini**：只填 Gemini API key 和模型名；服务端在本机回环地址起一个适配服务，把 Anthropic Messages 请求翻译成 Gemini 原生 `generateContent`（含流式响应、工具调用、图片和 token 用量），再把结果翻译回 Anthropic 格式。Gemini 地址会自动补 `/v1beta`，一般保持默认的 `https://generativelanguage.googleapis.com`。修改接口类型或地址时，留空的密钥会沿用原来的值，不需要重新填写。agy 不使用地址和密钥，切到 agy 时这两项会被清空；从 agy 切回其它类型需要重新填写地址和密钥。
 
-**Antigravity（agy）**：走本机安装的 Antigravity CLI 无头模式（`agy --input-format stream-json --output-format stream-json --model <id>`），不需要填地址或 API key，只填模型 ID（以 `agy` 中可用的为准）。首次使用前在设置页的「Antigravity（agy）登录」里完成 Google 登录（也可以直接在终端运行一次 `agy`）；服务进程会按 `AGY_BIN` → `PATH` → `~/.local/bin/agy` 的顺序查找二进制。agy 接口目前只支持**纯文本只读**的调用：prl-role 的编排、子审核、集成审核三个角色，以及多模型讨论（discuss / dis-prl）的所有发言。执行角色、普通对话、定时任务和多模型对比需要改文件或走 SDK，本版不接 agy，也不能把 agy 作为对话主接口。注意：如果你使用的是面向个人消费者的 Antigravity 套餐，把 agy 包装进第三方应用（如 qubius）属于服务条款的灰色地带，请自行评估合规性后再使用。
+**Antigravity（agy）**：走本机安装的 Antigravity CLI 无头模式（`agy --input-format stream-json --output-format stream-json --model <id>`），不需要填地址或 API key，只填模型 ID（以 `agy` 中可用的为准）。首次使用前在设置页的「Antigravity（agy）登录」里完成 Google 登录（也可以直接在终端运行一次 `agy`）；服务进程会按 `AGY_BIN` → `PATH` → `~/.local/bin/agy` 的顺序查找二进制。agy 接口目前只支持**纯文本只读**的调用：prl-role 的编排、子审核、集成审核三个角色，以及多模型讨论（discuss / dis-prl）的所有发言。每次调用都在空临时目录里以 plan 模式运行，并禁用 slash/skill 展开；审核拿到的 diff 里会额外附上未跟踪文件的内容（有大小上限）。执行角色、普通对话、定时任务和多模型对比需要改文件或走 SDK，本版不接 agy，也不能把 agy 作为对话主接口。注意：如果你使用的是面向个人消费者的 Antigravity 套餐，把 agy 包装进第三方应用（如 qubius）属于服务条款的灰色地带，请自行评估合规性后再使用。
 
 qubius 不维护自己的代理设置：服务端和 Agent SDK 子进程都原样继承服务进程的 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` 等环境变量。Node 22.21+ 下服务端内置 `fetch` 靠 `NODE_USE_ENV_PROXY` 开关生效，qubius 启动时如果没设置会自动补成 `1`（显式设为 `0` 可让服务端请求忽略代理环境变量）。出站路由完全由机器或部署环境决定，需要按目标域名分流时由本机/内网的代理路由统一处理；没有配置代理时直接连接。Gemini 适配层、「测试」和「查询余额」的服务端请求也遵循同一套环境变量。旧设置文件里的 `proxy` 字段和每套接口的 `systemProxy` 字段会被忽略，下次保存设置时清除。
 
@@ -208,7 +208,7 @@ agent 用 Bash 的 `run_in_background` 启动下载、安装等耗时命令后�
 
 - 顶栏「命令行」进入。新连接默认在运行服务的用户主目录启动 `$SHELL`（不可用时退回 `/bin/bash`）；在项目的会话列表页点「命令行」时，shell 改在该项目配置的仓库路径（`projects[].path`）下启动，页面 meta 会显示实际目录。是真实 PTY：`vim`、`top`、`Ctrl-C`、彩色输出和窗口尺寸自适应都正常。
 - 每个浏览器连接对应一个独立 PTY；离开页面、刷新或点「重连」会结束旧 shell 并新开一个（不保留上次的目录和历史）。同时最多 4 个命令行，超出的连接提示后关闭。
-- 传输用普通 HTTP：`GET /api/terminal/<id>/stream` 是 SSE 输出，输入和尺寸用 POST。没走 WebSocket，是因为公网和局域网入口都套了 HTTP Basic 认证，而 Safari 在 WebSocket 握手时不带缓存的 Basic 凭据；改成普通请求后 iPhone 上也能用，lan-proxy 也不需要额外转发 Upgrade。
+- 传输用普通 HTTP：`GET /api/terminal/<id>/stream` 是 SSE 输出，输入和尺寸用 POST。没走 WebSocket，是因为公网入口套了 HTTP Basic 认证，而 Safari 在 WebSocket 握手时不带缓存的 Basic 凭据；改成普通请求后 iPhone 上也能用，lan-proxy 也不需要额外转发 Upgrade。
 - 鉴权与 `/api` 完全一致：Host 白名单、跨站拦截、访问令牌（cookie `qubius_token` 或 `X-Qubius-Token`）都照常校验，创建、输入和输出流都要通过；失败时页面提示连接中断。
 - **命令行就是运行服务那个系统用户的完整 shell**，能读 `dataDir` 里的 API key 和整台机器。只通过可信入口（Caddy Basic 认证、SSH 隧道，或启用了访问令牌的局域网）暴露；不要把未加认证的端口直接放到公网。不需要时用 `terminal: false` 或 `QUBIUS_TERMINAL=0` 关闭。
 - shell 继承服务进程的环境变量，但会按名字脱敏凭据：只处理 `QUBIUS_`、`REMOTE_CODER_`、`EDGECTL_` 前缀的变量（不区分大小写），前缀之后的名字只要包含 `TOKEN`、`SECRET`、`PASSWORD`、`PASSWD`、`API_KEY`、`CREDENTIALS`、`COOKIE` 任一片段就剔除，避免一条 `env` 就把凭据显示在屏幕上；其它前缀或无前缀的变量（如 `GITEA_TOKEN`、`ANTHROPIC_API_KEY`）照常保留。脱敏只避免 `env` 输出被误显示，不改变命令行能直接读 `<configDir>/env`、`dataDir` 里令牌和密钥这一事实。

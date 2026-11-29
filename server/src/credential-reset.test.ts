@@ -69,8 +69,12 @@ test("重置局域网密码：env 文件里的 LAN_PROXY_HOST 优先于 QUBIUS_L
   const config = configAt(base);
   const credentials = path.join(base, "lan-proxy.credentials");
   fs.writeFileSync(credentials, "qubius:old-password\n");
-  // 进程 env 只有 QUBIUS_LAN_HOST；env 文件里的 LAN_PROXY_HOST 没有导出，需要服务端自己读。
-  fs.writeFileSync(path.join(base, "env"), "LAN_PROXY_HOST=10.9.8.7\n");
+  // 进程 env 只有 QUBIUS_LAN_HOST；env 文件里的 LAN_PROXY_HOST 和登录/限速参数
+  // 没有导出，需要服务端自己读。
+  fs.writeFileSync(
+    path.join(base, "env"),
+    "LAN_PROXY_HOST=10.9.8.7\nLAN_PROXY_SESSION_DAYS=7\nLAN_PROXY_MAX_FAILURES=9\n",
+  );
   const env = { QUBIUS_LAN_HOST: "192.168.1.10" };
   const { result } = resetLanPassword({ config, configDir: base, repoRoot: base, env });
   assert.deepEqual(result.urls, ["http://10.9.8.7:8787"]);
@@ -79,6 +83,8 @@ test("重置局域网密码：env 文件里的 LAN_PROXY_HOST 优先于 QUBIUS_L
   const childEnv = lanProxyChildEnv(config, base, env, credentials);
   assert.equal(childEnv.LAN_PROXY_HOST, "10.9.8.7");
   assert.equal(childEnv.LAN_PROXY_PORT, "8787");
+  assert.equal(childEnv.LAN_PROXY_SESSION_DAYS, "7");
+  assert.equal(childEnv.LAN_PROXY_MAX_FAILURES, "9");
   assert.equal(childEnv.QUBIUS_LAN_HOST, "192.168.1.10");
 });
 
