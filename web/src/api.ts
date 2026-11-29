@@ -50,7 +50,7 @@ export interface DiscussionMessageMeta {
   integration?: boolean;
 }
 
-/** 参与讨论的一个模型；允许重复选同一个模型，靠 name 区分身份。 */
+/** 参与讨论的一个模型；界面把 name 固定成所选模型名，服务端仍接受自定义名称。 */
 export interface DiscussionParticipant {
   name: string;
   providerId: string;
