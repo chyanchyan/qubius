@@ -75,6 +75,13 @@ test("mergedSessionBranches 只报告已合入 main 的会话分支", async () =
     assert.deepEqual(status.merged, [mergedBranch]);
     // 两个分支都提交过代码，不算「从未改动」。
     assert.deepEqual(status.untouched, []);
+    // 每个会话分支都带上 tip 的提交时间，供列表判断本轮有没有产出提交。
+    assert.deepEqual(
+      Object.keys(status.tipTimes).sort(),
+      [mergedBranch, pendingBranch].sort(),
+    );
+    assert.ok(Number.isFinite(Date.parse(status.tipTimes[mergedBranch] ?? "")));
+    assert.ok(Number.isFinite(Date.parse(status.tipTimes[pendingBranch] ?? "")));
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }
@@ -102,7 +109,12 @@ test("mergedSessionBranches 没有 main 时退回 master，非仓库返回 null"
     // 分支创建后没有提交：已合入但从未改动，界面按浅绿灯显示并参与全部归档。
     assert.deepEqual(status.untouched, [branch]);
 
-    assert.deepEqual(await mergedSessionBranches(plain), { base: null, merged: [], untouched: [] });
+    assert.deepEqual(await mergedSessionBranches(plain), {
+      base: null,
+      merged: [],
+      untouched: [],
+      tipTimes: {},
+    });
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }

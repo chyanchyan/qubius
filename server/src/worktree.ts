@@ -510,6 +510,12 @@ export interface MergeStatus {
   merged: string[];
   /** 创建后从未提交过代码的会话分支：tip 仍是创建时的提交。 */
   untouched: string[];
+  /**
+   * 会话分支 tip 的提交时间（ISO），按分支名索引。列表用它和本轮开始时间
+   * 比较，判断这一轮有没有产出提交：还没有产出时显示灰灯，已有提交时按
+   * 合入状态着色，不能再用灰灯盖住「已提交 / 已合入」。
+   */
+  tipTimes: Record<string, string>;
 }
 
 /* 优先本地 main，其次 master，最后远端同名分支；按顺序取第一个存在的。 */
@@ -535,12 +541,23 @@ async function readRefs(projectPath: string, refs: readonly string[]): Promise<S
   }
 }
 
-/** 会话分支当前的 tip。 */
-async function sessionBranchTips(projectPath: string): Promise<Map<string, string>> {
+/** 会话分支当前的 tip（提交 SHA 和提交时间）。 */
+interface SessionBranchTip {
+  sha: string;
+  at: string;
+}
+
+async function sessionBranchTips(projectPath: string): Promise<Map<string, SessionBranchTip>> {
   try {
     const { stdout } = await exec(
       "git",
-      ["-C", projectPath, "for-each-ref", "--format=%(refname:short)%00%(objectname)", "refs/heads/"],
+      [
+        "-C",
+        projectPath,
+        "for-each-ref",
+        "--format=%(refname:short)%00%(objectname)%00%(committerdate:iso-strict)",
+        "refs/heads/",
+      ],
       {
         windowsHide: true,
         timeout: PROBE_TIMEOUT_MS,
@@ -548,10 +565,10 @@ async function sessionBranchTips(projectPath: string): Promise<Map<string, strin
         env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
       },
     );
-    const tips = new Map<string, string>();
+    const tips = new Map<string, SessionBranchTip>();
     for (const line of stdout.split("\n")) {
-      const [branch, sha] = line.split("\0");
-      if (branch && sha && hasSessionBranchPrefix(branch)) tips.set(branch, sha);
+      const [branch, sha, at] = line.split("\0");
+      if (branch && sha && hasSessionBranchPrefix(branch)) tips.set(branch, { sha, at: at ?? "" });
     }
     return tips;
   } catch {
@@ -623,11 +640,17 @@ export async function mergedSessionBranches(projectPath: string): Promise<MergeS
     sessionBranchCreations(projectPath),
   ]);
   const untouched = [...creations]
-    .filter(([branch, createdSha]) => tips.get(branch) === createdSha)
+    .filter(([branch, createdSha]) => tips.get(branch)?.sha === createdSha)
     .map(([branch]) => branch)
     .sort();
+  // 按分支名排序生成，响应内容稳定，前端比较时不会因为键顺序变化重渲染。
+  const tipTimes: Record<string, string> = {};
+  for (const branch of [...tips.keys()].sort()) {
+    const at = tips.get(branch)?.at;
+    if (at) tipTimes[branch] = at;
+  }
   const base = MERGE_BASE_CANDIDATES.find((candidate) => refs.has(candidate.ref));
-  if (!base) return { base: null, merged: [], untouched };
+  if (!base) return { base: null, merged: [], untouched, tipTimes };
   try {
     const { stdout } = await exec(
       "git",
@@ -644,10 +667,10 @@ export async function mergedSessionBranches(projectPath: string): Promise<MergeS
       .map((line) => line.trim())
       .filter(hasSessionBranchPrefix)
       .sort();
-    return { base: base.name, merged, untouched };
+    return { base: base.name, merged, untouched, tipTimes };
   } catch {
     // 仓库还没有提交或基准分支损坏：保守返回空列表，界面按未合入显示。
-    return { base: base.name, merged: [], untouched };
+    return { base: base.name, merged: [], untouched, tipTimes };
   }
 }
 

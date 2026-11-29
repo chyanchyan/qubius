@@ -1204,7 +1204,7 @@ const BoardSessionRow = memo(function BoardSessionRow({
   continuing: boolean;
   selectMode: boolean;
   selected: boolean;
-  /** 分支灯状态：灰=本轮进行中，橙=有未提交改动，黄=未合入，绿=已合入，浅绿=做过答复且无改动。 */
+  /** 分支灯状态：灰=本轮还没产出提交，橙=有未提交改动，黄=未合入，绿=已合入，浅绿=做过答复且无改动。 */
   lamp?: BranchLamp;
   mergeBase?: string;
   onToggleOpen: (id: string, open: boolean) => void;
@@ -1429,7 +1429,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   const [clearing, setClearing] = useState(false);
   const clearingRef = useRef(false);
   /* 分支合入 / 改动状态：列表里用分支标签底色展示（绿=已合入，黄=未合入，
-     橙=有未提交改动，浅绿=做过答复且无改动，灰=本轮进行中），「全部归档」跳过
+     橙=有未提交改动，浅绿=做过答复且无改动，灰=本轮还没产出提交），「全部归档」跳过
      运行中的会话，默认只归档已合入的。 */
   const [mergeStatus, setMergeStatus] = useState<MergeStatus | null>(null);
   const mergeSeq = useRef(0);
@@ -1511,12 +1511,25 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
       const sameBranches = (a: readonly string[], b: readonly string[]) => (
         a.length === b.length && a.every((branch, index) => branch === b[index])
       );
+      // 分支 tip 的提交时间也要比较：本轮提交后即使合入/改动状态没变，
+      // 灯也要从灰灯切到黄灯或绿灯。
+      const sameTipTimes = (
+        a: Record<string, string> | undefined,
+        b: Record<string, string> | undefined,
+      ) => {
+        const left = a ?? {};
+        const right = b ?? {};
+        const keys = Object.keys(left);
+        return keys.length === Object.keys(right).length
+          && keys.every((branch) => left[branch] === right[branch]);
+      };
       setMergeStatus((current) => (
         current
         && current.base === status.base
         && sameBranches(current.merged, status.merged)
         && sameBranches(current.untouched, status.untouched)
         && sameBranches(current.dirty ?? [], status.dirty ?? [])
+        && sameTipTimes(current.tipTimes, status.tipTimes)
           ? current
           : status
       ));
@@ -2597,6 +2610,8 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
                   untouched: untouchedBranches.has(entry.session.branch),
                   dirty: dirtyBranches.has(entry.session.branch),
                   active: isActivePhase(entry.session.phase),
+                  runStartedAt: entry.session.runStartedAt,
+                  tipAt: mergeStatus?.tipTimes?.[entry.session.branch],
                 }) : undefined}
                 mergeBase={mergeBase}
                 onToggleOpen={onToggleSwipe}

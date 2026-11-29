@@ -1345,7 +1345,7 @@ export function createAppServer(options: {
       const project = findProject(config, projectMergeStatus[1] || "");
       const info = await describeProject(project);
       if (!info.git) {
-        sendJson(res, 200, { base: null, merged: [], untouched: [], dirty: [] });
+        sendJson(res, 200, { base: null, merged: [], untouched: [], dirty: [], tipTimes: {} });
         return;
       }
       // 未提交改动按每个会话自己的 worktree 探测，和分支合入状态一起下发。

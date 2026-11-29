@@ -23,6 +23,11 @@ export interface MergeStatus {
   untouched: string[];
   /** 有未提交改动（含未跟踪文件）的会话分支名；旧服务端不返回。 */
   dirty?: string[];
+  /**
+   * 会话分支 tip 的提交时间（ISO），按分支名索引；旧服务端不返回。
+   * 和会话的本轮开始时间比较，判断这一轮有没有产出提交。
+   */
+  tipTimes?: Record<string, string>;
 }
 
 export function getMergeStatus(projectId: string, signal?: AbortSignal): Promise<MergeStatus> {

@@ -275,6 +275,7 @@ export function ProjectsPage({ go }: { go: (to: string) => void }) {
                     merged: new Set(status?.merged ?? []),
                     untouched: new Set(status?.untouched ?? []),
                     dirty: new Set(status?.dirty ?? []),
+                    tipTimes: status?.tipTimes,
                   });
               const tone = !project.available
                 ? "bad"
