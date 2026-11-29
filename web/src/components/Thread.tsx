@@ -472,7 +472,7 @@ export function Thread({
   );
 }
 
-/** 编辑重发的三种去向：分叉新会话、当前对话重发、当前对话重发并回滚代码。 */
+/** 编辑重发的三个去向（按面板按钮顺序）：当前对话重发、当前对话重发并回滚代码、分叉新会话。 */
 export interface EditSendOptions {
   fork: boolean;
   files: boolean;
@@ -913,6 +913,8 @@ const UserRow = memo(function UserRow({
   const editorRef = useRef<HTMLTextAreaElement>(null);
   const bubbleRef = useRef<HTMLDivElement>(null);
   const promptRef = useRef<HTMLDivElement>(null);
+  /* 编辑重发面板的默认动作按钮，面板打开时把焦点放上去，回车即可重发。 */
+  const defaultEditActionRef = useRef<HTMLButtonElement>(null);
   const images = item.images ?? EMPTY_IMAGES;
   const pending = item.pendingImages ?? EMPTY_PENDING_IMAGES;
   const sending = item.status === "sending";
@@ -985,6 +987,12 @@ const UserRow = memo(function UserRow({
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
+  }, [prompt]);
+
+  /* 编辑重发面板打开后聚焦默认动作「当前对话重发」，回车直接重发。 */
+  useEffect(() => {
+    if (prompt !== "edit-send") return;
+    defaultEditActionRef.current?.focus();
   }, [prompt]);
 
   /* 非编辑态只显示一行摘要，进入编辑后 textarea 按内容撑到原高度（上限由
@@ -1211,7 +1219,7 @@ const UserRow = memo(function UserRow({
     if (submitting || busy || composerSending || continuing) return;
     /* 纯图片消息允许空文本：服务端用 keepImages 复用原消息的图片。 */
     if (!canSubmitMessageEdit(draftText, images.length)) return;
-    /* 直接在气泡旁给出三个去向（分叉 / 当前对话 / 当前对话并回滚代码），
+    /* 直接在气泡旁给出三个去向（当前对话 / 当前对话并回滚代码 / 分叉），
        一层就能选定，不再先进「是否分叉」再问「是否回滚代码」。 */
     openPrompt("edit-send");
   }
@@ -1349,21 +1357,14 @@ const UserRow = memo(function UserRow({
           {prompt === "edit-send" && (
             <>
               <span className="msg-prompt-text">
-                编辑后重新发送：分叉会新建独立对话、原对话不变；后两项回滚这条消息及之后的记录再发送，
-                原消息里的图片会保留。
+                编辑后重新发送：前两项会回滚这条消息及之后的记录再发送（原消息里的图片会保留），
+                第二项同时恢复文件改动；分叉会新建独立对话、原对话不变。
               </span>
               <div className="msg-prompt-actions">
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={submitting || busy}
-                  onClick={() => void confirmEdit("fork")}
-                >
-                  {pendingEdit === "fork" ? "处理中…" : "分叉新会话"}
-                </button>
-                <button
-                  type="button"
-                  className="btn"
+                  ref={defaultEditActionRef}
                   disabled={submitting || busy}
                   onClick={() => void confirmEdit("resend")}
                 >
@@ -1376,6 +1377,14 @@ const UserRow = memo(function UserRow({
                   onClick={() => void confirmEdit("resend-code")}
                 >
                   {pendingEdit === "resend-code" ? "重发中…" : "回滚代码并重发"}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={submitting || busy}
+                  onClick={() => void confirmEdit("fork")}
+                >
+                  {pendingEdit === "fork" ? "处理中…" : "分叉新会话"}
                 </button>
               </div>
               {rewindState.disabled && <span className="msg-prompt-hint">{rewindState.description}</span>}
