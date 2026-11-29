@@ -646,9 +646,23 @@ export class AnthropicStreamTranslator {
     return out;
   }
 
+  /** 是否已经产出过可见内容（正文、工具调用或拦截提示）。 */
+  get hasVisibleContent(): boolean {
+    return this.emitted;
+  }
+
   fail(message: string): string {
     this.ended = true;
-    return sse("error", { type: "error", error: { type: "api_error", message } });
+    return anthropicErrorEvent(message);
+  }
+
+  /**
+   * 到目前没有任何可见内容、结束原因又非 STOP/MAX_TOKENS 时返回该原因。
+   * 适配层据此重试或把这一轮判为失败，而不是把提示文本当成正文。
+   */
+  abnormalFinishReason(): string | undefined {
+    if (this.emitted) return undefined;
+    return abnormalFinish(this.finishReason);
   }
 
   private openText(): string {
@@ -697,10 +711,40 @@ function blockedText(reason: string): string {
   return `（Gemini 拒绝了这次请求：${reason}。）`;
 }
 
+/**
+ * 非正常结束的原因：STOP/MAX_TOKENS 之外都算。
+ *
+ * 典型值是 MALFORMED_FUNCTION_CALL / UNEXPECTED_TOOL_CALL：Gemini 内部
+ * 尝试了一个不合法的函数调用，直接结束这一轮、正文为空。
+ */
+function abnormalFinish(reason: string | undefined): string | undefined {
+  if (!reason || reason === "STOP" || reason === "MAX_TOKENS") return undefined;
+  return reason;
+}
+
+/**
+ * 没有任何正文、结束原因也不是 STOP/MAX_TOKENS 时返回该原因。
+ *
+ * 适配层用它判断要不要重试/报错；正常回答和被安全策略拦截的请求都返回
+ * undefined（拦截原因走 promptFeedback 的提示文本）。
+ */
+export function unexpectedFinishReason(json: GeminiResponse): string | undefined {
+  const candidate = json.candidates?.[0];
+  if (json.promptFeedback?.blockReason) return undefined;
+  const outcome = partsToBlocks(candidate?.content?.parts ?? [], new Map());
+  if (outcome.blocks.length > 0) return undefined;
+  return abnormalFinish(candidate?.finishReason);
+}
+
 /** 没有正文、也不是正常结束时，给用户一句可见的说明，而不是空白回复。 */
 function earlyFinishText(reason: string | undefined): string | undefined {
-  if (!reason || reason === "STOP" || reason === "MAX_TOKENS") return undefined;
-  return `（Gemini 提前结束了回复：${reason}。）`;
+  const abnormal = abnormalFinish(reason);
+  return abnormal ? `（Gemini 提前结束了回复：${abnormal}。）` : undefined;
+}
+
+/** Anthropic SSE 的错误事件；流已经开始但上游失败时用。 */
+export function anthropicErrorEvent(message: string): string {
+  return sse("error", { type: "error", error: { type: "api_error", message } });
 }
 
 export function messageId(): string {

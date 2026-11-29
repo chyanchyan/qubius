@@ -254,8 +254,14 @@ export function createSdkDiscussant(deps: {
         if (message.type !== "result") continue;
         const text = resultText(message);
         if (!text || !text.trim()) {
-          const detail = message.subtype === "success" ? "模型没有返回内容" : "模型调用失败";
-          throw new Error(detail);
+          // API 错误时 SDK 会把错误文本放在 result（is_error）或 errors 里
+          // （例如 Gemini 的异常结束原因），原样带进讨论的失败信息，
+          // 用户才知道该重试还是该改配置。
+          const reported = message.subtype === "success"
+            ? (message.is_error ? message.result.trim() : "")
+            : message.errors.join("；").trim();
+          const detail = reported || (message.subtype === "success" ? "模型没有返回内容" : "模型调用失败");
+          throw new Error(clip(detail, 300));
         }
         return text;
       }

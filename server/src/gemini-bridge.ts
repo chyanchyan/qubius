@@ -3,11 +3,13 @@ import type { AddressInfo } from "node:net";
 import {
   AnthropicMessagesRequest,
   AnthropicStreamTranslator,
+  anthropicErrorEvent,
   buildGeminiRequest,
   estimateInputTokens,
   geminiApiBase,
   geminiModelId,
   toAnthropicResponse,
+  unexpectedFinishReason,
   type GeminiResponse,
 } from "./gemini.js";
 import { fetchUpstream, type UpstreamFetch } from "./upstream-fetch.js";
@@ -27,6 +29,13 @@ const MAX_BODY_BYTES = 64 * 1024 * 1024;
 const ERROR_BODY_LIMIT = 4_000;
 /** count_tokens 是辅助接口；超时后退回本地估算，不拖慢对话。 */
 const COUNT_TOKENS_TIMEOUT_MS = 15_000;
+/**
+ * 上游异常结束（例如 MALFORMED_FUNCTION_CALL）且没有正文时自动重试的次数。
+ * 这类结束原因是偶发的：同一请求重放通常就能正常返回。
+ */
+const MAX_ABNORMAL_FINISH_RETRIES = 1;
+/** 等待第一个可见内容期间给客户端发 SSE 注释，避免长时间没有任何响应。 */
+const KEEPALIVE_INTERVAL_MS = 10_000;
 const PATH_PATTERN = /^\/gemini\/([^/]+)\/v1\/messages(\/count_tokens)?\/?$/;
 
 export interface GeminiBridgeProvider {
@@ -159,33 +168,49 @@ export class GeminiBridge {
     res.on("close", () => {
       if (!res.writableEnded) controller.abort();
     });
-    const response = await this.fetchUpstream(provider, built.request, model, false, controller.signal)
-      .catch(() => undefined);
-    if (!response) {
-      sendAnthropicError(res, 502, "api_error", "无法连接 Gemini API，请检查接口地址和网络");
+    for (let attempt = 0; ; attempt += 1) {
+      const response = await this.fetchUpstream(provider, built.request, model, false, controller.signal)
+        .catch(() => undefined);
+      if (!response) {
+        sendAnthropicError(res, 502, "api_error", "无法连接 Gemini API，请检查接口地址和网络");
+        return;
+      }
+      if (!response.ok) {
+        const failure = await upstreamFailure(response, provider.apiKey);
+        sendAnthropicError(res, failure.status, failure.errorType, failure.message);
+        return;
+      }
+      let json: GeminiResponse;
+      try {
+        json = (await response.json()) as GeminiResponse;
+      } catch {
+        sendAnthropicError(res, 502, "api_error", "Gemini 返回的内容无法解析");
+        return;
+      }
+      if (json.error) {
+        const message = redact(json.error.message ?? "未知错误", provider.apiKey);
+        sendAnthropicError(res, 502, "api_error", `Gemini 返回错误：${message}`);
+        return;
+      }
+      const abnormal = unexpectedFinishReason(json);
+      if (abnormal && attempt < MAX_ABNORMAL_FINISH_RETRIES) continue;
+      if (abnormal) {
+        // 没有正文的异常结束不能当成一条空回答交给上层。
+        sendAnthropicError(res, 502, "api_error", abnormalFinishMessage(abnormal));
+        return;
+      }
+      sendJson(res, 200, toAnthropicResponse(json, model, built.toolNames));
       return;
     }
-    if (!response.ok) {
-      const failure = await upstreamFailure(response, provider.apiKey);
-      sendAnthropicError(res, failure.status, failure.errorType, failure.message);
-      return;
-    }
-    let json: GeminiResponse;
-    try {
-      json = (await response.json()) as GeminiResponse;
-    } catch {
-      sendAnthropicError(res, 502, "api_error", "Gemini 返回的内容无法解析");
-      return;
-    }
-    if (json.error) {
-      const message = redact(json.error.message ?? "未知错误", provider.apiKey);
-      sendAnthropicError(res, 502, "api_error", `Gemini 返回错误：${message}`);
-      return;
-    }
-    sendJson(res, 200, toAnthropicResponse(json, model, built.toolNames));
   }
 
-  /** 流式：把 Gemini SSE 逐块翻译成 Anthropic SSE。 */
+  /**
+   * 流式：把 Gemini SSE 逐块翻译成 Anthropic SSE。
+   *
+   * 第一个可见内容出现之前先把翻译结果攒着：如果上游以异常结束原因收尾、
+   * 正文为空（例如 MALFORMED_FUNCTION_CALL），就丢掉这一轮的 message_start
+   * 重试一次；重试仍失败就发错误事件，而不是把一句提示当成模型正文。
+   */
   private async stream(
     provider: GeminiBridgeProvider,
     body: AnthropicMessagesRequest,
@@ -193,61 +218,138 @@ export class GeminiBridge {
     res: ServerResponse,
   ): Promise<void> {
     const built = buildGeminiRequest(body);
+    const estimatedInput = estimateInputTokens(body);
     const controller = new AbortController();
     res.on("close", () => {
       if (!res.writableEnded) controller.abort();
     });
 
-    const response = await this.fetchUpstream(provider, built.request, model, true, controller.signal)
-      .catch(() => undefined);
-    if (!response) {
-      sendAnthropicError(res, 502, "api_error", "无法连接 Gemini API，请检查接口地址和网络");
-      return;
-    }
-    if (!response.ok) {
-      const failure = await upstreamFailure(response, provider.apiKey);
-      sendAnthropicError(res, failure.status, failure.errorType, failure.message);
-      return;
-    }
-    if (!response.body) {
-      sendAnthropicError(res, 502, "api_error", "Gemini 没有返回响应内容");
-      return;
-    }
-
-    res.writeHead(200, {
-      "content-type": "text/event-stream; charset=utf-8",
-      "cache-control": "no-cache",
-      connection: "keep-alive",
-      "x-accel-buffering": "no",
-    });
-    const translator = new AnthropicStreamTranslator(model, estimateInputTokens(body), built.toolNames);
+    let headersWritten = false;
+    let keepalive: NodeJS.Timeout | undefined;
+    const startKeepalive = (): void => {
+      if (keepalive) return;
+      keepalive = setInterval(() => {
+        if (!headersWritten || res.destroyed || res.writableEnded) return;
+        try {
+          // SSE 注释，客户端解析器会忽略；用来避免长时间没有响应导致读超时。
+          res.write(": keep-alive\n\n");
+        } catch {
+          // 已经断开，由 res close 收尾。
+        }
+      }, KEEPALIVE_INTERVAL_MS);
+      keepalive.unref();
+    };
+    const stopKeepalive = (): void => {
+      if (!keepalive) return;
+      clearInterval(keepalive);
+      keepalive = undefined;
+    };
+    const safeWrite = async (chunk: string): Promise<boolean> => {
+      if (!chunk) return true;
+      try {
+        await writeChunk(res, chunk);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    /** 还没给客户端发过事件时用 HTTP 错误；已经开始流就发 SSE 错误事件。 */
+    const fail = async (status: number, errorType: string, message: string): Promise<void> => {
+      stopKeepalive();
+      if (!headersWritten) {
+        sendAnthropicError(res, status, errorType, message);
+        return;
+      }
+      await safeWrite(anthropicErrorEvent(message));
+    };
 
     try {
-      await writeChunk(res, translator.start());
-      for await (const data of sseEvents(response.body)) {
-        let chunk: GeminiResponse;
+      for (let attempt = 0; ; attempt += 1) {
+        const response = await this.fetchUpstream(provider, built.request, model, true, controller.signal)
+          .catch(() => undefined);
+        if (!response) {
+          await fail(502, "api_error", "无法连接 Gemini API，请检查接口地址和网络");
+          return;
+        }
+        if (!response.ok) {
+          const failure = await upstreamFailure(response, provider.apiKey);
+          await fail(failure.status, failure.errorType, failure.message);
+          return;
+        }
+        if (!response.body) {
+          await fail(502, "api_error", "Gemini 没有返回响应内容");
+          return;
+        }
+        if (!headersWritten) {
+          headersWritten = true;
+          res.writeHead(200, {
+            "content-type": "text/event-stream; charset=utf-8",
+            "cache-control": "no-cache",
+            connection: "keep-alive",
+            "x-accel-buffering": "no",
+          });
+        }
+        startKeepalive();
+
+        const translator = new AnthropicStreamTranslator(model, estimatedInput, built.toolNames);
+        // 第一个可见内容之前只攒着，不写给客户端；这样异常收尾时还能整轮重试。
+        let pending = translator.start();
+        let upstreamError: string | undefined;
         try {
-          chunk = JSON.parse(data) as GeminiResponse;
-        } catch {
+          for await (const data of sseEvents(response.body)) {
+            let chunk: GeminiResponse;
+            try {
+              chunk = JSON.parse(data) as GeminiResponse;
+            } catch {
+              continue;
+            }
+            if (chunk.error) {
+              upstreamError = redact(chunk.error.message ?? "Gemini 返回错误", provider.apiKey);
+              break;
+            }
+            pending += translator.push(chunk);
+            if (translator.hasVisibleContent) {
+              stopKeepalive();
+              const out = pending;
+              pending = "";
+              if (!(await safeWrite(out))) return;
+            }
+          }
+        } catch (error) {
+          if (controller.signal.aborted) return;
+          stopKeepalive();
+          const detail = redact(
+            error instanceof Error ? error.message : "Gemini 流式响应中断",
+            provider.apiKey,
+          );
+          if (!(await safeWrite(pending))) return;
+          await fail(502, "api_error", detail);
+          return;
+        }
+        if (upstreamError !== undefined) {
+          stopKeepalive();
+          if (!(await safeWrite(pending))) return;
+          await fail(502, "api_error", upstreamError);
+          return;
+        }
+        const abnormal = translator.abnormalFinishReason();
+        if (abnormal && attempt < MAX_ABNORMAL_FINISH_RETRIES) {
+          // 这一轮没有任何可见内容：丢掉 message_start，重新请求一次。
           continue;
         }
-        if (chunk.error) {
-          await writeChunk(res, translator.fail(redact(chunk.error.message ?? "Gemini 返回错误", provider.apiKey)));
-          break;
+        if (abnormal) {
+          // 重试后仍然异常：把这一轮判为失败，不把提示文本当成正文。
+          if (!(await safeWrite(pending))) return;
+          await fail(502, "api_error", abnormalFinishMessage(abnormal));
+          return;
         }
-        await writeChunk(res, translator.push(chunk));
-      }
-      await writeChunk(res, translator.finish());
-    } catch (error) {
-      if (!controller.signal.aborted) {
-        const detail = error instanceof Error ? error.message : "Gemini 流式响应中断";
-        try {
-          await writeChunk(res, translator.fail(redact(detail, provider.apiKey)));
-        } catch {
-          // 客户端已经断开，没人接收错误事件了。
-        }
+        pending += translator.finish();
+        stopKeepalive();
+        await safeWrite(pending);
+        return;
       }
     } finally {
+      stopKeepalive();
       try {
         res.end();
       } catch {
@@ -395,6 +497,11 @@ async function upstreamFailure(response: Response, apiKey: string): Promise<Upst
     errorType: "api_error",
     message: `Gemini 请求失败（HTTP ${response.status}）：${message}`,
   };
+}
+
+/** 异常结束且重试后仍没有正文时交给上层的错误说明。 */
+function abnormalFinishMessage(reason: string): string {
+  return `Gemini 返回了异常的结束原因（${reason}），自动重试后仍没有可用回复，请稍后再试`;
 }
 
 /** 读 Gemini SSE：按空行切事件，拼接 event 里所有 data: 行。 */

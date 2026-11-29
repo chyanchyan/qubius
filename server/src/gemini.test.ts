@@ -7,6 +7,7 @@ import {
   geminiApiBase,
   geminiModelId,
   toAnthropicResponse,
+  unexpectedFinishReason,
   type GeminiResponse,
 } from "./gemini.js";
 
@@ -309,6 +310,41 @@ test("流式翻译在安全拦截时输出提示文本", () => {
     | { delta: { text: string } }
     | undefined;
   assert.match(delta?.delta.text ?? "", /SAFETY/);
+});
+
+test("空正文的异常结束原因能被识别，正常/拦截/有正文都不算", () => {
+  assert.equal(
+    unexpectedFinishReason({ candidates: [{ finishReason: "MALFORMED_FUNCTION_CALL" }] }),
+    "MALFORMED_FUNCTION_CALL",
+  );
+  // 只有思考片段、没有正文也算异常。
+  assert.equal(
+    unexpectedFinishReason({ candidates: [{ content: { parts: [{ text: "想", thought: true }] }, finishReason: "UNEXPECTED_TOOL_CALL" }] }),
+    "UNEXPECTED_TOOL_CALL",
+  );
+  assert.equal(
+    unexpectedFinishReason({ candidates: [{ content: { parts: [{ text: "答案" }] }, finishReason: "SAFETY" }] }),
+    undefined,
+  );
+  assert.equal(unexpectedFinishReason({ candidates: [{ finishReason: "STOP" }] }), undefined);
+  assert.equal(
+    unexpectedFinishReason({ candidates: [{ finishReason: "SAFETY" }], promptFeedback: { blockReason: "SAFETY" } }),
+    undefined,
+  );
+});
+
+test("流式翻译：异常结束且没有可见内容时给出原因，有正文后不再算异常", () => {
+  const empty = new AnthropicStreamTranslator("gemini-2.5-pro", 1, new Map());
+  empty.start();
+  empty.push({ candidates: [{ content: { parts: [{ text: "思考", thought: true }] }, finishReason: "MALFORMED_FUNCTION_CALL" }] });
+  assert.equal(empty.hasVisibleContent, false);
+  assert.equal(empty.abnormalFinishReason(), "MALFORMED_FUNCTION_CALL");
+
+  const answered = new AnthropicStreamTranslator("gemini-2.5-pro", 1, new Map());
+  answered.start();
+  answered.push({ candidates: [{ content: { parts: [{ text: "正文" }] }, finishReason: "SAFETY" }] });
+  assert.equal(answered.hasVisibleContent, true);
+  assert.equal(answered.abnormalFinishReason(), undefined);
 });
 
 test("max_tokens 停止原因映射为 max_tokens", () => {

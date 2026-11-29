@@ -138,6 +138,146 @@ test("流式请求把 Gemini SSE 翻译成 Anthropic SSE", async () => {
   }
 });
 
+test("非流式：空正文的异常结束自动重试一次后成功", async () => {
+  let calls = 0;
+  const bridge = new GeminiBridge({
+    provider: (id) => (id === "p1" ? provider : undefined),
+    fetch: async () => {
+      calls += 1;
+      if (calls === 1) {
+        return jsonResponse({ candidates: [{ finishReason: "MALFORMED_FUNCTION_CALL" }] });
+      }
+      return jsonResponse({
+        candidates: [{ content: { parts: [{ text: "重试成功" }] }, finishReason: "STOP" }],
+      });
+    },
+  });
+  await bridge.start();
+  try {
+    const response = await post(bridge.baseUrl("p1"), "/v1/messages", {
+      model: "gemini-2.5-pro",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    assert.equal(response.status, 200);
+    const message = await response.json() as { content: Array<{ text?: string }> };
+    assert.equal(message.content[0]?.text, "重试成功");
+    assert.equal(calls, 2);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("非流式：重试后仍异常结束就返回错误，而不是空回答", async () => {
+  let calls = 0;
+  const bridge = new GeminiBridge({
+    provider: (id) => (id === "p1" ? provider : undefined),
+    fetch: async () => {
+      calls += 1;
+      return jsonResponse({ candidates: [{ finishReason: "MALFORMED_FUNCTION_CALL" }] });
+    },
+  });
+  await bridge.start();
+  try {
+    const response = await post(bridge.baseUrl("p1"), "/v1/messages", {
+      model: "gemini-2.5-pro",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    assert.equal(response.status, 502);
+    const body = await response.json() as { error: { message: string } };
+    assert.match(body.error.message, /MALFORMED_FUNCTION_CALL/);
+    assert.equal(calls, 2);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("流式：空正文的异常结束重试时只输出一条消息", async () => {
+  let calls = 0;
+  const bridge = new GeminiBridge({
+    provider: (id) => (id === "p1" ? provider : undefined),
+    fetch: async () => {
+      calls += 1;
+      if (calls === 1) {
+        return streamResponse([{ candidates: [{ finishReason: "MALFORMED_FUNCTION_CALL" }] }]);
+      }
+      return streamResponse([
+        { candidates: [{ content: { parts: [{ text: "重试后" }] } }] },
+        { candidates: [{ content: { parts: [{ text: "成功" }] } }] },
+        { candidates: [{ content: { parts: [{ text: "" }] }, finishReason: "STOP" }] },
+      ]);
+    },
+  });
+  await bridge.start();
+  try {
+    const response = await post(bridge.baseUrl("p1"), "/v1/messages", {
+      model: "gemini-2.5-pro",
+      stream: true,
+      messages: [{ role: "user", content: "hi" }],
+    });
+    assert.equal(response.status, 200);
+    const text = await response.text();
+    assert.equal(text.match(/event: message_start/g)?.length, 1);
+    assert.match(text, /重试后/);
+    assert.match(text, /成功/);
+    assert.doesNotMatch(text, /MALFORMED_FUNCTION_CALL/);
+    assert.equal(calls, 2);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("流式：重试后仍异常结束就发错误事件，不把提示当正文", async () => {
+  let calls = 0;
+  const bridge = new GeminiBridge({
+    provider: (id) => (id === "p1" ? provider : undefined),
+    fetch: async () => {
+      calls += 1;
+      return streamResponse([{ candidates: [{ finishReason: "MALFORMED_FUNCTION_CALL" }] }]);
+    },
+  });
+  await bridge.start();
+  try {
+    const response = await post(bridge.baseUrl("p1"), "/v1/messages", {
+      model: "gemini-2.5-pro",
+      stream: true,
+      messages: [{ role: "user", content: "hi" }],
+    });
+    assert.equal(response.status, 200);
+    const text = await response.text();
+    assert.match(text, /event: error/);
+    assert.match(text, /MALFORMED_FUNCTION_CALL/);
+    assert.doesNotMatch(text, /content_block_delta/);
+    assert.equal(calls, 2);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("流式：安全拦截不重试，仍给可读提示", async () => {
+  let calls = 0;
+  const bridge = new GeminiBridge({
+    provider: (id) => (id === "p1" ? provider : undefined),
+    fetch: async () => {
+      calls += 1;
+      return streamResponse([{ promptFeedback: { blockReason: "SAFETY" }, candidates: [] }]);
+    },
+  });
+  await bridge.start();
+  try {
+    const response = await post(bridge.baseUrl("p1"), "/v1/messages", {
+      model: "gemini-2.5-pro",
+      stream: true,
+      messages: [{ role: "user", content: "hi" }],
+    });
+    assert.equal(response.status, 200);
+    const text = await response.text();
+    assert.match(text, /SAFETY/);
+    assert.equal(calls, 1);
+  } finally {
+    await bridge.close();
+  }
+});
+
 test("适配服务校验 API key 和接口类型", async () => {
   let upstreamCalls = 0;
   const bridge = new GeminiBridge({
