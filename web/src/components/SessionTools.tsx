@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { sendMessage, startRoleRun, type QueueEntry, type Session, type WorkflowSkill } from "../api";
+import { getSession, sendMessage, startRoleRun, type QueueEntry, type Session, type WorkflowSkill } from "../api";
 import { startDiscussion } from "../api-discussion";
-import { continueKind } from "../continue-target";
+import { rewindSession } from "../api-rewind";
+import { continueKind, findRetryMessage, shouldRetryFailure } from "../continue-target";
 import {
   cancelQueuedPrompt,
   editQueuedPrompt,
@@ -21,7 +22,7 @@ import "./OverviewPage.css";
  * 排队消息面板由页面放在输入框正上方（工作流进度条之下）。
  */
 
-export type SessionAction = "" | "rename" | "pin" | "export" | "continue";
+export type SessionAction = "" | "rename" | "pin" | "export" | "continue" | "retry";
 
 export interface SessionActions {
   busy: SessionAction;
@@ -29,6 +30,7 @@ export interface SessionActions {
   togglePin: () => Promise<void>;
   exportMarkdown: () => Promise<void>;
   continueLast: () => Promise<void>;
+  retryLast: () => Promise<void>;
 }
 
 function errorText(reason: unknown, fallback: string): string {
@@ -60,6 +62,24 @@ export async function sendContinue(session: Session): Promise<Session> {
   }
   const workflow = session.workflow?.skill;
   const data = await sendMessage(session.id, "继续", undefined, undefined, workflow);
+  return data.session;
+}
+
+/**
+ * 失败后「重试」：讨论和角色团队直接重跑；普通对话把最后一条用户消息按原内容
+ * 重新发送（先回滚这一轮，不追加「继续」文案）。消息不能回滚时退回继续。
+ */
+export async function sendRetry(session: Session): Promise<Session> {
+  if (continueKind(session) !== "message") return sendContinue(session);
+  // 列表帧只有摘要，不带消息体；先拉详情再找最后一条用户消息。
+  const detailed = session.messages ? session : (await getSession(session.id)).session;
+  const target = findRetryMessage(detailed.messages ?? []);
+  if (!target) return sendContinue(detailed);
+  const data = await rewindSession(detailed.id, target.id, false, {
+    prompt: target.text,
+    ...(target.images && target.images.length > 0 ? { keepImages: target.images } : {}),
+    ...(detailed.workflow?.skill ? { workflow: detailed.workflow.skill } : {}),
+  });
   return data.session;
 }
 
@@ -160,7 +180,23 @@ export function useSessionActions(
     }
   }, [onContinueWorkflow, onError, onChange, session]);
 
-  return { busy, rename, togglePin, exportMarkdown, continueLast };
+  /* 超时等失败后重试：重发最后一条用户消息，不追加「继续」文案。 */
+  const retryLast = useCallback(async () => {
+    if (!session) return;
+    if (!start("retry")) return;
+    onError("");
+    try {
+      const workflow = session.workflow?.skill;
+      if (workflow) onContinueWorkflow?.(workflow);
+      onChange(await sendRetry(session));
+    } catch (reason) {
+      onError(errorText(reason, "重试失败"));
+    } finally {
+      finish();
+    }
+  }, [onContinueWorkflow, onError, onChange, session]);
+
+  return { busy, rename, togglePin, exportMarkdown, continueLast, retryLast };
 }
 
 export function SessionActionsMenu({
@@ -205,11 +241,18 @@ export function SessionActionsMenu({
     },
   ];
   if (resumable) {
+    const retry = session.phase === "failed" && shouldRetryFailure(session.lastError);
     items.push({
       id: "continue",
-      label: busy === "continue" ? "继续中…" : "继续上次",
+      label: busy === "retry"
+        ? "重试中…"
+        : busy === "continue"
+          ? "继续中…"
+          : retry
+            ? "重试"
+            : "继续上次",
       disabled: locked,
-      onSelect: () => void actions.continueLast(),
+      onSelect: () => void (retry ? actions.retryLast() : actions.continueLast()),
     });
   }
   items.push(

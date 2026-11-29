@@ -52,7 +52,7 @@ import { MultiModelRun } from "./components/MultiModelRun";
 import { ProjectsPage } from "./components/ProjectsPage";
 import { RoleTeamPanel } from "./components/RoleTeamPanel";
 import { SchedulesPanel } from "./components/SchedulesPanel";
-import { QueuePanel, SessionActionsMenu, sendContinue, useSessionActions } from "./components/SessionTools";
+import { QueuePanel, SessionActionsMenu, sendContinue, sendRetry, useSessionActions } from "./components/SessionTools";
 import { DiffDock, HISTORY_PAGE, Thread } from "./components/Thread";
 import { UsagePanel } from "./components/UsagePanel";
 import { WatchBoardRow } from "./components/WatchBoardRow";
@@ -94,6 +94,7 @@ import {
   pruneSelected,
   toggleSelected,
 } from "./session-selection";
+import { shouldRetryFailure } from "./continue-target";
 import {
   FONT_PERCENT_KEY,
   FONT_PERCENT_MAX,
@@ -1233,6 +1234,10 @@ const BoardSessionRow = memo(function BoardSessionRow({
   );
   /* 选择模式下隐藏「继续」，整行点击用于勾选，避免两个动作抢点击。 */
   const resumable = canContinue(session) && !selectMode;
+  /* 超时失败时按钮改成「重试」：重发最后一条用户消息，不追加「继续」文案。 */
+  const retryable = resumable
+    && session.phase === "failed"
+    && shouldRetryFailure(session.lastError);
   return (
     <SwipeRow
       open={open}
@@ -1272,12 +1277,14 @@ const BoardSessionRow = memo(function BoardSessionRow({
           <button
             type="button"
             className="convo-continue"
-            aria-label={`继续对话「${session.title}」`}
+            aria-label={retryable ? `重试对话「${session.title}」` : `继续对话「${session.title}」`}
             title={session.lastError ? `上一轮失败：${session.lastError}` : "继续这个对话"}
             disabled={continuing || busy}
             onClick={handleContinue}
           >
-            {continuing ? "继续中" : "继续"}
+            {continuing
+              ? (retryable ? "重试中" : "继续中")
+              : (retryable ? "重试" : "继续")}
           </button>
         )}
       </div>
@@ -1831,12 +1838,15 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     setContinuingIds(new Set(continuingIdsRef.current));
     setError("");
     try {
-      const next = await sendContinue(target);
+      /* 超时失败用「重试」：重发最后一条用户消息，而不是追加「继续」文案。 */
+      const next = target.phase === "failed" && shouldRetryFailure(target.lastError)
+        ? await sendRetry(target)
+        : await sendContinue(target);
       /* 本地写入结果，不必等下一次整表刷新；SSE 帧之后会覆盖同一会话。 */
       sseTouchedAt.current.set(next.id, Date.now());
       setSessions((current) => upsertSession(current, next));
     } catch (reason) {
-      reportActionError(reason instanceof Error ? reason.message : "发送「继续」失败");
+      reportActionError(reason instanceof Error ? reason.message : "继续对话失败");
     } finally {
       continuingIdsRef.current.delete(target.id);
       setContinuingIds(new Set(continuingIdsRef.current));
@@ -3385,6 +3395,17 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
     }
   }, [actions]);
 
+  /* 「重试」和「继续上次」共用同一个发送 guard，避免双击并发。 */
+  const onRetryLast = useCallback(async () => {
+    if (operationBusyRef.current) return;
+    operationBusyRef.current = true;
+    try {
+      await actions.retryLast();
+    } finally {
+      operationBusyRef.current = false;
+    }
+  }, [actions]);
+
   /* 多模型讨论：提交参与模型并开始一轮讨论。讨论本身在服务端串行调用模型，
      每一轮发言通过 SSE 追加到对话记录。发送区选的 discuss/dis-prl 决定是否
      走并行讨论。 */
@@ -3633,7 +3654,9 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
   const active = session.phase === "queued" || session.phase === "running" || session.phase === "needs_input";
   /* 轮次刚落定但还有排队消息没被取走时，Enter 仍然是排队语义。 */
   const queueMode = willQueue(session, false);
-  const continueBusy = actions.busy === "continue";
+  /* 失败原因是调用超时：失败提示里的默认动作改成「重试」，重发原请求。 */
+  const retryFailure = session.phase === "failed" && shouldRetryFailure(session.lastError);
+  const continueBusy = actions.busy === "continue" || actions.busy === "retry";
   /* 后台 shell 任务运行时不改变 phase（仍是 completed），但服务端会拒绝
      回滚/分叉；菜单要按这里一起隐藏。 */
   const backgroundBusy = hasRunningBackgroundTasks(session.backgroundTasks);
@@ -3690,7 +3713,7 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
         </div>
         <SessionActionsMenu
           session={session}
-          actions={{ ...actions, continueLast: onContinueLast }}
+          actions={{ ...actions, continueLast: onContinueLast, retryLast: onRetryLast }}
           gitOpen={showGit}
           onToggleGit={toggleGit}
           onDelete={() => void onDelete()}
@@ -3732,14 +3755,16 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
           className="failure-notice"
           onDismiss={() => setFailureDismissed(true)}
           action={{
-            label: "继续上次",
+            label: retryFailure ? "重试" : "继续上次",
             /* 与其他会话操作共用 busy：改名/置顶/导出/删除/发送/消息操作期间不能并发发送。 */
             busy: actions.busy !== "" || deleting || sending || messageBusy,
-            onClick: () => void onContinueLast(),
+            onClick: () => void (retryFailure ? onRetryLast() : onContinueLast()),
           }}
         >
           {session.phase === "failed"
-            ? (session.lastError ? `上一轮失败：${session.lastError}` : "上一轮失败，可以继续上次。")
+            ? (session.lastError
+              ? `上一轮失败：${session.lastError}`
+              : (retryFailure ? "上一轮失败，可以重试。" : "上一轮失败，可以继续上次。"))
             : "上一轮已停止，可以继续上次。"}
         </Notice>
       )}
