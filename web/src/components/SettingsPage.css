@@ -34,10 +34,47 @@
   font-size: var(--fs-12);
 }
 
+/* 设置页分类标签：分段按钮，当前项高亮。吸顶，滚长表单时随时能切换分类。 */
+.settings-tabs {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  flex-wrap: wrap;
+  gap: calc(4px * var(--control-scale));
+  margin-bottom: calc(12px * var(--control-scale));
+  padding: calc(3px * var(--control-scale));
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--elev);
+}
+
+.settings-tab {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: calc(6px * var(--control-scale)) calc(10px * var(--control-scale));
+  border-radius: 6px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.settings-tab:hover:not(:disabled) { background: var(--hover); }
+
+.settings-tab[aria-selected="true"] {
+  border-color: var(--line);
+  background: var(--bg);
+  color: var(--fg);
+  font-weight: 600;
+}
+
+/* 面板本身是 .stack（display:flex），会盖过 [hidden] 的浏览器默认样式，
+   这里显式隐藏非当前标签页，同时保留表单元素在 DOM 里供保存时统一提交。 */
+.settings-panel[hidden] { display: none; }
+
 /* 推送通知区块复用 PushSettings 的 .deploy-section 结构。DeployPage.css 随
    部署页懒加载，直接打开设置页时不一定已经加载，这里补一份卡片外观，
    保证两种进入顺序下都用同一套边框、间距和标题样式。 */
-.settings-page > .deploy-section {
+.settings-page .deploy-section {
   display: flex;
   flex-direction: column;
   gap: calc(8px * var(--control-scale));
@@ -58,7 +95,7 @@
 
 .field.field-check input { width: auto; }
 
-.settings-page > .deploy-section > h2 {
+.settings-page .deploy-section > h2 {
   margin: 0;
   font-size: var(--fs-13);
   font-weight: 600;

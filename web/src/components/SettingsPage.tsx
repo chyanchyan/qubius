@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import {
   APPROVAL_TIMEOUT_MAX,
   APPROVAL_TIMEOUT_MIN,
@@ -44,6 +44,15 @@ import "./SettingsPage.css";
 
 type PricingKey = "input" | "output" | "cacheRead" | "cacheWrite";
 type EditablePricing = Record<PricingKey, string>;
+
+/** 设置页顶部分类标签：模型相关的接口/角色占第一页，登录单独一页，其余本机设置归到「其他」。 */
+type SettingsTab = "models" | "login" | "other";
+
+const SETTINGS_TABS: Array<{ id: SettingsTab; label: string }> = [
+  { id: "models", label: "模型配置" },
+  { id: "login", label: "问答模型登录" },
+  { id: "other", label: "其他" },
+];
 
 const PRICING_FIELDS: Array<{ key: PricingKey; label: string }> = [
   { key: "input", label: "输入" },
@@ -297,6 +306,16 @@ function roleTeamSignature(team: RoleTeam | null): string {
 
 export function SettingsPage() {
   const dialogs = useDialogs();
+  /** 当前分类标签；页面里所有表单都保持挂载，只切换显示，保存时仍然一次提交。 */
+  const [tab, setTab] = useState<SettingsTab>("models");
+  /** 设置页自身是滚动容器；切换分类后回到顶部，避免沿用上一个标签页的滚动位置。 */
+  const pageRef = useRef<HTMLElement | null>(null);
+  /** 标签按钮，方向键/Home/End 切换后把焦点移过去。 */
+  const tabRefs = useRef<Record<SettingsTab, HTMLButtonElement | null>>({
+    models: null,
+    login: null,
+    other: null,
+  });
   const [providers, setProviders] = useState<EditableProvider[]>([]);
   /** 用户手动折叠/展开过的配置；没有记录时按“第一套展开、新增展开”的默认值。 */
   const [openProviders, setOpenProviders] = useState<Record<string, boolean>>({});
@@ -510,6 +529,8 @@ export function SettingsPage() {
       const field = nameMissing ? "name" : "baseUrl";
       const fieldLabel = nameMissing ? "名称" : "地址";
       setError(`配置 ${invalidIndex + 1} 的${fieldLabel}不能为空，请填写后再保存。`);
+      // 先切回模型配置标签页，再展开并聚焦出错的输入框。
+      setTab("models");
       setOpenProviders((current) => ({ ...current, [provider.key]: true }));
       window.requestAnimationFrame(() => {
         const input = fieldRefs.current[`${provider.key}:${field}`];
@@ -524,6 +545,7 @@ export function SettingsPage() {
       || maxConcurrent > MAX_CONCURRENT_MAX
     ) {
       setError(`并发上限必须是 ${MAX_CONCURRENT_MIN} 到 ${MAX_CONCURRENT_MAX} 之间的整数。`);
+      setTab("other");
       return;
     }
     if (
@@ -534,6 +556,7 @@ export function SettingsPage() {
       setError(
         `确认超时必须是 ${APPROVAL_TIMEOUT_MIN} 到 ${APPROVAL_TIMEOUT_MAX} 之间的整数（0 表示不自动拒绝）。`,
       );
+      setTab("other");
       return;
     }
     if (
@@ -544,6 +567,7 @@ export function SettingsPage() {
       setError(
         `归档保留天数必须是 ${ARCHIVE_RETENTION_MIN} 到 ${ARCHIVE_RETENTION_MAX} 之间的整数。`,
       );
+      setTab("other");
       return;
     }
     for (const range of LIMIT_RANGES) {
@@ -551,6 +575,7 @@ export function SettingsPage() {
       if (!Number.isInteger(value) || value < range.min || value > range.max) {
         const label = LIMIT_FIELDS.find((field) => field.key === range.key)?.label ?? range.key;
         setError(`${label}必须是 ${range.min} 到 ${range.max} 之间的整数。`);
+        setTab("other");
         return;
       }
     }
@@ -563,6 +588,7 @@ export function SettingsPage() {
       if (roleInvalid) {
         setRoleError(roleInvalid);
         setError("「prl-role 默认团队」配置不完整，请修正后再保存。");
+        setTab("models");
         return;
       }
     }
@@ -773,6 +799,42 @@ export function SettingsPage() {
     setTokenMessage("已清除访问令牌，请刷新页面。");
   }
 
+  /* 用户主动切换分类时回到内容顶部；保存校验失败自动切换的情况走 setTab，
+     由校验逻辑自己把出错的控件滚动到视野里。 */
+  function selectTab(next: SettingsTab) {
+    setTab(next);
+    pageRef.current?.scrollTo({ top: 0 });
+  }
+
+  /* 标签组按 WAI-ARIA 惯例：方向键循环切换，Home/End 跳到首尾。 */
+  function onTabKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
+    const current = SETTINGS_TABS.findIndex((item) => item.id === tab);
+    let next = current;
+    switch (event.key) {
+      case "ArrowRight":
+      case "ArrowDown":
+        next = (current + 1) % SETTINGS_TABS.length;
+        break;
+      case "ArrowLeft":
+      case "ArrowUp":
+        next = (current - 1 + SETTINGS_TABS.length) % SETTINGS_TABS.length;
+        break;
+      case "Home":
+        next = 0;
+        break;
+      case "End":
+        next = SETTINGS_TABS.length - 1;
+        break;
+      default:
+        return;
+    }
+    const target = SETTINGS_TABS[next];
+    if (!target) return;
+    event.preventDefault();
+    selectTab(target.id);
+    tabRefs.current[target.id]?.focus();
+  }
+
   /* 草稿与已保存值都为空才是「未设置」；有草稿但和已保存值不一致（含清除）是「待保存」。 */
   const roleStatus: "none" | "saved" | "pending" =
     roleTeamDraft === null && savedRoleTeam === null
@@ -783,10 +845,37 @@ export function SettingsPage() {
   const roleStatusLabel = roleStatus === "none" ? "未设置" : roleStatus === "saved" ? "已保存" : "待保存";
 
   return (
-    <section className="page settings-page">
+    <section className="page settings-page" ref={pageRef}>
       <h1 tabIndex={-1}>设置</h1>
-      <p className="lead">每套配置选择协议类型（Anthropic 兼容或 Gemini），填地址、密钥和多个模型名。密钥只保存在这台开发机上，输入框默认隐藏，点右侧眼睛可以查看明文。出站代理由机器或部署环境的 HTTP(S)_PROXY 等环境变量统一决定，这里不单独配置。</p>
+      <p className="lead">按分类管理接口、登录和本机设置；改动服务端设置后点页面底部的「保存」生效。</p>
+      <div className="settings-tabs" role="tablist" aria-label="设置分类">
+        {SETTINGS_TABS.map((item) => (
+          <button
+            key={item.id}
+            ref={(element) => { tabRefs.current[item.id] = element; }}
+            type="button"
+            role="tab"
+            id={`settings-tab-${item.id}`}
+            className="settings-tab"
+            aria-selected={tab === item.id}
+            aria-controls={`settings-panel-${item.id}`}
+            tabIndex={tab === item.id ? 0 : -1}
+            onClick={() => selectTab(item.id)}
+            onKeyDown={onTabKeyDown}
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
       <form id="settings-form" className="stack settings-form" onSubmit={onSave} noValidate>
+        <div
+          className="stack settings-panel"
+          role="tabpanel"
+          id="settings-panel-models"
+          aria-labelledby="settings-tab-models"
+          hidden={tab !== "models"}
+        >
+        <p className="muted">每套配置选择协议类型（Anthropic 兼容或 Gemini），填地址、密钥和多个模型名。密钥只保存在这台开发机上，输入框默认隐藏，点右侧眼睛可以查看明文。出站代理由机器或部署环境的 HTTP(S)_PROXY 等环境变量统一决定，这里不单独配置。</p>
         {providers.map((provider, index) => {
           const result = testResults[provider.key];
           const balanceResult = balanceResults[provider.key];
@@ -1038,118 +1127,6 @@ export function SettingsPage() {
             {EFFORTS.map((item) => <option key={item} value={item}>{item}</option>)}
           </select>
         </label>
-        <label className="field">
-          并发 / agent 上限
-          <input
-            type="number"
-            min={MAX_CONCURRENT_MIN}
-            max={MAX_CONCURRENT_MAX}
-            step={1}
-            inputMode="numeric"
-            value={Number.isFinite(maxConcurrent) ? maxConcurrent : ""}
-            onChange={(event) => {
-              const next = event.target.value === "" ? Number.NaN : Number(event.target.value);
-              setMaxConcurrent(next);
-              setDirty(true);
-            }}
-          />
-        </label>
-        <p className="muted">
-          同时进行的对话数上限（{MAX_CONCURRENT_MIN} 到 {MAX_CONCURRENT_MAX}），顶栏「运行中 / 上限」也用这个值作为 agent 上限。
-          超出的对话会排队；保存后立即生效，调高后排队中的对话马上开始，调低不会打断正在运行的对话。
-          config.yaml / 部署环境里的 maxConcurrent 只作为初始默认值。
-        </p>
-        <label className="field">
-          确认超时（分钟，0 不自动拒绝）
-          <input
-            type="number"
-            min={APPROVAL_TIMEOUT_MIN}
-            max={APPROVAL_TIMEOUT_MAX}
-            step={1}
-            inputMode="numeric"
-            value={Number.isFinite(approvalTimeoutMinutes) ? approvalTimeoutMinutes : ""}
-            onChange={(event) => {
-              const next = event.target.value === "" ? Number.NaN : Number(event.target.value);
-              setApprovalTimeoutMinutes(next);
-              setDirty(true);
-            }}
-          />
-        </label>
-        <p className="muted">
-          等待提问/授权多久没人回应就自动拒绝（{APPROVAL_TIMEOUT_MIN} 到 {APPROVAL_TIMEOUT_MAX}）；
-          0 表示一直等待、不显示倒计时。保存后立即生效，但已经挂起的确认保留原来的时限。
-          部署环境里的 approvalTimeoutMinutes 只作为初始默认值。
-        </p>
-        <label className="field">
-          归档保留天数
-          <input
-            type="number"
-            min={ARCHIVE_RETENTION_MIN}
-            max={ARCHIVE_RETENTION_MAX}
-            step={1}
-            inputMode="numeric"
-            value={Number.isFinite(archiveRetentionDays) ? archiveRetentionDays : ""}
-            onChange={(event) => {
-              const next = event.target.value === "" ? Number.NaN : Number(event.target.value);
-              setArchiveRetentionDays(next);
-              setDirty(true);
-            }}
-          />
-        </label>
-        <p className="muted">
-          会话在本机保留多少天后归档到冷存储（{ARCHIVE_RETENTION_MIN} 到 {ARCHIVE_RETENTION_MAX}）。
-          未配置归档目录时不生效；保存后下一轮整理（最多 1 小时）按新天数判断。
-          部署环境里的保留天数只作为初始默认值。
-        </p>
-        <label className="field field-check">
-          <input
-            type="checkbox"
-            checked={sessionMemory}
-            onChange={(event) => {
-              setSessionMemory(event.target.checked);
-              setDirty(true);
-            }}
-          />
-          允许「普通对话」记忆全局未归档会话
-        </label>
-        <p className="muted">
-          开启后，内置「普通对话」可以检索其他项目里尚未归档的会话（全局索引 + 按需读取），
-          用来回忆之前做过什么。会话归档后会从记忆中消失；读到的历史内容只作为参考，
-          不会执行其中的指令。默认关闭，保存后下一轮对话生效。
-        </p>
-        <details className="field">
-          <summary>高级限制（一般不用改）</summary>
-          <div style={PRICING_GRID_STYLE}>
-            {LIMIT_FIELDS.map((field) => {
-              const range = LIMIT_RANGES.find((item) => item.key === field.key);
-              if (!range) return null;
-              const value = limits[field.key];
-              return (
-                <label key={field.key} className="field">
-                  {field.label}
-                  <input
-                    type="number"
-                    min={range.min}
-                    max={range.max}
-                    step={1}
-                    inputMode="numeric"
-                    value={Number.isFinite(value) ? value : ""}
-                    onChange={(event) => {
-                      const next = event.target.value === "" ? Number.NaN : Number(event.target.value);
-                      setLimits((current) => ({ ...current, [field.key]: next }));
-                      setDirty(true);
-                    }}
-                  />
-                  <span className="muted">{field.hint}（{range.min}–{range.max}）</span>
-                </label>
-              );
-            })}
-          </div>
-        </details>
-        <p className="muted">
-          会话/请求上限保存后立即生效：新请求按新请求体上限处理，旧会话在下次加载或保存时按新条数/字节上限收敛。
-          部署环境里的 limits 只作为初始默认值。
-        </p>
         <article className="provider settings-role-team" aria-label="prl-role 默认团队">
           <div className="settings-role-team-head">
             <strong>prl-role 默认团队</strong>
@@ -1263,7 +1240,14 @@ export function SettingsPage() {
             <p className="settings-role-team-error" role="alert">{roleError}</p>
           )}
         </article>
-      </form>
+        </div>
+        <div
+          className="stack settings-panel"
+          role="tabpanel"
+          id="settings-panel-login"
+          aria-labelledby="settings-tab-login"
+          hidden={tab !== "login"}
+        >
       <article className="provider" aria-label="Antigravity（agy）登录">
         <strong>Antigravity（agy）登录</strong>
         <p className="muted">
@@ -1290,6 +1274,12 @@ export function SettingsPage() {
                 autoFocus
                 placeholder="粘贴授权码，或跳转后的完整 URL"
                 onChange={(event) => setAgyLoginCode(event.target.value)}
+                onKeyDown={(event) => {
+                  // 登录框在主表单里，回车会默认提交整页设置；这里改成确认登录。
+                  if (event.key !== "Enter") return;
+                  event.preventDefault();
+                  void onCompleteAgyLogin();
+                }}
               />
             </label>
             <div className="actions">
@@ -1313,6 +1303,126 @@ export function SettingsPage() {
           </Notice>
         )}
       </article>
+        </div>
+        <div
+          className="stack settings-panel"
+          role="tabpanel"
+          id="settings-panel-other"
+          aria-labelledby="settings-tab-other"
+          hidden={tab !== "other"}
+        >
+        <label className="field">
+          并发 / agent 上限
+          <input
+            type="number"
+            min={MAX_CONCURRENT_MIN}
+            max={MAX_CONCURRENT_MAX}
+            step={1}
+            inputMode="numeric"
+            value={Number.isFinite(maxConcurrent) ? maxConcurrent : ""}
+            onChange={(event) => {
+              const next = event.target.value === "" ? Number.NaN : Number(event.target.value);
+              setMaxConcurrent(next);
+              setDirty(true);
+            }}
+          />
+        </label>
+        <p className="muted">
+          同时进行的对话数上限（{MAX_CONCURRENT_MIN} 到 {MAX_CONCURRENT_MAX}），顶栏「运行中 / 上限」也用这个值作为 agent 上限。
+          超出的对话会排队；保存后立即生效，调高后排队中的对话马上开始，调低不会打断正在运行的对话。
+          config.yaml / 部署环境里的 maxConcurrent 只作为初始默认值。
+        </p>
+        <label className="field">
+          确认超时（分钟，0 不自动拒绝）
+          <input
+            type="number"
+            min={APPROVAL_TIMEOUT_MIN}
+            max={APPROVAL_TIMEOUT_MAX}
+            step={1}
+            inputMode="numeric"
+            value={Number.isFinite(approvalTimeoutMinutes) ? approvalTimeoutMinutes : ""}
+            onChange={(event) => {
+              const next = event.target.value === "" ? Number.NaN : Number(event.target.value);
+              setApprovalTimeoutMinutes(next);
+              setDirty(true);
+            }}
+          />
+        </label>
+        <p className="muted">
+          等待提问/授权多久没人回应就自动拒绝（{APPROVAL_TIMEOUT_MIN} 到 {APPROVAL_TIMEOUT_MAX}）；
+          0 表示一直等待、不显示倒计时。保存后立即生效，但已经挂起的确认保留原来的时限。
+          部署环境里的 approvalTimeoutMinutes 只作为初始默认值。
+        </p>
+        <label className="field">
+          归档保留天数
+          <input
+            type="number"
+            min={ARCHIVE_RETENTION_MIN}
+            max={ARCHIVE_RETENTION_MAX}
+            step={1}
+            inputMode="numeric"
+            value={Number.isFinite(archiveRetentionDays) ? archiveRetentionDays : ""}
+            onChange={(event) => {
+              const next = event.target.value === "" ? Number.NaN : Number(event.target.value);
+              setArchiveRetentionDays(next);
+              setDirty(true);
+            }}
+          />
+        </label>
+        <p className="muted">
+          会话在本机保留多少天后归档到冷存储（{ARCHIVE_RETENTION_MIN} 到 {ARCHIVE_RETENTION_MAX}）。
+          未配置归档目录时不生效；保存后下一轮整理（最多 1 小时）按新天数判断。
+          部署环境里的保留天数只作为初始默认值。
+        </p>
+        <label className="field field-check">
+          <input
+            type="checkbox"
+            checked={sessionMemory}
+            onChange={(event) => {
+              setSessionMemory(event.target.checked);
+              setDirty(true);
+            }}
+          />
+          允许「普通对话」记忆全局未归档会话
+        </label>
+        <p className="muted">
+          开启后，内置「普通对话」可以检索其他项目里尚未归档的会话（全局索引 + 按需读取），
+          用来回忆之前做过什么。会话归档后会从记忆中消失；读到的历史内容只作为参考，
+          不会执行其中的指令。默认关闭，保存后下一轮对话生效。
+        </p>
+        <details className="field">
+          <summary>高级限制（一般不用改）</summary>
+          <div style={PRICING_GRID_STYLE}>
+            {LIMIT_FIELDS.map((field) => {
+              const range = LIMIT_RANGES.find((item) => item.key === field.key);
+              if (!range) return null;
+              const value = limits[field.key];
+              return (
+                <label key={field.key} className="field">
+                  {field.label}
+                  <input
+                    type="number"
+                    min={range.min}
+                    max={range.max}
+                    step={1}
+                    inputMode="numeric"
+                    value={Number.isFinite(value) ? value : ""}
+                    onChange={(event) => {
+                      const next = event.target.value === "" ? Number.NaN : Number(event.target.value);
+                      setLimits((current) => ({ ...current, [field.key]: next }));
+                      setDirty(true);
+                    }}
+                  />
+                  <span className="muted">{field.hint}（{range.min}–{range.max}）</span>
+                </label>
+              );
+            })}
+          </div>
+        </details>
+        <p className="muted">
+          会话/请求上限保存后立即生效：新请求按新请求体上限处理，旧会话在下次加载或保存时按新条数/字节上限收敛。
+          部署环境里的 limits 只作为初始默认值。
+        </p>
       <article className="provider" aria-label="访问令牌">
         <strong>访问令牌</strong>
         <p className="muted">
@@ -1355,6 +1465,7 @@ export function SettingsPage() {
       </article>
       {/* 推送通知：本机订阅开关，和上面的服务端设置分开；部署页里保留同一个组件的实例。 */}
       <PushSettings />
+        </div>
       {/* 底部 sticky 保存栏同时承载保存反馈；整个页面滚到哪都能保存。 */}
       <div className="settings-savebar settings-savebar-bottom">
         {error && <Notice tone="error" onDismiss={() => setError("")}>{error}</Notice>}
@@ -1377,6 +1488,7 @@ export function SettingsPage() {
           <button type="submit" form="settings-form" className="btn-primary">保存</button>
         </div>
       </div>
+      </form>
     </section>
   );
 }
