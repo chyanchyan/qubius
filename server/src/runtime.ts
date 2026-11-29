@@ -61,20 +61,21 @@ import { SESSION_MEMORY_SERVER_NAME } from "./session-memory.js";
 import { entriesFromSdkMessages, recoverForkPoints } from "./session-rewind.js";
 import { clip, detectWorkflowSkill, isActivePhase, isAgentActive, type SdkMessage } from "./status.js";
 import type { Store } from "./store.js";
-import type {
-  DiscussionKind,
-  DiscussionParticipant,
-  DiscussionStrategy,
-  Effort,
-  ImageMediaType,
-  ImageRef,
-  PendingQuestion,
-  PendingRequest,
-  ProviderKind,
-  QueueEntry,
-  RoleTeam,
-  SessionCore,
-  WorkflowSkill,
+import {
+  isTextOnlyProviderKind,
+  type DiscussionKind,
+  type DiscussionParticipant,
+  type DiscussionStrategy,
+  type Effort,
+  type ImageMediaType,
+  type ImageRef,
+  type PendingQuestion,
+  type PendingRequest,
+  type ProviderKind,
+  type QueueEntry,
+  type RoleTeam,
+  type SessionCore,
+  type WorkflowSkill,
 } from "./types.js";
 import { diffSummary, untrackedText } from "./worktree.js";
 
@@ -580,10 +581,12 @@ export class Runtime {
       discussant?: Discussant;
       /** prl-role 的单次角色调用；缺省时使用假实现（测试/假运行）。 */
       roleAgent?: RoleAgent;
-      /** 按 providerId 查接口类型；agy 绑定的只读角色审核 prompt 不承诺工具。 */
+      /** 按 providerId 查接口类型；agy / cursor 绑定的只读角色审核 prompt 不承诺工具。 */
       providerKindOf?: (providerId: string) => ProviderKind;
       /** 接口配置是否仍然存在；参谋接口被删除后下一轮要重启 query。 */
       providerExists?: (providerId: string) => boolean;
+      /** 接口保存的 API key（可能为空）；cursor 参谋使用。 */
+      providerApiKey?: (providerId: string) => string | undefined;
     },
   ) {
     const minutes = deps.approvalTimeoutMinutes ?? DEFAULT_APPROVAL_TIMEOUT_MINUTES;
@@ -985,8 +988,9 @@ export class Runtime {
 
           // 子审核：只读工具，审核当前工作区的改动。
           const subReviewerBinding = roleBindingFor(team, "sub-reviewer");
-          const subReviewerTextOnly =
-            this.deps.providerKindOf?.(subReviewerBinding.providerId) === "agy";
+          const subReviewerTextOnly = isTextOnlyProviderKind(
+            this.deps.providerKindOf?.(subReviewerBinding.providerId),
+          );
           const baseDiff = formatRoleDiff(await diffSummary(session.cwd, session.git));
           // textOnly 没有 Read：把未跟踪文件内容也拼进 diff，否则新建文件不可见。
           const diff = subReviewerTextOnly
@@ -1084,8 +1088,9 @@ export class Runtime {
         verdict: item.verdict,
       }));
       const integrationBinding = roleBindingFor(team, "integration-reviewer");
-      const integrationTextOnly =
-        this.deps.providerKindOf?.(integrationBinding.providerId) === "agy";
+      const integrationTextOnly = isTextOnlyProviderKind(
+        this.deps.providerKindOf?.(integrationBinding.providerId),
+      );
       const baseIntegrationDiff = formatRoleDiff(await diffSummary(session.cwd, session.git));
       const integrationDiff = integrationTextOnly
         ? [baseIntegrationDiff, await untrackedText(session.cwd, session.git)].filter(Boolean).join("\n\n")
@@ -2018,7 +2023,7 @@ export class Runtime {
       ? this.deps.sessionMemory
       : undefined;
     // 参谋：只有会话显式绑定、且接口仍然存在时挂载。接口被删除后自动失效，
-    // 不会阻断主对话；agy 和其它接口分别走纯文本 CLI / 无工具 SDK 调用。
+    // 不会阻断主对话；agy / cursor 和其它接口分别走纯文本 CLI / 无工具 SDK 调用。
     const advisor = advisorMounted(session.advisor, this.deps.providerExists)
       ? session.advisor
       : undefined;
@@ -2043,6 +2048,7 @@ export class Runtime {
           cwd: session.cwd,
           providerKindOf: this.deps.providerKindOf,
           credential: this.deps.credential,
+          apiKey: this.deps.providerApiKey?.(advisor.providerId),
         }),
         // 停止/切换/服务退出时立即中止参谋调用，不依赖 SDK 的 MCP cleanup 时序。
         signal: abortController.signal,

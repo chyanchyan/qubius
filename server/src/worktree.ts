@@ -439,7 +439,7 @@ const MAX_UNTRACKED_FILE_BYTES = 200_000;
 const MAX_UNTRACKED_TEXT_CHARS = 30_000;
 
 /**
- * 把未跟踪文件的内容拼成伪 diff，供没有 Read 工具的只读审核（agy）使用。
+ * 把未跟踪文件的内容拼成伪 diff，供没有 Read 工具的只读审核（agy / cursor）使用。
  * `git diff` 只包含已跟踪文件的改动，新建模块/测试不会出现在 patch 里；
  * 这里按文件大小和总字数设上限，跳过二进制和目录，避免撑爆 prompt。
  */

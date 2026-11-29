@@ -126,6 +126,7 @@ import { TerminalLimitError } from "./terminal.js";
 import type { TerminalController } from "./terminal-http.js";
 import {
   isEffort,
+  isTextOnlyProviderKind,
   type Advisor,
   type DiscussionParticipant,
   type Effort,
@@ -1376,8 +1377,8 @@ export function createAppServer(options: {
         const providerId = typeof body.providerId === "string" ? body.providerId.trim() : "";
         const provider = findProvider(ctx.settings.current, providerId);
         if (!provider) throw new HttpError(400, "先选择一套接口配置");
-        if (providerKind(provider) === "agy") {
-          throw new HttpError(400, "agy 接口只能用于 prl-role 角色、多模型讨论和普通对话的参谋，不能作为对话主接口");
+        if (isTextOnlyProviderKind(providerKind(provider))) {
+          throw new HttpError(400, "agy / cursor 接口只能用于 prl-role 角色、多模型讨论和普通对话的参谋，不能作为对话主接口");
         }
         const model = typeof body.model === "string" ? body.model.trim() : "";
         if (!provider.models.includes(model)) throw new HttpError(400, "模型不在这套配置里");
@@ -1895,8 +1896,8 @@ export function createAppServer(options: {
             if (typeof providerId !== "string") throw new HttpError(400, "providerId 必须是字符串");
             const provider = findProvider(ctx.settings.current, providerId);
             if (!provider) throw new HttpError(400, "接口配置不存在");
-            if (providerKind(provider) === "agy") {
-              throw new HttpError(400, "agy 接口只能用于 prl-role 角色、多模型讨论和普通对话的参谋，不能作为对话主接口");
+            if (isTextOnlyProviderKind(providerKind(provider))) {
+              throw new HttpError(400, "agy / cursor 接口只能用于 prl-role 角色、多模型讨论和普通对话的参谋，不能作为对话主接口");
             }
             const model = body.model === undefined ? session.model : body.model;
             if (typeof model !== "string" || !provider.models.includes(model)) {
@@ -2095,8 +2096,8 @@ export async function createSession(
   const model = typeof record.model === "string" ? record.model.trim() : "";
   if (!provider.models.includes(model)) throw new HttpError(400, "模型不在这套配置里");
   // agy 只能用于 prl-role 只读角色、多模型讨论和普通对话参谋，不能作为对话主接口。
-  if (providerKind(provider) === "agy") {
-    throw new HttpError(400, "agy 接口只能用于 prl-role 角色、多模型讨论和普通对话的参谋，不能作为对话主接口");
+  if (isTextOnlyProviderKind(providerKind(provider))) {
+    throw new HttpError(400, "agy / cursor 接口只能用于 prl-role 角色、多模型讨论和普通对话的参谋，不能作为对话主接口");
   }
   // 首轮就可以带参谋；null 与省略都表示不启用。兼容 0.40 的 agyAdvisor 字段。
   const advisorInput = record.advisor !== undefined ? record.advisor : record.agyAdvisor;

@@ -135,7 +135,7 @@ export function roleReviewPrompt(input: {
   round: number;
   diff: string;
   issues?: string;
-  /** agy 等纯文本实现没有 Read/Grep/Glob，diff 已在 prompt 里，不承诺工具。 */
+  /** agy / cursor 等纯文本实现没有 Read/Grep/Glob，diff 已在 prompt 里，不承诺工具。 */
   textOnly?: boolean;
 }): string {
   const lines = [
@@ -171,7 +171,7 @@ export function roleIntegrationPrompt(input: {
   topic: string;
   units: Array<{ index: number; title: string; phase: string; verdict?: string }>;
   diff: string;
-  /** agy 等纯文本实现没有 Read/Grep/Glob，diff 已在 prompt 里，不承诺工具。 */
+  /** agy / cursor 等纯文本实现没有 Read/Grep/Glob，diff 已在 prompt 里，不承诺工具。 */
   textOnly?: boolean;
 }): string {
   const summary = input.units

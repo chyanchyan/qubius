@@ -10,6 +10,7 @@ import {
   createAdvisorServer,
 } from "./advisor.js";
 import type { AgyRunInput, AgyRunResult, AgyRunner } from "./agy.js";
+import type { CursorRunInput } from "./cursor.js";
 
 function runner(
   result: Partial<AgyRunResult>,
@@ -90,6 +91,52 @@ test("createAdvisorConsult：agy 接口走严格纯文本 CLI", async () => {
   assert.deepEqual(captured.argv.slice(-2), ["--model", "gemini-4-neon-high"]);
   const payload = JSON.parse(captured.stdin) as { message: { content: string } };
   assert.equal(payload.message.content, `${ADVISOR_SYSTEM_PROMPT}\n\n这个方案有什么风险？`);
+});
+
+test("createAdvisorConsult：cursor 接口走 cursor-agent 纯文本调用", async () => {
+  let captured: CursorRunInput | undefined;
+  const consult = createAdvisorConsult({
+    providerId: "cursor1",
+    providerName: "Cursor",
+    model: "gpt-5",
+    effort: "high",
+    cwd: "/tmp/session",
+    providerKindOf: () => "cursor",
+    credential: () => {
+      throw new Error("cursor 不应该走 SDK 凭据");
+    },
+    apiKey: "cr-secret",
+    cursor: {
+      findCursor: () => "/opt/cursor-agent",
+      env: {},
+      runner: async (value) => {
+        captured = value;
+        return {
+          stdout: JSON.stringify({ type: "result", subtype: "success", result: "Cursor 参谋结论" }) + "\n",
+          stderr: "",
+          exitCode: 0,
+          timedOut: false,
+          aborted: false,
+        };
+      },
+    },
+  });
+
+  const text = await consult({
+    systemPrompt: ADVISOR_SYSTEM_PROMPT,
+    prompt: "这个方案有什么风险？",
+    signal: signal(),
+  });
+
+  assert.equal(text, "Cursor 参谋结论");
+  assert.equal(captured?.env.CURSOR_API_KEY, "cr-secret");
+  assert.deepEqual(captured?.argv.slice(1, -1), [
+    "-p",
+    "--mode", "ask",
+    "--output-format", "stream-json",
+    "--trust",
+    "--model", "gpt-5",
+  ]);
 });
 
 test("createAdvisorConsult：普通接口走一次无工具的 SDK 调用", async () => {

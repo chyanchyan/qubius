@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { isTextOnlyProviderKind } from "../api";
 import {
   SCHEDULE_EFFORTS,
   createSchedule,
@@ -102,8 +103,8 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
       setSchedules(scheduleData.schedules);
       setSettings(settingsData);
       setForm((current) => {
-        // 定时任务建的是普通会话，不接 agy。
-        const available = settingsData.providers.filter((item) => item.kind !== "agy");
+        // 定时任务建的是普通会话，不接纯文本接口（agy / cursor）。
+        const available = settingsData.providers.filter((item) => !isTextOnlyProviderKind(item.kind));
         const provider = available.find((item) => item.id === current.providerId) ?? available[0];
         if (!provider) return current;
         const model = provider.models.includes(current.model) ? current.model : provider.models[0] ?? "";
@@ -140,7 +141,7 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
     };
   }, [refresh, refreshAll]);
 
-  const providers = (settings?.providers ?? []).filter((item) => item.kind !== "agy");
+  const providers = (settings?.providers ?? []).filter((item) => !isTextOnlyProviderKind(item.kind));
   const currentProvider = providers.find((item) => item.id === form.providerId);
   const intervalMinutesValue = Number(form.intervalMinutes);
   const intervalLabel = formatIntervalMinutes(intervalMinutesValue);

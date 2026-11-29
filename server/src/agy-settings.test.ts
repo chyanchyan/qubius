@@ -55,6 +55,7 @@ function team(overrides: Partial<RoleTeam> = {}): RoleTeam {
 
 const providers = [
   { id: "agy1", name: "Antigravity", kind: "agy" as const, baseUrl: "", apiKey: "", models: ["antigravity-pro", "antigravity-flash"] },
+  { id: "cursor1", name: "Cursor", kind: "cursor" as const, baseUrl: "", apiKey: "", models: ["gpt-5"] },
   { id: "anthropic1", name: "官方", kind: "anthropic" as const, baseUrl: "https://api.anthropic.com", apiKey: "sk", models: ["sonnet"] },
 ];
 
@@ -94,8 +95,8 @@ test("applySettingsPatch：缺省 kind 的旧配置仍按 anthropic 处理", () 
   assert.equal(next.providers[0]?.kind, "anthropic");
 });
 
-test("readRoleTeam：executor 绑定 agy 报错，另外三个角色允许", () => {
-  // 编排 / 子审核 / 集成审核都能绑定 agy，执行绑定 anthropic。
+test("readRoleTeam：executor 绑定纯文本接口报错，另外三个角色允许", () => {
+  // 编排 / 子审核 / 集成审核都能绑定 agy / cursor，执行绑定 anthropic。
   const ok = readRoleTeam(team(), providers);
   assert.equal(ok.orchestrator.providerId, "agy1");
   assert.equal(ok.executor.providerId, "anthropic1");
@@ -104,6 +105,12 @@ test("readRoleTeam：executor 绑定 agy 报错，另外三个角色允许", () 
     () => readRoleTeam(team({
       executor: { providerId: "agy1", providerName: "Antigravity", model: "antigravity-pro", effort: "high" },
     }), providers),
-    /执行模型暂不支持 agy/,
+    /执行模型暂不支持纯文本接口/,
+  );
+  assert.throws(
+    () => readRoleTeam(team({
+      executor: { providerId: "cursor1", providerName: "Cursor", model: "gpt-5", effort: "high" },
+    }), providers),
+    /执行模型暂不支持纯文本接口/,
   );
 });

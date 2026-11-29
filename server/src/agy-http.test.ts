@@ -46,6 +46,7 @@ async function startHarness(agyLogin?: AgyLoginManager): Promise<Harness> {
       effort: "high",
       providers: [
         { id: "agy1", name: "Antigravity", kind: "agy" as const, baseUrl: "", apiKey: "", models: ["antigravity-pro"] },
+        { id: "cursor1", name: "Cursor", kind: "cursor" as const, baseUrl: "", apiKey: "", models: ["gpt-5"] },
         { id: "anthropic1", name: "官方", kind: "anthropic" as const, baseUrl: "https://api.anthropic.com", apiKey: "sk", models: ["sonnet"] },
       ],
       maxConcurrent: 2,
@@ -144,6 +145,21 @@ test("createSession：agy 作为对话主接口被拒绝", async () => {
       prompt: "你好",
       providerId: "agy1",
       model: "antigravity-pro",
+    });
+    assert.equal(response.status, 400);
+    assert.match(await response.text(), /不能作为对话主接口/);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("createSession：cursor 作为对话主接口被拒绝", async () => {
+  const harness = await startHarness();
+  try {
+    const response = await post(`${harness.url}/api/projects/p1/sessions`, {
+      prompt: "你好",
+      providerId: "cursor1",
+      model: "gpt-5",
     });
     assert.equal(response.status, 400);
     assert.match(await response.text(), /不能作为对话主接口/);

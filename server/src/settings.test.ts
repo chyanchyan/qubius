@@ -134,6 +134,38 @@ test("新配置必须带密钥，同一地址可以有多个模型", () => {
   assert.deepEqual(next.providers[1]?.models, ["a", "b"]);
 });
 
+test("cursor 配置不需要地址，API key 可留空并沿用旧值", () => {
+  const next = applySettingsPatch(sample(), {
+    providers: [
+      { id: "p1", name: "官方", baseUrl: "https://api.anthropic.com", apiKey: secret, models: ["sonnet"] },
+      { name: "Cursor", kind: "cursor", baseUrl: "", apiKey: "", models: ["gpt-5"] },
+    ],
+  });
+  const cursor = next.providers.find((item) => item.name === "Cursor");
+  assert.equal(cursor?.kind, "cursor");
+  assert.equal(cursor?.baseUrl, "");
+  assert.equal(cursor?.apiKey, "");
+
+  const withKey = applySettingsPatch(next, {
+    providers: next.providers.map((item) => item.name === "Cursor"
+      ? { ...item, apiKey: "cr-secret" }
+      : item),
+  });
+  assert.equal(
+    withKey.providers.find((item) => item.name === "Cursor")?.apiKey,
+    "cr-secret",
+  );
+  const kept = applySettingsPatch(withKey, {
+    providers: withKey.providers.map((item) => item.name === "Cursor"
+      ? { ...item, apiKey: "  " }
+      : item),
+  });
+  assert.equal(
+    kept.providers.find((item) => item.name === "Cursor")?.apiKey,
+    "cr-secret",
+  );
+});
+
 test("重复名称、重复模型和密钥进地址会被拒绝", () => {
   assert.throws(() => applySettingsPatch(sample(), {
     providers: [

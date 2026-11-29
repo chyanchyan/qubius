@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   EFFORTS,
+  isTextOnlyProviderKind,
   type Effort,
   type Provider,
   type RoleBinding,
@@ -27,14 +28,14 @@ import "./RoleTeamPanel.css";
  */
 
 /** 某一行可选的接口配置：设置还没加载时提示加载中，确实找不到时才标已删除。
-  执行者要改文件、跑命令，本版不接 agy，所以执行角色不提供 agy 选项。 */
+  执行者要改文件、跑命令，本版不接 agy / cursor，所以执行角色不提供纯文本接口。 */
 function providerOptions(
   binding: RoleBinding,
   providers: Provider[],
   kind: RoleKind,
 ): Array<{ id: string; label: string; models: string[] }> {
   const options = providers
-    .filter((provider) => kind !== "executor" || provider.kind !== "agy")
+    .filter((provider) => kind !== "executor" || !isTextOnlyProviderKind(provider.kind))
     .map((provider) => ({
       id: provider.id,
       label: provider.name,
@@ -44,14 +45,16 @@ function providerOptions(
     binding.providerId
     && !options.some((provider) => provider.id === binding.providerId)
   ) {
-    const agyExecutor = kind === "executor"
-      && providers.some((provider) => provider.id === binding.providerId && provider.kind === "agy");
+    const textOnlyExecutor = kind === "executor"
+      && providers.some(
+        (provider) => provider.id === binding.providerId && isTextOnlyProviderKind(provider.kind),
+      );
     options.unshift({
       id: binding.providerId,
       label: providers.length === 0
         ? "接口配置加载中"
-        : agyExecutor
-          ? "agy 不支持执行角色"
+        : textOnlyExecutor
+          ? "agy / cursor 不支持执行角色"
           : "已删除的接口",
       models: [binding.model],
     });

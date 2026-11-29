@@ -6,6 +6,7 @@ import { DEFAULT_LIMITS, LIMIT_RULES, type LimitsConfig } from "./config.js";
 import {
   isEffort,
   isProviderKind,
+  isTextOnlyProviderKind,
   type Effort,
   type ProviderKind,
   type PublicProvider,
@@ -451,8 +452,8 @@ export function readRoleTeam(value: unknown, providers: ProviderConfig[]): RoleT
     if (!providerId) throw new Error(`${field.label}缺少接口`);
     const provider = providers.find((item) => item.id === providerId);
     if (!provider) throw new Error(`${field.label}的接口不存在：${providerId}`);
-    if (field.key === "executor" && providerKind(provider) === "agy") {
-      throw new Error("执行模型暂不支持 agy 接口，请换成其它接口");
+    if (field.key === "executor" && isTextOnlyProviderKind(providerKind(provider))) {
+      throw new Error("执行模型暂不支持纯文本接口（agy / cursor），请换成其它接口");
     }
     const model = typeof binding.model === "string" ? binding.model.trim() : "";
     if (!model || !provider.models.includes(model)) {
@@ -538,10 +539,10 @@ function readSavedProvider(value: unknown): ProviderConfig {
   if (typeof record.id !== "string" || !record.id.trim()) throw new Error("接口配置缺少 id");
   if (typeof record.name !== "string" || !record.name.trim()) throw new Error("接口配置缺少名称");
   const kind = readProviderKind(record.kind);
-  if (typeof record.baseUrl !== "string" || (!record.baseUrl.trim() && kind !== "agy")) {
+  if (typeof record.baseUrl !== "string" || (!record.baseUrl.trim() && !isTextOnlyProviderKind(kind))) {
     throw new Error("接口配置缺少地址");
   }
-  if (typeof record.apiKey !== "string") throw new Error("接口配置缺少密钥");
+  if (typeof record.apiKey !== "string" && kind !== "cursor") throw new Error("接口配置缺少密钥");
   if (!Array.isArray(record.models) || record.models.length === 0) throw new Error("接口配置缺少模型");
   const models = record.models.map((model) => {
     if (typeof model !== "string" || !model.trim()) throw new Error("接口配置里的模型名称无效");
@@ -552,8 +553,12 @@ function readSavedProvider(value: unknown): ProviderConfig {
     id: record.id.trim(),
     name: record.name.trim(),
     kind,
-    baseUrl: kind === "agy" ? "" : record.baseUrl.trim(),
-    apiKey: kind === "agy" ? "" : record.apiKey,
+    baseUrl: isTextOnlyProviderKind(kind) ? "" : record.baseUrl.trim(),
+    apiKey: kind === "agy"
+      ? ""
+      : kind === "cursor"
+        ? (typeof record.apiKey === "string" ? record.apiKey : "")
+        : record.apiKey as string,
     models,
     ...(pricing ? { pricing } : {}),
   };
@@ -578,15 +583,19 @@ function readProviderList(value: unknown, current: ProviderConfig[]): ProviderCo
     if (names.has(name)) throw new Error(`配置名称重复：${name}`);
     names.add(name);
     const kind = readProviderKind(record.kind);
-    // agy 不需要地址和密钥，模型 ID 仍手填；留空不影响其它接口的校验。
-    const baseUrl = kind === "agy" ? "" : normalizeBaseUrl(record.baseUrl);
+    // agy 不需要地址和密钥；cursor 不需要地址、密钥可选。模型 ID 仍手填。
+    const baseUrl = isTextOnlyProviderKind(kind) ? "" : normalizeBaseUrl(record.baseUrl);
     const models = readModels(record.models);
     const requestedId = typeof record.id === "string" ? record.id.trim() : "";
     const existing = requestedId ? current.find((provider) => provider.id === requestedId) : undefined;
     if (requestedId && !existing) throw new Error("接口配置不存在");
     if (requestedId && ids.has(requestedId)) throw new Error("接口配置重复提交");
     // 留空表示沿用旧密钥；修改地址或类型时也一样沿用，不需要重新填写。
-    const apiKey = kind === "agy" ? "" : readApiKey(record.apiKey, existing, name);
+    const apiKey = kind === "agy"
+      ? ""
+      : kind === "cursor"
+        ? readCursorApiKey(record.apiKey, existing)
+        : readApiKey(record.apiKey, existing, name);
     const pricing = readPricing(record.pricing);
     const id = existing?.id ?? randomUUID();
     ids.add(id);
@@ -658,6 +667,13 @@ function readModels(value: unknown): string[] {
     models.push(model);
   }
   return models;
+}
+
+/** Cursor 的 API key 可选：留空沿用旧值；仍为空表示用服务环境里的 CURSOR_API_KEY。 */
+function readCursorApiKey(value: unknown, existing: ProviderConfig | undefined): string {
+  if (value === undefined) return existing?.apiKey ?? "";
+  if (typeof value !== "string") throw new Error("API key 不能为空");
+  return value.trim() || existing?.apiKey || "";
 }
 
 function readApiKey(value: unknown, existing: ProviderConfig | undefined, name: string): string {

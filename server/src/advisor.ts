@@ -6,6 +6,7 @@ import {
 } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import { callAgyText, type AgyTextDeps } from "./agy.js";
+import { callCursorText, type CursorTextDeps } from "./cursor.js";
 import { createSdkDiscussant } from "./discussion.js";
 import type { Effort, ProviderKind } from "./types.js";
 
@@ -14,7 +15,7 @@ import type { Effort, ProviderKind } from "./types.js";
  *
  * 主模型（会话选定的接口/模型）照常拥有工具、执行修改；需要更深的分析或
  * 第二意见时，主模型调用 advisor_consult，由参谋做一次纯文本调用并返回
- * 结论。参谋可以是任意接口：agy 接口走严格纯文本的 CLI 调用，其他接口走
+ * 结论。参谋可以是任意接口：agy / cursor 接口走严格纯文本的 CLI 调用，其他接口走
  * 和讨论发言一样的「一次无工具 SDK 调用」。参谋看不到工作区，所以调用方
  * 要把必要的代码/diff/报错放进 context。
  *
@@ -61,14 +62,18 @@ export interface AdvisorConsultOptions {
   cwd: string;
   providerKindOf?: (providerId: string) => ProviderKind;
   credential: (providerId: string) => { apiKey: string; baseUrl: string };
+  /** Cursor 接口的 API key；空串/缺省表示继承服务环境的 CURSOR_API_KEY。 */
+  apiKey?: string;
   /** 便于测试注入假 runner/findAgy；agy 接口使用。 */
   agy?: AgyTextDeps;
-  /** 便于测试注入假 query；非 agy 接口使用。 */
+  /** 便于测试注入假 runner/findCursor；cursor 接口使用。 */
+  cursor?: CursorTextDeps;
+  /** 便于测试注入假 query；普通接口使用。 */
   queryFn?: typeof query;
 }
 
 /**
- * 按接口类型创建参谋调用：agy 走严格纯文本 CLI，其他接口走一次无工具的
+ * 按接口类型创建参谋调用：agy / cursor 走严格纯文本 CLI，其他接口走一次无工具的
  * SDK 调用（和讨论发言相同的只读实现）。
  */
 export function createAdvisorConsult(options: AdvisorConsultOptions): AdvisorConsult {
@@ -80,6 +85,19 @@ export function createAdvisorConsult(options: AdvisorConsultOptions): AdvisorCon
         prompt: input.prompt,
         timeoutMs: ADVISOR_TIMEOUT_MS,
         signal: input.signal,
+      });
+      return result.text;
+    };
+  }
+  if (options.providerKindOf?.(options.providerId) === "cursor") {
+    return async (input) => {
+      const result = await callCursorText(options.cursor ?? {}, {
+        model: options.model,
+        systemPrompt: input.systemPrompt,
+        prompt: input.prompt,
+        timeoutMs: ADVISOR_TIMEOUT_MS,
+        signal: input.signal,
+        ...(options.apiKey !== undefined ? { apiKey: options.apiKey } : {}),
       });
       return result.text;
     };

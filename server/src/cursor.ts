@@ -1,0 +1,417 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { TokenUsage } from "./types.js";
+
+/**
+ * Cursor CLI（cursor-agent）无头调用。
+ *
+ * Cursor 没有像 agy 那样的“全量禁用工具”开关，所以这里用三层限制把它压成
+ * 纯文本问答：
+ * 1. 每次调用都在空临时目录里，并写一个隔离的 CURSOR_CONFIG_DIR：
+ *    permissions.deny 拒绝读/写/命令/网络/MCP，approvalMode=allowlist 且
+ *    允许列表为空；print 模式遇到需要授权的操作会直接拒绝。
+ * 2. `--mode ask` 只做问答/只读行为，不进入 agent 模式。
+ * 3. 进程放在独立进程组里，超时/中止整组杀掉。
+ *
+ * 认证用 CURSOR_API_KEY（优先用配置里的 API key，否则继承服务环境变量）。
+ * 因为配置目录是隔离的，cursor-agent 的交互登录状态不会被读取。
+ *
+ * 官方无头调用：`cursor-agent -p <prompt> --mode ask --output-format
+ * stream-json --trust --model <id>`，stdout 是 NDJSON，最后一条 result
+ * 事件带最终回答。
+ */
+
+export interface CursorRunInput {
+  argv: string[];
+  env: NodeJS.ProcessEnv;
+  timeoutMs: number;
+  signal: AbortSignal;
+}
+
+export interface CursorRunResult {
+  stdout: string;
+  stderr: string;
+  /** 正常退出码；被超时/中止/信号杀死时没有正常退出码，为 null。 */
+  exitCode: number | null;
+  timedOut: boolean;
+  aborted: boolean;
+}
+
+export type CursorRunner = (input: CursorRunInput) => Promise<CursorRunResult>;
+
+export type CursorFinder = (env: NodeJS.ProcessEnv) => string | undefined;
+
+export interface CursorTextDeps {
+  runner?: CursorRunner;
+  findCursor?: CursorFinder;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface CursorTextInput {
+  model: string;
+  systemPrompt: string;
+  prompt: string;
+  timeoutMs: number;
+  signal: AbortSignal;
+  /** 可选的 Cursor API key；空串表示继承服务进程的 CURSOR_API_KEY。 */
+  apiKey?: string;
+}
+
+export interface CursorTextResult {
+  text: string;
+  usage?: TokenUsage;
+}
+
+/** Cursor CLI 的隔离配置：拒绝全部工具命名空间，且没有任何允许项。 */
+export const CURSOR_TEXT_ONLY_CONFIG = {
+  version: 1,
+  permissions: {
+    allow: [] as string[],
+    deny: [
+      "Read(**)",
+      "Write(**)",
+      "Shell(*)",
+      "WebFetch(*)",
+      "Mcp(*:*)",
+    ],
+  },
+  approvalMode: "allowlist",
+};
+
+/** 判断文件是否存在且可执行。 */
+function isExecutableFile(file: string): boolean {
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function executableNames(env: NodeJS.ProcessEnv): string[] {
+  const exts = process.platform === "win32" ? (env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";") : [""];
+  const names: string[] = [];
+  for (const base of ["cursor-agent", "agent"]) {
+    for (const ext of exts) names.push(`${base}${ext}`);
+  }
+  return names;
+}
+
+/**
+ * 查找 Cursor CLI：CURSOR_BIN 环境变量 → PATH 里的 cursor-agent / agent →
+ * ~/.local/bin 下的同名文件。
+ */
+export function defaultFindCursor(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const fromEnv = env.CURSOR_BIN?.trim();
+  if (fromEnv) return fromEnv;
+  const pathEnv = env.PATH ?? "";
+  const names = executableNames(env);
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    for (const name of names) {
+      const candidate = path.join(dir, name);
+      if (isExecutableFile(candidate)) return candidate;
+    }
+  }
+  for (const name of names) {
+    const local = path.join(os.homedir(), ".local", "bin", name);
+    if (isExecutableFile(local)) return local;
+  }
+  return undefined;
+}
+
+/** 写隔离的 Cursor 配置目录；每次调用一个临时目录。 */
+export function prepareCursorTextOnlyConfig(dir: string): void {
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "cli-config.json"),
+    `${JSON.stringify(CURSOR_TEXT_ONLY_CONFIG, null, 2)}\n`,
+    "utf8",
+  );
+}
+
+/**
+ * 用 child_process.spawn 起一次 cursor-agent。临时工作区和隔离配置目录都在
+ * 同一个临时目录里，结束后一起删除；进程放到独立进程组，超时或中止时整组杀掉。
+ */
+export function defaultCursorRunner(input: CursorRunInput): Promise<CursorRunResult> {
+  return new Promise((resolve, reject) => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "qubius-cursor-"));
+    const configDir = path.join(cwd, ".cursor-config");
+    try {
+      prepareCursorTextOnlyConfig(configDir);
+    } catch (error) {
+      fs.rmSync(cwd, { recursive: true, force: true });
+      reject(error);
+      return;
+    }
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(input.argv[0]!, input.argv.slice(1), {
+        cwd,
+        env: {
+          ...input.env,
+          NO_COLOR: "1",
+          CURSOR_CONFIG_DIR: configDir,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: process.platform !== "win32",
+      });
+    } catch (error) {
+      fs.rmSync(cwd, { recursive: true, force: true });
+      reject(error);
+      return;
+    }
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let aborted = false;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const killGroup = () => {
+      try {
+        if (child.pid !== undefined) {
+          if (process.platform !== "win32") process.kill(-child.pid, "SIGKILL");
+          else child.kill("SIGKILL");
+        }
+      } catch {
+        // 进程可能已经退出；清理失败不影响结果。
+      }
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      killGroup();
+    };
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      input.signal.removeEventListener("abort", onAbort);
+      try {
+        fs.rmSync(cwd, { recursive: true, force: true });
+      } catch {
+        // 临时目录清理失败不能吞掉结果。
+      }
+      resolve({ stdout, stderr, exitCode: child.exitCode, timedOut, aborted });
+    };
+
+    timer = setTimeout(() => {
+      timedOut = true;
+      killGroup();
+    }, input.timeoutMs);
+    input.signal.addEventListener("abort", onAbort, { once: true });
+    if (input.signal.aborted) onAbort();
+
+    child.stdout?.on("data", (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr?.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    child.on("error", (error) => {
+      stderr += `\n${error.message}`;
+      finish();
+    });
+    child.on("close", () => {
+      finish();
+    });
+  });
+}
+
+/** result 事件里可能出现的字段。 */
+export interface CursorResultEnvelope {
+  status?: unknown;
+  result?: unknown;
+  response?: unknown;
+  text?: unknown;
+  error?: unknown;
+  is_error?: unknown;
+  usage?: unknown;
+}
+
+/**
+ * 解析 cursor-agent 的 stream-json：兼容 Claude Code 风格的 assistant /
+ * result 事件，也兼容 Cursor 自己的 text 事件；非 JSON 行直接忽略。
+ */
+export function parseCursorStream(stdout: string): {
+  result: CursorResultEnvelope | undefined;
+  accumulated: string;
+  error: string | undefined;
+} {
+  let result: CursorResultEnvelope | undefined;
+  let accumulated = "";
+  let error: string | undefined;
+  for (const raw of stdout.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    let obj: unknown;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!obj || typeof obj !== "object") continue;
+    const record = obj as Record<string, unknown>;
+    if (record.type === "result") {
+      result = record;
+      const message = record.error;
+      if (typeof message === "string" && message.trim()) error = message.trim();
+      continue;
+    }
+    if (record.type === "error") {
+      const message = record.message ?? record.error;
+      if (typeof message === "string" && message.trim()) error = message.trim();
+      continue;
+    }
+    if (record.type === "assistant" && record.message && typeof record.message === "object") {
+      const message = record.message as Record<string, unknown>;
+      const content = Array.isArray(message.content) ? message.content : [];
+      for (const block of content) {
+        if (!block || typeof block !== "object") continue;
+        const item = block as Record<string, unknown>;
+        if (item.type === "text" && typeof item.text === "string" && item.text) {
+          accumulated += item.text;
+        }
+      }
+      continue;
+    }
+    if (record.type === "stream_event" && record.event && typeof record.event === "object") {
+      const event = record.event as Record<string, unknown>;
+      if (event.type === "content_block_delta" && event.delta && typeof event.delta === "object") {
+        const delta = event.delta as Record<string, unknown>;
+        if (typeof delta.text === "string" && delta.text) accumulated += delta.text;
+      }
+      continue;
+    }
+    if (record.type === "text" && typeof record.text === "string" && record.text) {
+      accumulated += record.text;
+    }
+  }
+  return { result, accumulated, error };
+}
+
+/** 把 Cursor 的 usage（字段可能缺省）映射成 TokenUsage。 */
+export function mapCursorUsage(raw: unknown): TokenUsage | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const record = raw as Record<string, unknown>;
+  const num = (value: unknown): number => (
+    typeof value === "number" && Number.isFinite(value) ? value : 0
+  );
+  return {
+    input: num(record.input_tokens ?? record.inputTokens),
+    output: num(record.output_tokens ?? record.outputTokens),
+    cacheRead: num(record.cache_read_tokens ?? record.cacheReadTokens),
+    cacheWrite: num(record.cache_creation_tokens ?? record.cacheWriteTokens),
+  };
+}
+
+/** 未登录/API key 无效的粗判。 */
+function isAuthText(text: string): boolean {
+  return /auth|login|api[ _-]?key|unauthorized|not logged in|invalid key|401/i.test(text);
+}
+
+function authNote(text: string): string {
+  return isAuthText(text)
+    ? "（未登录或 API key 无效：请在设置页给 Cursor 接口填 API key，或在服务环境里设置 CURSOR_API_KEY）"
+    : "";
+}
+
+/** 控制提示词长度：Windows 命令行约 32k 字符；Unix 单个 argv 约 128KB。 */
+function clipPrompt(text: string): string {
+  const max = process.platform === "win32" ? 20_000 : 100_000;
+  const size = process.platform === "win32" ? text.length : Buffer.byteLength(text, "utf8");
+  if (size <= max) return text;
+  const marker = "\n\n…（内容过长，中间部分已省略）…\n\n";
+  if (process.platform === "win32") {
+    const head = text.slice(0, Math.floor(max * 0.6));
+    const tail = text.slice(text.length - Math.floor(max * 0.35));
+    return `${head}${marker}${tail}`;
+  }
+  const buffer = Buffer.from(text, "utf8");
+  const head = buffer.subarray(0, Math.floor(max * 0.6)).toString("utf8");
+  const tail = buffer.subarray(buffer.length - Math.floor(max * 0.35)).toString("utf8");
+  return `${head}${marker}${tail}`;
+}
+
+function stderrTail(text: string): string {
+  return text.trim() ? text.trim().slice(-500) : "";
+}
+
+/**
+ * 执行一次 Cursor 纯文本调用：拼 system prompt 与用户 prompt、写隔离配置、
+ * 解析 stream-json。抛出的错误都带可定位的中文提示。
+ */
+export async function callCursorText(
+  deps: CursorTextDeps,
+  input: CursorTextInput,
+): Promise<CursorTextResult> {
+  const runner = deps.runner ?? defaultCursorRunner;
+  const findCursor = deps.findCursor ?? defaultFindCursor;
+  const env = deps.env ?? process.env;
+  if (input.signal.aborted) throw new Error("已停止");
+  const cursor = findCursor(env);
+  if (!cursor) {
+    throw new Error("找不到 cursor-agent（Cursor CLI）。请先安装 Cursor CLI。");
+  }
+  const combined = input.systemPrompt.trim()
+    ? `${input.systemPrompt.trim()}\n\n${input.prompt}`
+    : input.prompt;
+  const prompt = clipPrompt(combined);
+  const argv = [
+    cursor,
+    "-p",
+    "--mode", "ask",
+    "--output-format", "stream-json",
+    "--trust",
+    ...(input.model.trim() ? ["--model", input.model.trim()] : []),
+    prompt,
+  ];
+  const apiKey = input.apiKey?.trim();
+  const run = await runner({
+    argv,
+    env: apiKey ? { ...env, CURSOR_API_KEY: apiKey } : env,
+    timeoutMs: input.timeoutMs,
+    signal: input.signal,
+  });
+  if (run.timedOut) throw new Error("cursor-agent 调用超时");
+  if (run.aborted) throw new Error("已停止");
+  const parsed = parseCursorStream(run.stdout);
+  const stderr = stderrTail(run.stderr);
+  if (parsed.error) {
+    throw new Error(`cursor-agent 调用失败：${parsed.error}${authNote(`${parsed.error}\n${stderr}`)}${stderr ? `（${stderr}）` : ""}`);
+  }
+  const result = parsed.result;
+  const fromResult = result
+    ? [result.result, result.response, result.text].find((value): value is string => typeof value === "string" && value.trim() !== "")
+    : undefined;
+  if (
+    result
+    && (result.is_error === true
+      || (typeof result.status === "string" && result.status !== "SUCCESS"))
+    && !parsed.error
+  ) {
+    const detail = fromResult ?? `status=${String(result.status ?? "ERROR")}`;
+    throw new Error(`cursor-agent 调用失败：${detail}${authNote(`${detail}\n${stderr}`)}${stderr ? `（${stderr}）` : ""}`);
+  }
+  const raw = run.stdout.trim();
+  // 没解析出事件但 stdout 是纯文本时兜底（例如某些版本忽略了 stream-json）。
+  const fallback = raw && !raw.startsWith("{") && !raw.startsWith("[") ? raw : "";
+  const text = ((fromResult ?? parsed.accumulated) || fallback).trim();
+  if (!text) {
+    if (isAuthText(stderr) || isAuthText(run.stdout)) {
+      throw new Error(`cursor-agent 未登录或 API key 无效${authNote(`${stderr}\n${run.stdout}`) || "：请在设置页给 Cursor 接口填 API key，或在服务环境里设置 CURSOR_API_KEY"}`);
+    }
+    const status = result && typeof result.status === "string" ? result.status : "";
+    const detail = status && status !== "SUCCESS" ? `status=${status}` : "";
+    throw new Error(`cursor-agent 没有返回内容${detail ? `（${detail}）` : ""}${stderr ? `：${stderr}` : ""}`);
+  }
+  const usage = mapCursorUsage(result?.usage);
+  return { text, ...(usage ? { usage } : {}) };
+}

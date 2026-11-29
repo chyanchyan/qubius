@@ -13,6 +13,7 @@ import {
   DEFAULT_MAX_CONCURRENT,
   EFFORTS,
   getSettings,
+  isTextOnlyProviderKind,
   LIMIT_RANGES,
   MAX_CONCURRENT_MAX,
   MAX_CONCURRENT_MIN,
@@ -97,6 +98,7 @@ const DEFAULT_BASE_URL: Record<ProviderKind, string> = {
   anthropic: "https://api.anthropic.com",
   gemini: "https://generativelanguage.googleapis.com",
   agy: "",
+  cursor: "",
 };
 
 function emptyPricing(): EditablePricing {
@@ -208,19 +210,21 @@ function roleProviderOptions(
 ): RoleProviderOption[] {
   const options: RoleProviderOption[] = providers
     .filter((provider): provider is EditableProvider & { id: string } => Boolean(provider.id))
-    .filter((provider) => role !== "executor" || provider.kind !== "agy")
+    .filter((provider) => role !== "executor" || !isTextOnlyProviderKind(provider.kind))
     .map((provider) => ({
       id: provider.id,
       label: provider.name.trim() || "未命名配置",
       models: provider.models.map((model) => model.trim()).filter(Boolean),
     }));
   if (current?.providerId && !options.some((option) => option.id === current.providerId)) {
-    const agyExecutor = role === "executor"
-      && providers.some((provider) => provider.id === current.providerId && provider.kind === "agy");
+    const textOnlyExecutor = role === "executor"
+      && providers.some(
+        (provider) => provider.id === current.providerId && isTextOnlyProviderKind(provider.kind),
+      );
     options.unshift({
       id: current.providerId,
-      label: agyExecutor
-        ? "agy 不支持执行角色（不可用）"
+      label: textOnlyExecutor
+        ? "agy / cursor 不支持执行角色（不可用）"
         : `${current.providerName.trim() || "已删除的接口"}（不可用）`,
       models: current.model ? [current.model] : [],
     });
@@ -283,8 +287,8 @@ function validateRoleTeam(team: RoleTeam, providers: EditableProvider[]): string
     if (!models.includes(model)) {
       return `${field.label}的模型「${model}」不在「${provider.name.trim() || "未命名配置"}」里，请重新选择。`;
     }
-    if (field.key === "executor" && provider.kind === "agy") {
-      return "执行模型暂不支持 agy 接口，请换成其它接口。";
+    if (field.key === "executor" && isTextOnlyProviderKind(provider.kind)) {
+      return "执行模型暂不支持纯文本接口（agy / cursor），请换成其它接口。";
     }
     if (!EFFORTS.includes(binding.effort)) {
       return `${field.label}的 effort 无效，请重新选择。`;
@@ -520,7 +524,8 @@ export function SettingsPage() {
     // 不用原生 required：折叠卡片里的控件虽然还在 DOM 中，但原生校验失败时
     // 浏览器无法聚焦隐藏控件，只会静默中止提交。这里显式校验并展开卡片。
     const invalidIndex = providers.findIndex(
-      (provider) => !provider.name.trim() || (provider.kind !== "agy" && !provider.baseUrl.trim()),
+      (provider) => !provider.name.trim()
+        || (!isTextOnlyProviderKind(provider.kind) && !provider.baseUrl.trim()),
     );
     if (invalidIndex !== -1) {
       const provider = providers[invalidIndex];
@@ -898,7 +903,11 @@ export function SettingsPage() {
               <span className="settings-provider-index">配置 {index + 1}</span>
               <span className="settings-provider-name">{provider.name.trim() || "未命名配置"}</span>
               <span className="settings-provider-key" data-on={hasKey}>
-                {provider.kind === "agy" ? "无需密钥" : hasKey ? "已配置密钥" : "未配置密钥"}
+                {provider.kind === "agy"
+                  ? "无需密钥"
+                  : provider.kind === "cursor"
+                    ? (hasKey ? "已配置密钥" : "可选密钥")
+                    : hasKey ? "已配置密钥" : "未配置密钥"}
               </span>
             </summary>
             <div className="settings-provider-body">
@@ -928,9 +937,10 @@ export function SettingsPage() {
                 <option value="anthropic">Anthropic 兼容</option>
                 <option value="gemini">Gemini</option>
                 <option value="agy">Antigravity（agy）</option>
+                <option value="cursor">Cursor（cursor-agent）</option>
               </select>
             </label>
-            {provider.kind !== "agy" && (
+            {!isTextOnlyProviderKind(provider.kind) && (
               <>
                 <label className="field">
                   地址
@@ -959,7 +969,11 @@ export function SettingsPage() {
                       autoComplete="off"
                       spellCheck={false}
                       value={provider.apiKey}
-                      placeholder={provider.kind === "gemini" ? "粘贴 Gemini API key" : "粘贴 API key"}
+                      placeholder={provider.kind === "gemini"
+                        ? "粘贴 Gemini API key"
+                        : provider.kind === "cursor"
+                          ? "粘贴 Cursor API key（可选）"
+                          : "粘贴 API key"}
                       onChange={(event) => update(provider.key, { apiKey: event.target.value })}
                     />
                     <button
@@ -990,7 +1004,13 @@ export function SettingsPage() {
                     </button>
                   </span>
                 </div>
-                <p className="muted">{provider.hasApiKey ? "当前已配置密钥，留空则不修改" : "当前未配置密钥"}</p>
+                <p className="muted">
+                  {provider.kind === "cursor"
+                    ? (provider.hasApiKey
+                      ? "当前已配置密钥，留空则不修改；也可以留空使用服务环境里的 CURSOR_API_KEY。"
+                      : "可选：留空则使用服务环境里的 CURSOR_API_KEY。")
+                    : provider.hasApiKey ? "当前已配置密钥，留空则不修改" : "当前未配置密钥"}
+                </p>
               </>
             )}
             <div className="stack">
@@ -1026,7 +1046,9 @@ export function SettingsPage() {
                   ? "例如 gemini-2.5-pro、gemini-2.5-flash。"
                   : provider.kind === "agy"
                     ? "先在下方「Antigravity（agy）登录」里登录；模型 ID 以 agy 中可用的为准。agy 只能用于 prl-role 只读角色、多模型讨论和普通对话里的只读参谋，不能作为对话主接口。"
-                    : "模型名会原样传给接口。"}
+                    : provider.kind === "cursor"
+                      ? "本机 cursor-agent 的模型 ID。需要 Cursor API key（填在这里或服务环境变量 CURSOR_API_KEY）；cursor 只能用于 prl-role 只读角色、多模型讨论和普通对话参谋，不能作为对话主接口。"
+                      : "模型名会原样传给接口。"}
               </p>
             </div>
             <div className="stack">
@@ -1052,7 +1074,7 @@ export function SettingsPage() {
               </div>
             </div>
             <div className="actions settings-provider-actions">
-              {provider.kind !== "agy" && (
+              {!isTextOnlyProviderKind(provider.kind) && (
                 <>
                   <button
                     type="button"
@@ -1080,7 +1102,7 @@ export function SettingsPage() {
                 删除
               </button>
             </div>
-            {provider.kind !== "agy" && (
+            {!isTextOnlyProviderKind(provider.kind) && (
               <p className="muted">
                 「查询余额」目前支持 DeepSeek，使用的是已保存的密钥；Gemini 没有余额查询接口，账单请到 Google AI Studio 或 Google Cloud 控制台查看。
               </p>

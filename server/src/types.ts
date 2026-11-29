@@ -7,16 +7,22 @@ export type Effort = (typeof EFFORTS)[number];
 
 /**
  * 接口配置的协议类型：anthropic 是兼容 Anthropic Messages 的地址，
- * gemini 走服务内置的 Gemini 适配层，agy 走本机 Antigravity CLI 的无头模式
- * （只支持 prl-role 只读角色、多模型讨论和普通对话参谋的纯文本调用）。
+ * gemini 走服务内置的 Gemini 适配层，agy 走本机 Antigravity CLI 的无头模式，
+ * cursor 走本机 Cursor CLI 的无头模式。agy / cursor 都只用于纯文本调用
+ * （prl-role 只读角色、多模型讨论和普通对话参谋）。
  * 老设置文件没有这个字段，按 anthropic 处理。
  */
-export const PROVIDER_KINDS = ["anthropic", "gemini", "agy"] as const;
+export const PROVIDER_KINDS = ["anthropic", "gemini", "agy", "cursor"] as const;
 
 export type ProviderKind = (typeof PROVIDER_KINDS)[number];
 
 export function isProviderKind(value: unknown): value is ProviderKind {
   return typeof value === "string" && (PROVIDER_KINDS as readonly string[]).includes(value);
+}
+
+/** 只能做纯文本问答的接口类型（agy / cursor），不能当对话主接口或执行角色。 */
+export function isTextOnlyProviderKind(kind: ProviderKind | undefined): boolean {
+  return kind === "agy" || kind === "cursor";
 }
 
 /** setup：多模型讨论已经创建，正在等用户配置参与模型。 */

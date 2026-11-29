@@ -1,5 +1,6 @@
 import { query, type Options, type Query } from "@anthropic-ai/claude-agent-sdk";
 import { callAgyText, type AgyTextDeps } from "./agy.js";
+import { callCursorText, type CursorTextDeps } from "./cursor.js";
 import { claudeConnection, claudeEnv } from "./endpoint.js";
 import { resultText } from "./session-title.js";
 import { clip } from "./status.js";
@@ -351,17 +352,33 @@ export function createAgyDiscussant(deps: AgyTextDeps = {}): Discussant {
   };
 }
 
+/** 用本机 Cursor CLI 完成一次讨论发言：严格纯文本，空临时目录。 */
+export function createCursorDiscussant(deps: CursorTextDeps = {}): Discussant {
+  return async (input) => {
+    const result = await callCursorText(deps, {
+      model: input.participant.model,
+      systemPrompt: input.systemPrompt,
+      prompt: input.prompt,
+      timeoutMs: DISCUSSION_CALL_TIMEOUT_MS,
+      signal: input.signal,
+    });
+    return result.text;
+  };
+}
+
 export interface DiscussantDispatcherDeps {
   /** 按 providerId 查接口配置；返回 undefined 表示接口已被删除。 */
   providerById: (id: string) => { kind?: ProviderKind } | undefined;
   credential: (providerId: string) => { apiKey: string; baseUrl: string };
   /** 便于测试注入假 runner/findAgy；缺省用真实 agy CLI。 */
   agy?: AgyTextDeps;
+  /** 便于测试注入假 runner/findCursor；缺省用真实 Cursor CLI。 */
+  cursor?: CursorTextDeps;
 }
 
 /**
  * 讨论发言的分派器：按 participant.providerId 的 provider kind 选择实现。
- * agy 走 CLI；其它 provider 走现有 Claude Agent SDK 实现。
+ * agy / cursor 走 CLI；其它 provider 走现有 Claude Agent SDK 实现。
  */
 export function createDiscussantDispatcher(deps: DiscussantDispatcherDeps): Discussant {
   return async (input) => {
@@ -369,6 +386,9 @@ export function createDiscussantDispatcher(deps: DiscussantDispatcherDeps): Disc
     if (!provider) throw new Error("这个参与者的接口配置已删除，请重新配置讨论");
     if ((provider.kind ?? "anthropic") === "agy") {
       return createAgyDiscussant(deps.agy ?? {})(input);
+    }
+    if ((provider.kind ?? "anthropic") === "cursor") {
+      return createCursorDiscussant(deps.cursor ?? {})(input);
     }
     return createSdkDiscussant({ credential: deps.credential })(input);
   };

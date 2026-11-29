@@ -513,8 +513,16 @@ export interface ArchiveStatus {
   lastSweepError?: string;
 }
 
-/** anthropic：兼容 Anthropic Messages 的地址；gemini：走服务端内置适配层；agy：本机 Antigravity CLI 无头模式。 */
-export type ProviderKind = "anthropic" | "gemini" | "agy";
+/**
+ * anthropic：兼容 Anthropic Messages 的地址；gemini：走服务端内置适配层；
+ * agy：本机 Antigravity CLI 无头模式；cursor：本机 Cursor CLI 无头模式。
+ * agy / cursor 只能做纯文本调用，不能作为对话主接口或执行角色。
+ */
+export type ProviderKind = "anthropic" | "gemini" | "agy" | "cursor";
+
+export function isTextOnlyProviderKind(kind: ProviderKind | undefined): boolean {
+  return kind === "agy" || kind === "cursor";
+}
 
 export interface Provider {
   id: string;

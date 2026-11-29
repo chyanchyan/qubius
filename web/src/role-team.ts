@@ -1,3 +1,4 @@
+import { isTextOnlyProviderKind } from "./api";
 import type {
   Effort,
   Provider,
@@ -44,9 +45,11 @@ export function roleTeamComplete(team: RoleTeam | undefined): boolean {
   return ROLE_FIELDS.every(({ key }) => bindingComplete(team[key]));
 }
 
-/** 执行角色绑定了 agy：执行者要改文件、跑命令，本版不接 agy。 */
-function executorUsesAgy(team: RoleTeam, providers: Provider[]): boolean {
-  return providers.some((item) => item.id === team.executor.providerId && item.kind === "agy");
+/** 执行角色绑定了纯文本接口：执行者要改文件、跑命令，本版不接 agy / cursor。 */
+function executorUsesTextOnly(team: RoleTeam, providers: Provider[]): boolean {
+  return providers.some(
+    (item) => item.id === team.executor.providerId && isTextOnlyProviderKind(item.kind),
+  );
 }
 
 function copyBinding(binding: RoleBinding): RoleBinding {
@@ -109,20 +112,20 @@ export function roleTeamDefaults(
   providers: Provider[],
   fallback: { providerId: string; model: string; effort: Effort },
 ): RoleTeam {
-  if (roleTeamComplete(runTeam) && !executorUsesAgy(runTeam as RoleTeam, providers)) {
+  if (roleTeamComplete(runTeam) && !executorUsesTextOnly(runTeam as RoleTeam, providers)) {
     return copyTeam(runTeam as RoleTeam);
   }
-  if (roleTeamComplete(settingsTeam) && !executorUsesAgy(settingsTeam as RoleTeam, providers)) {
+  if (roleTeamComplete(settingsTeam) && !executorUsesTextOnly(settingsTeam as RoleTeam, providers)) {
     return copyTeam(settingsTeam as RoleTeam);
   }
   const binding = fallbackBinding(fallback, providers);
-  // 执行者要改文件、跑命令，本版不接 agy；回退到第一个接口时跳过 agy。
+  // 执行者要改文件、跑命令，本版不接 agy / cursor；回退到第一个接口时跳过纯文本接口。
   const executorBinding = providers.some(
-    (item) => item.id === binding.providerId && item.kind === "agy",
+    (item) => item.id === binding.providerId && isTextOnlyProviderKind(item.kind),
   )
     ? fallbackBinding(
       { ...fallback, providerId: "" },
-      providers.filter((item) => item.kind !== "agy"),
+      providers.filter((item) => !isTextOnlyProviderKind(item.kind)),
     )
     : binding;
   return {

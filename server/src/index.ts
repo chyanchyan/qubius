@@ -282,6 +282,7 @@ const providerKindOf = (providerId: string): ProviderKind => {
   return provider ? providerKind(provider) : "anthropic";
 };
 const providerExists = (providerId: string): boolean => findProvider(settings.current, providerId) !== undefined;
+const providerApiKey = (providerId: string): string | undefined => findProvider(settings.current, providerId)?.apiKey;
 const runtime = new Runtime(store, {
   maxConcurrent: settings.current.maxConcurrent,
   approvalTimeoutMinutes: settings.current.approvalTimeoutMinutes,
@@ -299,6 +300,7 @@ const runtime = new Runtime(store, {
   ...(fake ? {} : { roleAgent: createRoleAgentDispatcher({ providerById, credential }) }),
   providerKindOf,
   providerExists,
+  providerApiKey,
   secrets: () => settings.current.providers.map((provider) => provider.apiKey),
   skills: {
     filter: (projectId) => enabledSkillFilter({

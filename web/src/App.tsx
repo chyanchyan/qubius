@@ -139,6 +139,7 @@ import {
   restoreArchivedSession,
   saveMaxConcurrent,
   saveProjectPermission,
+  isTextOnlyProviderKind,
   sendMessage,
   SETTINGS_SAVED_EVENT,
   startArchiveSweep,
@@ -1589,7 +1590,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
       .then((data) => {
         setSettings(data);
         // 主输入区不接 agy：默认接口取第一个非 agy 接口。
-        const first = data.providers.find((item) => item.kind !== "agy");
+        const first = data.providers.find((item) => !isTextOnlyProviderKind(item.kind));
         setProviderId(first?.id ?? "");
         setModel(first?.models[0] ?? "");
         setEffort(data.effort);
@@ -2138,7 +2139,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
 
   const providerOptions = useMemo(
     () => (settings?.providers ?? [])
-      .filter((item) => item.kind !== "agy")
+      .filter((item) => !isTextOnlyProviderKind(item.kind))
       .map((item) => ({ value: item.id, label: item.name })),
     [settings],
   );
@@ -2566,7 +2567,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         <BatchWatchPanel
           projectId={projectId}
           sessions={sessions}
-          providers={settings?.providers?.filter((item) => item.kind !== "agy") ?? []}
+          providers={settings?.providers?.filter((item) => !isTextOnlyProviderKind(item.kind)) ?? []}
           defaultProviderId={providerId}
           defaultModel={model}
           defaultEffort={effort}
@@ -2783,7 +2784,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         extraActions={(
           <MultiModelRun
             projectId={projectId}
-            providers={settings?.providers?.filter((item) => item.kind !== "agy") ?? []}
+            providers={settings?.providers?.filter((item) => !isTextOnlyProviderKind(item.kind)) ?? []}
             defaults={{ providerId, model, effort }}
             disabled={
               busy
@@ -3563,15 +3564,15 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
     const provider = settings?.providers.find((item) => item.id === session.providerId);
     const models = provider && provider.models.length > 0 ? provider.models : [session.model];
     const providerOptions = (settings?.providers ?? [])
-      .filter((item) => item.kind !== "agy")
+      .filter((item) => !isTextOnlyProviderKind(item.kind))
       .map((item) => ({ value: item.id, label: item.name }));
-    // 会话当前接口可能是已删除的配置，或者被改成了不适合对话的 agy；补一项
-    // 让选择器能显示当前值并提示切换，而不是落回第一个可选项造成错位。
+    // 会话当前接口可能是已删除的配置，或者被改成了不适合对话的纯文本接口；
+    // 补一项让选择器能显示当前值并提示切换，而不是落回第一个可选项造成错位。
     if (!settings || !providerOptions.some((item) => item.value === session.providerId)) {
       providerOptions.unshift({
         value: session.providerId,
-        label: provider?.kind === "agy"
-          ? `${provider.name}（agy 不支持对话，请切换）`
+        label: provider && isTextOnlyProviderKind(provider.kind)
+          ? `${provider.name}（纯文本接口，不支持对话，请切换）`
           : session.providerName || "已删除的接口",
       });
     }
