@@ -25,8 +25,12 @@ export const DEFAULT_DISCUSSION_ROUNDS = 3;
 export const MAX_DISCUSSION_ROUNDS = 10;
 /** 并行讨论最多拆几个子任务；同时限制了子讨论的并发数。 */
 export const MAX_DISCUSSION_SUBTASKS = 4;
-/** 单次模型调用最多等这么久；卡住时整场讨论失败，用户可以重试。 */
-export const DISCUSSION_CALL_TIMEOUT_MS = 180_000;
+/**
+ * 单次模型调用最多等这么久；卡住时整场讨论失败，用户可以重试。
+ * 与角色调用的超时保持一致：高 effort 的慢模型经常需要几分钟才能返回，
+ * 三分钟就会把正常的发言误判成卡死（SDK 报「process aborted by user」）。
+ */
+export const DISCUSSION_CALL_TIMEOUT_MS = 600_000;
 
 /** 传给下一次调用的一条讨论发言。 */
 export interface DiscussionEntry {
@@ -261,16 +265,32 @@ export function parseAgreement(text: string): boolean {
 /** 用 SDK 起一次性 agent 做一次讨论发言：和标题总结一样不带工具、不落盘。 */
 export function createSdkDiscussant(deps: {
   credential: (providerId: string) => { apiKey: string; baseUrl: string };
+  /** 测试注入用；默认使用真实的 Claude Agent SDK query。 */
+  queryFn?: typeof query;
+  /** 测试注入用；默认 DISCUSSION_CALL_TIMEOUT_MS。 */
+  timeoutMs?: number;
 }): Discussant {
+  const queryFn = deps.queryFn ?? query;
+  const timeoutMs = deps.timeoutMs ?? DISCUSSION_CALL_TIMEOUT_MS;
   return async (input) => {
     const { apiKey, baseUrl } = deps.credential(input.participant.providerId);
     const connection = claudeConnection(baseUrl, input.participant.model);
     const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(), DISCUSSION_CALL_TIMEOUT_MS);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      abort.abort();
+    }, timeoutMs);
     timer.unref();
     const onAbort = () => abort.abort();
     if (input.signal.aborted) abort.abort();
     else input.signal.addEventListener("abort", onAbort, { once: true });
+    // SDK 在 abortController 中止时只会抛出「Claude Code process aborted by user」，
+    // 分不清用户停止、服务退出和调用超时；超时这里换成能直接看懂的中文提示。
+    const timeoutSeconds = Math.max(1, Math.round(timeoutMs / 1000));
+    const timeoutError = () => new Error(
+      `调用 ${input.participant.model} 超过 ${timeoutSeconds} 秒没有响应`,
+    );
     const options: Options = {
       cwd: input.cwd,
       model: connection.model,
@@ -288,7 +308,7 @@ export function createSdkDiscussant(deps: {
     };
     let stream: Query | undefined;
     try {
-      stream = query({ prompt: input.prompt, options });
+      stream = queryFn({ prompt: input.prompt, options });
       for await (const message of stream) {
         if (message.type !== "result") continue;
         const text = resultText(message);
@@ -304,7 +324,11 @@ export function createSdkDiscussant(deps: {
         }
         return text;
       }
+      if (timedOut && !input.signal.aborted) throw timeoutError();
       throw new Error("模型没有返回内容");
+    } catch (error) {
+      if (timedOut && !input.signal.aborted) throw timeoutError();
+      throw error;
     } finally {
       clearTimeout(timer);
       input.signal.removeEventListener("abort", onAbort);
