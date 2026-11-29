@@ -169,7 +169,7 @@ Windows 上没有 bash/systemd 时，`/deploy` 页面由 `deploy/deploy-job.mjs`
 
 Windows 和 Linux/macOS 的默认目录一致：配置、env、数据和日志都在当前 checkout 的 `.qubius/` 里（`config.yaml`、`env`、`data/`），整个目录已 gitignore；可以用 env 里的 `QUBIUS_CONFIG_DIR`、`QUBIUS_DATA_PRIMARY` 等覆盖。页面部署成功后服务在前台终端窗口里运行；窗口关掉后要重新启动，直接 `npm start` 即可，它会自动读取 `.qubius/` 里生成的配置和 env；副实例要加 `QUBIUS_SECONDARY=1`。
 
-需要局域网 Basic 认证入口时，在部署页勾选「启用局域网入口」，填用户名、密码留空即可自动生成；部署成功后会一次性显示访问地址、用户名、登录密码和 API 访问令牌（关闭后不再显示）。凭据写在配置目录的 `lan-proxy.credentials`（`user:password`，`0600`），部署任务会顺带启动 `deploy/lan-proxy.mjs`。命令行用 `make deploy-lan`：缺少凭据时自动生成并在终端打印一次。
+需要局域网入口时，在部署页勾选「启用局域网入口」，填用户名、密码留空即可自动生成；部署成功后会一次性显示访问地址、用户名、登录密码和 API 访问令牌（关闭后不再显示）。凭据写在配置目录的 `lan-proxy.credentials`（`user:password`，`0600`），部署任务会顺带启动 `deploy/lan-proxy.mjs`。浏览器首次访问会看到登录表单，登录成功后默认 30 天内免密，可用 `LAN_PROXY_SESSION_DAYS` 调整；修改局域网密码后旧登录会立即失效。命令行仍然可以直接用 `curl -u user:pass` 走 Basic 认证。命令行部署用 `make deploy-lan`：缺少凭据时自动生成并在终端打印一次。
 
 部署页每个字段旁都有问号提示，悬停或聚焦可查看详细说明。局域网密码和访问令牌都支持在页面上重置：密码立即写盘，运行中的局域网入口会在响应后自动重启；令牌立即生效，旧令牌保留 60 秒宽限，不需要重启服务。重置结果会一次性弹出并显示重启/生效说明，提供复制图标。
 
@@ -257,7 +257,7 @@ code.example.com {
 
 手机推送和语音输入都要求页面通过 HTTPS 打开。
 
-**局域网入口。** 仓库里的 `deploy/lan-proxy.mjs` 是一个带 Basic 认证和失败锁定的小型代理。它使用明文 HTTP，只适合可信的局域网，用法见 [双实例部署与运维](docs/deployment.md)。
+**局域网入口。** 仓库里的 `deploy/lan-proxy.mjs` 是一个带登录页、长期 Cookie 和失败锁定的小型代理。它使用明文 HTTP，只适合可信的局域网，用法见 [双实例部署与运维](docs/deployment.md)。
 
 ## 使用说明
 

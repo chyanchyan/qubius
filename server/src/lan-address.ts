@@ -100,7 +100,7 @@ function explicitWarning(host: string): string | undefined {
     const category = classifyIPv4(host);
     if (category === "public") {
       return `警告：LAN_PROXY_HOST/QUBIUS_LAN_HOST 指定了公网地址 ${host}。`
-        + "局域网入口会用明文 HTTP 传输 Basic 凭据，公网可被嗅探或中间人截获；"
+        + "局域网入口会用明文 HTTP 传输登录凭据（表单或 Basic），公网可被嗅探或中间人截获；"
         + "请改用私有地址，或把入口放在 TLS/VPN 之后。";
     }
     if (category === "unspecified" || category === "loopback" || category === "multicast" || category === "reserved") {

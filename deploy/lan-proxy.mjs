@@ -1,11 +1,16 @@
 #!/usr/bin/env node
-// 局域网入口：Basic 认证 + 反向代理到只监听回环的 qubius / co-qubius。
+// 局域网入口：表单登录（默认保留 30 天）+ Basic 认证 + 反向代理到只监听回环的 qubius / co-qubius。
 // 只转发请求，不读写 dataDir，因此与生产进程共用同一份配置和记录。
 //
 // 端口和凭据都由 deploy/lan-proxy.sh 通过环境变量传入，通常不需要直接运行本文件：
 //   LAN_PROXY_PORT=<角色端口> LAN_PROXY_UPSTREAM_PORT=<角色端口>  # 主实例 qubius / 副实例 co-qubius
 //   LAN_PROXY_CREDENTIALS=<配置目录>/lan-proxy.credentials
+//   LAN_PROXY_SESSION_DAYS=<登录保留天数，默认 30>
 // 两个实例分别以 QUBIUS_SECONDARY=0/1 启动，默认值 8787 只作为直接运行时的兜底。
+//
+// 浏览器首次访问任意页面会看到登录表单；登录成功后写入 HttpOnly Cookie，默认 30 天内
+// 不用再登录。Cookie 的签名密钥由凭据派生，修改局域网密码后旧 Cookie 全部失效。
+// 命令行工具仍可直接用 Basic 认证（curl -u user:pass），成功后会顺手种上与表单登录相同的 Cookie。
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -20,6 +25,13 @@ const credentialsFile =
   process.env.LAN_PROXY_CREDENTIALS || path.join(scriptDir, "lan-proxy.credentials");
 const upstreamHost = process.env.LAN_PROXY_UPSTREAM_HOST || "127.0.0.1";
 const upstreamPort = Number(process.env.LAN_PROXY_UPSTREAM_PORT || 8787);
+
+/** 登录表单的提交地址；命名带下划线前缀，避免与上游应用路由冲突。 */
+const LOGIN_PATH = "/__lan_login";
+const SESSION_COOKIE = "qubius_lan_session";
+/** 剩余不足一天时顺手续期，避免每天登录都多一次 Set-Cookie 之外的请求抖动。 */
+const SESSION_RENEW_AFTER_MS = 24 * 60 * 60 * 1000;
+const MAX_LOGIN_BODY = 4 * 1024;
 
 function loadCredential() {
   const raw = fs.readFileSync(credentialsFile, "utf8").trim();
@@ -51,6 +63,69 @@ const limiter = createFailureLimiter({
   lockMs: envPositiveInt("LAN_PROXY_LOCK_MS", 5 * 60_000),
 });
 
+const sessionDays = envPositiveInt("LAN_PROXY_SESSION_DAYS", 30);
+const sessionMaxAgeMs = sessionDays * 24 * 60 * 60 * 1000;
+
+// 签名密钥从凭据派生：不需要持久化额外文件，修改密码后旧 Cookie 自然全部失效。
+const sessionKey = crypto
+  .createHash("sha256")
+  .update("qubius-lan-session-v1\u0000")
+  .update(expected)
+  .digest();
+
+function signSessionExpiry(expiresAt) {
+  return crypto.createHmac("sha256", sessionKey).update(String(expiresAt)).digest("base64url");
+}
+
+function sessionCookie(expiresAt) {
+  const value = `${expiresAt}.${signSessionExpiry(expiresAt)}`;
+  const maxAge = Math.floor(sessionMaxAgeMs / 1000);
+  return `${SESSION_COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}`;
+}
+
+function headerValue(value) {
+  if (Array.isArray(value)) return value[0] ?? "";
+  return value ?? "";
+}
+
+/** 从 Cookie 头里取指定名字的第一个值；没有时返回空串。 */
+function cookieValue(header, name) {
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq < 0) continue;
+    if (part.slice(0, eq).trim() !== name) continue;
+    return part.slice(eq + 1).trim();
+  }
+  return "";
+}
+
+/** 有效会话的到期时间（毫秒）；没有、已过期或签名不对时返回 0。 */
+function sessionExpiry(req) {
+  const raw = cookieValue(headerValue(req.headers.cookie), SESSION_COOKIE);
+  if (!raw) return 0;
+  const dot = raw.indexOf(".");
+  if (dot <= 0) return 0;
+  const expiresAt = Number(raw.slice(0, dot));
+  if (!Number.isSafeInteger(expiresAt) || expiresAt <= Date.now()) return 0;
+  const want = Buffer.from(signSessionExpiry(expiresAt));
+  const got = Buffer.from(raw.slice(dot + 1));
+  if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return 0;
+  return expiresAt;
+}
+
+function basicAuthorized(req) {
+  const header = req.headers.authorization;
+  if (typeof header !== "string" || !header.startsWith("Basic ")) return false;
+  const given = Buffer.from(header.slice(6).trim(), "base64");
+  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+}
+
+/** 表单里的用户名/密码拼成与凭据文件相同的 `user:password` 做常量时间比较。 */
+function credentialsMatch(username, password) {
+  const given = Buffer.from(`${username}:${password}`);
+  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+}
+
 const HOP_BY_HOP = new Set([
   "connection",
   "keep-alive",
@@ -62,16 +137,13 @@ const HOP_BY_HOP = new Set([
   "upgrade",
 ]);
 
-function authorized(req) {
-  const header = req.headers.authorization;
-  if (typeof header !== "string" || !header.startsWith("Basic ")) return false;
-  const given = Buffer.from(header.slice(6).trim(), "base64");
-  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
-}
-
-// Basic 凭据会被浏览器自动带到跨站请求上，所以额外挡掉跨站来源。
-function sameSite(req) {
+/**
+ * 跨站请求一律拒绝；Origin 白名单只覆盖配置的局域网地址，所以登录 POST 只查
+ * Sec-Fetch-Site（凭据在请求体里，携带的不是环境授权，放宽白名单不会引入 CSRF）。
+ */
+function sameSite(req, { strictOrigin = true } = {}) {
   if (req.headers["sec-fetch-site"] === "cross-site") return false;
+  if (!strictOrigin) return true;
   const origin = req.headers.origin;
   if (typeof origin === "string" && origin && !allowedOrigins.has(origin)) return false;
   return true;
@@ -88,6 +160,16 @@ function forwardHeaders(req) {
       || lower === "x-forwarded-host"
       || HOP_BY_HOP.has(lower)
     ) {
+      continue;
+    }
+    if (lower === "cookie") {
+      // 局域网会话 Cookie 只给代理用，不转发给上游应用。
+      const kept = headerValue(value)
+        .split(";")
+        .filter((part) => part.split("=")[0].trim() !== SESSION_COOKIE)
+        .join(";")
+        .trim();
+      if (kept) headers.cookie = kept;
       continue;
     }
     if (value !== undefined) headers[name] = value;
@@ -109,6 +191,186 @@ function deny(res, status, body, extra = {}) {
   res.end(body);
 }
 
+function htmlEscape(value) {
+  const map = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+  return String(value).replace(/[&<>"']/g, (ch) => map[ch]);
+}
+
+/** 只允许站内绝对路径，避免登录后跳转到外站或奇怪的协议。 */
+function safeNext(value) {
+  if (typeof value !== "string") return "/";
+  if (!value.startsWith("/") || value.startsWith("//")) return "/";
+  if (/[\u0000-\u001f\u007f\\]/.test(value)) return "/";
+  // Location 头不能带非 ASCII 字符；顺便把空格等编码掉。
+  return value.replace(/[^\x21-\x7e]/g, (ch) => encodeURIComponent(ch));
+}
+
+function loginPage({ next, error }) {
+  const message = error
+    ? `<p class="error" role="alert">${htmlEscape(error)}</p>`
+    : "";
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>qubius 局域网登录</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    padding: 24px; background: #f4f5f7; color: #1d2129;
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  main {
+    width: 100%; max-width: 340px; padding: 28px 26px 22px; border-radius: 14px;
+    background: #fff; box-shadow: 0 12px 32px rgba(15, 23, 42, 0.12);
+  }
+  h1 { margin: 0; font-size: 22px; letter-spacing: 0.02em; }
+  .hint { margin: 4px 0 20px; font-size: 13px; color: #6b7280; }
+  .error {
+    margin: 0 0 16px; padding: 9px 11px; border-radius: 8px; font-size: 13px;
+    background: #fdecec; color: #b42318;
+  }
+  label { display: block; margin-bottom: 14px; font-size: 13px; color: #4b5563; }
+  input {
+    display: block; width: 100%; margin-top: 6px; padding: 10px 11px; font: inherit;
+    border: 1px solid #d1d5db; border-radius: 8px; background: #fff; color: inherit;
+  }
+  input:focus { outline: 2px solid #2563eb; outline-offset: 1px; border-color: transparent; }
+  button {
+    width: 100%; margin-top: 4px; padding: 10px 12px; font: inherit; font-weight: 600;
+    border: 0; border-radius: 8px; background: #2563eb; color: #fff; cursor: pointer;
+  }
+  button:hover { background: #1d4ed8; }
+  .foot { margin: 16px 0 0; font-size: 12px; color: #9ca3af; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #111318; color: #e5e7eb; }
+    main { background: #1b1e24; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5); }
+    .hint, label { color: #9ca3af; }
+    input { background: #14161b; border-color: #3a3f47; }
+    .error { background: #3a1d1d; color: #fca5a5; }
+    .foot { color: #6b7280; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>qubius</h1>
+  <p class="hint">局域网入口</p>
+  ${message}
+  <form method="post" action="${LOGIN_PATH}">
+    <input type="hidden" name="next" value="${htmlEscape(next)}">
+    <label>用户名<input name="username" autocomplete="username" maxlength="512" required autofocus></label>
+    <label>密码<input type="password" name="password" autocomplete="current-password" maxlength="512" required></label>
+    <button type="submit">登录</button>
+  </form>
+  <p class="foot">登录状态保留 ${sessionDays} 天；修改局域网密码后需要重新登录。</p>
+</main>
+</body>
+</html>`;
+}
+
+function servePage(res, status, html, extra = {}) {
+  res.writeHead(status, {
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": "no-store",
+    "content-security-policy":
+      "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    "referrer-policy": "no-referrer",
+    "x-content-type-options": "nosniff",
+    ...extra,
+  });
+  res.end(html);
+}
+
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let tooLarge = false;
+    req.on("data", (chunk) => {
+      // 超限后继续读完再拒绝，直接 destroy 会让后面的错误响应写不出去。
+      if (tooLarge) return;
+      size += chunk.length;
+      if (size > limit) {
+        tooLarge = true;
+        chunks.length = 0;
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (tooLarge) reject(new Error("请求体过大"));
+      else resolve(Buffer.concat(chunks).toString("utf8"));
+    });
+    req.on("error", reject);
+  });
+}
+
+/** 浏览器导航（不是 XHR/资源请求）才给登录页，其它请求仍走 401 语义。 */
+function wantsLoginPage(req) {
+  if (req.method !== "GET" && req.method !== "HEAD") return false;
+  // 带了 Authorization 说明浏览器可能缓存了旧凭据：交给 401 重新询问，
+  // 用户输入正确凭据后同样会种上长期 Cookie。
+  if (req.headers.authorization) return false;
+  if (req.headers["sec-fetch-mode"] === "navigate") return true;
+  return /text\/html/i.test(headerValue(req.headers.accept));
+}
+
+function redirectWithSession(res, next, expiresAt) {
+  res.writeHead(303, {
+    location: next,
+    "cache-control": "no-store",
+    ...(expiresAt ? { "set-cookie": sessionCookie(expiresAt) } : {}),
+  });
+  res.end();
+}
+
+function handleLoginPage(req, res, url) {
+  const next = safeNext(url.searchParams.get("next"));
+  const loggedIn = sessionExpiry(req) > 0 || basicAuthorized(req);
+  if (loggedIn) {
+    redirectWithSession(res, next, Date.now() + sessionMaxAgeMs);
+    return;
+  }
+  servePage(res, 200, loginPage({ next }));
+}
+
+async function handleLogin(req, res, ip, url) {
+  const fallbackNext = safeNext(url.searchParams.get("next"));
+  let form;
+  try {
+    form = new URLSearchParams(await readBody(req, MAX_LOGIN_BODY));
+  } catch {
+    servePage(res, 400, loginPage({ next: fallbackNext, error: "请求格式不正确，请重试。" }));
+    return;
+  }
+
+  const next = safeNext(form.get("next") || fallbackNext);
+  const username = (form.get("username") ?? "").slice(0, 512);
+  const password = (form.get("password") ?? "").slice(0, 512);
+
+  if (!credentialsMatch(username, password)) {
+    limiter.fail(ip);
+    const gate = limiter.check(ip);
+    if (!gate.allowed) {
+      servePage(
+        res,
+        429,
+        loginPage({ next, error: `尝试次数过多，请 ${gate.retryAfter ?? 1} 秒后再试。` }),
+      );
+      return;
+    }
+    servePage(res, 401, loginPage({ next, error: "用户名或密码不正确。" }));
+    return;
+  }
+
+  limiter.succeed(ip);
+  redirectWithSession(res, next, Date.now() + sessionMaxAgeMs);
+}
+
 const server = http.createServer((req, res) => {
   const ip = req.socket.remoteAddress || "unknown";
   const gate = limiter.check(ip);
@@ -118,22 +380,64 @@ const server = http.createServer((req, res) => {
     });
     return;
   }
+
+  let url;
+  try {
+    url = new URL(req.url || "/", "http://localhost");
+  } catch {
+    deny(res, 400, "请求地址不合法\n");
+    return;
+  }
+  const isLogin = url.pathname === LOGIN_PATH;
+
   // 先挡跨站请求再验凭据：否则恶意页面可借受害者浏览器发无凭据请求，把受害者 IP 锁住。
-  if (!sameSite(req)) {
+  if (!sameSite(req, { strictOrigin: !isLogin })) {
     deny(res, 403, "拒绝跨站请求\n");
     return;
   }
-  if (!authorized(req)) {
+
+  if (isLogin) {
+    if (req.method === "POST") {
+      void handleLogin(req, res, ip, url);
+      return;
+    }
+    if (req.method === "GET" || req.method === "HEAD") {
+      handleLoginPage(req, res, url);
+      return;
+    }
+    deny(res, 405, "方法不支持\n", { allow: "GET, HEAD, POST" });
+    return;
+  }
+
+  const expiry = sessionExpiry(req);
+  const viaBasic = expiry === 0 && basicAuthorized(req);
+  if (expiry === 0 && !viaBasic) {
     // 只有带了 Authorization 却验证失败的请求才算暴力破解尝试。浏览器首屏
-    // 和无凭据的 manifest/图标请求会先拿到 401 再弹登录框，不能让它们累计
-    // 失败次数，否则正常用户刷新几次就会被锁住。
+    // 和无凭据的 manifest/图标请求会拿到登录页或 401，不能让它们累计失败，
+    // 否则正常用户刷新几次就会被锁住。
     if (req.headers.authorization) limiter.fail(ip);
-    deny(res, 401, "需要登录\n", {
-      "www-authenticate": 'Basic realm="qubius", charset="UTF-8"',
-    });
+    if (wantsLoginPage(req)) {
+      servePage(res, 200, loginPage({ next: safeNext(req.url || "/") }));
+      return;
+    }
+    const extra = {};
+    // 浏览器导航保留 challenge（例如缓存了旧 Basic 凭据时让浏览器重新询问）；
+    // 其它浏览器子请求不带 challenge，避免原生对话框盖住页面；命令行客户端
+    // 没有 Sec-Fetch-Mode，仍然靠 401 + challenge 走 Basic 认证。
+    const mode = req.headers["sec-fetch-mode"];
+    if (!(typeof mode === "string" && mode !== "navigate")) {
+      extra["www-authenticate"] = 'Basic realm="qubius", charset="UTF-8"';
+    }
+    deny(res, 401, "需要登录\n", extra);
     return;
   }
   limiter.succeed(ip);
+
+  // Cookie 快到期时顺手续期；刚用 Basic 登录成功的请求也种一个长期 Cookie，
+  // 这样浏览器输入一次密码后就不用反复弹窗。
+  const now = Date.now();
+  const renew = expiry === 0 || expiry - now < sessionMaxAgeMs - SESSION_RENEW_AFTER_MS;
+  const setCookie = renew ? sessionCookie(now + sessionMaxAgeMs) : undefined;
 
   const upstream = http.request(
     {
@@ -148,6 +452,12 @@ const server = http.createServer((req, res) => {
       for (const [name, value] of Object.entries(up.headers)) {
         if (HOP_BY_HOP.has(name.toLowerCase())) continue;
         if (value !== undefined) headers[name] = value;
+      }
+      if (setCookie) {
+        const existing = headers["set-cookie"];
+        headers["set-cookie"] = existing === undefined
+          ? [setCookie]
+          : [...(Array.isArray(existing) ? existing : [existing]), setCookie];
       }
       res.writeHead(up.statusCode || 502, headers);
       // SSE 需要立刻把响应头交给浏览器，不能被缓冲。
