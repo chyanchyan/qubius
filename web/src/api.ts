@@ -535,6 +535,8 @@ export interface Settings {
   limits: Limits;
   /** 会话在本机保留多少天后归档；只有配置了归档目录时生效。 */
   archiveRetentionDays: number;
+  /** 「普通对话」可以检索全局未归档会话的记忆；默认关闭。 */
+  sessionMemory: boolean;
   /** 设置页保存的 prl-role 默认四角色团队；没有配置时缺省。 */
   roleTeam?: RoleTeam;
 }
@@ -964,6 +966,8 @@ export function saveSettings(body: {
   approvalTimeoutMinutes?: number;
   limits?: Limits;
   archiveRetentionDays?: number;
+  /** 「普通对话」的全局未归档会话记忆；默认关闭。 */
+  sessionMemory?: boolean;
   /** null 表示清除默认团队，弹窗退回会话当前模型。 */
   roleTeam?: RoleTeam | null;
 }, signal?: AbortSignal): Promise<Settings> {

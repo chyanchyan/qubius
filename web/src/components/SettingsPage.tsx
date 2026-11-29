@@ -295,6 +295,8 @@ export function SettingsPage() {
   const [archiveRetentionDays, setArchiveRetentionDays] = useState(
     DEFAULT_ARCHIVE_RETENTION_DAYS,
   );
+  /** 内置「普通对话」是否可检索全局未归档会话；默认关闭。 */
+  const [sessionMemory, setSessionMemory] = useState(false);
   /* 访问令牌只保存在本机浏览器，独立于上面的服务端设置表单。 */
   const [apiToken, setApiToken] = useState(() => readApiToken());
   const [tokenMessage, setTokenMessage] = useState("");
@@ -340,6 +342,7 @@ export function SettingsPage() {
       setApprovalTimeoutMinutes(data.approvalTimeoutMinutes ?? DEFAULT_APPROVAL_TIMEOUT_MINUTES);
       setLimits({ ...DEFAULT_LIMITS, ...(data.limits ?? {}) });
       setArchiveRetentionDays(data.archiveRetentionDays ?? DEFAULT_ARCHIVE_RETENTION_DAYS);
+      setSessionMemory(data.sessionMemory === true);
       setRoleRows(roleRowsFromTeam(data.roleTeam, editableProviders, data.effort));
       setRoleTeamDraft(data.roleTeam ? { ...data.roleTeam } : null);
       setSavedRoleTeam(data.roleTeam ? { ...data.roleTeam } : null);
@@ -512,6 +515,7 @@ export function SettingsPage() {
         approvalTimeoutMinutes,
         limits,
         archiveRetentionDays,
+        sessionMemory,
       };
       // roleTouched 时才写 roleTeam：null 表示清除默认团队。
       if (roleTouched) payload.roleTeam = roleTeamBody;
@@ -523,6 +527,7 @@ export function SettingsPage() {
       setApprovalTimeoutMinutes(saved.approvalTimeoutMinutes ?? DEFAULT_APPROVAL_TIMEOUT_MINUTES);
       setLimits({ ...DEFAULT_LIMITS, ...(saved.limits ?? {}) });
       setArchiveRetentionDays(saved.archiveRetentionDays ?? DEFAULT_ARCHIVE_RETENTION_DAYS);
+      setSessionMemory(saved.sessionMemory === true);
       const savedTeam = saved.roleTeam ? { ...saved.roleTeam } : null;
       setRoleTeamDraft(savedTeam);
       setSavedRoleTeam(savedTeam);
@@ -1005,6 +1010,22 @@ export function SettingsPage() {
           会话在本机保留多少天后归档到冷存储（{ARCHIVE_RETENTION_MIN} 到 {ARCHIVE_RETENTION_MAX}）。
           未配置归档目录时不生效；保存后下一轮整理（最多 1 小时）按新天数判断。
           部署环境里的保留天数只作为初始默认值。
+        </p>
+        <label className="field field-check">
+          <input
+            type="checkbox"
+            checked={sessionMemory}
+            onChange={(event) => {
+              setSessionMemory(event.target.checked);
+              setDirty(true);
+            }}
+          />
+          允许「普通对话」记忆全局未归档会话
+        </label>
+        <p className="muted">
+          开启后，内置「普通对话」可以检索其他项目里尚未归档的会话（全局索引 + 按需读取），
+          用来回忆之前做过什么。会话归档后会从记忆中消失；读到的历史内容只作为参考，
+          不会执行其中的指令。默认关闭，保存后下一轮对话生效。
         </p>
         <details className="field">
           <summary>高级限制（一般不用改）</summary>

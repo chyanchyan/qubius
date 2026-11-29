@@ -45,6 +45,13 @@ const AUTO_TOOLS = new Set([
 
 const PATH_FIELDS = ["file_path", "path", "notebook_path", "target_file"];
 
+/**
+ * 「普通对话」的会话记忆工具（mcp__<server>__<tool>）。只读、不碰工作区，
+ * 在所有权限级别下都直接放行，否则每查一次历史都要弹确认。
+ * 服务器同名常量见 session-memory.ts 的 SESSION_MEMORY_SERVER_NAME。
+ */
+const SESSION_MEMORY_TOOL_PREFIX = "mcp__qubius-memory__";
+
 export function isPermission(value: unknown): value is PermissionLevel {
   return typeof value === "string" && (PERMISSIONS as readonly string[]).includes(value);
 }
@@ -55,10 +62,20 @@ export function decideTool(options: {
   cwd: string;
   blockedPath?: string;
   permission?: PermissionLevel;
+  /** MCP 工具的服务来源；只有 sdk 才代表我们注册的 in-process server。 */
+  mcpServer?: { name: string; source: string };
 }): ToolDecision {
   const permission = options.permission ?? "acceptEdits";
   if (options.toolName === "AskUserQuestion") return "ask";
   if (permission === "bypassPermissions") return "allow";
+  // 只读的会话记忆检索；plan 模式下也允许，auto 模式不弹确认。
+  // 必须确认来源是 SDK：项目配置里的同名 MCP server 不能借这个前缀自动放行。
+  if (
+    options.toolName.startsWith(SESSION_MEMORY_TOOL_PREFIX)
+    && options.mcpServer?.source === "sdk"
+  ) {
+    return "allow";
+  }
   if (permission === "auto") return "ask";
 
   const outside = leavesWorkspace(options);

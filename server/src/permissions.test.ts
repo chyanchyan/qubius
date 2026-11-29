@@ -18,6 +18,42 @@ test("工作区内的读、改和普通命令自动通过", () => {
   );
 });
 
+test("会话记忆工具只读，在所有权限级别都直接通过", () => {
+  const toolName = "mcp__qubius-memory__session_memory_search";
+  const mcpServer = { name: "qubius-memory", source: "sdk" };
+  for (const permission of ["default", "acceptEdits", "auto", "plan", "bypassPermissions"] as const) {
+    assert.equal(
+      decideTool({ toolName, input: { query: "上次的下载" }, cwd: root, permission, mcpServer }),
+      "allow",
+    );
+  }
+  // 项目/用户配置里的同名 MCP server 不能借用前缀自动放行。
+  assert.equal(
+    decideTool({
+      toolName,
+      input: { query: "上次的下载" },
+      cwd: root,
+      mcpServer: { name: "qubius-memory", source: "project" },
+    }),
+    "ask",
+  );
+  assert.equal(
+    decideTool({
+      toolName,
+      input: { query: "上次的下载" },
+      cwd: root,
+      permission: "plan",
+      mcpServer: { name: "qubius-memory", source: "project" },
+    }),
+    "deny",
+  );
+  // 其它 MCP 工具仍按原规则走（acceptEdits 下需要确认）。
+  assert.equal(
+    decideTool({ toolName: "mcp__other__do_thing", input: {}, cwd: root }),
+    "ask",
+  );
+});
+
 test("工作区外的路径和越界命令需要确认", () => {
   const outside = path.resolve(root, "..", "secret.txt");
   assert.equal(decideTool({ toolName: "Read", input: { file_path: outside }, cwd: root }), "ask");
