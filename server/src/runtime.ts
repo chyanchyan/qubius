@@ -59,6 +59,7 @@ import type {
   ImageRef,
   PendingQuestion,
   PendingRequest,
+  ProviderKind,
   QueueEntry,
   RoleTeam,
   SessionCore,
@@ -490,6 +491,8 @@ export class Runtime {
       discussant?: Discussant;
       /** prl-role 的单次角色调用；缺省时使用假实现（测试/假运行）。 */
       roleAgent?: RoleAgent;
+      /** 按 providerId 查接口类型；agy 绑定的只读角色审核 prompt 不承诺工具。 */
+      providerKindOf?: (providerId: string) => ProviderKind;
     },
   ) {
     const minutes = deps.approvalTimeoutMinutes ?? DEFAULT_APPROVAL_TIMEOUT_MINUTES;
@@ -818,7 +821,14 @@ export class Runtime {
             binding: subReviewerBinding,
             cwd: session.cwd,
             projectConfigRoot,
-            prompt: roleReviewPrompt({ topic, unit, round, diff, issues }),
+            prompt: roleReviewPrompt({
+              topic,
+              unit,
+              round,
+              diff,
+              issues,
+              textOnly: this.deps.providerKindOf?.(subReviewerBinding.providerId) === "agy",
+            }),
             systemPrompt: roleSystemPrompt("sub-reviewer"),
             preset: false,
             tools: ["Read", "Grep", "Glob", "LS"],
@@ -898,7 +908,12 @@ export class Runtime {
         binding: integrationBinding,
         cwd: session.cwd,
         projectConfigRoot,
-        prompt: roleIntegrationPrompt({ topic, units, diff: integrationDiff }),
+        prompt: roleIntegrationPrompt({
+          topic,
+          units,
+          diff: integrationDiff,
+          textOnly: this.deps.providerKindOf?.(integrationBinding.providerId) === "agy",
+        }),
         systemPrompt: roleSystemPrompt("integration-reviewer"),
         preset: false,
         tools: ["Read", "Grep", "Glob", "LS"],

@@ -1,8 +1,9 @@
 import { query, type Options, type Query } from "@anthropic-ai/claude-agent-sdk";
+import { callAgyText, type AgyTextDeps } from "./agy.js";
 import { claudeConnection, claudeEnv } from "./endpoint.js";
 import { resultText } from "./session-title.js";
 import { clip } from "./status.js";
-import type { DiscussionKind, DiscussionParticipant } from "./types.js";
+import type { DiscussionKind, DiscussionParticipant, ProviderKind } from "./types.js";
 
 /**
  * 多模型讨论。
@@ -264,5 +265,42 @@ export function createSdkDiscussant(deps: {
       input.signal.removeEventListener("abort", onAbort);
       stream?.close();
     }
+  };
+}
+
+/** 用本机 agy 完成一次讨论发言：纯文本调用，无工具，空临时目录。 */
+export function createAgyDiscussant(deps: AgyTextDeps = {}): Discussant {
+  return async (input) => {
+    const result = await callAgyText(deps, {
+      model: input.participant.model,
+      systemPrompt: input.systemPrompt,
+      prompt: input.prompt,
+      timeoutMs: DISCUSSION_CALL_TIMEOUT_MS,
+      signal: input.signal,
+    });
+    return result.text;
+  };
+}
+
+export interface DiscussantDispatcherDeps {
+  /** 按 providerId 查接口配置；返回 undefined 表示接口已被删除。 */
+  providerById: (id: string) => { kind?: ProviderKind } | undefined;
+  credential: (providerId: string) => { apiKey: string; baseUrl: string };
+  /** 便于测试注入假 runner/findAgy；缺省用真实 agy CLI。 */
+  agy?: AgyTextDeps;
+}
+
+/**
+ * 讨论发言的分派器：按 participant.providerId 的 provider kind 选择实现。
+ * agy 走 CLI；其它 provider 走现有 Claude Agent SDK 实现。
+ */
+export function createDiscussantDispatcher(deps: DiscussantDispatcherDeps): Discussant {
+  return async (input) => {
+    const provider = deps.providerById(input.participant.providerId);
+    if (!provider) throw new Error("这个参与者的接口配置已删除，请重新配置讨论");
+    if ((provider.kind ?? "anthropic") === "agy") {
+      return createAgyDiscussant(deps.agy ?? {})(input);
+    }
+    return createSdkDiscussant({ credential: deps.credential })(input);
   };
 }

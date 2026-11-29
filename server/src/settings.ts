@@ -422,6 +422,9 @@ export function readRoleTeam(value: unknown, providers: ProviderConfig[]): RoleT
     if (!providerId) throw new Error(`${field.label}缺少接口`);
     const provider = providers.find((item) => item.id === providerId);
     if (!provider) throw new Error(`${field.label}的接口不存在：${providerId}`);
+    if (field.key === "executor" && providerKind(provider) === "agy") {
+      throw new Error("执行模型暂不支持 agy 接口，请换成其它接口");
+    }
     const model = typeof binding.model === "string" ? binding.model.trim() : "";
     if (!model || !provider.models.includes(model)) {
       throw new Error(`${field.label}的模型不在「${provider.name}」里`);
@@ -505,7 +508,10 @@ function readSavedProvider(value: unknown): ProviderConfig {
   const record = value as Record<string, unknown>;
   if (typeof record.id !== "string" || !record.id.trim()) throw new Error("接口配置缺少 id");
   if (typeof record.name !== "string" || !record.name.trim()) throw new Error("接口配置缺少名称");
-  if (typeof record.baseUrl !== "string" || !record.baseUrl.trim()) throw new Error("接口配置缺少地址");
+  const kind = readProviderKind(record.kind);
+  if (typeof record.baseUrl !== "string" || (!record.baseUrl.trim() && kind !== "agy")) {
+    throw new Error("接口配置缺少地址");
+  }
   if (typeof record.apiKey !== "string") throw new Error("接口配置缺少密钥");
   if (!Array.isArray(record.models) || record.models.length === 0) throw new Error("接口配置缺少模型");
   const models = record.models.map((model) => {
@@ -516,9 +522,9 @@ function readSavedProvider(value: unknown): ProviderConfig {
   return {
     id: record.id.trim(),
     name: record.name.trim(),
-    kind: readProviderKind(record.kind),
-    baseUrl: record.baseUrl.trim(),
-    apiKey: record.apiKey,
+    kind,
+    baseUrl: kind === "agy" ? "" : record.baseUrl.trim(),
+    apiKey: kind === "agy" ? "" : record.apiKey,
     models,
     ...(pricing ? { pricing } : {}),
   };
@@ -543,14 +549,15 @@ function readProviderList(value: unknown, current: ProviderConfig[]): ProviderCo
     if (names.has(name)) throw new Error(`配置名称重复：${name}`);
     names.add(name);
     const kind = readProviderKind(record.kind);
-    const baseUrl = normalizeBaseUrl(record.baseUrl);
+    // agy 不需要地址和密钥，模型 ID 仍手填；留空不影响其它接口的校验。
+    const baseUrl = kind === "agy" ? "" : normalizeBaseUrl(record.baseUrl);
     const models = readModels(record.models);
     const requestedId = typeof record.id === "string" ? record.id.trim() : "";
     const existing = requestedId ? current.find((provider) => provider.id === requestedId) : undefined;
     if (requestedId && !existing) throw new Error("接口配置不存在");
     if (requestedId && ids.has(requestedId)) throw new Error("接口配置重复提交");
     // 留空表示沿用旧密钥；修改地址或类型时也一样沿用，不需要重新填写。
-    const apiKey = readApiKey(record.apiKey, existing, name);
+    const apiKey = kind === "agy" ? "" : readApiKey(record.apiKey, existing, name);
     const pricing = readPricing(record.pricing);
     const id = existing?.id ?? randomUUID();
     ids.add(id);

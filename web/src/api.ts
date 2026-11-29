@@ -498,8 +498,8 @@ export interface ArchiveStatus {
   lastSweepError?: string;
 }
 
-/** anthropic：兼容 Anthropic Messages 的地址；gemini：走服务端内置适配层。 */
-export type ProviderKind = "anthropic" | "gemini";
+/** anthropic：兼容 Anthropic Messages 的地址；gemini：走服务端内置适配层；agy：本机 Antigravity CLI 无头模式。 */
+export type ProviderKind = "anthropic" | "gemini" | "agy";
 
 export interface Provider {
   id: string;
@@ -976,6 +976,30 @@ export function saveSettings(body: {
  */
 export function saveMaxConcurrent(maxConcurrent: number, signal?: AbortSignal): Promise<Settings> {
   return request("/api/settings", { method: "PUT", body: JSON.stringify({ maxConcurrent }) }, signal);
+}
+
+export interface AgyLoginStart {
+  id: string;
+  url: string;
+}
+
+export interface AgyLoginResult {
+  ok: boolean;
+  detail: string;
+}
+
+/** 起一次 agy 登录，返回需要在浏览器里打开的 Google OAuth 授权 URL。 */
+export function startAgyLogin(signal?: AbortSignal): Promise<AgyLoginStart> {
+  return request("/api/settings/agy-login", { method: "POST" }, signal);
+}
+
+/** 把浏览器跳转回来的授权码（或完整 URL）交给服务端，完成 agy 登录。 */
+export function completeAgyLogin(id: string, code: string, signal?: AbortSignal): Promise<AgyLoginResult> {
+  return request("/api/settings/agy-login/complete", { method: "POST", body: JSON.stringify({ id, code }) }, signal);
+}
+
+export function cancelAgyLogin(id: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
+  return request("/api/settings/agy-login/cancel", { method: "POST", body: JSON.stringify({ id }) }, signal);
 }
 
 export function getSessions(projectId: string, signal?: AbortSignal): Promise<{ sessions: Session[] }> {

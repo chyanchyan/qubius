@@ -1,4 +1,4 @@
-import { request } from "./api";
+import { request, type ProviderKind } from "./api";
 
 export const SCHEDULE_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 export type ScheduleEffort = (typeof SCHEDULE_EFFORTS)[number];
@@ -23,6 +23,7 @@ export interface Schedule {
 export interface ScheduleProvider {
   id: string;
   name: string;
+  kind: ProviderKind;
   models: string[];
 }
 

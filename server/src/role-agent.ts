@@ -5,10 +5,11 @@ import {
   type SDKMessage,
   type SDKResultMessage,
 } from "@anthropic-ai/claude-agent-sdk";
+import { callAgyText, type AgyTextDeps } from "./agy.js";
 import { claudeConnection, claudeEnv } from "./endpoint.js";
 import type { PermissionLevel } from "./permissions.js";
 import { resultText } from "./session-title.js";
-import type { RoleBinding, RoleKind, TokenUsage } from "./types.js";
+import type { ProviderKind, RoleBinding, RoleKind, TokenUsage } from "./types.js";
 
 /**
  * prl-role 的单次角色调用。
@@ -21,6 +22,8 @@ import type { RoleBinding, RoleKind, TokenUsage } from "./types.js";
 export interface RoleAgentProgress {
   /** 最近一次工具调用名；用于界面显示「执行中 · Edit」。 */
   toolName?: string;
+  /** 无工具实现（agy）的进行中说明，例如「调用 agy 中」。 */
+  message?: string;
 }
 
 export interface RoleAgentToolOptions {
@@ -255,5 +258,51 @@ export function createSdkRoleAgent(deps: RoleAgentDeps): RoleAgent {
       request.signal.removeEventListener("abort", onAbort);
       closeQuietly(stream);
     }
+  };
+}
+
+/**
+ * 用本机 agy 完成一次只读角色调用：只支持编排、子审核、集成审核三个纯文本
+ * 角色。执行者要改文件和跑命令，本版不接 agy，由分派器在更早的入口拒绝。
+ */
+export function createAgyRoleAgent(deps: AgyTextDeps = {}): RoleAgent {
+  return async (request) => {
+    request.onProgress?.({ message: "调用 agy 中" });
+    const result = await callAgyText(deps, {
+      model: request.binding.model,
+      systemPrompt: request.systemPrompt,
+      prompt: request.prompt,
+      timeoutMs: request.timeoutMs ?? ROLE_AGENT_TIMEOUT_MS,
+      signal: request.signal,
+    });
+    return {
+      text: result.text,
+      tools: [],
+      ...(result.usage ? { usage: result.usage } : {}),
+    };
+  };
+}
+
+export interface RoleAgentDispatcherDeps {
+  /** 按 providerId 查接口配置；返回 undefined 表示接口已被删除。 */
+  providerById: (id: string) => { kind?: ProviderKind } | undefined;
+  credential: RoleAgentDeps["credential"];
+  /** 便于测试注入假 runner/findAgy；缺省用真实 agy CLI。 */
+  agy?: AgyTextDeps;
+}
+
+/**
+ * prl-role 角色调用的分派器：按 binding.providerId 的 provider kind 选择实现。
+ * agy 走 CLI；其它 provider 走现有 Claude Agent SDK 实现。
+ */
+export function createRoleAgentDispatcher(deps: RoleAgentDispatcherDeps): RoleAgent {
+  return async (request) => {
+    const provider = deps.providerById(request.binding.providerId);
+    if (!provider) throw new Error("这个角色的接口配置已删除，请重新配置角色团队");
+    if ((provider.kind ?? "anthropic") === "agy") {
+      if (request.role === "executor") throw new Error("执行角色暂不支持 agy 接口");
+      return createAgyRoleAgent(deps.agy ?? {})(request);
+    }
+    return createSdkRoleAgent({ credential: deps.credential })(request);
   };
 }
