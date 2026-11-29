@@ -131,7 +131,7 @@ test("讨论：第一个回答、其余审阅，一致后由第一个给最终�
       if (request.kind === "final") return "整合后的最终答复";
       return `${request.participant.name} 的正文`;
     });
-    runtime.startDiscussion("s1", [participant("甲", "m1"), participant("乙", "m2", "low")]);
+    await runtime.startDiscussion("s1", [participant("甲", "m1"), participant("乙", "m2", "low")]);
     await waitUntil(() => store!.require("s1").discussion?.phase === "completed");
     const session = store.require("s1");
     assert.deepEqual(calls, ["甲:answer:1", "乙:review:1", "甲:final:1"]);
@@ -188,7 +188,7 @@ test("dis-prl：第一个模型拆分，子任务并行讨论，最后集成", a
       if (request.kind === "final") return `${request.participant.name} 的结论`;
       return `${request.participant.name} 的正文`;
     });
-    runtime.startDiscussion("s1", [participant("甲", "m1"), participant("乙", "m2")], "parallel");
+    await runtime.startDiscussion("s1", [participant("甲", "m1"), participant("乙", "m2")], "parallel");
     await waitUntil(() => store!.require("s1").discussion?.phase === "completed");
     const session = store.require("s1");
     const discussion = session.discussion!;
@@ -244,7 +244,7 @@ test("dis-prl：拆分不可靠时退回普通讨论", async () => {
       if (request.kind === "review") return "裁定：一致";
       return `${request.participant.name} 的正文`;
     });
-    runtime.startDiscussion("s1", [participant("甲", "m1"), participant("乙", "m2")], "parallel");
+    await runtime.startDiscussion("s1", [participant("甲", "m1"), participant("乙", "m2")], "parallel");
     await waitUntil(() => store!.require("s1").discussion?.phase === "completed");
     const discussion = store.require("s1").discussion!;
     assert.equal(discussion.agreed, true);
@@ -269,7 +269,7 @@ test("讨论：审阅不一致时进入答辩轮，复审一致后收尾", async
       if (request.kind !== "review") return `${request.participant.name} 的正文`;
       return request.round === 1 ? "还有遗漏。\n裁定：不一致" : "这次可以了。\n裁定：一致";
     });
-    runtime.startDiscussion("s1", [participant("甲", "m1"), participant("乙", "m2")]);
+    await runtime.startDiscussion("s1", [participant("甲", "m1"), participant("乙", "m2")]);
     await waitUntil(() => store!.require("s1").discussion?.phase === "completed");
     const session = store.require("s1");
     assert.deepEqual(calls, [
@@ -283,6 +283,60 @@ test("讨论：审阅不一致时进入答辩轮，复审一致后收尾", async
     assert.equal(session.discussion?.agreed, true);
     const kinds = session.messages.filter((item) => item.discussion).map((item) => item.discussion?.kind);
     assert.deepEqual(kinds, ["answer", "review", "rebuttal", "review", "final"]);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("讨论：上一轮结束后空闲 query 仍占用时也能开始", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "先跑一轮普通对话"));
+    const runtime = makeRuntime(store, async (request) => {
+      if (request.kind === "review") return "没有阻塞性问题。\n裁定：一致";
+      return `${request.participant.name} 的回答`;
+    });
+    runtime.submit("s1", { text: "先跑一轮普通对话", images: [] });
+    // 一轮跑完后 streaming-input query 仍开着：active 为 true。
+    await waitUntil(() => store!.require("s1").phase === "completed" && runtime.isActive("s1"));
+    store.prepareDiscussion("s1");
+    await runtime.startDiscussion("s1", [participant("甲", "m1"), participant("乙", "m2")]);
+    await waitUntil(() => store!.require("s1").discussion?.phase === "completed");
+    assert.equal(store.require("s1").discussion?.agreed, true);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("讨论：后台任务运行中不能开始，也不会把它收成 stopped", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "讨论一下"));
+    store.prepareDiscussion("s1");
+    const runtime = makeRuntime(store, async () => "回答");
+    store.apply("s1", {
+      type: "system",
+      subtype: "task_started",
+      uuid: "bg-1",
+      task_id: "shell-1",
+      task_type: "local_bash",
+      description: "下载模型",
+      timestamp: new Date().toISOString(),
+    });
+    assert.equal(store.require("s1").backgroundTasks?.[0]?.status, "running");
+
+    await assert.rejects(
+      () => runtime.startDiscussion("s1", [participant("甲", "m1")]),
+      /对话正在运行/,
+    );
+    // 拒绝启动时不能把仍在跑的后台任务收成 stopped。
+    assert.equal(store.require("s1").backgroundTasks?.[0]?.status, "running");
   } finally {
     await store?.flush().catch(() => undefined);
     fs.rmSync(dataDir, { recursive: true, force: true });

@@ -448,6 +448,8 @@ export class Runtime {
   private roleRuns = new Map<string, Promise<void>>();
   /** 正在释放空闲槽并准备启动角色团队的会话：挡住并发重入与交错提交。 */
   private startingRoleRuns = new Set<string>();
+  /** 正在释放空闲槽并准备启动讨论的会话：挡住并发重入与交错提交。 */
+  private startingDiscussions = new Set<string>();
   /** 启动时已开启 enableFileCheckpointing 的会话；只有这些会话能回滚文件。 */
   private checkpointed = new Set<string>();
   private waiters = new Map<string, Waiter>();
@@ -561,43 +563,106 @@ export class Runtime {
   }
 
   /**
-   * 开始一场多模型讨论。同步完成校验并占住并发槽，返回后模型调用在后台逐个
+   * 开始一场多模型讨论。校验通过后占住并发槽，返回后模型调用在后台逐个
    * 进行；进度通过 Store 的 SSE 帧推给前端。停止仍然走 stop()。
+   *
+   * 普通 SDK 轮次结束后 streaming-input query 仍开着（active 为 true），这里
+   * 会先释放空闲进程再开始，避免「已完成」的会话点开始总是 409。整个异步
+   * 准备过程由 startingDiscussions 串行守卫，防止同会话并发双跑。
    */
-  startDiscussion(
+  async startDiscussion(
     id: string,
     participants: DiscussionParticipant[],
     strategy: DiscussionStrategy = "flat",
-  ): void {
+  ): Promise<void> {
     if (this.shuttingDown) throw new Error("服务正在退出");
     if (this.zombies.has(id)) throw new Error("对话进程卡住，正在清理");
     if (this.stopping.has(id)) throw new Error("对话正在停止");
-    const session = this.store.require(id);
-    if (this.discussions.has(id) || this.roleRuns.has(id) || this.startingRoleRuns.has(id) || this.active.has(id)) {
+    if (this.startingDiscussions.has(id)) {
+      throw new Error("讨论正在启动，请稍候");
+    }
+    const initial = this.store.require(id);
+    if (
+      this.discussions.has(id)
+      || this.roleRuns.has(id)
+      || this.startingRoleRuns.has(id)
+      || this.roleRunBlockedBy(id)
+    ) {
       throw new Error("对话正在运行，等这一轮结束再开始讨论");
     }
     if (participants.length === 0) throw new Error("请先添加参与讨论的模型");
-    if (this.active.size >= this.maxConcurrent) throw new Error("并发已满，请稍后再开始讨论");
-    const topic = discussionTopic(session);
-    if (!topic) throw new Error("还没有可以讨论的用户消息");
-    this.store.beginDiscussion(id, participants, strategy === "parallel" ? "dis-prl" : "discuss");
-    const abort = new AbortController();
-    this.aborters.set(id, abort);
-    this.active.add(id);
-    const run = this.runDiscussion(id, participants, topic, abort.signal, strategy).finally(() => {
-      this.discussions.delete(id);
-      this.active.delete(id);
-      if (this.aborters.get(id) === abort) this.aborters.delete(id);
-      if (this.runs.get(id) === run) this.runs.delete(id);
-      this.schedule();
-    });
-    this.discussions.set(id, run);
-    this.runs.set(id, run);
+    // 前置校验主题：放在释放空闲 query 之前，避免没有可讨论的消息时先把
+    // 本会话正常的空闲进程踢掉再报错。
+    if (!discussionTopic(initial)) throw new Error("还没有可以讨论的用户消息");
+
+    this.startingDiscussions.add(id);
+    try {
+      const recheckAfterAwait = (): SessionCore => {
+        if (this.shuttingDown) throw new Error("服务正在退出");
+        if (this.zombies.has(id)) throw new Error("对话进程卡住，正在清理");
+        if (this.stopping.has(id)) throw new Error("对话正在停止");
+        if (
+          this.discussions.has(id)
+          || this.roleRuns.has(id)
+          || this.startingRoleRuns.has(id)
+          || this.active.has(id)
+          || this.releasing.has(id)
+          || this.roleRunBlockedBy(id)
+        ) {
+          throw new Error("对话正在运行，等这一轮结束再开始讨论");
+        }
+        return this.store.require(id);
+      };
+
+      if (this.active.has(id)) {
+        // 空闲 query 占着并发槽但已没有进行中的工作：先释放再重新校验。
+        await this.stop(id);
+        recheckAfterAwait();
+      }
+      // 并发满时，如果其它会话里还有已完成但占着并发槽的空闲 SDK 进程，
+      // 先释放一个空闲槽，避免没有任何任务在跑却提示「并发已满」。
+      if (this.active.size >= this.maxConcurrent) {
+        const idleId = this.findIdleSession(id);
+        if (idleId) {
+          await this.stop(idleId);
+          recheckAfterAwait();
+        }
+      }
+      if (this.active.size >= this.maxConcurrent) throw new Error("并发已满，请稍后再开始讨论");
+      const session = recheckAfterAwait();
+      const topic = discussionTopic(session);
+      if (!topic) throw new Error("还没有可以讨论的用户消息");
+      this.store.beginDiscussion(id, participants, strategy === "parallel" ? "dis-prl" : "discuss");
+      const abort = new AbortController();
+      this.aborters.set(id, abort);
+      this.active.add(id);
+      const run = this.runDiscussion(id, participants, topic, abort.signal, strategy).finally(() => {
+        this.discussions.delete(id);
+        this.active.delete(id);
+        if (this.aborters.get(id) === abort) this.aborters.delete(id);
+        if (this.runs.get(id) === run) this.runs.delete(id);
+        this.schedule();
+      });
+      this.discussions.set(id, run);
+      this.runs.set(id, run);
+    } finally {
+      this.startingDiscussions.delete(id);
+    }
   }
 
   /** 这个会话是否正在跑（或正在准备启动）一支 prl-role 角色团队。 */
   isRoleRunning(id: string): boolean {
     return this.roleRuns.has(id) || this.startingRoleRuns.has(id);
+  }
+
+  /**
+   * 会话是否还有进行中的工作（不含可以释放的空闲 SDK query）。
+   *
+   * 用于「发送消息后自动开始新一轮讨论」这类先写消息再启动的路径：有真实
+   * 任务在跑时先拒绝，避免消息已经落库、开始请求却 409，输入区和记录对不上。
+   */
+  hasInFlightWork(id: string): boolean {
+    return this.roleRunBlockedBy(id);
   }
 
   /**

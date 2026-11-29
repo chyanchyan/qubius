@@ -1800,7 +1800,7 @@ export function createAppServer(options: {
         const strategy = session.workflow?.skill === "dis-prl" || session.discussion?.strategy === "parallel"
           ? "parallel"
           : "flat";
-        runtime.startDiscussion(id, participants, strategy);
+        await runtime.startDiscussion(id, participants, strategy);
       } catch (error) {
         throw new HttpError(409, error instanceof Error ? error.message : "无法开始讨论");
       }
@@ -1946,14 +1946,19 @@ export function createAppServer(options: {
           if (current.phase === "running" || current.phase === "needs_input" || current.turnActive) {
             throw new HttpError(409, "讨论进行中，等这一轮结束再发消息");
           }
+          const participants = current.discussion?.participants ?? [];
+          // 已有参与模型时，这条消息会直接开始新一轮讨论。先把真实在跑的
+          // 任务拒掉，避免消息已经落库、开始请求却 409，输入区和记录对不上。
+          if (participants.length > 0 && runtime.hasInFlightWork(id)) {
+            throw new HttpError(409, "还有任务在运行，等这一轮结束再发消息开始讨论");
+          }
           const images = saveImages(config.dataDir, id, input.images);
           store.addUserMessage(id, input.text, images);
-          const participants = current.discussion?.participants ?? [];
           if (participants.length === 0) {
             store.prepareDiscussion(id, undefined, skill);
           } else {
             try {
-              runtime.startDiscussion(id, participants, skill === "dis-prl" ? "parallel" : "flat");
+              await runtime.startDiscussion(id, participants, skill === "dis-prl" ? "parallel" : "flat");
             } catch (error) {
               throw new HttpError(409, error instanceof Error ? error.message : "无法开始讨论");
             }

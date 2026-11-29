@@ -177,6 +177,87 @@ test("并行讨论接口：dis-prl 会话拆分后执行子讨论和集成", asy
   }
 });
 
+test("讨论接口：上一轮结束后空闲 query 仍占用时也能开始", async () => {
+  const harness = await startHarness();
+  try {
+    const id = randomUUID();
+    harness.store.create({
+      id,
+      projectId: "p1",
+      projectPath: "/tmp/project",
+      title: "普通会话",
+      providerId: "prov1",
+      providerName: "测试接口",
+      model: "m1",
+      effort: "high",
+      cwd: "/tmp/project",
+      git: false,
+      prompt: "先跑一轮普通对话",
+    });
+    const sent = await fetch(`${harness.url}/api/sessions/${id}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "先跑一轮普通对话" }),
+    });
+    assert.equal(sent.status, 200);
+    // 一轮跑完后 streaming-input query 仍开着，会话进入讨论配置阶段。
+    await waitUntil(() => harness.store.require(id).phase === "completed");
+    const prepared = await fetch(`${harness.url}/api/sessions/${id}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "讨论这个方案", workflow: "discuss" }),
+    });
+    assert.equal(prepared.status, 200);
+    assert.equal(harness.store.require(id).discussion?.phase, "setup");
+
+    const started = await fetch(`${harness.url}/api/sessions/${id}/discussion/start`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ participants }),
+    });
+    assert.equal(started.status, 200);
+    await waitUntil(() => harness.store.require(id).discussion?.phase === "completed");
+    assert.equal(harness.store.require(id).discussion?.agreed, true);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("讨论接口：后台任务运行中发消息不会先落库再拒绝", async () => {
+  const harness = await startHarness();
+  try {
+    const id = createDiscussionSession(harness.store);
+    const started = await fetch(`${harness.url}/api/sessions/${id}/discussion/start`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ participants }),
+    });
+    assert.equal(started.status, 200);
+    await waitUntil(() => harness.store.require(id).discussion?.phase === "completed");
+    harness.store.apply(id, {
+      type: "system",
+      subtype: "task_started",
+      uuid: "bg-1",
+      task_id: "shell-1",
+      task_type: "local_bash",
+      description: "下载模型",
+      timestamp: new Date().toISOString(),
+    });
+    const before = harness.store.require(id).messages.length;
+
+    const sent = await fetch(`${harness.url}/api/sessions/${id}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "再讨论一轮", workflow: "discuss" }),
+    });
+    assert.equal(sent.status, 409);
+    assert.equal(harness.store.require(id).messages.length, before);
+    assert.equal(harness.store.require(id).backgroundTasks?.[0]?.status, "running");
+  } finally {
+    await harness.close();
+  }
+});
+
 test("讨论接口：不存在的接口/模型被拒绝", async () => {
   const harness = await startHarness();
   try {
