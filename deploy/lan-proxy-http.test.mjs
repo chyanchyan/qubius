@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
  * - 无 Authorization 的 401 不能累计失败，否则正常用户刷新几次就被锁；
  * - 带错误 Authorization 或错误表单的请求才计数；
  * - 跨站请求 403 且不计数；
+ * - iOS Safari 同源表单 POST 的 Origin: null 视为无来源，可以登录；
  * - 正确凭据清零；长期 Cookie 带签名，篡改或改密码后失效。
  */
 
@@ -211,6 +212,21 @@ test("登录 POST 的 Origin 与 Host 不一致时 403 且不累计失败", asyn
       assert.equal(res.status, 403);
     }
     assert.equal((await login(port, "user", "pass")).status, 303);
+  });
+});
+
+test("iOS Safari 同源表单提交（Origin: null、无 Sec-Fetch-*）可以登录", async () => {
+  await withProxy(async ({ port }) => {
+    // iOS Safari 的同源表单 POST 发 Origin: null，且完全不发 Sec-Fetch-*。
+    const body = new URLSearchParams({ username: "user", password: "pass", next: "/" }).toString();
+    const res = await request(port, {
+      method: "POST",
+      path: "/__lan_login",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "null" },
+      body,
+    });
+    assert.equal(res.status, 303);
+    assert.ok(cookiePair(res));
   });
 });
 

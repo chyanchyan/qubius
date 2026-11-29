@@ -157,10 +157,12 @@ function sameSite(req, { strictOrigin = true } = {}) {
  * 同站不同端口/子域的表单提交会带上不同于 Host 的 Origin，这里直接拒绝，
  * 避免恶意页面借浏览器反复提交错误密码、把受害者出口 IP 锁住。
  * 没有 Origin 的旧客户端（curl、老浏览器）退回 Sec-Fetch-Site 检查。
+ * iOS Safari 对同源表单提交也发 `Origin: null`（其 fetch/模块请求仍带真实来源），
+ * 这种不可用的来源同样退回 Sec-Fetch-Site；暴力破解仍由 IP 限速兜底。
  */
 function loginOriginAllowed(req) {
   const origin = headerValue(req.headers.origin);
-  if (!origin) return true;
+  if (!origin || origin === "null") return true;
   if (allowedOrigins.has(origin)) return true;
   try {
     const target = new URL(origin);
