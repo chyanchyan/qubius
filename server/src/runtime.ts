@@ -33,6 +33,7 @@ import {
 import {
   ADVISOR_PROMPT_HINT,
   ADVISOR_SERVER_NAME,
+  ADVISOR_SUBAGENT_HINT,
   createAdvisorConsult,
   createAdvisorServer,
 } from "./advisor.js";
@@ -73,6 +74,7 @@ import {
   type PendingRequest,
   type ProviderKind,
   type QueueEntry,
+  type RoleBinding,
   type RoleTeam,
   type SessionCore,
   type WorkflowSkill,
@@ -879,6 +881,12 @@ export class Runtime {
     const agent = this.deps.roleAgent ?? fakeRoleAgent;
     const session = this.store.require(id);
     const projectConfigRoot = session.projectPath !== session.cwd ? session.projectPath : undefined;
+    // 每个非纯文本角色都可以咨询参谋；纯文本角色本身不能调用工具，跳过。
+    const roleAdvisor = (binding: RoleBinding) => {
+      if (isTextOnlyProviderKind(this.deps.providerKindOf?.(binding.providerId))) return undefined;
+      const server = this.advisorServerFor(session, signal);
+      return server ? { server, hint: ADVISOR_PROMPT_HINT } : undefined;
+    };
     try {
       // 1. 编排：一次不带工具的调用，拆分工作单元。
       this.store.setRoleRunProgress(id, {
@@ -888,6 +896,7 @@ export class Runtime {
         integrating: false,
       });
       const orchestratorBinding = roleBindingFor(team, "orchestrator");
+      const orchestratorAdvisor = roleAdvisor(orchestratorBinding);
       const decomposed = await agent({
         role: "orchestrator",
         binding: orchestratorBinding,
@@ -897,8 +906,28 @@ export class Runtime {
         systemPrompt: roleSystemPrompt("orchestrator"),
         preset: false,
         tools: [],
-        maxTurns: 1,
+        // 有参谋时给编排一次咨询机会；没有参谋保持原来的一轮。
+        maxTurns: orchestratorAdvisor ? 4 : 1,
         permissionMode: "default",
+        ...(orchestratorAdvisor
+          ? {
+            advisorServer: orchestratorAdvisor.server,
+            advisorHint: orchestratorAdvisor.hint,
+            canUseTool: async (toolName, input, options) => {
+              const decision = decideTool({
+                toolName,
+                input,
+                cwd: session.cwd,
+                blockedPath: options.blockedPath,
+                permission: "plan",
+                ...(options.mcpServer ? { mcpServer: options.mcpServer } : {}),
+              });
+              return decision === "allow"
+                ? { behavior: "allow" as const }
+                : { behavior: "deny" as const, message: denyMessage("plan") };
+            },
+          }
+          : {}),
         signal,
       });
       if (signal.aborted) throw new Error("已停止");
@@ -942,6 +971,7 @@ export class Runtime {
           // 执行者：完整工具，走现有授权流程。
           const permission = this.deps.permission(session.projectId);
           const executorBinding = roleBindingFor(team, "executor");
+          const executorAdvisor = roleAdvisor(executorBinding);
           const developed = await agent({
             role: "executor",
             binding: executorBinding,
@@ -963,6 +993,9 @@ export class Runtime {
             onProgress: (progress) => {
               this.store.setRoleRunProgress(id, { activeTool: progress.toolName });
             },
+            ...(executorAdvisor
+              ? { advisorServer: executorAdvisor.server, advisorHint: executorAdvisor.hint }
+              : {}),
             signal,
           });
           if (signal.aborted) throw new Error("已停止");
@@ -988,6 +1021,7 @@ export class Runtime {
 
           // 子审核：只读工具，审核当前工作区的改动。
           const subReviewerBinding = roleBindingFor(team, "sub-reviewer");
+          const subReviewerAdvisor = roleAdvisor(subReviewerBinding);
           const subReviewerTextOnly = isTextOnlyProviderKind(
             this.deps.providerKindOf?.(subReviewerBinding.providerId),
           );
@@ -1027,11 +1061,15 @@ export class Runtime {
                 cwd: session.cwd,
                 blockedPath: options.blockedPath,
                 permission: "plan",
+                ...(options.mcpServer ? { mcpServer: options.mcpServer } : {}),
               });
               return decision === "allow"
                 ? { behavior: "allow" as const }
                 : { behavior: "deny" as const, message: denyMessage("plan") };
             },
+            ...(subReviewerAdvisor
+              ? { advisorServer: subReviewerAdvisor.server, advisorHint: subReviewerAdvisor.hint }
+              : {}),
             signal,
           });
           if (signal.aborted) throw new Error("已停止");
@@ -1088,6 +1126,7 @@ export class Runtime {
         verdict: item.verdict,
       }));
       const integrationBinding = roleBindingFor(team, "integration-reviewer");
+      const integrationAdvisor = roleAdvisor(integrationBinding);
       const integrationTextOnly = isTextOnlyProviderKind(
         this.deps.providerKindOf?.(integrationBinding.providerId),
       );
@@ -1118,11 +1157,15 @@ export class Runtime {
             cwd: session.cwd,
             blockedPath: options.blockedPath,
             permission: "plan",
+            ...(options.mcpServer ? { mcpServer: options.mcpServer } : {}),
           });
           return decision === "allow"
             ? { behavior: "allow" as const }
             : { behavior: "deny" as const, message: denyMessage("plan") };
         },
+        ...(integrationAdvisor
+          ? { advisorServer: integrationAdvisor.server, advisorHint: integrationAdvisor.hint }
+          : {}),
         signal,
       });
       if (signal.aborted) throw new Error("已停止");
@@ -2013,6 +2056,31 @@ export class Runtime {
     }
   }
 
+  /** 为一个 query / 角色调用创建参谋 MCP server；没有参谋或接口已删除时返回 undefined。 */
+  private advisorServerFor(
+    session: SessionCore,
+    signal: AbortSignal,
+  ): McpSdkServerConfigWithInstance | undefined {
+    const advisor = advisorMounted(session.advisor, this.deps.providerExists)
+      ? session.advisor
+      : undefined;
+    if (!advisor) return undefined;
+    return createAdvisorServer({
+      consult: createAdvisorConsult({
+        providerId: advisor.providerId,
+        providerName: advisor.providerName,
+        model: advisor.model,
+        effort: session.effort,
+        cwd: session.cwd,
+        providerKindOf: this.deps.providerKindOf,
+        credential: this.deps.credential,
+        apiKey: this.deps.providerApiKey?.(advisor.providerId),
+      }),
+      signal,
+      redact: (text) => redact(text, this.deps.secrets()),
+    });
+  }
+
   private async runSdk(id: string, queue: PromptQueue, signal: AbortSignal): Promise<void> {
     const session = this.store.require(id);
     // 这一轮实际使用的模型在启动时绑定；中途改会话配置只影响下一轮。
@@ -2024,37 +2092,19 @@ export class Runtime {
       : undefined;
     // 参谋：只有会话显式绑定、且接口仍然存在时挂载。接口被删除后自动失效，
     // 不会阻断主对话；agy / cursor 和其它接口分别走纯文本 CLI / 无工具 SDK 调用。
-    const advisor = advisorMounted(session.advisor, this.deps.providerExists)
-      ? session.advisor
-      : undefined;
+    const advisorServer = this.advisorServerFor(session, abortController.signal);
     // 每次启动 query 都带上索引：系统提示不会写进对话记录，query 空闲回收后
     // 重新启动时也能恢复；内容不变时仍能命中 prompt cache。
     const memoryIndex = sessionMemory ? sessionMemory.index(session) : undefined;
     const systemPromptAppend = [
       APPEND_PROMPT,
       sessionMemory ? SESSION_MEMORY_PROMPT_HINT : undefined,
-      advisor ? ADVISOR_PROMPT_HINT : undefined,
+      advisorServer ? ADVISOR_PROMPT_HINT : undefined,
       memoryIndex,
     ].filter(Boolean).join("\n\n");
     const mcpServers: Record<string, McpSdkServerConfigWithInstance> = {};
     if (sessionMemory) mcpServers[SESSION_MEMORY_SERVER_NAME] = sessionMemory.server(session);
-    if (advisor) {
-      mcpServers[ADVISOR_SERVER_NAME] = createAdvisorServer({
-        consult: createAdvisorConsult({
-          providerId: advisor.providerId,
-          providerName: advisor.providerName,
-          model: advisor.model,
-          effort: session.effort,
-          cwd: session.cwd,
-          providerKindOf: this.deps.providerKindOf,
-          credential: this.deps.credential,
-          apiKey: this.deps.providerApiKey?.(advisor.providerId),
-        }),
-        // 停止/切换/服务退出时立即中止参谋调用，不依赖 SDK 的 MCP cleanup 时序。
-        signal: abortController.signal,
-        redact: (text) => redact(text, this.deps.secrets()),
-      });
-    }
+    if (advisorServer) mcpServers[ADVISOR_SERVER_NAME] = advisorServer;
     const { apiKey, baseUrl } = this.deps.credential(session.providerId);
     const connection = claudeConnection(baseUrl, session.model);
     const onAbort = () => abortController.abort();
@@ -2084,6 +2134,21 @@ export class Runtime {
       },
       // 只读的 in-process 工具：会话记忆和参谋，按开关/会话配置挂载。
       ...(Object.keys(mcpServers).length > 0 ? { mcpServers } : {}),
+      // 子 agent 会继承会话级 MCP server；用 SubagentStart 补上参谋使用说明。
+      ...(advisorServer
+        ? {
+          hooks: {
+            SubagentStart: [{
+              hooks: [async () => ({
+                hookSpecificOutput: {
+                  hookEventName: "SubagentStart" as const,
+                  additionalContext: ADVISOR_SUBAGENT_HINT,
+                },
+              })],
+            }],
+          },
+        }
+        : {}),
       abortController,
       env: claudeEnv(process.env, apiKey, connection),
       stderr: (data) => {

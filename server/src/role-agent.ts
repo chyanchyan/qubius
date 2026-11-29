@@ -1,10 +1,12 @@
 import {
   query,
+  type McpSdkServerConfigWithInstance,
   type Options,
   type Query,
   type SDKMessage,
   type SDKResultMessage,
 } from "@anthropic-ai/claude-agent-sdk";
+import { ADVISOR_SERVER_NAME, ADVISOR_TOOL_REF } from "./advisor.js";
 import { callAgyText, type AgyTextDeps } from "./agy.js";
 import { callCursorText, type CursorTextDeps } from "./cursor.js";
 import { claudeConnection, claudeEnv } from "./endpoint.js";
@@ -30,6 +32,8 @@ export interface RoleAgentProgress {
 export interface RoleAgentToolOptions {
   signal: AbortSignal;
   blockedPath?: string;
+  /** MCP 工具来源；参谋工具靠它识别 sdk 来源并自动放行。 */
+  mcpServer?: { name: string; source: string };
 }
 
 export type RoleAgentPermission = (
@@ -66,6 +70,10 @@ export interface RoleAgentRequest {
   signal: AbortSignal;
   /** 单次调用超时；缺省由实现决定。 */
   timeoutMs?: number;
+  /** 参谋 MCP server；设置后这个角色也可以咨询参谋（纯文本角色不设置）。 */
+  advisorServer?: McpSdkServerConfigWithInstance;
+  /** 参谋使用说明；和 advisorServer 一起注入系统提示。 */
+  advisorHint?: string;
   onProgress?: (progress: RoleAgentProgress) => void;
 }
 
@@ -181,12 +189,31 @@ export function createSdkRoleAgent(deps: RoleAgentDeps): RoleAgent {
           stderrTail = `${stderrTail}${data}`.slice(-2000);
         },
         systemPrompt: request.preset
-          ? { type: "preset", preset: "claude_code", append: request.systemPrompt }
-          : { type: "custom", prompt: request.systemPrompt },
+          ? {
+            type: "preset",
+            preset: "claude_code",
+            append: request.advisorHint
+              ? `${request.systemPrompt}\n\n${request.advisorHint}`
+              : request.systemPrompt,
+          }
+          : {
+            type: "custom",
+            prompt: request.advisorHint
+              ? `${request.systemPrompt}\n\n${request.advisorHint}`
+              : request.systemPrompt,
+          },
+        ...(request.advisorServer
+          ? { mcpServers: { [ADVISOR_SERVER_NAME]: request.advisorServer } }
+          : {}),
       };
       // 执行者沿用 SDK 默认设置源，才能读到项目 CLAUDE.md；只读角色完全隔离。
       if (!request.preset) options.settingSources = [];
-      if (request.tools !== undefined) options.tools = request.tools;
+      if (request.tools !== undefined) {
+        // 只读角色原本只有 Read/Grep/Glob/LS；挂参谋时把工具一起放进去。
+        options.tools = request.advisorServer
+          ? [...new Set([...request.tools, ADVISOR_TOOL_REF])]
+          : request.tools;
+      }
       if (request.projectConfigRoot) options.projectConfigRoot = request.projectConfigRoot;
       if (request.allowDangerouslySkipPermissions !== undefined) {
         options.allowDangerouslySkipPermissions = request.allowDangerouslySkipPermissions;
@@ -197,6 +224,7 @@ export function createSdkRoleAgent(deps: RoleAgentDeps): RoleAgent {
           const decision = await permission(toolName, input, {
             signal: toolOptions.signal,
             ...(toolOptions.blockedPath !== undefined ? { blockedPath: toolOptions.blockedPath } : {}),
+            ...(toolOptions.mcpServer ? { mcpServer: toolOptions.mcpServer } : {}),
           });
           if (decision.behavior === "allow") {
             // 不转发 SDK 的 suggestions：是否「本对话记住」由上层权限策略决定，

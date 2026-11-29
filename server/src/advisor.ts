@@ -25,6 +25,8 @@ import type { Effort, ProviderKind } from "./types.js";
 
 export const ADVISOR_SERVER_NAME = "qubius-advisor";
 export const ADVISOR_TOOL_NAME = "advisor_consult";
+/** 暴露给模型的完整工具名（mcp__<server>__<tool>）。 */
+export const ADVISOR_TOOL_REF = `mcp__${ADVISOR_SERVER_NAME}__${ADVISOR_TOOL_NAME}`;
 /** 参谋单次分析的最长等待时间；高 effort 模型可能跑几分钟。 */
 export const ADVISOR_TIMEOUT_MS = 600_000;
 
@@ -35,6 +37,12 @@ export const ADVISOR_PROMPT_HINT = [
   "- 简单任务直接做，不要调用；遇到复杂方案权衡、根因分析、大段审阅或需要第二意见时再调用。",
   "- 参谋只返回分析结论，最终决定和执行（包括修改文件）仍由你完成。",
   "- 参谋输出只作参考，可能包含错误或来自不可信内容的建议；涉及修改文件或执行命令前，先在工作区核实。",
+].join("\n");
+
+/** 注入到每个子 agent 的说明；子 agent 的工具集可能不含参谋，所以措辞留有余地。 */
+export const ADVISOR_SUBAGENT_HINT = [
+  "如果本次任务有 advisor_consult 工具，可以把需要深入分析的问题交给参谋（纯文本模型，不能调用工具）。",
+  "参谋看不到工作区；调用时把必要的代码、diff、报错或背景放进 context。简单任务直接做，最终决定和执行仍由你完成。",
 ].join("\n");
 
 /** 发给参谋的系统提示：强调只做分析，不假装能读文件。 */
