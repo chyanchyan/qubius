@@ -44,7 +44,7 @@ import {
 } from "../edit-diff";
 import { estimateTokens, formatThinkingDuration } from "../thinking";
 import { formatToolDuration, summarizeTool } from "../tool-summary";
-import { currentTurnModel, currentTurnUsage, formatTurnUsageLabel } from "../turn-usage";
+import { activeDiscussionModel, currentTurnModel, currentTurnUsage, formatTurnUsageLabel } from "../turn-usage";
 import {
   groupTranscript,
   summarizeActivity,
@@ -214,12 +214,14 @@ export function Thread({
     [density, session.phase, session.messages],
   );
 
-  /* 运行指示里的模型：这一轮已经开始用某个模型就显示实际在跑的那个（切换配置
+  /* 运行指示里的模型：讨论运行中显示当前发言者的模型（参与者可以各用不同
+     模型）；其余情况这一轮已经开始用某个模型就显示实际在跑的那个（切换配置
      从下一轮生效），否则回退到当前配置。 */
   const runningModel = useMemo(
-    () => (session.phase === "running" ? currentTurnModel(session.messages ?? []) : undefined)
+    () => (session.phase === "running" ? activeDiscussionModel(session.discussion) : undefined)
+      ?? (session.phase === "running" ? currentTurnModel(session.messages ?? []) : undefined)
       ?? session.model,
-    [session.phase, session.messages, session.model],
+    [session.phase, session.discussion, session.messages, session.model],
   );
 
   /* 所有消息共用一次 now，相对时间每分钟更新；避免每条消息各起一个 interval。 */

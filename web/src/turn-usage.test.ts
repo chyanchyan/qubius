@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { currentTurnModel, currentTurnUsage, formatTurnUsageLabel } from "./turn-usage";
-import type { TokenUsage, Transcript } from "./api";
+import { activeDiscussionModel, currentTurnModel, currentTurnUsage, formatTurnUsageLabel } from "./turn-usage";
+import type { DiscussionParticipant, TokenUsage, Transcript } from "./api";
 
 function user(text: string): Transcript {
   return { id: `u-${text}`, role: "user", text };
@@ -108,4 +108,23 @@ test("currentTurnModel：不拿上一轮的模型", () => {
 test("currentTurnModel：没有带 model 的条目时返回 undefined", () => {
   assert.equal(currentTurnModel([]), undefined);
   assert.equal(currentTurnModel([user("继续"), thinking("先想想")]), undefined);
+});
+
+test("activeDiscussionModel：讨论运行中显示当前发言者的模型", () => {
+  const participants: DiscussionParticipant[] = [
+    { name: "gemini-4-neon", providerId: "p1", providerName: "gemini", model: "gemini-4-neon", effort: "high" },
+    { name: "deepseek-flash", providerId: "p2", providerName: "DS", model: "deepseek-flash", effort: "high" },
+  ];
+  assert.equal(
+    activeDiscussionModel({ phase: "running", participants, activeIndex: 0 }),
+    "gemini-4-neon",
+  );
+  assert.equal(
+    activeDiscussionModel({ phase: "running", participants, activeIndex: 1 }),
+    "deepseek-flash",
+  );
+  // 还没轮到任何参与者、讨论已结束或没有讨论时都返回 undefined，由调用方回退。
+  assert.equal(activeDiscussionModel({ phase: "running", participants }), undefined);
+  assert.equal(activeDiscussionModel({ phase: "completed", participants, activeIndex: 0 }), undefined);
+  assert.equal(activeDiscussionModel(undefined), undefined);
 });

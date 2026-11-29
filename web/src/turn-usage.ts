@@ -1,4 +1,4 @@
-import type { TokenUsage, Transcript } from "./api";
+import type { DiscussionState, TokenUsage, Transcript } from "./api";
 import {
   formatCompactTokens,
   hasTokenUsage,
@@ -66,6 +66,19 @@ export function currentTurnModel(messages: readonly Transcript[]): string | unde
     if (item.role === "assistant" && item.model) return item.model;
   }
   return undefined;
+}
+
+/**
+ * 讨论运行中当前发言者使用的模型。讨论允许每个参与者配不同模型，运行指示
+ * 不能沿用会话自身的 model（那是主对话的配置）；没有正在发言的参与者时返回
+ * undefined，由调用方继续回退。
+ */
+export function activeDiscussionModel(
+  discussion: Pick<DiscussionState, "phase" | "participants" | "activeIndex"> | undefined,
+): string | undefined {
+  if (!discussion || discussion.phase !== "running") return undefined;
+  if (discussion.activeIndex === undefined) return undefined;
+  return discussion.participants[discussion.activeIndex]?.model;
 }
 
 /**
