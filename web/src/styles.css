@@ -2203,10 +2203,16 @@ html[data-keyboard="true"] .composer {
   overscroll-behavior: contain;
 }
 
-/* 会话列表里的内联回答：紧贴所属行，和详情页输入区上方的面板区分开。 */
+/* 会话列表里的内联回答：紧贴所属行，和详情页输入区上方的面板区分开。
+   整张卡片交给外层 .thread 统一滚动，自己不再做滚动容器。卡片高度常常
+   超过列表可见区域，如果卡片自己 overflow-y:auto 且带 overscroll-behavior:
+   contain，手机上的滑动手势会被卡片吃掉：卡片被列表底边裁掉的按钮再也滑
+   不出来，而整块可见区域几乎都是卡片，没有别处可以拖。 */
 .permit-inline {
   margin: calc(4px * var(--control-scale)) 0 calc(2px * var(--control-scale));
-  max-height: min(50vh, 420px);
+  max-height: none;
+  overflow: visible;
+  overscroll-behavior: auto;
   border-color: color-mix(in srgb, var(--warn) 45%, var(--line));
 }
 
