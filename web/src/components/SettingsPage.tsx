@@ -1025,7 +1025,7 @@ export function SettingsPage() {
                 {provider.kind === "gemini"
                   ? "例如 gemini-2.5-pro、gemini-2.5-flash。"
                   : provider.kind === "agy"
-                    ? "先在下方「Antigravity（agy）登录」里登录；模型 ID 以 agy 中可用的为准。agy 只能用于 prl-role 只读角色和多模型讨论，不能作为对话主接口。"
+                    ? "先在下方「Antigravity（agy）登录」里登录；模型 ID 以 agy 中可用的为准。agy 只能用于 prl-role 只读角色、多模型讨论和普通对话里的只读参谋，不能作为对话主接口。"
                     : "模型名会原样传给接口。"}
               </p>
             </div>

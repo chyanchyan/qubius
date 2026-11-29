@@ -198,6 +198,88 @@ test("全局列表、改名置顶、搜索和非法输入", async () => {
   }
 });
 
+test("会话可以设置/清除 agy 参谋，非 agy 接口或错误模型被拒绝", async () => {
+  const harness = await startHarness();
+  try {
+    harness.settings.current.providers.push({
+      id: "agy1",
+      name: "Antigravity",
+      kind: "agy",
+      baseUrl: "",
+      apiKey: "",
+      models: ["gemini-4-neon-high"],
+    });
+    // 新建会话时就可以带参谋，第一轮直接挂载 agy_consult。
+    const created = await call<{
+      session: { agyAdvisor?: { providerId: string; providerName: string; model: string } };
+    }>(harness, "POST", "/api/projects/p1/sessions", {
+      prompt: "首轮带参谋",
+      providerId: "prov1",
+      model: "model-x",
+      effort: "high",
+      agyAdvisor: { providerId: "agy1", model: "gemini-4-neon-high" },
+    });
+    assert.equal(created.status, 201);
+    assert.deepEqual(created.data.session.agyAdvisor, {
+      providerId: "agy1",
+      providerName: "Antigravity",
+      model: "gemini-4-neon-high",
+    });
+
+    const id = await createSession(harness, "p1", "需要参谋");
+
+    const set = await call<{
+      session: { agyAdvisor?: { providerId: string; providerName: string; model: string } };
+    }>(harness, "PATCH", `/api/sessions/${id}`, {
+      agyAdvisor: { providerId: "agy1", model: "gemini-4-neon-high" },
+    });
+    assert.equal(set.status, 200);
+    assert.deepEqual(set.data.session.agyAdvisor, {
+      providerId: "agy1",
+      providerName: "Antigravity",
+      model: "gemini-4-neon-high",
+    });
+
+    // 组合请求里任一字段非法时整单拒绝，不能留下半截更新。
+    const beforeTitle = (await call<{ session: { title: string } }>(
+      harness, "GET", `/api/sessions/${id}`,
+    )).data.session.title;
+    const partial = await call(harness, "PATCH", `/api/sessions/${id}`, {
+      title: "不应保存的标题",
+      agyAdvisor: { providerId: "prov1", model: "model-x" },
+    });
+    assert.equal(partial.status, 400);
+    const afterTitle = (await call<{ session: { title: string } }>(
+      harness, "GET", `/api/sessions/${id}`,
+    )).data.session.title;
+    assert.equal(afterTitle, beforeTitle);
+
+    // 普通接口不能当参谋。
+    const badProvider = await call(harness, "PATCH", `/api/sessions/${id}`, {
+      agyAdvisor: { providerId: "prov1", model: "model-x" },
+    });
+    assert.equal(badProvider.status, 400);
+    // 模型必须在这套 agy 配置里。
+    const badModel = await call(harness, "PATCH", `/api/sessions/${id}`, {
+      agyAdvisor: { providerId: "agy1", model: "not-a-model" },
+    });
+    assert.equal(badModel.status, 400);
+    // 校验失败不覆盖已设置的参谋。
+    const stillSet = await call<{ session: { agyAdvisor?: { model: string } } }>(
+      harness, "GET", `/api/sessions/${id}`,
+    );
+    assert.equal(stillSet.data.session.agyAdvisor?.model, "gemini-4-neon-high");
+
+    const cleared = await call<{ session: { agyAdvisor?: unknown } }>(
+      harness, "PATCH", `/api/sessions/${id}`, { agyAdvisor: null },
+    );
+    assert.equal(cleared.status, 200);
+    assert.equal(cleared.data.session.agyAdvisor, undefined);
+  } finally {
+    await harness.close();
+  }
+});
+
 test("新建会话的初始标题取自用户首条消息原文", async () => {
   const harness = await startHarness();
   try {

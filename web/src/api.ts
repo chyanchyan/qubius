@@ -350,6 +350,13 @@ export interface QueueEntry {
   interjecting?: boolean;
 }
 
+/** 普通对话的 agy 参谋模型；只能绑定 agy 接口。旧版服务端没有这个字段。 */
+export interface AgyAdvisor {
+  providerId: string;
+  providerName: string;
+  model: string;
+}
+
 export interface Session {
   id: string;
   projectId: string;
@@ -358,6 +365,8 @@ export interface Session {
   providerName: string;
   model: string;
   effort: Effort;
+  /** 可选的 agy 参谋；设置后主模型可以调用 agy_consult 获取纯文本分析。 */
+  agyAdvisor?: AgyAdvisor;
   phase: Phase;
   summary: string;
   lastError?: string;
@@ -432,6 +441,8 @@ export function mergeSessionFrame(prev: Session | null, frame: Session): Session
   // 服务端用“没有 workflow（或为 undefined）”表示普通对话。可选字段在展开
   // 合并时会保留本地旧值，必须显式删掉，否则普通回合会继续显示上一轮工作流。
   if (!frame.workflow) delete merged.workflow;
+  // 关闭 agy 参谋后服务端不再下发该字段；显式删掉，否则本地会一直显示旧参谋。
+  if (!frame.agyAdvisor) delete merged.agyAdvisor;
   const historyStart = prev?.historyStart ?? 0;
   if (messages) {
     if (reset) {
@@ -1032,6 +1043,8 @@ export function createSession(projectId: string, body: {
   workflow?: WorkflowSkill;
   /** 显式标题；多模型对比等批量创建时用来区分同一批会话。 */
   title?: string;
+  /** 首轮就启用的 agy 参谋；缺省表示不启用。providerName 由服务端补全。 */
+  agyAdvisor?: { providerId: string; model: string };
 }, signal?: AbortSignal): Promise<{ session: Session }> {
   return request(`/api/projects/${projectId}/sessions`, { method: "POST", body: JSON.stringify(body) }, signal, UPLOAD_TIMEOUT_MS);
 }

@@ -1396,6 +1396,8 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   const [providerId, setProviderId] = useState("");
   const [model, setModel] = useState("");
   const [effort, setEffort] = useState<Effort>("high");
+  /* 首轮 agy 参谋；值为 `${providerId}\u0000${model}`，空串表示不启用。 */
+  const [advisorValue, setAdvisorValue] = useState("");
   /* 发送区选择的工作流；保持粘性，不因发送而重置。 */
   const [workflowMode, setWorkflowMode] = useState<WorkflowSkill | "">("");
   const [error, setError] = useState("");
@@ -2050,6 +2052,10 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     const draftText = prompt;
     const draftImages = attachments.images;
     const draftTexts = attachments.texts;
+    const [advisorProviderId, advisorModel] = advisorValue.split("\u0000");
+    const agyAdvisor = advisorProviderId && advisorModel
+      ? { providerId: advisorProviderId, model: advisorModel }
+      : undefined;
     let pending: PendingSession | null = null;
     try {
       // 正文末尾的 token 在本地立即生效：切换发送区选项，并作为显式 workflow
@@ -2076,6 +2082,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         effort,
         images: draftImages.length > 0 ? draftImages : undefined,
         workflow,
+        ...(agyAdvisor ? { agyAdvisor } : {}),
       });
       setPendingSessions((current) => current.filter((item) => item.id !== createdPending.id));
       /* 本地刚创建的会话与 GET 期间新增的会话同理：记录时间戳，避免在途的旧列表快照把它丢掉。 */
@@ -2097,7 +2104,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     } finally {
       setBusy(false);
     }
-  }, [attachments, draft.clearDraft, effort, go, model, projectId, prompt, providerId, reportActionError, setPrompt, workflowMode]);
+  }, [advisorValue, attachments, draft.clearDraft, effort, go, model, projectId, prompt, providerId, reportActionError, setPrompt, workflowMode]);
 
   /* 多模型对比：同一个 prompt/附件，按用户选的模型各建一个独立会话。
      这里只负责“建一个”，选择、逐个调用和汇总由 MultiModelRun 负责。 */
@@ -2156,6 +2163,20 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         })
         .catch((reason) => reportActionError(reason instanceof Error ? reason.message : "无法保存授权级别"));
     };
+    // 首轮 agy 参谋：只列 agy 接口；主模型负责工具和文件修改，参谋只返回文本分析。
+    const agyProviders = (settings?.providers ?? []).filter((item) => item.kind === "agy");
+    const advisorOptions = [
+      { value: "", label: "无 agy 参谋" },
+      ...agyProviders.flatMap((item) => item.models.map((advisorModel) => ({
+        value: `${item.id}\u0000${advisorModel}`,
+        label: `${item.name} · ${advisorModel}`,
+      }))),
+    ];
+    // 选好后设置页删掉了该接口：保留一个占位项，避免选择器显示内部值。
+    if (advisorValue && !advisorOptions.some((option) => option.value === advisorValue)) {
+      advisorOptions.push({ value: advisorValue, label: "已删除的 agy 参谋（不可用）" });
+    }
+    const showAdvisor = agyProviders.length > 0 || Boolean(advisorValue);
     return (
       <>
         <ChipSelect
@@ -2199,6 +2220,15 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
             options={PERMISSION_OPTIONS}
             onChange={changePermission}
           />
+          {showAdvisor && (
+            <ChipSelect
+              ariaLabel="agy 参谋"
+              title="agy 只做纯文本分析，不调用工具；工具调用和文件修改仍由当前模型完成"
+              value={advisorValue}
+              options={advisorOptions}
+              onChange={setAdvisorValue}
+            />
+          )}
         </div>
         <div className="composer-config-drawer">
           <ComposerConfig
@@ -2217,6 +2247,12 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
                 disabled: modelOptions.length === 0,
                 onChange: setModel,
               },
+              ...(showAdvisor ? [{
+                label: "agy 参谋",
+                value: advisorValue,
+                options: advisorOptions,
+                onChange: setAdvisorValue,
+              }] : []),
               {
                 label: "授权",
                 value: project?.permission ?? "",
@@ -2229,7 +2265,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         </div>
       </>
     );
-  }, [providerOptions, modelOptions, providerId, model, effort, project, projectId, reportActionError, settings, workflowMode]);
+  }, [advisorValue, providerOptions, modelOptions, providerId, model, effort, project, projectId, reportActionError, settings, workflowMode]);
 
   /* 窄屏顶栏只留返回图标，其余入口收进「更多」，避免文字按钮把标题挤没。
      宽屏仍用原来的文字按钮，行为不变。 */
@@ -3483,6 +3519,16 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
     }
   }, [sessionId]);
 
+  /* agy 参谋只影响下一轮：服务端在轮间发现配置变化后会重启 query。 */
+  const onAdvisorChange = useCallback(async (agyAdvisor: { providerId: string; model: string } | null) => {
+    try {
+      const data = await patchSession(sessionId, { agyAdvisor });
+      setSession(data.session);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "无法切换 agy 参谋");
+    }
+  }, [sessionId]);
+
   /* 一轮结束后重新允许失败提示；运行中/完成时不显示。 */
   useEffect(() => {
     if (session?.phase !== "failed" && session?.phase !== "stopped") setFailureDismissed(false);
@@ -3513,6 +3559,33 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
     };
     const changeModel = (model: string) => void onConfigChange({ model });
     const changeEffort = (effort: string) => void onConfigChange({ effort: effort as Effort });
+    // agy 参谋：只列出 agy 接口；主模型负责工具和文件修改，参谋只返回文本分析。
+    const agyProviders = (settings?.providers ?? []).filter((item) => item.kind === "agy");
+    const advisorOptions: Array<{ value: string; label: string }> = [
+      { value: "", label: "无 agy 参谋" },
+      ...agyProviders.flatMap((item) => item.models.map((model) => ({
+        value: `${item.id}\u0000${model}`,
+        label: `${item.name} · ${model}`,
+      }))),
+    ];
+    const advisor = session.agyAdvisor;
+    const advisorValue = advisor ? `${advisor.providerId}\u0000${advisor.model}` : "";
+    if (advisor && !advisorOptions.some((option) => option.value === advisorValue)) {
+      advisorOptions.push({
+        value: advisorValue,
+        label: `${advisor.providerName || advisor.providerId} · ${advisor.model}（不可用）`,
+      });
+    }
+    const showAdvisor = agyProviders.length > 0 || Boolean(advisor);
+    const changeAdvisor = (value: string) => {
+      if (!value) {
+        void onAdvisorChange(null);
+        return;
+      }
+      const [providerId, model] = value.split("\u0000");
+      if (!providerId || !model) return;
+      void onAdvisorChange({ providerId, model });
+    };
     const changePermission = (next: string) => {
       // 用户手动保存后，丢弃仍在途的项目权限拉取；连续保存只认最新响应。
       const seq = ++permissionSeq.current;
@@ -3565,6 +3638,16 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
             options={PERMISSION_OPTIONS}
             onChange={changePermission}
           />
+          {/* 和接口/模型/授权一样放在 inline 容器里：窄屏由配置抽屉统一展示。 */}
+          {showAdvisor && (
+            <ChipSelect
+              ariaLabel="agy 参谋"
+              title="agy 只做纯文本分析，不调用工具；工具调用和文件修改仍由当前模型完成"
+              value={advisorValue}
+              options={advisorOptions}
+              onChange={changeAdvisor}
+            />
+          )}
         </div>
         <div className="composer-config-drawer">
           <ComposerConfig
@@ -3582,6 +3665,12 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
                 disabled: !session.model,
                 onChange: changeModel,
               },
+              ...(showAdvisor ? [{
+                label: "agy 参谋",
+                value: advisorValue,
+                options: advisorOptions,
+                onChange: changeAdvisor,
+              }] : []),
               {
                 label: "授权",
                 value: permission || "",
@@ -3600,9 +3689,13 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
     session?.model,
     session?.effort,
     session?.projectId,
+    session?.agyAdvisor?.providerId,
+    session?.agyAdvisor?.providerName,
+    session?.agyAdvisor?.model,
     settings,
     permission,
     onConfigChange,
+    onAdvisorChange,
     workflowMode,
   ]);
 

@@ -49,7 +49,7 @@ curl -H "X-Qubius-Token: $(cat .qubius/data/auth-token)" http://127.0.0.1:8787/a
 
 接口类型有三种。**Anthropic 兼容**（默认）：地址作为 `ANTHROPIC_BASE_URL` 传给 Agent SDK。**Gemini**：只填 Gemini API key 和模型名；服务端在本机回环地址起一个适配服务，把 Anthropic Messages 请求翻译成 Gemini 原生 `generateContent`（含流式响应、工具调用、图片和 token 用量），再把结果翻译回 Anthropic 格式。Gemini 地址会自动补 `/v1beta`，一般保持默认的 `https://generativelanguage.googleapis.com`。修改接口类型或地址时，留空的密钥会沿用原来的值，不需要重新填写。agy 不使用地址和密钥，切到 agy 时这两项会被清空；从 agy 切回其它类型需要重新填写地址和密钥。
 
-**Antigravity（agy）**：走本机安装的 Antigravity CLI 无头模式（`agy --input-format stream-json --output-format stream-json --model <id>`），不需要填地址或 API key，只填模型 ID（以 `agy` 中可用的为准）。首次使用前在设置页的「Antigravity（agy）登录」里完成 Google 登录（也可以直接在终端运行一次 `agy`）；服务进程会按 `AGY_BIN` → `PATH` → `~/.local/bin/agy` 的顺序查找二进制。agy 接口目前只支持**纯文本只读**的调用：prl-role 的编排、子审核、集成审核三个角色，以及多模型讨论（discuss / dis-prl）的所有发言。每次调用都在空临时目录里以 plan 模式运行，并禁用 slash/skill 展开；审核拿到的 diff 里会额外附上未跟踪文件的内容（有大小上限）。执行角色、普通对话、定时任务和多模型对比需要改文件或走 SDK，本版不接 agy，也不能把 agy 作为对话主接口。注意：如果你使用的是面向个人消费者的 Antigravity 套餐，把 agy 包装进第三方应用（如 qubius）属于服务条款的灰色地带，请自行评估合规性后再使用。
+**Antigravity（agy）**：走本机安装的 Antigravity CLI 无头模式（`agy --input-format stream-json --output-format stream-json --model <id>`），不需要填地址或 API key，只填模型 ID（以 `agy` 中可用的为准）。首次使用前在设置页的「Antigravity（agy）登录」里完成 Google 登录（也可以直接在终端运行一次 `agy`）；服务进程会按 `AGY_BIN` → `PATH` → `~/.local/bin/agy` 的顺序查找二进制。agy 接口目前只支持**纯文本只读**的调用：prl-role 的编排、子审核、集成审核三个角色，以及多模型讨论（discuss / dis-prl）的所有发言。每次调用都在空临时目录里运行，并禁用 slash/skill 展开；审核拿到的 diff 里会额外附上未跟踪文件的内容（有大小上限）。agy 被严格限制为纯文本问答：除了继续传 plan 模式，还会用会话级 `--settings` 拒绝文件读写、命令、网络和 MCP 权限，并在临时工作区写入一个匹配所有工具的 `PreToolUse` hook，对任何工具调用直接返回 deny。因此即使 agy 在 `--disable-slash-commands` 下不再受 plan 模式约束，或者将来新增了权限命名空间之外的工具，也无法读写文件、执行命令或访问网络。执行角色、定时任务和多模型对比需要改文件或走 SDK，本版不接 agy；agy 也不能作为对话主接口，但可以在普通对话里作为只读的「agy 参谋」（见下）。注意：如果你使用的是面向个人消费者的 Antigravity 套餐，把 agy 包装进第三方应用（如 qubius）属于服务条款的灰色地带，请自行评估合规性后再使用。
 
 qubius 不维护自己的代理设置：服务端和 Agent SDK 子进程都原样继承服务进程的 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` 等环境变量。Node 22.21+ 下服务端内置 `fetch` 靠 `NODE_USE_ENV_PROXY` 开关生效，qubius 启动时如果没设置会自动补成 `1`（显式设为 `0` 可让服务端请求忽略代理环境变量）。出站路由完全由机器或部署环境决定，需要按目标域名分流时由本机/内网的代理路由统一处理；没有配置代理时直接连接。Gemini 适配层、「测试」和「查询余额」的服务端请求也遵循同一套环境变量。旧设置文件里的 `proxy` 字段和每套接口的 `systemProxy` 字段会被忽略，下次保存设置时清除。
 
@@ -89,6 +89,10 @@ git 项目每次新建对话会执行 `git worktree add`，目录固定为 `<dat
 
 同一对话可随时切换接口、模型和 effort，下一轮生效，上下文保留；只改变之后的模型调用，不改历史。运行时在轮间检测配置变化并重启底层 query（`resume` 接上上下文）。只改同一套 Anthropic 兼容接口的地址或 key 不会重启已有对话，需要新开对话、重启服务，或换到另一套再切回；Gemini 接口由本机适配层在每次请求时读取最新配置，改完立即生效。
 
+### agy 参谋
+
+会话的配置 chips 里可以选择一个 agy 模型作为「参谋」（只列出 agy 接口；没有 agy 接口时不显示这一项）；在项目页新建对话时也可以直接选，首轮就生效。设置后，主模型（当前接口/模型）仍然负责工具调用、文件修改和命令执行，并额外获得一个只读的 `agy_consult` 工具：需要复杂推演、第二意见或大段审阅时，主模型把问题连同必要的代码/diff/背景交给 agy，拿回纯文本结论。agy 看不到工作区，也不会修改任何东西；参谋调用在所有权限级别下直接放行，不需要逐次确认。切换参谋在下一轮生效；参谋接口被删除或改成非 agy 类型后自动失效，不阻断主对话。
+
 ### 普通对话的会话记忆
 
 设置页的「普通对话记忆」开关默认关闭。开启后只对内置「普通对话」项目生效，下一轮对话开始挂载：
@@ -122,7 +126,7 @@ agent 用 Bash 的 `run_in_background` 启动下载、安装等耗时命令后�
 会话相关接口：
 
 - `GET /api/sessions?q=<关键词>`：全部项目的会话；搜索标题、摘要和正文。
-- `PATCH /api/sessions/<id>`：改名、置顶，或改 `providerId` / `model` / `effort`。
+- `PATCH /api/sessions/<id>`：改名、置顶，或改 `providerId` / `model` / `effort`；`agyAdvisor: { providerId, model }` 设置 agy 参谋（必须是 agy 接口和该配置里的模型），`agyAdvisor: null` 关闭。
 - `POST /api/sessions/<id>/messages`：body `{ prompt, images?, workflow?, interject? }`。`interject: true` 是插话，立即交给正在跑的 agent；缺省是排队，当前轮结束后再执行。
 - `GET /api/sessions/<id>/queue/<promptId>`：读取未被取走的排队消息完整正文，用于编辑。
 - `PATCH /api/sessions/<id>/queue/<promptId>`：body `{ text }`，改写排队消息正文（消息还没写进对话记录）。

@@ -376,6 +376,16 @@ export interface PendingRequest {
   expiresAt?: string;
 }
 
+/**
+ * 普通对话里的 agy「分析推理层」：主模型照常调用工具，需要时通过
+ * agy_consult 工具向这个 agy 模型要纯文本分析。只能绑定 agy 接口。
+ */
+export interface AgyAdvisor {
+  providerId: string;
+  providerName: string;
+  model: string;
+}
+
 export interface SessionCore {
   id: string;
   projectId: string;
@@ -390,6 +400,8 @@ export interface SessionCore {
   providerName: string;
   model: string;
   effort: Effort;
+  /** 可选的 agy 参谋模型；设置后这一轮会挂载只读的 agy_consult 工具。 */
+  agyAdvisor?: AgyAdvisor;
   cwd: string;
   branch?: string;
   git: boolean;
@@ -487,6 +499,8 @@ export interface SessionSummary {
   providerName: string;
   model: string;
   effort: Effort;
+  /** 可选的 agy 参谋模型；旧会话没有这个字段。 */
+  agyAdvisor?: AgyAdvisor;
   phase: Phase;
   summary: string;
   lastError?: string;

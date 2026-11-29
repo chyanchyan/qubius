@@ -126,7 +126,9 @@ import { TerminalLimitError } from "./terminal.js";
 import type { TerminalController } from "./terminal-http.js";
 import {
   isEffort,
+  type AgyAdvisor,
   type DiscussionParticipant,
+  type Effort,
   type ImageMediaType,
   type ImageRef,
   type ProjectInfo,
@@ -1375,7 +1377,7 @@ export function createAppServer(options: {
         const provider = findProvider(ctx.settings.current, providerId);
         if (!provider) throw new HttpError(400, "先选择一套接口配置");
         if (providerKind(provider) === "agy") {
-          throw new HttpError(400, "agy 接口只能用于 prl-role 角色和多模型讨论，不能作为对话主接口");
+          throw new HttpError(400, "agy 接口只能用于 prl-role 角色、多模型讨论和普通对话的 agy 参谋，不能作为对话主接口");
         }
         const model = typeof body.model === "string" ? body.model.trim() : "";
         if (!provider.models.includes(model)) throw new HttpError(400, "模型不在这套配置里");
@@ -1876,42 +1878,56 @@ export function createAppServer(options: {
       if (!action && method === "PATCH") {
         const session = requireWritableSession(store, id);
         const body = asRecord(await readJson(req));
-        let updated = session;
         try {
-          if (body.title !== undefined || body.pinned !== undefined) {
-            updated = store.updateMeta(id, {
-              title: body.title === undefined ? undefined : body.title as string,
-              pinned: body.pinned === undefined ? undefined : body.pinned as boolean,
-            });
+          // 先校验全部字段，再统一提交；任一字段非法时不能留下半截更新。
+          const title = body.title;
+          if (title !== undefined && (typeof title !== "string" || !title.trim())) {
+            throw new HttpError(400, "标题不能为空");
           }
+          const pinned = body.pinned;
+          if (pinned !== undefined && typeof pinned !== "boolean") {
+            throw new HttpError(400, "pinned 必须是布尔值");
+          }
+
+          let runConfig: { providerId: string; providerName: string; model: string; effort: Effort } | undefined;
           if (body.providerId !== undefined || body.model !== undefined || body.effort !== undefined) {
-            const providerId = body.providerId === undefined ? updated.providerId : body.providerId;
+            const providerId = body.providerId === undefined ? session.providerId : body.providerId;
             if (typeof providerId !== "string") throw new HttpError(400, "providerId 必须是字符串");
             const provider = findProvider(ctx.settings.current, providerId);
             if (!provider) throw new HttpError(400, "接口配置不存在");
             if (providerKind(provider) === "agy") {
-              throw new HttpError(400, "agy 接口只能用于 prl-role 角色和多模型讨论，不能作为对话主接口");
+              throw new HttpError(400, "agy 接口只能用于 prl-role 角色、多模型讨论和普通对话的 agy 参谋，不能作为对话主接口");
             }
-            const model = body.model === undefined ? updated.model : body.model;
+            const model = body.model === undefined ? session.model : body.model;
             if (typeof model !== "string" || !provider.models.includes(model)) {
               throw new HttpError(400, "模型不在这套配置里");
             }
-            const effort = body.effort === undefined ? updated.effort : body.effort;
+            const effort = body.effort === undefined ? session.effort : body.effort;
             if (!isEffort(effort)) throw new HttpError(400, "effort 必须是 low、medium、high、xhigh 或 max");
-            updated = store.updateRunConfig(id, {
-              providerId: provider.id,
-              providerName: provider.name,
-              model,
-              effort,
+            runConfig = { providerId: provider.id, providerName: provider.name, model, effort };
+          }
+
+          const advisor = body.agyAdvisor === undefined
+            ? undefined
+            : readAgyAdvisor(body.agyAdvisor, ctx.settings.current);
+
+          // 校验通过后再提交；store 的更新方法本身也会再校验一次。
+          let updated = session;
+          if (title !== undefined || pinned !== undefined) {
+            updated = store.updateMeta(id, {
+              title: title === undefined ? undefined : title as string,
+              pinned: pinned === undefined ? undefined : pinned as boolean,
             });
           }
+          if (runConfig) updated = store.updateRunConfig(id, runConfig);
+          if (advisor !== undefined) updated = store.updateAgyAdvisor(id, advisor);
+          if (updated === session) throw new HttpError(400, "没有可更新的字段");
+          sendJson(res, 200, { session: withQueue(store.summary(id, true)) });
+          return;
         } catch (error) {
           if (error instanceof HttpError) throw error;
           throw new HttpError(400, error instanceof Error ? error.message : "更新失败");
         }
-        if (updated === session) throw new HttpError(400, "没有可更新的字段");
-        sendJson(res, 200, { session: withQueue(store.summary(id, true)) });
-        return;
       }
       if (!action && method === "DELETE") {
         await deleteSession(id, ctx);
@@ -2076,10 +2092,12 @@ export async function createSession(
   if (!provider) throw new HttpError(400, "先选择一套接口配置");
   const model = typeof record.model === "string" ? record.model.trim() : "";
   if (!provider.models.includes(model)) throw new HttpError(400, "模型不在这套配置里");
-  // agy 只能用于 prl-role 只读角色和多模型讨论，不能作为对话主接口。
+  // agy 只能用于 prl-role 只读角色、多模型讨论和普通对话参谋，不能作为对话主接口。
   if (providerKind(provider) === "agy") {
-    throw new HttpError(400, "agy 接口只能用于 prl-role 角色和多模型讨论，不能作为对话主接口");
+    throw new HttpError(400, "agy 接口只能用于 prl-role 角色、多模型讨论和普通对话的 agy 参谋，不能作为对话主接口");
   }
+  // 首轮就可以带 agy 参谋；null 与省略都表示不启用。
+  const advisor = readAgyAdvisor(record.agyAdvisor, ctx.settings.current);
   const fake = envFlag("QUBIUS_FAKE_AGENT");
   if (!fake && !provider.apiKey.trim()) throw new HttpError(400, "这套配置还没有 API key");
   // 隔离项目每个对话有独立目录，多个对话可以同时进行。
@@ -2167,6 +2185,7 @@ export async function createSession(
     providerName: provider.name,
     model,
     effort,
+    ...(advisor ? { agyAdvisor: advisor } : {}),
     cwd,
     branch,
     git: info.git,
@@ -2741,6 +2760,7 @@ async function forkSession(
         providerName: latest.providerName,
         model: latest.model,
         effort: latest.effort,
+        ...(latest.agyAdvisor ? { agyAdvisor: latest.agyAdvisor } : {}),
         cwd,
         branch,
         git: info.git,
@@ -2872,6 +2892,33 @@ function readPrompt(body: unknown): PromptInput {
     ...(rawWorkflow !== undefined ? { workflow: rawWorkflow } : {}),
     ...(record.interject === true ? { interject: true } : {}),
   };
+}
+
+/**
+ * 读取并校验 agy 参谋：缺省返回 undefined，显式 null 表示关闭。
+ * 只能绑定 agy 接口，模型必须在该配置的模型列表里。
+ */
+function readAgyAdvisor(
+  value: unknown,
+  settings: StoredSettings,
+): AgyAdvisor | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new HttpError(400, "agyAdvisor 必须是对象或 null");
+  }
+  const record = value as Record<string, unknown>;
+  const providerId = typeof record.providerId === "string" ? record.providerId.trim() : "";
+  const provider = findProvider(settings, providerId);
+  if (!provider) throw new HttpError(400, "参谋接口配置不存在");
+  if (providerKind(provider) !== "agy") {
+    throw new HttpError(400, "agy 参谋必须绑定 agy 接口");
+  }
+  const model = typeof record.model === "string" ? record.model.trim() : "";
+  if (!model || !provider.models.includes(model)) {
+    throw new HttpError(400, "参谋模型不在这套配置里");
+  }
+  return { providerId: provider.id, providerName: provider.name, model };
 }
 
 /** 请求体里的显式工作流；只接受已知的几种。 */

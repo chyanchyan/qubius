@@ -52,6 +52,12 @@ const PATH_FIELDS = ["file_path", "path", "notebook_path", "target_file"];
  */
 const SESSION_MEMORY_TOOL_PREFIX = "mcp__qubius-memory__";
 
+/**
+ * agy 参谋工具（mcp__qubius-agy__agy_consult）。只读的纯文本分析，不碰工作区，
+ * 同样在所有权限级别下直接放行。服务器同名常量见 agy-advisor.ts。
+ */
+const AGY_ADVISOR_TOOL_PREFIX = "mcp__qubius-agy__";
+
 export function isPermission(value: unknown): value is PermissionLevel {
   return typeof value === "string" && (PERMISSIONS as readonly string[]).includes(value);
 }
@@ -72,6 +78,13 @@ export function decideTool(options: {
   // 必须确认来源是 SDK：项目配置里的同名 MCP server 不能借这个前缀自动放行。
   if (
     options.toolName.startsWith(SESSION_MEMORY_TOOL_PREFIX)
+    && options.mcpServer?.source === "sdk"
+  ) {
+    return "allow";
+  }
+  // agy 参谋同样是只读的纯文本调用；避免每次咨询都弹授权确认。
+  if (
+    options.toolName.startsWith(AGY_ADVISOR_TOOL_PREFIX)
     && options.mcpServer?.source === "sdk"
   ) {
     return "allow";

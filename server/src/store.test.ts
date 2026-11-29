@@ -1002,6 +1002,47 @@ test("updateRunConfig 改 provider/model/effort 后 summary 与落盘都更新",
   }
 });
 
+test("updateAgyAdvisor 设置/清除参谋后 summary 与落盘都更新", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "跑起来"));
+
+    const updated = store.updateAgyAdvisor("s1", {
+      providerId: "agy1",
+      providerName: "Antigravity",
+      model: "gemini-4-neon-high",
+    });
+    assert.deepEqual(updated.agyAdvisor, {
+      providerId: "agy1",
+      providerName: "Antigravity",
+      model: "gemini-4-neon-high",
+    });
+    assert.deepEqual(store.summary("s1").agyAdvisor, updated.agyAdvisor);
+
+    await store.flush();
+    assert.deepEqual(readSession(dataDir, "s1").agyAdvisor, updated.agyAdvisor);
+
+    // 重新加载后仍保留；然后清除。
+    const reloaded = new Store(dataDir);
+    assert.deepEqual(reloaded.require("s1").agyAdvisor, updated.agyAdvisor);
+    reloaded.updateAgyAdvisor("s1", null);
+    assert.equal(reloaded.summary("s1").agyAdvisor, undefined);
+
+    assert.throws(
+      () => reloaded.updateAgyAdvisor("s1", { providerId: "agy1", providerName: "Antigravity", model: "  " }),
+      /参谋模型不能为空/,
+    );
+    // 校验失败不落半截改动（此时参谋已经被清除）。
+    assert.equal(reloaded.require("s1").agyAdvisor, undefined);
+    await reloaded.flush();
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("updateMeta 接受任意长度标题，只拒绝空标题", async () => {
   const dataDir = tempDir();
   let store: Store | undefined;
@@ -1985,6 +2026,7 @@ test("createBranch 建立不排队的分叉会话并立即落盘广播", async (
       providerName: "服务商",
       model: "model-x",
       effort: "high",
+      agyAdvisor: { providerId: "agy1", providerName: "Antigravity", model: "gemini-4-neon-high" },
       cwd: "/tmp/project",
       git: false,
       messages,
@@ -2010,10 +2052,17 @@ test("createBranch 建立不排队的分叉会话并立即落盘广播", async (
     assert.equal(branch.runEndedAt, undefined);
     assert.deepEqual(branch.messages, messages);
     assert.equal(branch.summary, "分叉对话");
+    assert.deepEqual(branch.agyAdvisor, {
+      providerId: "agy1",
+      providerName: "Antigravity",
+      model: "gemini-4-neon-high",
+    });
     assert.equal(events.some((event) => event.id === "f1"), true);
 
     await store.flush();
-    assert.equal(readSession(dataDir, "f1").messages.length, 2);
+    const saved = readSession(dataDir, "f1");
+    assert.equal(saved.messages.length, 2);
+    assert.deepEqual(saved.agyAdvisor, branch.agyAdvisor);
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }

@@ -1,10 +1,17 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import {
+  AGY_TEXT_ONLY_DENY_RULES,
+  agyTextOnlySettings,
   callAgyText,
   defaultFindAgy,
   mapAgyUsage,
   parseAgyStream,
+  prepareAgyTextOnlyWorkspace,
   type AgyRunInput,
   type AgyRunResult,
   type AgyRunner,
@@ -108,6 +115,7 @@ test("callAgyText：拼接 system prompt，argv 带 --model，stdin 是 stream-j
   assert.deepEqual(captured.argv.slice(1), [
     "--mode", "plan",
     "--disable-slash-commands",
+    "--settings", agyTextOnlySettings(),
     "--input-format", "stream-json",
     "--output-format", "stream-json",
     "--model", "antigravity-pro",
@@ -115,6 +123,43 @@ test("callAgyText：拼接 system prompt，argv 带 --model，stdin 是 stream-j
   const payload = JSON.parse(captured.stdin) as { event: string; message: { content: string } };
   assert.equal(payload.event, "user");
   assert.equal(payload.message.content, "你是审阅者\n\n结论：PASS");
+});
+
+test("agyTextOnlySettings：拒绝文件、命令、网络和 MCP 操作", () => {
+  const parsed = JSON.parse(agyTextOnlySettings()) as {
+    permissions: { allow: string[]; ask: string[]; deny: string[] };
+  };
+  assert.deepEqual(parsed.permissions.allow, []);
+  assert.deepEqual(parsed.permissions.ask, []);
+  assert.deepEqual(parsed.permissions.deny, [...AGY_TEXT_ONLY_DENY_RULES]);
+  assert.ok(parsed.permissions.deny.includes("command(*)"));
+  assert.ok(parsed.permissions.deny.includes("read_file(*)"));
+  assert.ok(parsed.permissions.deny.includes("mcp(*)"));
+});
+
+test("prepareAgyTextOnlyWorkspace：写 PreToolUse 拒绝 hook，脚本无条件 deny", () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "qubius-agy-test-"));
+  try {
+    prepareAgyTextOnlyWorkspace(cwd);
+    const agents = path.join(cwd, ".agents");
+    const hooks = JSON.parse(fs.readFileSync(path.join(agents, "hooks.json"), "utf8")) as {
+      "qubius-text-only": {
+        PreToolUse: Array<{ matcher: string; hooks: Array<{ command: string }> }>;
+      };
+    };
+    const group = hooks["qubius-text-only"].PreToolUse[0]!;
+    assert.equal(group.matcher, "*");
+    assert.match(group.hooks[0]!.command, /deny-all\.mjs/);
+    const output = execFileSync(process.execPath, [path.join(agents, "deny-all.mjs")], {
+      input: JSON.stringify({ hookEventName: "PreToolUse" }),
+      encoding: "utf8",
+    });
+    const decision = JSON.parse(output) as { decision: string; reason: string };
+    assert.equal(decision.decision, "deny");
+    assert.match(decision.reason, /纯文本/);
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
 });
 
 test("callAgyText：response 为空时退回累计的 step_update.text_delta", async () => {

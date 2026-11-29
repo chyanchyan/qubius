@@ -6,6 +6,7 @@ import test from "node:test";
 import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
   approvalInput,
+  agyAdvisorMounted,
   approvalRequiresExpand,
   canRemember,
   clearRemembered,
@@ -366,6 +367,23 @@ test("runConfigChanged：任一配置字段变化都返回 true", () => {
   assert.equal(runConfigChanged(config, { ...config, providerId: "p2" }), true);
   assert.equal(runConfigChanged(config, { ...config, model: "m2" }), true);
   assert.equal(runConfigChanged(config, { ...config, effort: "low" }), true);
+
+  const advisor = { providerId: "agy1", providerName: "Antigravity", model: "gemini-4-neon-high" };
+  assert.equal(runConfigChanged(config, { ...config, agyAdvisor: advisor }), true);
+  const withAdvisor: RunConfig = { ...config, agyAdvisorKey: "agy1\u0000gemini-4-neon-high" };
+  assert.equal(runConfigChanged(withAdvisor, { ...config, agyAdvisor: advisor }), false);
+  assert.equal(
+    runConfigChanged(withAdvisor, { ...config, agyAdvisor: { ...advisor, model: "gemini-4-neon-low" } }),
+    true,
+  );
+});
+
+test("agyAdvisorMounted：接口被删除或改成非 agy 后不再挂载", () => {
+  const advisor = { providerId: "agy1", providerName: "Antigravity", model: "gemini-4-neon-high" };
+  assert.equal(agyAdvisorMounted(undefined, () => "agy"), false);
+  assert.equal(agyAdvisorMounted(advisor, undefined), false);
+  assert.equal(agyAdvisorMounted(advisor, () => "anthropic"), false);
+  assert.equal(agyAdvisorMounted(advisor, () => "agy"), true);
 });
 
 test("中途改 model/effort 后下一轮用新配置重启，不会误判失败", async () => {

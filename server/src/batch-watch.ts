@@ -1043,9 +1043,9 @@ export async function handleBatchWatchRoutes(ctx: FeatureContext): Promise<Featu
         const providerId = typeof body.providerId === "string" ? body.providerId.trim() : "";
         const provider = findProvider(ctx.settings.current, providerId);
         if (!provider) throw new BatchWatchError(400, "先选择一套审核模型的接口配置");
-        // 监听的整合审核会新建普通对话；agy 只能用于 prl-role 只读角色和讨论。
+        // 监听的整合审核会新建普通对话；agy 不能作为这里的审核模型。
         if (providerKind(provider) === "agy") {
-          throw new BatchWatchError(400, "agy 接口只能用于 prl-role 角色和多模型讨论，不能作为监听整合的审核模型");
+          throw new BatchWatchError(400, "agy 接口不能作为监听整合的审核模型；它只能用于 prl-role 角色、多模型讨论和普通对话参谋");
         }
         const model = typeof body.model === "string" ? body.model.trim() : "";
         if (!provider.models.includes(model)) throw new BatchWatchError(400, "审核模型不在这套配置里");
