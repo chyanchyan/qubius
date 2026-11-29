@@ -1,4 +1,5 @@
 import type { OutgoingImage, Session, Transcript } from "./api";
+import { localId } from "./local-id";
 
 /**
  * 发送消息的本地乐观渲染。
@@ -7,15 +8,6 @@ import type { OutgoingImage, Session, Transcript } from "./api";
  * 这里先在本地记录末尾放一条带 `status: "sending"` 的临时用户消息，POST
  * 返回后由真实条目整体替换；失败则删掉临时条目并恢复输入区。
  */
-
-/** 乐观条目的 id 前缀独立于服务端 UUID，不会与真实消息冲突。 */
-const LOCAL_ID_PREFIX = "local-";
-
-function localId(): string {
-  const uuid = globalThis.crypto?.randomUUID?.();
-  if (uuid) return `${LOCAL_ID_PREFIX}${uuid}`;
-  return `${LOCAL_ID_PREFIX}${Date.now()}-${Math.random().toString(36).slice(2)}`;
-}
 
 export function isOptimistic(item: Transcript): boolean {
   return item.status === "sending";

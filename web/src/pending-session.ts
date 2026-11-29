@@ -1,4 +1,5 @@
 import type { Session } from "./api";
+import { localId } from "./local-id";
 
 /**
  * 项目页发送后、服务端创建完成前的本地占位行。
@@ -19,12 +20,6 @@ export interface PendingSession {
    * 只有“之后新出现”的同标题会话才算这一条，避免把旧会话误认成新对话。
    */
   knownIds: ReadonlySet<string>;
-}
-
-function localId(): string {
-  const uuid = globalThis.crypto?.randomUUID?.();
-  if (uuid) return `local-${uuid}`;
-  return `local-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
 /** 只发图片、没有文字时的占位标题，与服务端 createSession 一致。 */

@@ -103,6 +103,7 @@ import {
   readStoredFontPercent,
   stepFontPercent,
 } from "./text-scale";
+import { isStaleChunkError } from "./chunk-error";
 import { setBaseTitle } from "./title";
 import { useDraftPersistence } from "./useDraftPersistence";
 import { useEventStream } from "./useEventStream";
@@ -237,22 +238,25 @@ function RouteFocus({
  * 可恢复提示，页面框架和导航仍然可用。同步渲染的项目/对话页不经过这个
  * boundary，它们的错误照旧向上冒泡。
  */
-class RouteErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
-  state = { failed: false };
+class RouteErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean; error: unknown }> {
+  state: { failed: boolean; error: unknown } = { failed: false, error: null };
 
-  static getDerivedStateFromError(): { failed: boolean } {
-    return { failed: true };
+  static getDerivedStateFromError(error: unknown): { failed: boolean; error: unknown } {
+    return { failed: true, error };
   }
 
   componentDidCatch(error: Error): void {
-    console.error("页面资源加载失败，提示用户刷新", error);
+    console.error("懒加载页面出错，提示用户刷新", error);
   }
 
   render() {
     if (!this.state.failed) return this.props.children;
+    /* 懒加载 chunk 404 才提示「资源已更新」；页面自身的渲染异常刷新也解决
+       不了，换一条准确的提示，避免把代码 bug 误报成发布导致的资源过期。 */
+    const staleChunk = isStaleChunkError(this.state.error);
     return (
       <ErrorState
-        message="页面资源已更新，请刷新后继续使用。"
+        message={staleChunk ? "页面资源已更新，请刷新后继续使用。" : "页面出错了，请刷新页面后重试。"}
         retryLabel="刷新页面"
         onRetry={() => window.location.reload()}
       />

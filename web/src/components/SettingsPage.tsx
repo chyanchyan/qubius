@@ -37,6 +37,7 @@ import {
   type ProviderPricing,
 } from "../api-usage";
 import { effortOptionLabel } from "../format";
+import { localId } from "../local-id";
 import { Notice, SecretInput, useDialogs } from "../ui";
 import { PushSettings } from "./PushSettings";
 import "./SettingsPage.css";
@@ -119,7 +120,7 @@ function pricingFromDraft(draft: EditablePricing): ProviderPricing | undefined {
 
 function blankProvider(): EditableProvider {
   return {
-    key: crypto.randomUUID(),
+    key: localId("provider"),
     name: "",
     kind: "anthropic",
     baseUrl: DEFAULT_BASE_URL.anthropic,
