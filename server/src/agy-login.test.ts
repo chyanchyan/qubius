@@ -1,0 +1,146 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  AgyLoginManager,
+  extractAgyLoginUrl,
+  type LoginProcess,
+  type LoginSpawn,
+} from "./agy-login.js";
+
+class FakeStream {
+  private listeners: Array<(chunk: string) => void> = [];
+  on(_event: "data", listener: (chunk: string) => void): void {
+    this.listeners.push(listener);
+  }
+  emit(chunk: string): void {
+    for (const listener of this.listeners) listener(chunk);
+  }
+}
+
+class FakeProcess implements LoginProcess {
+  stdout = new FakeStream();
+  stderr = new FakeStream();
+  written = "";
+  stdin = {
+    write: (chunk: string) => {
+      this.written += chunk;
+    },
+    end: () => {},
+  };
+  killed = false;
+  private closeListeners: Array<(code: number | null) => void> = [];
+  onClose(listener: (code: number | null) => void): void {
+    this.closeListeners.push(listener);
+  }
+  emitClose(code: number | null): void {
+    for (const listener of this.closeListeners) listener(code);
+  }
+  kill(): void {
+    this.killed = true;
+  }
+}
+
+const LOGIN_URL = "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=foo&state=abc";
+
+function prompt(): string {
+  return [
+    "Open this link in a browser to log in with Google:",
+    "",
+    `  ${LOGIN_URL}`,
+    "",
+    "Then paste the authorization code, or the full URL of the page you land on, and press Enter:",
+    "",
+  ].join("\n");
+}
+
+function startAndGetUrl(manager: AgyLoginManager, proc: FakeProcess) {
+  const pending = manager.start();
+  proc.stdout.emit(prompt());
+  return pending;
+}
+
+function managerWith(proc: FakeProcess) {
+  let captured: { argv: string[]; env: unknown } | undefined;
+  const spawn: LoginSpawn = (args) => {
+    captured = args;
+    return proc;
+  };
+  const manager = new AgyLoginManager({ findAgy: () => "/opt/agy", spawn });
+  return { manager, getCaptured: () => captured };
+}
+
+test("extractAgyLoginUrl：从登录提示里取出 OAuth 授权 URL", () => {
+  assert.equal(extractAgyLoginUrl(prompt()), LOGIN_URL);
+  assert.equal(extractAgyLoginUrl("no url here"), undefined);
+});
+
+test("start：返回授权 URL，argv 走 acp --login", async () => {
+  const proc = new FakeProcess();
+  const { manager, getCaptured } = managerWith(proc);
+  const started = await startAndGetUrl(manager, proc);
+  assert.equal(started.url, LOGIN_URL);
+  assert.ok(started.id);
+  const captured = getCaptured();
+  assert.ok(captured);
+  assert.equal(captured.argv[0], "/opt/agy");
+  assert.deepEqual(captured.argv.slice(1), ["acp", "--login"]);
+});
+
+test("start：拿到 URL 前进程退出会报错", async () => {
+  const proc = new FakeProcess();
+  const { manager } = managerWith(proc);
+  const pending = manager.start();
+  proc.stderr.emit("boom");
+  proc.emitClose(1);
+  await assert.rejects(pending, /提前退出/);
+});
+
+test("start：找不到 agy 时报错", async () => {
+  const manager = new AgyLoginManager({ findAgy: () => undefined });
+  await assert.rejects(manager.start(), /找不到 agy/);
+});
+
+test("complete：提交授权码后进程以 0 退出算成功", async () => {
+  const proc = new FakeProcess();
+  const { manager } = managerWith(proc);
+  const started = await startAndGetUrl(manager, proc);
+  const done = manager.complete(started.id, "auth-code");
+  assert.ok(proc.written.includes("auth-code\n"));
+  proc.emitClose(0);
+  const result = await done;
+  assert.deepEqual(result, { ok: true, detail: "登录成功" });
+});
+
+test("complete：非零退出带 stderr 时返回失败详情", async () => {
+  const proc = new FakeProcess();
+  const { manager } = managerWith(proc);
+  const started = await startAndGetUrl(manager, proc);
+  const done = manager.complete(started.id, "bad-code");
+  proc.stderr.emit("invalid_grant\n");
+  proc.emitClose(1);
+  const result = await done;
+  assert.equal(result.ok, false);
+  assert.match(result.detail, /invalid_grant/);
+});
+
+test("complete：无效 id 或空授权码返回失败", async () => {
+  const proc = new FakeProcess();
+  const { manager } = managerWith(proc);
+  assert.equal((await manager.complete("nope", "x")).ok, false);
+  const started = await startAndGetUrl(manager, proc);
+  const empty = await manager.complete(started.id, "   ");
+  assert.equal(empty.ok, false);
+  assert.match(empty.detail, /授权码/);
+});
+
+test("cancel：结束挂起的 complete 并杀掉进程", async () => {
+  const proc = new FakeProcess();
+  const { manager } = managerWith(proc);
+  const started = await startAndGetUrl(manager, proc);
+  const done = manager.complete(started.id, "code");
+  await manager.cancel(started.id);
+  const result = await done;
+  assert.equal(result.ok, false);
+  assert.match(result.detail, /已取消/);
+  assert.equal(proc.killed, true);
+});

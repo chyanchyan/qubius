@@ -1561,7 +1561,8 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     getSettings()
       .then((data) => {
         setSettings(data);
-        const first = data.providers[0];
+        // 主输入区不接 agy：默认接口取第一个非 agy 接口。
+        const first = data.providers.find((item) => item.kind !== "agy");
         setProviderId(first?.id ?? "");
         setModel(first?.models[0] ?? "");
         setEffort(data.effort);
@@ -2102,7 +2103,9 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   );
 
   const providerOptions = useMemo(
-    () => (settings?.providers ?? []).map((item) => ({ value: item.id, label: item.name })),
+    () => (settings?.providers ?? [])
+      .filter((item) => item.kind !== "agy")
+      .map((item) => ({ value: item.id, label: item.name })),
     [settings],
   );
   const modelOptions = useMemo(
@@ -2692,7 +2695,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         extraActions={(
           <MultiModelRun
             projectId={projectId}
-            providers={settings?.providers ?? []}
+            providers={settings?.providers?.filter((item) => item.kind !== "agy") ?? []}
             defaults={{ providerId, model, effort }}
             disabled={
               busy
@@ -3445,7 +3448,9 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
     if (!session) return null;
     const provider = settings?.providers.find((item) => item.id === session.providerId);
     const models = provider && provider.models.length > 0 ? provider.models : [session.model];
-    const providerOptions = (settings?.providers ?? []).map((item) => ({ value: item.id, label: item.name }));
+    const providerOptions = (settings?.providers ?? [])
+      .filter((item) => item.kind !== "agy")
+      .map((item) => ({ value: item.id, label: item.name }));
     if (!settings || settings.providers.every((item) => item.id !== session.providerId)) {
       providerOptions.unshift({ value: session.providerId, label: session.providerName || "已删除的接口" });
     }

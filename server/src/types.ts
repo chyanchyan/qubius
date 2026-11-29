@@ -7,9 +7,11 @@ export type Effort = (typeof EFFORTS)[number];
 
 /**
  * 接口配置的协议类型：anthropic 是兼容 Anthropic Messages 的地址，
- * gemini 走服务内置的 Gemini 适配层。老设置文件没有这个字段，按 anthropic 处理。
+ * gemini 走服务内置的 Gemini 适配层，agy 走本机 Antigravity CLI 的无头模式
+ * （只支持 prl-role 只读角色和多模型讨论的纯文本调用）。
+ * 老设置文件没有这个字段，按 anthropic 处理。
  */
-export const PROVIDER_KINDS = ["anthropic", "gemini"] as const;
+export const PROVIDER_KINDS = ["anthropic", "gemini", "agy"] as const;
 
 export type ProviderKind = (typeof PROVIDER_KINDS)[number];
 

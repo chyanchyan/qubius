@@ -77,6 +77,7 @@ import { clip, configureLimits, detectWorkflowSkill } from "./status.js";
 import { MAX_DISCUSSION_PARTICIPANTS } from "./discussion.js";
 import { MAX_ROLE_ROUNDS } from "./prl-role.js";
 import type { ScheduleRunner, ScheduleStore } from "./schedules.js";
+import { AgyLoginManager } from "./agy-login.js";
 import type { ArchiveSweeper } from "./retention.js";
 import { readSecondaryStatus, startSecondaryAction } from "./secondary.js";
 import { readSubagentTranscript } from "./subagent-detail.js";
@@ -445,6 +446,8 @@ export function createAppServer(options: {
   push?: PushService;
   schedules?: ScheduleStore;
   scheduleRunner?: ScheduleRunner;
+  /** agy 登录编排；未注入时登录接口返回 503。 */
+  agyLogin?: AgyLoginManager;
   batchWatches?: BatchWatchManager;
   /** 配置文件不存在（冷启动）时为 true，部署页据此引导填写。 */
   setupRequired?: boolean;
@@ -915,6 +918,32 @@ export function createAppServer(options: {
       sendJson(res, 200, settingsView(ctx.settings.current));
       return;
     }
+    if (url.pathname === "/api/settings/agy-login" && method === "POST") {
+      if (!ctx.agyLogin) throw new HttpError(503, "agy 登录不可用");
+      try {
+        sendJson(res, 200, await ctx.agyLogin.start());
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : "无法开始 agy 登录");
+      }
+      return;
+    }
+    if (url.pathname === "/api/settings/agy-login/complete" && method === "POST") {
+      if (!ctx.agyLogin) throw new HttpError(503, "agy 登录不可用");
+      const body = asRecord(await readJson(req));
+      const id = typeof body.id === "string" ? body.id.trim() : "";
+      const code = typeof body.code === "string" ? body.code : "";
+      if (!id) throw new HttpError(400, "缺少登录会话 id");
+      sendJson(res, 200, await ctx.agyLogin.complete(id, code));
+      return;
+    }
+    if (url.pathname === "/api/settings/agy-login/cancel" && method === "POST") {
+      if (!ctx.agyLogin) throw new HttpError(503, "agy 登录不可用");
+      const body = asRecord(await readJson(req));
+      const id = typeof body.id === "string" ? body.id.trim() : "";
+      await ctx.agyLogin.cancel(id);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
     if (url.pathname === "/api/settings/test" && method === "POST") {
       const body = asRecord(await readJson(req));
       const providerId = typeof body.providerId === "string" ? body.providerId.trim() : "";
@@ -1342,6 +1371,9 @@ export function createAppServer(options: {
         const providerId = typeof body.providerId === "string" ? body.providerId.trim() : "";
         const provider = findProvider(ctx.settings.current, providerId);
         if (!provider) throw new HttpError(400, "先选择一套接口配置");
+        if (providerKind(provider) === "agy") {
+          throw new HttpError(400, "agy 接口只能用于 prl-role 角色和多模型讨论，不能作为对话主接口");
+        }
         const model = typeof body.model === "string" ? body.model.trim() : "";
         if (!provider.models.includes(model)) throw new HttpError(400, "模型不在这套配置里");
         const effort = body.effort === undefined ? ctx.settings.current.effort : body.effort;
@@ -1848,6 +1880,9 @@ export function createAppServer(options: {
             if (typeof providerId !== "string") throw new HttpError(400, "providerId 必须是字符串");
             const provider = findProvider(ctx.settings.current, providerId);
             if (!provider) throw new HttpError(400, "接口配置不存在");
+            if (providerKind(provider) === "agy") {
+              throw new HttpError(400, "agy 接口只能用于 prl-role 角色和多模型讨论，不能作为对话主接口");
+            }
             const model = body.model === undefined ? updated.model : body.model;
             if (typeof model !== "string" || !provider.models.includes(model)) {
               throw new HttpError(400, "模型不在这套配置里");
@@ -2037,6 +2072,10 @@ export async function createSession(
   if (!provider) throw new HttpError(400, "先选择一套接口配置");
   const model = typeof record.model === "string" ? record.model.trim() : "";
   if (!provider.models.includes(model)) throw new HttpError(400, "模型不在这套配置里");
+  // agy 只能用于 prl-role 只读角色和多模型讨论，不能作为对话主接口。
+  if (providerKind(provider) === "agy") {
+    throw new HttpError(400, "agy 接口只能用于 prl-role 角色和多模型讨论，不能作为对话主接口");
+  }
   const fake = envFlag("QUBIUS_FAKE_AGENT");
   if (!fake && !provider.apiKey.trim()) throw new HttpError(400, "这套配置还没有 API key");
   // 隔离项目每个对话有独立目录，多个对话可以同时进行。

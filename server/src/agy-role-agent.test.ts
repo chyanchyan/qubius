@@ -1,0 +1,169 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { AgyRunInput, AgyRunResult, AgyRunner } from "./agy.js";
+import { parseRoleVerdict } from "./prl-role.js";
+import {
+  createAgyRoleAgent,
+  createRoleAgentDispatcher,
+  type RoleAgentRequest,
+} from "./role-agent.js";
+import type { ProviderKind, RoleBinding, RoleKind } from "./types.js";
+
+function binding(overrides: Partial<RoleBinding> = {}): RoleBinding {
+  return {
+    providerId: "agy1",
+    providerName: "Antigravity",
+    model: "antigravity-pro",
+    effort: "high",
+    ...overrides,
+  };
+}
+
+function request(overrides: Partial<RoleAgentRequest> = {}): RoleAgentRequest {
+  return {
+    role: "sub-reviewer",
+    binding: binding(),
+    cwd: "/tmp/worktree",
+    prompt: "请审核改动",
+    systemPrompt: "你是子审核者",
+    preset: false,
+    maxTurns: 8,
+    permissionMode: "default",
+    signal: new AbortController().signal,
+    ...overrides,
+  };
+}
+
+function runner(
+  result: Partial<AgyRunResult>,
+  onCall?: (value: AgyRunInput) => void,
+): AgyRunner {
+  return async (value) => {
+    onCall?.(value);
+    return {
+      stdout: "",
+      stderr: "",
+      exitCode: 0,
+      timedOut: false,
+      aborted: false,
+      ...result,
+    };
+  };
+}
+
+function resultLine(response: string, usage?: unknown): string {
+  return `${JSON.stringify({
+    event: "result",
+    result: { status: "SUCCESS", response, ...(usage ? { usage } : {}) },
+  })}\n`;
+}
+
+function providerById(kind: ProviderKind) {
+  return (id: string) => (id === "missing" ? undefined : { kind });
+}
+
+function dispatcher(overrides: {
+  kind?: ProviderKind;
+  runner?: AgyRunner;
+  credential?: () => { apiKey: string; baseUrl: string };
+} = {}) {
+  return createRoleAgentDispatcher({
+    providerById: providerById(overrides.kind ?? "agy"),
+    credential: overrides.credential ?? (() => ({ apiKey: "sk", baseUrl: "https://example.test" })),
+    ...(overrides.runner ? { agy: { runner: overrides.runner, findAgy: () => "/opt/agy" } } : {}),
+  });
+}
+
+test("分派器：executor 绑定 agy 明确报错", async () => {
+  const agent = dispatcher({ runner: runner({ stdout: resultLine("不应执行") }) });
+  await assert.rejects(agent(request({ role: "executor" })), /执行角色暂不支持 agy/);
+});
+
+test("分派器：编排、子审核、集成审核绑定 agy 都允许", async () => {
+  const roles: RoleKind[] = ["orchestrator", "sub-reviewer", "integration-reviewer"];
+  for (const role of roles) {
+    const agent = dispatcher({ runner: runner({ stdout: resultLine("结论：PASS") }) });
+    const result = await agent(request({ role }));
+    assert.equal(result.text, "结论：PASS", role);
+    assert.deepEqual(result.tools, []);
+  }
+});
+
+test("分派器：agy 走 CLI（argv 带 --model），非 agy 走 SDK（调用 credential）", async () => {
+  let captured: AgyRunInput | undefined;
+  const agyAgent = dispatcher({
+    kind: "agy",
+    runner: runner({ stdout: resultLine("好") }, (value) => {
+      captured = value;
+    }),
+  });
+  const text = await agyAgent(request());
+  assert.equal(text.text, "好");
+  assert.ok(captured);
+  assert.ok(captured.argv.includes("--model"));
+  assert.ok(captured.argv.includes("antigravity-pro"));
+
+  // 非 agy：SDK 分支会在请求处理一开始就调用 credential。
+  const sdkAgent = dispatcher({
+    kind: "anthropic",
+    credential: () => {
+      throw new Error("SDK_CREDENTIAL_CALLED");
+    },
+  });
+  await assert.rejects(sdkAgent(request()), /SDK_CREDENTIAL_CALLED/);
+});
+
+test("分派器：接口已删除时给出可定位错误", async () => {
+  const agent = dispatcher({ runner: runner({ stdout: resultLine("不应执行") }) });
+  await assert.rejects(agent(request({ binding: binding({ providerId: "missing" }) })), /已删除/);
+});
+
+test("createAgyRoleAgent：裁定行能被 parseRoleVerdict 解析，usage 与 onProgress 正确", async () => {
+  const progress: string[] = [];
+  let captured: AgyRunInput | undefined;
+  const agent = createAgyRoleAgent({
+    findAgy: () => "/opt/agy",
+    runner: runner({
+      stdout: resultLine("结论：PASS", {
+        input_tokens: 11,
+        output_tokens: 22,
+        cache_read_tokens: 33,
+      }),
+    }, (value) => {
+      captured = value;
+    }),
+  });
+
+  const result = await agent(request({
+    onProgress: (item) => {
+      if (item.message) progress.push(item.message);
+    },
+  }));
+
+  assert.equal(result.text, "结论：PASS");
+  assert.equal(parseRoleVerdict(result.text).pass, true);
+  assert.deepEqual(result.usage, { input: 11, output: 22, cacheRead: 33, cacheWrite: 0 });
+  assert.deepEqual(result.tools, []);
+  assert.deepEqual(progress, ["调用 agy 中"]);
+  assert.ok(captured);
+});
+
+test("createAgyRoleAgent：超时、未登录、空回答的错误路径", async () => {
+  const timeouts = createAgyRoleAgent({
+    findAgy: () => "/opt/agy",
+    runner: runner({ timedOut: true }),
+  });
+  await assert.rejects(timeouts(request()), /超时/);
+
+  const notLoggedIn = createAgyRoleAgent({
+    findAgy: () => "/opt/agy",
+    runner: runner({ stderr: "authentication failed or timed out" }),
+  });
+  await assert.rejects(notLoggedIn(request()), /未登录/);
+
+  const empty = createAgyRoleAgent({
+    findAgy: () => "/opt/agy",
+    runner: runner({ stdout: resultLine("") }),
+  });
+  await assert.rejects(empty(request()), /没有返回内容/);
+});

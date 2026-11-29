@@ -5,6 +5,8 @@ import {
   ARCHIVE_RETENTION_MAX,
   ARCHIVE_RETENTION_MIN,
   clampMaxConcurrent,
+  cancelAgyLogin,
+  completeAgyLogin,
   DEFAULT_APPROVAL_TIMEOUT_MINUTES,
   DEFAULT_ARCHIVE_RETENTION_DAYS,
   DEFAULT_LIMITS,
@@ -17,7 +19,9 @@ import {
   readApiToken,
   saveSettings,
   SETTINGS_SAVED_EVENT,
+  startAgyLogin,
   writeApiToken,
+  type AgyLoginResult,
   type Effort,
   type Limits,
   type ProviderDraft,
@@ -82,6 +86,7 @@ interface EditableProvider {
 const DEFAULT_BASE_URL: Record<ProviderKind, string> = {
   anthropic: "https://api.anthropic.com",
   gemini: "https://generativelanguage.googleapis.com",
+  agy: "",
 };
 
 function emptyPricing(): EditablePricing {
@@ -183,23 +188,30 @@ interface RoleProviderOption {
 
 /**
  * 角色可选接口：只用已经保存、有服务端 id 的接口，新加的接口要保存后才能被引用。
+ * 执行者要改文件、跑命令，本版不接 agy，所以执行角色不提供 agy 选项。
  * 已保存的接口被删除时补一个占位项，让界面能显示旧值并提示重新选择。
  */
 function roleProviderOptions(
   providers: EditableProvider[],
   current: RoleBinding | undefined,
+  role: keyof RoleTeam,
 ): RoleProviderOption[] {
   const options: RoleProviderOption[] = providers
     .filter((provider): provider is EditableProvider & { id: string } => Boolean(provider.id))
+    .filter((provider) => role !== "executor" || provider.kind !== "agy")
     .map((provider) => ({
       id: provider.id,
       label: provider.name.trim() || "未命名配置",
       models: provider.models.map((model) => model.trim()).filter(Boolean),
     }));
   if (current?.providerId && !options.some((option) => option.id === current.providerId)) {
+    const agyExecutor = role === "executor"
+      && providers.some((provider) => provider.id === current.providerId && provider.kind === "agy");
     options.unshift({
       id: current.providerId,
-      label: `${current.providerName.trim() || "已删除的接口"}（不可用）`,
+      label: agyExecutor
+        ? "agy 不支持执行角色（不可用）"
+        : `${current.providerName.trim() || "已删除的接口"}（不可用）`,
       models: current.model ? [current.model] : [],
     });
   }
@@ -261,6 +273,9 @@ function validateRoleTeam(team: RoleTeam, providers: EditableProvider[]): string
     if (!models.includes(model)) {
       return `${field.label}的模型「${model}」不在「${provider.name.trim() || "未命名配置"}」里，请重新选择。`;
     }
+    if (field.key === "executor" && provider.kind === "agy") {
+      return "执行模型暂不支持 agy 接口，请换成其它接口。";
+    }
     if (!EFFORTS.includes(binding.effort)) {
       return `${field.label}的 effort 无效，请重新选择。`;
     }
@@ -321,6 +336,11 @@ export function SettingsPage() {
   const [roleEdited, setRoleEdited] = useState(false);
   /** 角色团队的内联校验错误。 */
   const [roleError, setRoleError] = useState("");
+  /** agy 登录：拿到授权 URL 后的会话；null 表示没有进行中的登录。 */
+  const [agyLogin, setAgyLogin] = useState<{ id: string; url: string } | null>(null);
+  const [agyLoginCode, setAgyLoginCode] = useState("");
+  const [agyLoginBusy, setAgyLoginBusy] = useState(false);
+  const [agyLoginResult, setAgyLoginResult] = useState<AgyLoginResult | null>(null);
 
   const mounted = useRef(true);
 
@@ -421,6 +441,54 @@ export function SettingsPage() {
     setDirty(true);
   }
 
+  async function onStartAgyLogin() {
+    if (agyLoginBusy) return;
+    setAgyLoginBusy(true);
+    setAgyLoginResult(null);
+    setAgyLoginCode("");
+    try {
+      const started = await startAgyLogin();
+      if (mounted.current) setAgyLogin(started);
+    } catch (reason) {
+      if (mounted.current) setAgyLoginResult({ ok: false, detail: readableError(reason, "启动登录失败") });
+    } finally {
+      if (mounted.current) setAgyLoginBusy(false);
+    }
+  }
+
+  async function onCompleteAgyLogin() {
+    if (agyLoginBusy || !agyLogin || !agyLoginCode.trim()) return;
+    setAgyLoginBusy(true);
+    setAgyLoginResult(null);
+    try {
+      const result = await completeAgyLogin(agyLogin.id, agyLoginCode.trim());
+      if (mounted.current) {
+        setAgyLoginResult(result);
+        if (result.ok) {
+          setAgyLogin(null);
+          setAgyLoginCode("");
+        }
+      }
+    } catch (reason) {
+      if (mounted.current) setAgyLoginResult({ ok: false, detail: readableError(reason, "登录失败") });
+    } finally {
+      if (mounted.current) setAgyLoginBusy(false);
+    }
+  }
+
+  async function onCancelAgyLogin() {
+    if (agyLogin) {
+      try {
+        await cancelAgyLogin(agyLogin.id);
+      } catch {
+        // 服务端可能已经过期；本地照常收起。
+      }
+    }
+    setAgyLogin(null);
+    setAgyLoginCode("");
+    setAgyLoginResult(null);
+  }
+
   async function onSave(event: FormEvent) {
     event.preventDefault();
     setError("");
@@ -428,7 +496,7 @@ export function SettingsPage() {
     // 不用原生 required：折叠卡片里的控件虽然还在 DOM 中，但原生校验失败时
     // 浏览器无法聚焦隐藏控件，只会静默中止提交。这里显式校验并展开卡片。
     const invalidIndex = providers.findIndex(
-      (provider) => !provider.name.trim() || !provider.baseUrl.trim(),
+      (provider) => !provider.name.trim() || (provider.kind !== "agy" && !provider.baseUrl.trim()),
     );
     if (invalidIndex !== -1) {
       const provider = providers[invalidIndex];
@@ -765,63 +833,72 @@ export function SettingsPage() {
               >
                 <option value="anthropic">Anthropic 兼容</option>
                 <option value="gemini">Gemini</option>
+                <option value="agy">Antigravity（agy）</option>
               </select>
             </label>
-            <label className="field">
-              地址
-              <input
-                ref={(element) => { fieldRefs.current[`${provider.key}:baseUrl`] = element; }}
-                value={provider.baseUrl}
-                required
-                onChange={(event) => update(provider.key, { baseUrl: event.target.value })}
-              />
-            </label>
-            <p className="muted">
-              {provider.kind === "gemini"
-                ? "Gemini API 地址，会自动补 /v1beta；一般留默认值即可。"
-                : "兼容 Anthropic Messages 的地址，会作为 ANTHROPIC_BASE_URL 传给 Agent SDK。"}
-            </p>
-            <div className="field">
-              <label htmlFor={`provider-key-${provider.key}`}>API key</label>
-              <span className="secret-input">
-                <input
-                  id={`provider-key-${provider.key}`}
-                  type={revealedKeys[provider.key] ? "text" : "password"}
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={provider.apiKey}
-                  placeholder={provider.kind === "gemini" ? "粘贴 Gemini API key" : "粘贴 API key"}
-                  onChange={(event) => update(provider.key, { apiKey: event.target.value })}
-                />
-                <button
-                  type="button"
-                  className="secret-toggle"
-                  aria-label={revealedKeys[provider.key] ? "隐藏 API key 明文" : "显示 API key 明文"}
-                  title={revealedKeys[provider.key] ? "隐藏 API key 明文" : "显示 API key 明文"}
-                  aria-pressed={Boolean(revealedKeys[provider.key])}
-                  onClick={() => {
-                    setRevealedKeys((current) => ({
-                      ...current,
-                      [provider.key]: !current[provider.key],
-                    }));
-                  }}
-                >
-                  {revealedKeys[provider.key] ? (
-                    <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
-                      <path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8Z" />
-                      <circle cx="8" cy="8" r="2" />
-                      <path d="M2.5 2.5l11 11" />
-                    </svg>
-                  ) : (
-                    <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
-                      <path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8Z" />
-                      <circle cx="8" cy="8" r="2" />
-                    </svg>
-                  )}
-                </button>
-              </span>
-            </div>
-            <p className="muted">{provider.hasApiKey ? "当前已配置密钥，留空则不修改" : "当前未配置密钥"}</p>
+            {provider.kind !== "agy" && (
+              <>
+                <label className="field">
+                  地址
+                  <input
+                    ref={(element) => { fieldRefs.current[`${provider.key}:baseUrl`] = element; }}
+                    value={provider.baseUrl}
+                    required
+                    onChange={(event) => update(provider.key, { baseUrl: event.target.value })}
+                  />
+                </label>
+                <p className="muted">
+                  {provider.kind === "gemini"
+                    ? "Gemini API 地址，会自动补 /v1beta；一般留默认值即可。"
+                    : "兼容 Anthropic Messages 的地址，会作为 ANTHROPIC_BASE_URL 传给 Agent SDK。"}
+                </p>
+              </>
+            )}
+            {provider.kind !== "agy" && (
+              <>
+                <div className="field">
+                  <label htmlFor={`provider-key-${provider.key}`}>API key</label>
+                  <span className="secret-input">
+                    <input
+                      id={`provider-key-${provider.key}`}
+                      type={revealedKeys[provider.key] ? "text" : "password"}
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={provider.apiKey}
+                      placeholder={provider.kind === "gemini" ? "粘贴 Gemini API key" : "粘贴 API key"}
+                      onChange={(event) => update(provider.key, { apiKey: event.target.value })}
+                    />
+                    <button
+                      type="button"
+                      className="secret-toggle"
+                      aria-label={revealedKeys[provider.key] ? "隐藏 API key 明文" : "显示 API key 明文"}
+                      title={revealedKeys[provider.key] ? "隐藏 API key 明文" : "显示 API key 明文"}
+                      aria-pressed={Boolean(revealedKeys[provider.key])}
+                      onClick={() => {
+                        setRevealedKeys((current) => ({
+                          ...current,
+                          [provider.key]: !current[provider.key],
+                        }));
+                      }}
+                    >
+                      {revealedKeys[provider.key] ? (
+                        <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8Z" />
+                          <circle cx="8" cy="8" r="2" />
+                          <path d="M2.5 2.5l11 11" />
+                        </svg>
+                      ) : (
+                        <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8Z" />
+                          <circle cx="8" cy="8" r="2" />
+                        </svg>
+                      )}
+                    </button>
+                  </span>
+                </div>
+                <p className="muted">{provider.hasApiKey ? "当前已配置密钥，留空则不修改" : "当前未配置密钥"}</p>
+              </>
+            )}
             <div className="stack">
               <span className="muted">模型</span>
               {provider.models.map((model, modelIndex) => (
@@ -853,7 +930,9 @@ export function SettingsPage() {
               <p className="muted">
                 {provider.kind === "gemini"
                   ? "例如 gemini-2.5-pro、gemini-2.5-flash。"
-                  : "模型名会原样传给接口。"}
+                  : provider.kind === "agy"
+                    ? "先在下方「Antigravity（agy）登录」里登录；模型 ID 以 agy 中可用的为准。agy 只能用于 prl-role 只读角色和多模型讨论，不能作为对话主接口。"
+                    : "模型名会原样传给接口。"}
               </p>
             </div>
             <div className="stack">
@@ -879,22 +958,26 @@ export function SettingsPage() {
               </div>
             </div>
             <div className="actions settings-provider-actions">
-              <button
-                type="button"
-                className="btn"
-                disabled={testingKey !== null}
-                onClick={() => void onTestProvider(provider)}
-              >
-                {testingKey === provider.key ? "测试中…" : "测试连接"}
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={balanceKey !== null}
-                onClick={() => void onQueryBalance(provider)}
-              >
-                {balanceKey === provider.key ? "查询中…" : "查询余额"}
-              </button>
+              {provider.kind !== "agy" && (
+                <>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={testingKey !== null}
+                    onClick={() => void onTestProvider(provider)}
+                  >
+                    {testingKey === provider.key ? "测试中…" : "测试连接"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={balanceKey !== null}
+                    onClick={() => void onQueryBalance(provider)}
+                  >
+                    {balanceKey === provider.key ? "查询中…" : "查询余额"}
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 className="text-btn danger settings-provider-remove"
@@ -903,9 +986,11 @@ export function SettingsPage() {
                 删除
               </button>
             </div>
-            <p className="muted">
-              「查询余额」目前支持 DeepSeek，使用的是已保存的密钥；Gemini 没有余额查询接口，账单请到 Google AI Studio 或 Google Cloud 控制台查看。
-            </p>
+            {provider.kind !== "agy" && (
+              <p className="muted">
+                「查询余额」目前支持 DeepSeek，使用的是已保存的密钥；Gemini 没有余额查询接口，账单请到 Google AI Studio 或 Google Cloud 控制台查看。
+              </p>
+            )}
             {result && (
               <Notice
                 tone={result.ok ? "success" : "error"}
@@ -1075,7 +1160,7 @@ export function SettingsPage() {
             {ROLE_TEAM_FIELDS.map((field, index) => {
               const row = roleRows[index];
               if (!row) return null;
-              const options = roleProviderOptions(providers, row);
+              const options = roleProviderOptions(providers, row, field.key);
               const providerValid = options.some((option) => option.id === row.providerId);
               const models = options.find((option) => option.id === row.providerId)?.models ?? [];
               const modelValid = models.includes(row.model);
@@ -1174,6 +1259,55 @@ export function SettingsPage() {
           )}
         </article>
       </form>
+      <article className="provider" aria-label="Antigravity（agy）登录">
+        <strong>Antigravity（agy）登录</strong>
+        <p className="muted">
+          agy 走本机 Antigravity CLI，登录凭据只存在这台开发机上，不需要填 API key。
+          首次使用前在这里完成登录：点「开始登录」，在浏览器里用 Google 账号授权，
+          再把跳转页地址栏里的授权码（或完整 URL）贴回来。
+        </p>
+        {!agyLogin ? (
+          <div className="actions">
+            <button type="button" className="btn" disabled={agyLoginBusy} onClick={() => void onStartAgyLogin()}>
+              {agyLoginBusy ? "正在开始…" : "开始登录"}
+            </button>
+          </div>
+        ) : (
+          <div className="stack">
+            <p className="muted">
+              <a href={agyLogin.url} target="_blank" rel="noreferrer">在浏览器中打开 Google 授权页</a>
+              （如果上面的链接点不开，复制这段地址粘贴到浏览器：{agyLogin.url}）
+            </p>
+            <label className="field">
+              授权码或跳转后的完整 URL
+              <input
+                value={agyLoginCode}
+                autoFocus
+                placeholder="粘贴授权码，或跳转后的完整 URL"
+                onChange={(event) => setAgyLoginCode(event.target.value)}
+              />
+            </label>
+            <div className="actions">
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={agyLoginBusy || !agyLoginCode.trim()}
+                onClick={() => void onCompleteAgyLogin()}
+              >
+                {agyLoginBusy ? "登录中…" : "确认登录"}
+              </button>
+              <button type="button" className="btn" disabled={agyLoginBusy} onClick={() => void onCancelAgyLogin()}>
+                取消
+              </button>
+            </div>
+          </div>
+        )}
+        {agyLoginResult && (
+          <Notice tone={agyLoginResult.ok ? "success" : "error"} onDismiss={() => setAgyLoginResult(null)}>
+            {agyLoginResult.ok ? "登录成功" : agyLoginResult.detail}
+          </Notice>
+        )}
+      </article>
       <article className="provider" aria-label="访问令牌">
         <strong>访问令牌</strong>
         <p className="muted">

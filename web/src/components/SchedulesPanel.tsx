@@ -102,8 +102,9 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
       setSchedules(scheduleData.schedules);
       setSettings(settingsData);
       setForm((current) => {
-        const provider = settingsData.providers.find((item) => item.id === current.providerId)
-          ?? settingsData.providers[0];
+        // 定时任务建的是普通会话，不接 agy。
+        const available = settingsData.providers.filter((item) => item.kind !== "agy");
+        const provider = available.find((item) => item.id === current.providerId) ?? available[0];
         if (!provider) return current;
         const model = provider.models.includes(current.model) ? current.model : provider.models[0] ?? "";
         return {
@@ -139,7 +140,7 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
     };
   }, [refresh, refreshAll]);
 
-  const providers = settings?.providers ?? [];
+  const providers = (settings?.providers ?? []).filter((item) => item.kind !== "agy");
   const currentProvider = providers.find((item) => item.id === form.providerId);
   const intervalMinutesValue = Number(form.intervalMinutes);
   const intervalLabel = formatIntervalMinutes(intervalMinutesValue);

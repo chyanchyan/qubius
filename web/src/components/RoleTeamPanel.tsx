@@ -4,6 +4,7 @@ import {
   type Effort,
   type Provider,
   type RoleBinding,
+  type RoleKind,
   type RoleTeam,
   type Session,
 } from "../api";
@@ -25,20 +26,33 @@ import "./RoleTeamPanel.css";
  * 开始后服务端把每个阶段的发言追加进对话记录，这里保留一块只读进度面板。
  */
 
-/** 某一行可选的接口配置：设置还没加载时提示加载中，确实找不到时才标已删除。 */
-function providerOptions(binding: RoleBinding, providers: Provider[]): Array<{ id: string; label: string; models: string[] }> {
-  const options = providers.map((provider) => ({
-    id: provider.id,
-    label: provider.name,
-    models: provider.models,
-  }));
+/** 某一行可选的接口配置：设置还没加载时提示加载中，确实找不到时才标已删除。
+  执行者要改文件、跑命令，本版不接 agy，所以执行角色不提供 agy 选项。 */
+function providerOptions(
+  binding: RoleBinding,
+  providers: Provider[],
+  kind: RoleKind,
+): Array<{ id: string; label: string; models: string[] }> {
+  const options = providers
+    .filter((provider) => kind !== "executor" || provider.kind !== "agy")
+    .map((provider) => ({
+      id: provider.id,
+      label: provider.name,
+      models: provider.models,
+    }));
   if (
     binding.providerId
     && !options.some((provider) => provider.id === binding.providerId)
   ) {
+    const agyExecutor = kind === "executor"
+      && providers.some((provider) => provider.id === binding.providerId && provider.kind === "agy");
     options.unshift({
       id: binding.providerId,
-      label: providers.length === 0 ? "接口配置加载中" : "已删除的接口",
+      label: providers.length === 0
+        ? "接口配置加载中"
+        : agyExecutor
+          ? "agy 不支持执行角色"
+          : "已删除的接口",
       models: [binding.model],
     });
   }
@@ -153,7 +167,7 @@ export function RoleTeamPanel({
             <div className="role-team-rows">
               {ROLE_FIELDS.map((field) => {
                 const binding = team[field.key];
-                const options = providerOptions(binding, providers);
+                const options = providerOptions(binding, providers, field.kind);
                 const models = options.find((provider) => provider.id === binding.providerId)?.models ?? [];
                 const modelOptions = binding.model && !models.includes(binding.model)
                   ? [binding.model, ...models]

@@ -135,6 +135,8 @@ export function roleReviewPrompt(input: {
   round: number;
   diff: string;
   issues?: string;
+  /** agy 等纯文本实现没有 Read/Grep/Glob，diff 已在 prompt 里，不承诺工具。 */
+  textOnly?: boolean;
 }): string {
   const lines = [
     "用户请求（整体背景）：",
@@ -151,7 +153,11 @@ export function roleReviewPrompt(input: {
     "当前工作区的改动（可能包含前面单元的结果）：",
     input.diff.trim() || "（没有读到改动）",
     "",
-    "你可以使用 Read/Grep/Glob 查看周边代码。只审查这个单元相关的改动，不要扩大范围。",
+  );
+  lines.push(input.textOnly
+    ? "只审查这个单元相关的改动，不要扩大范围。"
+    : "你可以使用 Read/Grep/Glob 查看周边代码。只审查这个单元相关的改动，不要扩大范围。");
+  lines.push(
     "最后一行必须单独输出以下两种之一：",
     "结论：PASS",
     "结论：CHANGES",
@@ -165,11 +171,13 @@ export function roleIntegrationPrompt(input: {
   topic: string;
   units: Array<{ index: number; title: string; phase: string; verdict?: string }>;
   diff: string;
+  /** agy 等纯文本实现没有 Read/Grep/Glob，diff 已在 prompt 里，不承诺工具。 */
+  textOnly?: boolean;
 }): string {
   const summary = input.units
     .map((unit) => `- 单元 ${unit.index}：${unit.title}（${unit.phase}${unit.verdict ? `，最近判定 ${unit.verdict}` : ""}）`)
     .join("\n");
-  return [
+  const lines = [
     "用户请求：",
     input.topic.trim(),
     "",
@@ -180,12 +188,15 @@ export function roleIntegrationPrompt(input: {
     input.diff.trim() || "（没有读到改动）",
     "",
     "请做整体审核：检查跨单元冲突、遗漏、重复改动、整体验收标准和回归风险。",
-    "你可以使用 Read/Grep/Glob 查看代码。",
+  ];
+  if (!input.textOnly) lines.push("你可以使用 Read/Grep/Glob 查看代码。");
+  lines.push(
     "最后一行必须单独输出以下两种之一：",
     "结论：PASS",
     "结论：CHANGES",
     "输出 CHANGES 时，在上面用 `- [阻塞] 文件:行 问题、期望行为` 逐条列出必须修改的问题；不阻塞的建议用 `- [建议]`。",
-  ].join("\n");
+  );
+  return lines.join("\n");
 }
 
 export interface RoleVerdict {

@@ -31,10 +31,12 @@ import {
   formatMemoryIndex,
 } from "./session-memory.js";
 import { createSdkTitleSummarizer } from "./session-title.js";
-import { createSdkDiscussant } from "./discussion.js";
-import { createSdkRoleAgent } from "./role-agent.js";
+import { createDiscussantDispatcher } from "./discussion.js";
+import { createRoleAgentDispatcher } from "./role-agent.js";
+import { AgyLoginManager } from "./agy-login.js";
 import { GeminiBridge } from "./gemini-bridge.js";
 import { findProvider, loadSettings, providerKind } from "./settings.js";
+import type { ProviderKind } from "./types.js";
 import { enabledSkillFilter, SkillSettings } from "./skills.js";
 import { configureLimits } from "./status.js";
 import { Store } from "./store.js";
@@ -273,6 +275,12 @@ const credential = (providerId: string) => {
   const baseUrl = gemini ? geminiBridge.baseUrl(provider.id) : provider.baseUrl;
   return { apiKey, baseUrl };
 };
+// 角色调用和讨论发言按 provider kind 分派到 SDK 或本机 agy CLI。
+const providerById = (providerId: string) => findProvider(settings.current, providerId);
+const providerKindOf = (providerId: string): ProviderKind => {
+  const provider = findProvider(settings.current, providerId);
+  return provider ? providerKind(provider) : "anthropic";
+};
 const runtime = new Runtime(store, {
   maxConcurrent: settings.current.maxConcurrent,
   approvalTimeoutMinutes: settings.current.approvalTimeoutMinutes,
@@ -285,9 +293,10 @@ const runtime = new Runtime(store, {
   // 假运行没有真实模型，标题保持占位；真实模式在首个成功轮次后总结标题。
   ...(fake ? {} : { titleSummarizer: createSdkTitleSummarizer({ credential }) }),
   // 多模型讨论的每次发言都是一次独立模型调用；假运行使用运行时内置的假实现。
-  ...(fake ? {} : { discussant: createSdkDiscussant({ credential }) }),
+  ...(fake ? {} : { discussant: createDiscussantDispatcher({ providerById, credential }) }),
   // prl-role 的每次角色调用同样是独立模型调用；假运行使用运行时内置的假实现。
-  ...(fake ? {} : { roleAgent: createSdkRoleAgent({ credential }) }),
+  ...(fake ? {} : { roleAgent: createRoleAgentDispatcher({ providerById, credential }) }),
+  providerKindOf,
   secrets: () => settings.current.providers.map((provider) => provider.apiKey),
   skills: {
     filter: (projectId) => enabledSkillFilter({
@@ -415,6 +424,7 @@ const server = createAppServer({
   push,
   schedules: scheduleStore,
   scheduleRunner,
+  agyLogin: new AgyLoginManager(),
   batchWatches: batchWatchManager,
   setupRequired,
   configFile,
