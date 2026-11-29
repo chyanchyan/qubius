@@ -19,8 +19,10 @@ import type { DiscussionKind, DiscussionParticipant, ProviderKind, TranscriptIte
 
 /** 一场讨论最多几个参与者；防止用户误点出一长串串行调用。 */
 export const MAX_DISCUSSION_PARTICIPANTS = 8;
-/** 最多几轮“回答 → 审阅 → 答辩 → 复审”；达到上限后仍由第一个模型给结论。 */
-export const MAX_DISCUSSION_ROUNDS = 3;
+/** 默认最多几轮“回答 → 审阅 → 答辩 → 复审”；面板里可以按场次调整。 */
+export const DEFAULT_DISCUSSION_ROUNDS = 3;
+/** 允许配置的最大轮数；防止误填出一个很长的串行调用。 */
+export const MAX_DISCUSSION_ROUNDS = 10;
 /** 并行讨论最多拆几个子任务；同时限制了子讨论的并发数。 */
 export const MAX_DISCUSSION_SUBTASKS = 4;
 /** 单次模型调用最多等这么久；卡住时整场讨论失败，用户可以重试。 */

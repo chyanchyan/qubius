@@ -439,6 +439,32 @@ test("讨论停在配置阶段时改发普通消息会清掉讨论", async () =>
   }
 });
 
+test("讨论接口：轮数上限可配置且有范围校验", async () => {
+  const harness = await startHarness();
+  try {
+    const id = createDiscussionSession(harness.store);
+    for (const bad of [0, 11, 2.5, "3"]) {
+      const response = await fetch(`${harness.url}/api/sessions/${id}/discussion/start`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ participants, maxRounds: bad }),
+      });
+      assert.equal(response.status, 400, `maxRounds=${String(bad)} 应该被拒绝`);
+    }
+
+    const started = await fetch(`${harness.url}/api/sessions/${id}/discussion/start`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ participants, maxRounds: 5 }),
+    });
+    assert.equal(started.status, 200);
+    assert.equal(harness.store.require(id).discussion?.maxRounds, 5);
+    await waitUntil(() => harness.store.require(id).discussion?.phase === "completed");
+  } finally {
+    await harness.close();
+  }
+});
+
 test("讨论接口：不存在的接口/模型被拒绝", async () => {
   const harness = await startHarness();
   try {

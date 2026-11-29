@@ -208,6 +208,8 @@ export interface DiscussionState {
    * 缺少时（旧数据）退回「最后一条用户消息」。
    */
   topicMessageId?: string;
+  /** 本轮允许的最大讨论轮数；缺少时用默认值 3。 */
+  maxRounds?: number;
   /** 并行讨论拆分出的子任务；拆分完成前缺省。 */
   subtasks?: DiscussionSubtaskState[];
   /** 子讨论结束后正在做集成讨论。 */

@@ -18,6 +18,7 @@ import {
   decomposePrompt,
   discussionContext,
   discussionSystemPrompt,
+  DEFAULT_DISCUSSION_ROUNDS,
   finalPrompt,
   integrationTopic,
   MAX_DISCUSSION_ROUNDS,
@@ -608,7 +609,12 @@ export class Runtime {
     id: string,
     participants: DiscussionParticipant[],
     strategy: DiscussionStrategy = "flat",
+    maxRounds: number = DEFAULT_DISCUSSION_ROUNDS,
   ): Promise<void> {
+    // 轮数来自面板，可能被旧客户端/手改请求写坏：统一夹到安全区间。
+    const rounds = Number.isInteger(maxRounds)
+      ? Math.min(Math.max(maxRounds, 1), MAX_DISCUSSION_ROUNDS)
+      : DEFAULT_DISCUSSION_ROUNDS;
     if (this.shuttingDown) throw new Error("服务正在退出");
     if (this.zombies.has(id)) throw new Error("对话进程卡住，正在清理");
     if (this.stopping.has(id)) throw new Error("对话正在停止");
@@ -668,11 +674,24 @@ export class Runtime {
       if (!subject) throw new Error("还没有可以讨论的用户消息");
       // 主题之前的发言作为上下文一起交给模型；主题之后的内容不参与本轮。
       const context = discussionContext(session.messages.slice(0, subject.index));
-      this.store.beginDiscussion(id, participants, strategy === "parallel" ? "dis-prl" : "discuss");
+      this.store.beginDiscussion(
+        id,
+        participants,
+        strategy === "parallel" ? "dis-prl" : "discuss",
+        rounds,
+      );
       const abort = new AbortController();
       this.aborters.set(id, abort);
       this.active.add(id);
-      const run = this.runDiscussion(id, participants, subject.topic, context, abort.signal, strategy).finally(() => {
+      const run = this.runDiscussion(
+        id,
+        participants,
+        subject.topic,
+        context,
+        rounds,
+        abort.signal,
+        strategy,
+      ).finally(() => {
         this.discussions.delete(id);
         this.active.delete(id);
         if (this.aborters.get(id) === abort) this.aborters.delete(id);
@@ -1106,14 +1125,22 @@ export class Runtime {
     participants: DiscussionParticipant[],
     topic: string,
     context: string | undefined,
+    maxRounds: number,
     signal: AbortSignal,
     strategy: DiscussionStrategy,
   ): Promise<void> {
     try {
       if (strategy === "parallel") {
-        await this.runParallelDiscussion(id, participants, topic, context, signal);
+        await this.runParallelDiscussion(id, participants, topic, context, maxRounds, signal);
       } else {
-        const { agreed } = await this.runFlatDiscussion(id, participants, topic, context, signal);
+        const { agreed } = await this.runFlatDiscussion(
+          id,
+          participants,
+          topic,
+          context,
+          maxRounds,
+          signal,
+        );
         this.store.settleDiscussion(id, { result: "success", agreed });
       }
     } catch (error) {
@@ -1184,6 +1211,7 @@ export class Runtime {
     participants: DiscussionParticipant[],
     topic: string,
     context: string | undefined,
+    maxRounds: number,
     signal: AbortSignal,
     scope: DiscussionScope = {},
   ): Promise<{ agreed: boolean; conclusion: string }> {
@@ -1197,7 +1225,7 @@ export class Runtime {
     let round = 1;
     await say(0, "answer", round, answerPrompt(topic));
     let agreed = await this.reviewRound(participants, topic, entries, round, say);
-    while (!agreed && round < MAX_DISCUSSION_ROUNDS) {
+    while (!agreed && round < maxRounds) {
       round += 1;
       await say(0, "rebuttal", round, rebuttalPrompt(topic, entries));
       agreed = await this.reviewRound(participants, topic, entries, round, say);
@@ -1215,6 +1243,7 @@ export class Runtime {
     participants: DiscussionParticipant[],
     topic: string,
     context: string | undefined,
+    maxRounds: number,
     signal: AbortSignal,
   ): Promise<void> {
     const lead = participants[0]!;
@@ -1231,7 +1260,14 @@ export class Runtime {
     );
     const titles = parseSubtasks(decomposed);
     if (titles.length <= 1) {
-      const { agreed } = await this.runFlatDiscussion(id, participants, topic, context, signal);
+      const { agreed } = await this.runFlatDiscussion(
+        id,
+        participants,
+        topic,
+        context,
+        maxRounds,
+        signal,
+      );
       this.store.settleDiscussion(id, { result: "success", agreed });
       return;
     }
@@ -1245,6 +1281,7 @@ export class Runtime {
           participants,
           subtaskTopic(title, topic),
           context,
+          maxRounds,
           signal,
           { subtask },
         );
@@ -1270,6 +1307,7 @@ export class Runtime {
       participants,
       integrationTopic(topic, results),
       context,
+      maxRounds,
       signal,
       { integrating: true },
     );

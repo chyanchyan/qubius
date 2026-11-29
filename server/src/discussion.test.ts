@@ -377,6 +377,50 @@ test("dis-prl：拆分不可靠时退回普通讨论", async () => {
   }
 });
 
+test("讨论：轮数上限可配置，达到上限就收尾", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "给出一个缓存方案"));
+    store.prepareDiscussion("s1");
+    const calls: string[] = [];
+    const runtime = makeRuntime(store, async (request) => {
+      calls.push(`${request.participant.name}:${request.kind}:${request.round}`);
+      if (request.kind === "review") return "还有遗漏。\n裁定：不一致";
+      return `${request.participant.name} 的正文`;
+    });
+    await runtime.startDiscussion("s1", [participant("甲", "m1"), participant("乙", "m2")], "flat", 1);
+    await waitUntil(() => store!.require("s1").discussion?.phase === "completed");
+    const session = store.require("s1");
+    assert.equal(session.discussion?.maxRounds, 1);
+    assert.equal(session.discussion?.round, 1);
+    assert.equal(session.discussion?.agreed, false);
+    assert.deepEqual(calls, ["甲:answer:1", "乙:review:1", "甲:final:1"]);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("讨论：轮数上限随会话落盘并恢复", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "讨论一下"));
+    store.prepareDiscussion("s1");
+    store.beginDiscussion("s1", [participant("甲", "m1")], "discuss", 6);
+    await store.flush();
+
+    store = new Store(dataDir);
+    assert.equal(store.require("s1").discussion?.maxRounds, 6);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("讨论：审阅不一致时进入答辩轮，复审一致后收尾", async () => {
   const dataDir = tempDir();
   let store: Store | undefined;

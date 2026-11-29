@@ -84,6 +84,8 @@ export interface DiscussionState {
   strategy?: DiscussionStrategy;
   /** 讨论主题对应的用户消息 id（进入讨论模式后发送的第一条消息）。 */
   topicMessageId?: string;
+  /** 本轮允许的最大讨论轮数；缺少时用默认值 3。 */
+  maxRounds?: number;
   subtasks?: DiscussionSubtaskState[];
   /** 子讨论结束后正在做集成讨论。 */
   integrating?: boolean;

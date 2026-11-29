@@ -23,6 +23,9 @@ import "./DiscussionPanel.css";
 
 /** 与服务端 MAX_DISCUSSION_PARTICIPANTS 保持一致。 */
 const MAX_PARTICIPANTS = 8;
+/** 与服务端 DEFAULT_DISCUSSION_ROUNDS / MAX_DISCUSSION_ROUNDS 保持一致。 */
+const DEFAULT_ROUNDS = 3;
+const MAX_ROUNDS = 10;
 
 const KIND_LABEL: Record<DiscussionKind, string> = {
   decompose: "拆分",
@@ -154,11 +157,16 @@ export function DiscussionPanel({
    * 切到了别的工作流（面板只在讨论运行中显示），此时沿用上次的策略。
    */
   mode: "discuss" | "dis-prl" | "";
-  onStart: (participants: DiscussionParticipant[], skill: "discuss" | "dis-prl") => Promise<void>;
+  onStart: (
+    participants: DiscussionParticipant[],
+    skill: "discuss" | "dis-prl",
+    maxRounds: number,
+  ) => Promise<void>;
   onError: (message: string) => void;
 }) {
   const discussion = session.discussion;
   const [rows, setRows] = useState<Row[]>(() => rowsFromSession(session, providers));
+  const [rounds, setRounds] = useState(() => session.discussion?.maxRounds ?? DEFAULT_ROUNDS);
   const [starting, setStarting] = useState(false);
   const phase = discussion?.phase ?? "setup";
   // 运行中按实际策略展示进度；配置/重跑时跟随发送区当前模式。
@@ -200,7 +208,7 @@ export function DiscussionPanel({
     });
     setStarting(true);
     try {
-      await onStart(participants, parallel ? "dis-prl" : "discuss");
+      await onStart(participants, parallel ? "dis-prl" : "discuss", rounds);
     } catch (reason) {
       onError(reason instanceof Error ? reason.message : "无法开始讨论");
     } finally {
@@ -330,6 +338,20 @@ export function DiscussionPanel({
               disabled={starting || providers.length === 0 || rows.length >= MAX_PARTICIPANTS}
               onClick={addRow}
             >添加模型</button>
+            <label className="discussion-rounds">
+              <span>轮数</span>
+              <select
+                className="discussion-select"
+                value={rounds}
+                disabled={starting}
+                aria-label="讨论轮数上限"
+                onChange={(event) => setRounds(Number(event.target.value))}
+              >
+                {Array.from({ length: MAX_ROUNDS }, (_, index) => index + 1).map((value) => (
+                  <option key={value} value={value}>{value}</option>
+                ))}
+              </select>
+            </label>
             <button
               type="button"
               className="discussion-start"

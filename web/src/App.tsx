@@ -3376,8 +3376,9 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
   const onStartDiscussion = useCallback(async (
     participants: DiscussionParticipant[],
     skill: "discuss" | "dis-prl",
+    maxRounds: number,
   ) => {
-    const data = await startDiscussion(sessionId, participants, skill);
+    const data = await startDiscussion(sessionId, participants, skill, maxRounds);
     setSession(data.session);
   }, [sessionId]);
 

@@ -19,6 +19,7 @@ import {
   subagentCounts,
   type SdkMessage,
 } from "./status.js";
+import { DEFAULT_DISCUSSION_ROUNDS, MAX_DISCUSSION_ROUNDS } from "./discussion.js";
 import { MAX_ROLE_ROUNDS } from "./prl-role.js";
 import {
   isEffort,
@@ -909,6 +910,10 @@ export class Store {
         round: 0,
         strategy: discussionStrategy(skill),
         ...(topicMessageId ? { topicMessageId } : {}),
+        // 保留上一场的轮数设置，面板重新打开时沿用。
+        ...(current.discussion?.maxRounds !== undefined
+          ? { maxRounds: current.discussion.maxRounds }
+          : {}),
         startedAt: now,
       },
       updatedAt: now,
@@ -918,11 +923,12 @@ export class Store {
     return this.commit(next);
   }
 
-  /** 真正开始一场讨论：占用一轮运行状态，记录参与者并清空上一场的结论。 */
+  /** 真正开始一场讨论：占用一轮运行状态，记录参与者、轮数上限并清空上一场的结论。 */
   beginDiscussion(
     id: string,
     participants: DiscussionParticipant[],
     skill: WorkflowSkill = "discuss",
+    maxRounds: number = DEFAULT_DISCUSSION_ROUNDS,
   ): SessionCore {
     const current = this.require(id);
     const now = new Date().toISOString();
@@ -941,6 +947,7 @@ export class Store {
         participants,
         round: 0,
         strategy: discussionStrategy(skill),
+        maxRounds,
         ...(current.discussion?.topicMessageId ? { topicMessageId: current.discussion.topicMessageId } : {}),
         startedAt: now,
       },
@@ -2374,6 +2381,14 @@ function recoverDiscussion(value: unknown, fallbackTime: string): DiscussionStat
   }
   if (typeof record.topicMessageId === "string" && record.topicMessageId) {
     discussion.topicMessageId = record.topicMessageId;
+  }
+  if (
+    typeof record.maxRounds === "number"
+    && Number.isInteger(record.maxRounds)
+    && record.maxRounds >= 1
+    && record.maxRounds <= MAX_DISCUSSION_ROUNDS
+  ) {
+    discussion.maxRounds = record.maxRounds;
   }
   if (record.integrating === true) discussion.integrating = true;
   if (Array.isArray(record.subtasks)) {

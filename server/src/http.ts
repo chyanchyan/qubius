@@ -74,7 +74,7 @@ import { testProvider } from "./provider-test.js";
 import { PushError, type PushSendResult, type PushService } from "./push.js";
 import { redact, type Approval, type Runtime, type RuntimePrompt } from "./runtime.js";
 import { clip, configureLimits, detectWorkflowSkill } from "./status.js";
-import { MAX_DISCUSSION_PARTICIPANTS } from "./discussion.js";
+import { MAX_DISCUSSION_PARTICIPANTS, MAX_DISCUSSION_ROUNDS } from "./discussion.js";
 import { MAX_ROLE_ROUNDS } from "./prl-role.js";
 import type { ScheduleRunner, ScheduleStore } from "./schedules.js";
 import { AgyLoginManager } from "./agy-login.js";
@@ -1801,8 +1801,10 @@ export function createAppServer(options: {
         || (!requested && (session.workflow?.skill === "dis-prl" || session.discussion?.strategy === "parallel"))
         ? "parallel"
         : "flat";
+      // 轮数校验失败是 400，不能被下面的「无法开始讨论」统一改成 409。
+      const maxRounds = readDiscussionRounds(body.maxRounds);
       try {
-        await runtime.startDiscussion(id, participants, strategy);
+        await runtime.startDiscussion(id, participants, strategy, maxRounds);
       } catch (error) {
         throw new HttpError(409, error instanceof Error ? error.message : "无法开始讨论");
       }
@@ -2929,6 +2931,15 @@ function readDiscussionParticipants(
     });
   });
   return participants;
+}
+
+/** 讨论轮数上限：省略时交给 runtime 用默认值；显式给了就必须在合法区间。 */
+function readDiscussionRounds(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > MAX_DISCUSSION_ROUNDS) {
+    throw new HttpError(400, `轮数上限必须是 1-${MAX_DISCUSSION_ROUNDS} 的整数`);
+  }
+  return value;
 }
 
 function toRuntimePrompt(input: PromptInput, uuid?: string, storedImages?: ImageRef[]): RuntimePrompt {

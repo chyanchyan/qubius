@@ -46,7 +46,12 @@ export async function sendContinue(session: Session): Promise<Session> {
   const kind = continueKind(session);
   if (kind === "discussion" && session.discussion) {
     const skill = session.discussion.strategy === "parallel" ? "dis-prl" : "discuss";
-    const data = await startDiscussion(session.id, session.discussion.participants, skill);
+    const data = await startDiscussion(
+      session.id,
+      session.discussion.participants,
+      skill,
+      session.discussion.maxRounds,
+    );
     return data.session;
   }
   if (kind === "role" && session.roleRun?.team) {

@@ -9,11 +9,20 @@ export function startDiscussion(
   participants: DiscussionParticipant[],
   /** 普通讨论或并行讨论；服务端据此决定是否拆分主题。 */
   skill: "discuss" | "dis-prl" = "discuss",
+  /** 本轮讨论轮数上限；省略时服务端用默认值。 */
+  maxRounds?: number,
   signal?: AbortSignal,
 ): Promise<{ session: Session }> {
   return request<{ session: Session }>(
     `/api/sessions/${encodeURIComponent(id)}/discussion/start`,
-    { method: "POST", body: JSON.stringify({ participants, workflow: skill }) },
+    {
+      method: "POST",
+      body: JSON.stringify({
+        participants,
+        workflow: skill,
+        ...(maxRounds !== undefined ? { maxRounds } : {}),
+      }),
+    },
     signal,
   );
 }
