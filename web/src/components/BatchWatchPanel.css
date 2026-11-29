@@ -7,6 +7,13 @@
   border: 1px solid var(--line);
   border-radius: 10px;
   background: var(--panel);
+  /* 面板展开后的表单一屏放不下（手机上尤其明显）。会话列表页的 .chat 是
+     定高 flex 纵向容器，默认 min-height:auto 会让面板按内容撑高，底部被视口
+     裁掉又没地方滚。这里允许它在剩余空间内收缩、自己滚动，保证提交按钮可达。 */
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .bw-head,
