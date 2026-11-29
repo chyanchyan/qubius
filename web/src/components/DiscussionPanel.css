@@ -71,7 +71,6 @@
   text-align: right;
 }
 
-.discussion-name,
 .discussion-select {
   height: calc(26px * var(--control-scale));
   min-width: 0;
@@ -82,13 +81,6 @@
   color: var(--fg);
   font-family: inherit;
   font-size: var(--fs-12);
-}
-
-.discussion-name {
-  flex: 1 1 5rem;
-}
-
-.discussion-select {
   flex: 0 1 auto;
   max-width: 12rem;
 }
@@ -97,7 +89,6 @@
   max-width: 9rem;
 }
 
-.discussion-name:focus-visible,
 .discussion-select:focus-visible {
   outline: 2px solid var(--violet);
   outline-offset: 1px;
@@ -247,14 +238,10 @@
   color: var(--muted);
 }
 
-/* 窄屏：每行折成两行，名称输入框占满第一行。 */
+/* 窄屏：每行自动折行，下拉框占满一行宽度。 */
 @media (max-width: 560px) {
   .discussion-row {
     flex-wrap: wrap;
-  }
-
-  .discussion-name {
-    flex: 1 1 calc(100% - 60px);
   }
 
   .discussion-select {

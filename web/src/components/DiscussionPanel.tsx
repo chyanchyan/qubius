@@ -15,7 +15,7 @@ import "./DiscussionPanel.css";
 /**
  * 多模型讨论的参与模型列表。
  *
- * 切到讨论模式就显示：用户添加若干行（名称 / 模型 / effort），点「开始讨论」
+ * 切到讨论模式就显示：用户添加若干行（接口 / 模型 / effort），点「开始讨论」
  * 后服务端依次调用这些模型。发送消息只决定本轮主题，不会自动开始；讨论结束
  * 后面板保留上一次的参与者，可以直接修改后再讨论一轮。会话还没有讨论状态
  * 时也能显示（对当前对话随时开始）。
@@ -37,7 +37,6 @@ const KIND_LABEL: Record<DiscussionKind, string> = {
 
 interface Row {
   key: number;
-  name: string;
   providerId: string;
   model: string;
   effort: Effort;
@@ -50,7 +49,6 @@ function defaultRow(providers: Provider[], effort: Effort): Row {
   const model = provider?.models[0] ?? "";
   return {
     key: nextRowKey++,
-    name: model,
     providerId: provider?.id ?? "",
     model,
     effort,
@@ -62,7 +60,6 @@ function rowsFromSession(session: Session, providers: Provider[]): Row[] {
   if (saved.length === 0) return [];
   return saved.map((participant) => ({
     key: nextRowKey++,
-    name: participant.name,
     providerId: participant.providerId,
     model: participant.model,
     effort: participant.effort,
@@ -199,7 +196,7 @@ export function DiscussionPanel({
     const participants: DiscussionParticipant[] = rows.map((row) => {
       const provider = providers.find((item) => item.id === row.providerId);
       return {
-        name: row.name.trim() || row.model,
+        name: row.model,
         providerId: row.providerId,
         providerName: provider?.name ?? "已删除的接口",
         model: row.model,
@@ -262,7 +259,7 @@ export function DiscussionPanel({
             <p className="discussion-empty">
               {providers.length === 0
                 ? "还没有可用的接口配置，先到设置页添加接口和模型。"
-                : "还没有参与模型。添加一行，选择名称、模型和 effort。"}
+                : "还没有参与模型。添加一行，选择接口、模型和 effort。"}
             </p>
           ) : (
             <div className="discussion-rows">
@@ -272,14 +269,6 @@ export function DiscussionPanel({
                 return (
                   <div className="discussion-row" key={row.key}>
                     <span className="discussion-index">{index + 1}</span>
-                    <input
-                      className="discussion-name"
-                      value={row.name}
-                      placeholder="名称"
-                      maxLength={40}
-                      aria-label={`第 ${index + 1} 个模型的名称`}
-                      onChange={(event) => patchRow(row.key, { name: event.target.value })}
-                    />
                     {options.length > 1 && (
                       <select
                         className="discussion-select"
