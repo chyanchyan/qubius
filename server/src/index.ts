@@ -6,7 +6,13 @@ import { ArchiveStore } from "./archive.js";
 import { writeFileAtomic } from "./atomic-file.js";
 import { AUTH_TOKEN_FILE, resolveAuthToken } from "./auth.js";
 import { BatchWatchManager, BatchWatchStore } from "./batch-watch.js";
-import { bootstrapConfig, DEFAULT_ALLOWED_HOSTS, loadConfig, type AppConfig } from "./config.js";
+import {
+  bootstrapConfig,
+  CHAT_PROJECT_ID,
+  DEFAULT_ALLOWED_HOSTS,
+  loadConfig,
+  type AppConfig,
+} from "./config.js";
 import { envCompat, envFlag } from "./env.js";
 import { deployConfigDir, parseEnvFile } from "./deploy.js";
 import { scanLegacyConfigs } from "./legacy-config.js";
@@ -19,6 +25,11 @@ import { ArchiveSweeper } from "./retention.js";
 import { Runtime } from "./runtime.js";
 import { ScheduleRunner, ScheduleStore } from "./schedules.js";
 import { defaultSdkConfigDir } from "./sdk-files.js";
+import {
+  collectSessionMemory,
+  createSessionMemoryServer,
+  formatMemoryIndex,
+} from "./session-memory.js";
 import { createSdkTitleSummarizer } from "./session-title.js";
 import { createSdkDiscussant } from "./discussion.js";
 import { createSdkRoleAgent } from "./role-agent.js";
@@ -286,6 +297,20 @@ const runtime = new Runtime(store, {
       projectId,
     }),
     version: () => skillStore.version,
+  },
+  // 「普通对话」可以回忆其他未归档会话；默认关闭，设置页开启后下一轮生效。
+  sessionMemory: {
+    enabled: (session) => settings.current.sessionMemory === true
+      && session.projectId === CHAT_PROJECT_ID,
+    index: (session) => formatMemoryIndex(collectSessionMemory(store, {
+      currentSessionId: session.id,
+      projectName: (projectId) => config.projects.find((item) => item.id === projectId)?.name,
+    })),
+    server: (session) => createSessionMemoryServer({
+      store,
+      currentSessionId: session.id,
+      projectName: (projectId) => config.projects.find((item) => item.id === projectId)?.name,
+    }),
   },
 });
 const archiveConfig = config.archive;

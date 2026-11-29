@@ -730,6 +730,25 @@ test("角色团队：保存后重新加载仍保留默认团队", () => {
   }
 });
 
+test("普通对话记忆默认关闭，开启后持久化并对外可见", () => {
+  const off = applySettingsPatch(sample(), {});
+  assert.equal(off.sessionMemory, false);
+  const on = applySettingsPatch(sample(), { sessionMemory: true });
+  assert.equal(on.sessionMemory, true);
+  assert.equal(applySettingsPatch(on, { sessionMemory: false }).sessionMemory, false);
+  assert.throws(() => applySettingsPatch(sample(), { sessionMemory: "true" }), /记忆开关/);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-settings-memory-"));
+  try {
+    saveSettings(dir, on);
+    const loaded = loadSettings(dir);
+    assert.equal(loaded.sessionMemory, true);
+    assert.equal(publicSettings(loaded).sessionMemory, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("角色团队：设置文件里的失效默认团队加载时被忽略", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-settings-role-bad-"));
   try {

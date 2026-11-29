@@ -68,6 +68,11 @@ export interface StoredSettings {
   limits?: Partial<LimitsConfig>;
   /** 会话在本机保留多少天后归档；只有配置了归档目录时生效。 */
   archiveRetentionDays?: number;
+  /**
+   * 「普通对话」可以检索全局未归档会话的记忆；默认关闭。
+   * 只影响内置普通对话项目，不会给代码项目的 agent 开放跨会话读取。
+   */
+  sessionMemory?: boolean;
   /** prl-role 的默认四角色团队；没有配置时缺省，配置弹窗退回会话当前模型。 */
   roleTeam?: RoleTeam;
 }
@@ -77,6 +82,7 @@ export type ResolvedSettings = StoredSettings & {
   approvalTimeoutMinutes: number;
   limits: LimitsConfig;
   archiveRetentionDays: number;
+  sessionMemory: boolean;
 };
 
 export function resolveSettings(settings: StoredSettings): ResolvedSettings {
@@ -85,6 +91,7 @@ export function resolveSettings(settings: StoredSettings): ResolvedSettings {
     approvalTimeoutMinutes: settings.approvalTimeoutMinutes ?? DEFAULT_APPROVAL_TIMEOUT_MINUTES,
     limits: { ...DEFAULT_LIMITS, ...(settings.limits ?? {}) },
     archiveRetentionDays: settings.archiveRetentionDays ?? DEFAULT_ARCHIVE_RETENTION_DAYS,
+    sessionMemory: settings.sessionMemory === true,
   };
 }
 
@@ -119,6 +126,7 @@ function defaultSettings(defaults?: SettingsDefaults): ResolvedSettings {
     approvalTimeoutMinutes: defaults?.approvalTimeoutMinutes ?? DEFAULT_APPROVAL_TIMEOUT_MINUTES,
     limits: { ...DEFAULT_LIMITS, ...(defaults?.limits ?? {}) },
     archiveRetentionDays: defaults?.archiveRetentionDays ?? DEFAULT_ARCHIVE_RETENTION_DAYS,
+    sessionMemory: false,
   };
 }
 
@@ -226,6 +234,7 @@ export function saveSettings(dataDir: string, stored: StoredSettings): void {
       approvalTimeoutMinutes: settings.approvalTimeoutMinutes,
       limits: { ...settings.limits },
       archiveRetentionDays: settings.archiveRetentionDays,
+      sessionMemory: settings.sessionMemory,
       ...(settings.roleTeam ? { roleTeam: settings.roleTeam } : {}),
       providers: settings.providers.map((provider) => {
         const pricing = cleanPricing(provider.pricing);
@@ -258,6 +267,7 @@ export function publicSettings(stored: StoredSettings): PublicSettingsView {
     approvalTimeoutMinutes: settings.approvalTimeoutMinutes,
     limits: { ...settings.limits },
     archiveRetentionDays: settings.archiveRetentionDays,
+    sessionMemory: settings.sessionMemory,
     ...(settings.roleTeam ? { roleTeam: settings.roleTeam } : {}),
     providers: settings.providers.map((provider) => {
       const pricing = cleanPricing(provider.pricing);
@@ -283,6 +293,7 @@ export interface SettingsPatch {
   approvalTimeoutMinutes?: unknown;
   limits?: unknown;
   archiveRetentionDays?: unknown;
+  sessionMemory?: unknown;
   roleTeam?: unknown;
 }
 
@@ -294,6 +305,7 @@ export function applySettingsPatch(current: StoredSettings, patch: SettingsPatch
     approvalTimeoutMinutes: base.approvalTimeoutMinutes,
     limits: { ...base.limits },
     archiveRetentionDays: base.archiveRetentionDays,
+    sessionMemory: base.sessionMemory,
     ...(base.roleTeam ? { roleTeam: base.roleTeam } : {}),
     providers: base.providers.map((provider) => ({ ...provider, models: [...provider.models] })),
   };
@@ -312,6 +324,12 @@ export function applySettingsPatch(current: StoredSettings, patch: SettingsPatch
   }
   if (patch.archiveRetentionDays !== undefined) {
     next.archiveRetentionDays = readArchiveRetentionDays(patch.archiveRetentionDays);
+  }
+  if (patch.sessionMemory !== undefined) {
+    if (typeof patch.sessionMemory !== "boolean") {
+      throw new Error("普通对话记忆开关必须是布尔值");
+    }
+    next.sessionMemory = patch.sessionMemory;
   }
   if (patch.providers !== undefined) {
     next.providers = readProviderList(patch.providers, current.providers);
@@ -356,7 +374,18 @@ function parseStored(
   const archiveRetentionDays = record.archiveRetentionDays === undefined
     ? defaults.archiveRetentionDays
     : readArchiveRetentionDays(record.archiveRetentionDays);
-  const common = { effort, maxConcurrent, approvalTimeoutMinutes, limits, archiveRetentionDays };
+  // 手改或旧数据里的非布尔值按关闭处理，不让整份设置加载失败。
+  const sessionMemory = record.sessionMemory === undefined
+    ? defaults.sessionMemory
+    : record.sessionMemory === true;
+  const common = {
+    effort,
+    maxConcurrent,
+    approvalTimeoutMinutes,
+    limits,
+    archiveRetentionDays,
+    sessionMemory,
+  };
   let providers: ProviderConfig[];
   let migrated = false;
   if (Array.isArray(record.providers)) {

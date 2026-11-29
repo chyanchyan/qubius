@@ -48,6 +48,16 @@
   background: var(--elev);
 }
 
+/* 勾选框：表单里的 .field 默认竖排、输入框撑满，这里改成一行。 */
+.field.field-check {
+  flex-direction: row;
+  align-items: center;
+  gap: calc(6px * var(--control-scale));
+  color: var(--fg);
+}
+
+.field.field-check input { width: auto; }
+
 .settings-page > .deploy-section > h2 {
   margin: 0;
   font-size: var(--fs-13);
