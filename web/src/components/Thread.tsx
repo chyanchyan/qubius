@@ -44,7 +44,7 @@ import {
 } from "../edit-diff";
 import { estimateTokens, formatThinkingDuration } from "../thinking";
 import { formatToolDuration, summarizeTool } from "../tool-summary";
-import { currentTurnUsage, formatTurnUsageLabel } from "../turn-usage";
+import { currentTurnModel, currentTurnUsage, formatTurnUsageLabel } from "../turn-usage";
 import {
   groupTranscript,
   summarizeActivity,
@@ -212,6 +212,14 @@ export function Thread({
       ? currentTurnUsage(session.messages ?? [])
       : undefined,
     [density, session.phase, session.messages],
+  );
+
+  /* 运行指示里的模型：这一轮已经开始用某个模型就显示实际在跑的那个（切换配置
+     从下一轮生效），否则回退到当前配置。 */
+  const runningModel = useMemo(
+    () => (session.phase === "running" ? currentTurnModel(session.messages ?? []) : undefined)
+      ?? session.model,
+    [session.phase, session.messages, session.model],
   );
 
   /* 所有消息共用一次 now，相对时间每分钟更新；避免每条消息各起一个 interval。 */
@@ -438,6 +446,9 @@ export function Thread({
             <span className="loading-dots" aria-hidden="true"><i /><i /><i /></span>
           )}
           <span>{session.phase === "queued" ? "排队" : "进行中"}</span>
+          {runningModel && (
+            <span className="loading-model" title="本轮使用的模型">{runningModel}</span>
+          )}
           {turnUsage && (
             <span
               className="loading-usage"

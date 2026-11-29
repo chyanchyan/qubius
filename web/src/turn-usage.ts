@@ -53,6 +53,22 @@ function turnStart(messages: readonly Transcript[]): number {
 }
 
 /**
+ * 本轮正在使用的模型：最后一条带 model 的本轮 assistant 条目。
+ *
+ * 切换模型从下一轮生效，所以轮次进行中 `session.model` 可能已经是下一轮的配置；
+ * 运行指示要显示这一轮实际在跑的模型。还没有任何带 model 的条目时返回
+ * undefined，由调用方回退到 `session.model`。
+ */
+export function currentTurnModel(messages: readonly Transcript[]): string | undefined {
+  const start = turnStart(messages);
+  for (let index = messages.length - 1; index >= start; index -= 1) {
+    const item = messages[index];
+    if (item.role === "assistant" && item.model) return item.model;
+  }
+  return undefined;
+}
+
+/**
  * 运行指示里的用量标签：还没有真实调用时输入为 0，只显示已经产生的输出，
  * 避免出现「↑0」。一旦有调用完成，就和消息元信息一样显示 ↑输入 ↓输出。
  */

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { currentTurnUsage, formatTurnUsageLabel } from "./turn-usage";
+import { currentTurnModel, currentTurnUsage, formatTurnUsageLabel } from "./turn-usage";
 import type { TokenUsage, Transcript } from "./api";
 
 function user(text: string): Transcript {
@@ -83,4 +83,29 @@ test("formatTurnUsageLabel：没有真实输入时只显示输出", () => {
 
 test("formatTurnUsageLabel：有真实输入时显示 ↑输入 ↓输出", () => {
   assert.equal(formatTurnUsageLabel(usage(13586, 191, 2000)), "↑15.6k ↓191");
+});
+
+test("currentTurnModel：取本轮最后一条带 model 的 assistant 条目", () => {
+  const messages = [
+    user("查一下"),
+    { id: "a1", role: "assistant", text: "先看结构", model: "claude-sonnet-5-5" } as Transcript,
+    tool("{\"command\":\"ls\"}"),
+    { id: "a2", role: "assistant", text: "正在写", model: "claude-opus-5-5" } as Transcript,
+  ];
+  assert.equal(currentTurnModel(messages), "claude-opus-5-5");
+});
+
+test("currentTurnModel：不拿上一轮的模型", () => {
+  const messages = [
+    user("旧问题"),
+    { id: "a1", role: "assistant", text: "旧回答", model: "claude-sonnet-5-5" } as Transcript,
+    user("新问题"),
+    { id: "t1", role: "assistant", kind: "thinking", text: "先想想", partial: true } as Transcript,
+  ];
+  assert.equal(currentTurnModel(messages), undefined);
+});
+
+test("currentTurnModel：没有带 model 的条目时返回 undefined", () => {
+  assert.equal(currentTurnModel([]), undefined);
+  assert.equal(currentTurnModel([user("继续"), thinking("先想想")]), undefined);
 });

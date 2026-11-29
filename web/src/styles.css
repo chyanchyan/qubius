@@ -1259,6 +1259,16 @@ button.agent-badge:hover:not(:disabled) { border-color: var(--muted); color: var
   font-variant-numeric: tabular-nums;
 }
 
+/* 「进行中」右侧标出这一轮使用的模型；名字过长时省略，不挤掉后续的用量计数。 */
+.loading-model {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.9em;
+  user-select: none;
+}
+
 .caret {
   display: inline-block;
   width: 0.45em;
