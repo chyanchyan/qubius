@@ -23,7 +23,7 @@ import { DEFAULT_DISCUSSION_ROUNDS, MAX_DISCUSSION_ROUNDS } from "./discussion.j
 import { MAX_ROLE_ROUNDS } from "./prl-role.js";
 import {
   isEffort,
-  type AgyAdvisor,
+  type Advisor,
   type BackgroundTask,
   type DiscussionKind,
   type DiscussionParticipant,
@@ -67,8 +67,8 @@ export interface CreateSessionInput {
   providerName: string;
   model: string;
   effort: Effort;
-  /** 可选的 agy 参谋；首轮就挂载 agy_consult。 */
-  agyAdvisor?: AgyAdvisor;
+  /** 可选的参谋；首轮就挂载 advisor_consult。 */
+  advisor?: Advisor;
   cwd: string;
   branch?: string;
   git: boolean;
@@ -92,8 +92,8 @@ export interface CreateBranchInput {
   providerName: string;
   model: string;
   effort: Effort;
-  /** 分叉时继承父会话的 agy 参谋配置。 */
-  agyAdvisor?: AgyAdvisor;
+  /** 分叉时继承父会话的参谋配置。 */
+  advisor?: Advisor;
   cwd: string;
   branch?: string;
   git: boolean;
@@ -539,19 +539,19 @@ export class Store {
   }
 
   /**
-   * 设置或清除普通对话的 agy 参谋。和模型配置一样，改完后当前这一轮继续用旧
+   * 设置或清除普通对话的参谋。和模型配置一样，改完后当前这一轮继续用旧
    * query，下一轮由 runtime 重启 query 时生效。传 null 表示关闭参谋。
    */
-  updateAgyAdvisor(id: string, advisor: AgyAdvisor | null): SessionCore {
+  updateAdvisor(id: string, advisor: Advisor | null): SessionCore {
     const current = this.require(id);
     const next: SessionCore = { ...current, updatedAt: new Date().toISOString() };
     if (advisor) {
       const providerId = requireNonEmpty(advisor.providerId, "参谋接口不能为空");
       const providerName = requireNonEmpty(advisor.providerName, "参谋接口名称不能为空");
       const model = requireNonEmpty(advisor.model, "参谋模型不能为空");
-      next.agyAdvisor = { providerId, providerName, model };
+      next.advisor = { providerId, providerName, model };
     } else {
-      delete next.agyAdvisor;
+      delete next.advisor;
     }
     return this.commit(next);
   }
@@ -577,7 +577,7 @@ export class Store {
       providerName: input.providerName,
       model: input.model,
       effort: input.effort,
-      ...(input.agyAdvisor ? { agyAdvisor: input.agyAdvisor } : {}),
+      ...(input.advisor ? { advisor: input.advisor } : {}),
       cwd: input.cwd,
       branch: input.branch,
       git: input.git,
@@ -872,7 +872,7 @@ export class Store {
       providerName: input.providerName,
       model: input.model,
       effort: input.effort,
-      ...(input.agyAdvisor ? { agyAdvisor: input.agyAdvisor } : {}),
+      ...(input.advisor ? { advisor: input.advisor } : {}),
       cwd: input.cwd,
       branch: input.branch,
       git: input.git,
@@ -2134,8 +2134,8 @@ function remapProjectCwd(session: SessionCore, nextProjectPath: string): string 
   return path.join(nextProjectPath, relative);
 }
 
-/** 从磁盘恢复 agy 参谋；缺少接口 id 或模型时整段丢弃。 */
-function validAgyAdvisor(value: unknown): AgyAdvisor | undefined {
+/** 从磁盘恢复参谋；缺少接口 id 或模型时整段丢弃。 */
+function validAdvisor(value: unknown): Advisor | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const record = value as Record<string, unknown>;
   const providerId = typeof record.providerId === "string" ? record.providerId.trim() : "";
@@ -2173,10 +2173,12 @@ function recover(session: SessionCore): SessionCore {
     // 旧数据可能缺 pinned 或存了非布尔值；统一收敛成布尔，toSummary 再兜底。
     pinned: session.pinned === true,
   };
-  // agy 参谋来自旧版本或手改数据：字段不合法就整段丢弃。
-  const agyAdvisor = validAgyAdvisor(session.agyAdvisor);
-  if (agyAdvisor) normalized.agyAdvisor = agyAdvisor;
-  else delete normalized.agyAdvisor;
+  // 参谋来自旧版本或手改数据：兼容 0.40 的 agyAdvisor 字段，不合法就整段丢弃。
+  const legacyAdvisor = (session as { agyAdvisor?: unknown }).agyAdvisor;
+  const advisor = validAdvisor(session.advisor ?? legacyAdvisor);
+  if (advisor) normalized.advisor = advisor;
+  else delete normalized.advisor;
+  delete (normalized as { agyAdvisor?: unknown }).agyAdvisor;
   // 回滚/分叉字段可能来自旧版本或手改损坏数据：逐项归一化，避免 sessionSdkIds
   // 迭代到非数组/非字符串，让 DELETE/归档/retention 直接 500。
   const forkedSdkIds = normalizeForkedSdkIds(session.forkedSdkIds);
@@ -2651,7 +2653,7 @@ export function toSummary(session: SessionCore, detail: boolean): SessionSummary
     providerName: session.providerName,
     model: session.model,
     effort: session.effort,
-    ...(session.agyAdvisor ? { agyAdvisor: session.agyAdvisor } : {}),
+    ...(session.advisor ? { advisor: session.advisor } : {}),
     phase: session.phase,
     summary: session.summary,
     lastError: session.lastError,

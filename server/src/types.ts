@@ -8,7 +8,7 @@ export type Effort = (typeof EFFORTS)[number];
 /**
  * 接口配置的协议类型：anthropic 是兼容 Anthropic Messages 的地址，
  * gemini 走服务内置的 Gemini 适配层，agy 走本机 Antigravity CLI 的无头模式
- * （只支持 prl-role 只读角色和多模型讨论的纯文本调用）。
+ * （只支持 prl-role 只读角色、多模型讨论和普通对话参谋的纯文本调用）。
  * 老设置文件没有这个字段，按 anthropic 处理。
  */
 export const PROVIDER_KINDS = ["anthropic", "gemini", "agy"] as const;
@@ -377,10 +377,11 @@ export interface PendingRequest {
 }
 
 /**
- * 普通对话里的 agy「分析推理层」：主模型照常调用工具，需要时通过
- * agy_consult 工具向这个 agy 模型要纯文本分析。只能绑定 agy 接口。
+ * 普通对话里的「参谋」：主模型照常调用工具，需要时通过 advisor_consult
+ * 工具向这个纯文本模型要分析。可以是任意接口；agy 接口仍由运行时
+ * 强制为纯文本问答，其他接口用一次无工具的 SDK 调用。
  */
-export interface AgyAdvisor {
+export interface Advisor {
   providerId: string;
   providerName: string;
   model: string;
@@ -400,8 +401,8 @@ export interface SessionCore {
   providerName: string;
   model: string;
   effort: Effort;
-  /** 可选的 agy 参谋模型；设置后这一轮会挂载只读的 agy_consult 工具。 */
-  agyAdvisor?: AgyAdvisor;
+  /** 可选的参谋模型；设置后这一轮会挂载只读的 advisor_consult 工具。 */
+  advisor?: Advisor;
   cwd: string;
   branch?: string;
   git: boolean;
@@ -499,8 +500,8 @@ export interface SessionSummary {
   providerName: string;
   model: string;
   effort: Effort;
-  /** 可选的 agy 参谋模型；旧会话没有这个字段。 */
-  agyAdvisor?: AgyAdvisor;
+  /** 可选的参谋模型；旧会话没有这个字段。 */
+  advisor?: Advisor;
   phase: Phase;
   summary: string;
   lastError?: string;

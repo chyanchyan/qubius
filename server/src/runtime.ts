@@ -31,10 +31,11 @@ import {
   type Discussant,
 } from "./discussion.js";
 import {
-  AGY_ADVISOR_PROMPT_HINT,
-  AGY_ADVISOR_SERVER_NAME,
-  createAgyAdvisorServer,
-} from "./agy-advisor.js";
+  ADVISOR_PROMPT_HINT,
+  ADVISOR_SERVER_NAME,
+  createAdvisorConsult,
+  createAdvisorServer,
+} from "./advisor.js";
 import { claudeConnection, claudeEnv } from "./endpoint.js";
 import { decideTool, denyMessage, type PermissionLevel } from "./permissions.js";
 import {
@@ -292,37 +293,37 @@ export interface RunConfig {
   skillsVersion?: number;
   /** 本轮 query 启动时是否挂载了会话记忆；开关变化后同样需要重启。 */
   sessionMemoryEnabled?: boolean;
-  /** 本轮 query 启动时绑定的 agy 参谋（接口 id + 模型）；变化后需要重启。 */
-  agyAdvisorKey?: string;
-  /** 本轮 query 启动时 agy 参谋是否真的挂载（接口存在且仍是 agy）；变化后需要重启。 */
-  agyAdvisorActive?: boolean;
+  /** 本轮 query 启动时绑定的参谋（接口 id + 模型）；变化后需要重启。 */
+  advisorKey?: string;
+  /** 本轮 query 启动时参谋是否真的挂载（接口仍然存在）；变化后需要重启。 */
+  advisorActive?: boolean;
 }
 
-/** agy 参谋配置的稳定键；没有参谋时为空串。 */
-export function agyAdvisorKey(advisor: SessionCore["agyAdvisor"]): string {
+/** 参谋配置的稳定键；没有参谋时为空串。 */
+export function advisorKey(advisor: SessionCore["advisor"]): string {
   return advisor ? `${advisor.providerId}\u0000${advisor.model}` : "";
 }
 
 /**
- * agy 参谋当前是否真的可用：会话绑定了参谋，并且对应接口仍然存在、类型仍是 agy。
- * 运行时挂载和轮间过期判断都用它，避免设置页删改接口后旧 query 继续挂着参谋。
+ * 参谋当前是否真的可用：会话绑定了参谋，并且对应接口仍然存在。
+ * 运行时挂载和轮间过期判断都用它，避免设置页删除接口后旧 query 继续挂着参谋。
  */
-export function agyAdvisorMounted(
-  advisor: SessionCore["agyAdvisor"],
-  providerKindOf?: (providerId: string) => ProviderKind,
+export function advisorMounted(
+  advisor: SessionCore["advisor"],
+  providerExists?: (providerId: string) => boolean,
 ): boolean {
-  return Boolean(advisor && providerKindOf?.(advisor.providerId) === "agy");
+  return Boolean(advisor && providerExists?.(advisor.providerId));
 }
 
 /** 当前 run 的配置与 Store 里的会话配置是否已经不一致。 */
 export function runConfigChanged(
   config: RunConfig,
-  session: Pick<SessionCore, "providerId" | "model" | "effort" | "agyAdvisor">,
+  session: Pick<SessionCore, "providerId" | "model" | "effort" | "advisor">,
 ): boolean {
   return config.providerId !== session.providerId
     || config.model !== session.model
     || config.effort !== session.effort
-    || (config.agyAdvisorKey ?? "") !== agyAdvisorKey(session.agyAdvisor);
+    || (config.advisorKey ?? "") !== advisorKey(session.advisor);
 }
 
 /** 下一次 query 启动方式：新会话（指定 id）或续接已有会话。 */
@@ -581,6 +582,8 @@ export class Runtime {
       roleAgent?: RoleAgent;
       /** 按 providerId 查接口类型；agy 绑定的只读角色审核 prompt 不承诺工具。 */
       providerKindOf?: (providerId: string) => ProviderKind;
+      /** 接口配置是否仍然存在；参谋接口被删除后下一轮要重启 query。 */
+      providerExists?: (providerId: string) => boolean;
     },
   ) {
     const minutes = deps.approvalTimeoutMinutes ?? DEFAULT_APPROVAL_TIMEOUT_MINUTES;
@@ -613,11 +616,11 @@ export class Runtime {
     const skillsChanged = this.deps.skills !== undefined
       && config.skillsVersion !== this.deps.skills.version();
     const memoryEnabled = this.deps.sessionMemory?.enabled(session) === true;
-    const advisorMounted = agyAdvisorMounted(session.agyAdvisor, this.deps.providerKindOf);
+    const advisorReady = advisorMounted(session.advisor, this.deps.providerExists);
     return runConfigChanged(config, session)
       || skillsChanged
       || memoryEnabled !== (config.sessionMemoryEnabled === true)
-      || advisorMounted !== (config.agyAdvisorActive === true);
+      || advisorReady !== (config.advisorActive === true);
   }
 
   /** 这个会话是否正在跑一场多模型讨论。 */
@@ -1927,8 +1930,8 @@ export class Runtime {
       effort: starting.effort,
       ...(this.deps.skills ? { skillsVersion: this.deps.skills.version() } : {}),
       sessionMemoryEnabled: this.deps.sessionMemory?.enabled(starting) === true,
-      agyAdvisorKey: agyAdvisorKey(starting.agyAdvisor),
-      agyAdvisorActive: agyAdvisorMounted(starting.agyAdvisor, this.deps.providerKindOf),
+      advisorKey: advisorKey(starting.advisor),
+      advisorActive: advisorMounted(starting.advisor, this.deps.providerExists),
     });
     const queue = new PromptQueue(() => {
       // 已经被标记为待重启就必须重启：即使用户又把配置改回原值，
@@ -2014,10 +2017,10 @@ export class Runtime {
     const sessionMemory = this.deps.sessionMemory?.enabled(session)
       ? this.deps.sessionMemory
       : undefined;
-    // agy 参谋：只有会话显式绑定、且接口仍然是 agy 时挂载。接口被删除或改成
-    // 其它类型后自动失效，不会阻断主对话。
-    const agyAdvisor = agyAdvisorMounted(session.agyAdvisor, this.deps.providerKindOf)
-      ? session.agyAdvisor
+    // 参谋：只有会话显式绑定、且接口仍然存在时挂载。接口被删除后自动失效，
+    // 不会阻断主对话；agy 和其它接口分别走纯文本 CLI / 无工具 SDK 调用。
+    const advisor = advisorMounted(session.advisor, this.deps.providerExists)
+      ? session.advisor
       : undefined;
     // 每次启动 query 都带上索引：系统提示不会写进对话记录，query 空闲回收后
     // 重新启动时也能恢复；内容不变时仍能命中 prompt cache。
@@ -2025,15 +2028,23 @@ export class Runtime {
     const systemPromptAppend = [
       APPEND_PROMPT,
       sessionMemory ? SESSION_MEMORY_PROMPT_HINT : undefined,
-      agyAdvisor ? AGY_ADVISOR_PROMPT_HINT : undefined,
+      advisor ? ADVISOR_PROMPT_HINT : undefined,
       memoryIndex,
     ].filter(Boolean).join("\n\n");
     const mcpServers: Record<string, McpSdkServerConfigWithInstance> = {};
     if (sessionMemory) mcpServers[SESSION_MEMORY_SERVER_NAME] = sessionMemory.server(session);
-    if (agyAdvisor) {
-      mcpServers[AGY_ADVISOR_SERVER_NAME] = createAgyAdvisorServer({
-        model: agyAdvisor.model,
-        // 停止/切换/服务退出时立即中止 agy 子进程，不依赖 SDK 的 MCP cleanup 时序。
+    if (advisor) {
+      mcpServers[ADVISOR_SERVER_NAME] = createAdvisorServer({
+        consult: createAdvisorConsult({
+          providerId: advisor.providerId,
+          providerName: advisor.providerName,
+          model: advisor.model,
+          effort: session.effort,
+          cwd: session.cwd,
+          providerKindOf: this.deps.providerKindOf,
+          credential: this.deps.credential,
+        }),
+        // 停止/切换/服务退出时立即中止参谋调用，不依赖 SDK 的 MCP cleanup 时序。
         signal: abortController.signal,
         redact: (text) => redact(text, this.deps.secrets()),
       });
@@ -2065,7 +2076,7 @@ export class Runtime {
         preset: "claude_code",
         append: systemPromptAppend,
       },
-      // 只读的 in-process 工具：会话记忆和 agy 参谋，按开关/会话配置挂载。
+      // 只读的 in-process 工具：会话记忆和参谋，按开关/会话配置挂载。
       ...(Object.keys(mcpServers).length > 0 ? { mcpServers } : {}),
       abortController,
       env: claudeEnv(process.env, apiKey, connection),

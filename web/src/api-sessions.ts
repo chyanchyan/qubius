@@ -11,8 +11,8 @@ export interface SessionPatch {
   providerId?: string;
   model?: string;
   effort?: Effort;
-  /** 设置或清除普通对话的 agy 参谋；null 表示关闭。providerName 由服务端按配置补全。 */
-  agyAdvisor?: { providerId: string; model: string } | null;
+  /** 设置或清除普通对话的参谋；null 表示关闭。providerName 由服务端按配置补全。 */
+  advisor?: { providerId: string; model: string } | null;
 }
 
 /** 全部项目的会话，服务端按 pinned 优先、createdAt 降序返回。 */

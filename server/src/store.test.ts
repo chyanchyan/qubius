@@ -1002,40 +1002,40 @@ test("updateRunConfig 改 provider/model/effort 后 summary 与落盘都更新",
   }
 });
 
-test("updateAgyAdvisor 设置/清除参谋后 summary 与落盘都更新", async () => {
+test("updateAdvisor 设置/清除参谋后 summary 与落盘都更新", async () => {
   const dataDir = tempDir();
   let store: Store | undefined;
   try {
     store = new Store(dataDir);
     store.create(createInput("s1", "跑起来"));
 
-    const updated = store.updateAgyAdvisor("s1", {
+    const updated = store.updateAdvisor("s1", {
       providerId: "agy1",
       providerName: "Antigravity",
       model: "gemini-4-neon-high",
     });
-    assert.deepEqual(updated.agyAdvisor, {
+    assert.deepEqual(updated.advisor, {
       providerId: "agy1",
       providerName: "Antigravity",
       model: "gemini-4-neon-high",
     });
-    assert.deepEqual(store.summary("s1").agyAdvisor, updated.agyAdvisor);
+    assert.deepEqual(store.summary("s1").advisor, updated.advisor);
 
     await store.flush();
-    assert.deepEqual(readSession(dataDir, "s1").agyAdvisor, updated.agyAdvisor);
+    assert.deepEqual(readSession(dataDir, "s1").advisor, updated.advisor);
 
     // 重新加载后仍保留；然后清除。
     const reloaded = new Store(dataDir);
-    assert.deepEqual(reloaded.require("s1").agyAdvisor, updated.agyAdvisor);
-    reloaded.updateAgyAdvisor("s1", null);
-    assert.equal(reloaded.summary("s1").agyAdvisor, undefined);
+    assert.deepEqual(reloaded.require("s1").advisor, updated.advisor);
+    reloaded.updateAdvisor("s1", null);
+    assert.equal(reloaded.summary("s1").advisor, undefined);
 
     assert.throws(
-      () => reloaded.updateAgyAdvisor("s1", { providerId: "agy1", providerName: "Antigravity", model: "  " }),
+      () => reloaded.updateAdvisor("s1", { providerId: "agy1", providerName: "Antigravity", model: "  " }),
       /参谋模型不能为空/,
     );
     // 校验失败不落半截改动（此时参谋已经被清除）。
-    assert.equal(reloaded.require("s1").agyAdvisor, undefined);
+    assert.equal(reloaded.require("s1").advisor, undefined);
     await reloaded.flush();
   } finally {
     await store?.flush().catch(() => undefined);
@@ -2026,7 +2026,7 @@ test("createBranch 建立不排队的分叉会话并立即落盘广播", async (
       providerName: "服务商",
       model: "model-x",
       effort: "high",
-      agyAdvisor: { providerId: "agy1", providerName: "Antigravity", model: "gemini-4-neon-high" },
+      advisor: { providerId: "agy1", providerName: "Antigravity", model: "gemini-4-neon-high" },
       cwd: "/tmp/project",
       git: false,
       messages,
@@ -2052,7 +2052,7 @@ test("createBranch 建立不排队的分叉会话并立即落盘广播", async (
     assert.equal(branch.runEndedAt, undefined);
     assert.deepEqual(branch.messages, messages);
     assert.equal(branch.summary, "分叉对话");
-    assert.deepEqual(branch.agyAdvisor, {
+    assert.deepEqual(branch.advisor, {
       providerId: "agy1",
       providerName: "Antigravity",
       model: "gemini-4-neon-high",
@@ -2062,7 +2062,7 @@ test("createBranch 建立不排队的分叉会话并立即落盘广播", async (
     await store.flush();
     const saved = readSession(dataDir, "f1");
     assert.equal(saved.messages.length, 2);
-    assert.deepEqual(saved.agyAdvisor, branch.agyAdvisor);
+    assert.deepEqual(saved.advisor, branch.advisor);
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }

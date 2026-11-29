@@ -281,6 +281,7 @@ const providerKindOf = (providerId: string): ProviderKind => {
   const provider = findProvider(settings.current, providerId);
   return provider ? providerKind(provider) : "anthropic";
 };
+const providerExists = (providerId: string): boolean => findProvider(settings.current, providerId) !== undefined;
 const runtime = new Runtime(store, {
   maxConcurrent: settings.current.maxConcurrent,
   approvalTimeoutMinutes: settings.current.approvalTimeoutMinutes,
@@ -297,6 +298,7 @@ const runtime = new Runtime(store, {
   // prl-role 的每次角色调用同样是独立模型调用；假运行使用运行时内置的假实现。
   ...(fake ? {} : { roleAgent: createRoleAgentDispatcher({ providerById, credential }) }),
   providerKindOf,
+  providerExists,
   secrets: () => settings.current.providers.map((provider) => provider.apiKey),
   skills: {
     filter: (projectId) => enabledSkillFilter({

@@ -198,7 +198,7 @@ test("全局列表、改名置顶、搜索和非法输入", async () => {
   }
 });
 
-test("会话可以设置/清除 agy 参谋，非 agy 接口或错误模型被拒绝", async () => {
+test("会话可以设置/清除参谋，参谋可以是任意接口", async () => {
   const harness = await startHarness();
   try {
     harness.settings.current.providers.push({
@@ -209,32 +209,33 @@ test("会话可以设置/清除 agy 参谋，非 agy 接口或错误模型被拒
       apiKey: "",
       models: ["gemini-4-neon-high"],
     });
-    // 新建会话时就可以带参谋，第一轮直接挂载 agy_consult。
+    // 新建会话时就可以带参谋，第一轮直接挂载 advisor_consult。
+    // 普通接口也能当参谋：运行时用一次无工具的 SDK 调用。
     const created = await call<{
-      session: { agyAdvisor?: { providerId: string; providerName: string; model: string } };
+      session: { advisor?: { providerId: string; providerName: string; model: string } };
     }>(harness, "POST", "/api/projects/p1/sessions", {
       prompt: "首轮带参谋",
       providerId: "prov1",
       model: "model-x",
       effort: "high",
-      agyAdvisor: { providerId: "agy1", model: "gemini-4-neon-high" },
+      advisor: { providerId: "prov1", model: "model-y" },
     });
     assert.equal(created.status, 201);
-    assert.deepEqual(created.data.session.agyAdvisor, {
-      providerId: "agy1",
-      providerName: "Antigravity",
-      model: "gemini-4-neon-high",
+    assert.deepEqual(created.data.session.advisor, {
+      providerId: "prov1",
+      providerName: "测试接口",
+      model: "model-y",
     });
 
     const id = await createSession(harness, "p1", "需要参谋");
 
     const set = await call<{
-      session: { agyAdvisor?: { providerId: string; providerName: string; model: string } };
+      session: { advisor?: { providerId: string; providerName: string; model: string } };
     }>(harness, "PATCH", `/api/sessions/${id}`, {
-      agyAdvisor: { providerId: "agy1", model: "gemini-4-neon-high" },
+      advisor: { providerId: "agy1", model: "gemini-4-neon-high" },
     });
     assert.equal(set.status, 200);
-    assert.deepEqual(set.data.session.agyAdvisor, {
+    assert.deepEqual(set.data.session.advisor, {
       providerId: "agy1",
       providerName: "Antigravity",
       model: "gemini-4-neon-high",
@@ -246,7 +247,7 @@ test("会话可以设置/清除 agy 参谋，非 agy 接口或错误模型被拒
     )).data.session.title;
     const partial = await call(harness, "PATCH", `/api/sessions/${id}`, {
       title: "不应保存的标题",
-      agyAdvisor: { providerId: "prov1", model: "model-x" },
+      advisor: { providerId: "missing", model: "model-x" },
     });
     assert.equal(partial.status, 400);
     const afterTitle = (await call<{ session: { title: string } }>(
@@ -254,27 +255,27 @@ test("会话可以设置/清除 agy 参谋，非 agy 接口或错误模型被拒
     )).data.session.title;
     assert.equal(afterTitle, beforeTitle);
 
-    // 普通接口不能当参谋。
+    // 接口必须存在。
     const badProvider = await call(harness, "PATCH", `/api/sessions/${id}`, {
-      agyAdvisor: { providerId: "prov1", model: "model-x" },
+      advisor: { providerId: "missing", model: "model-x" },
     });
     assert.equal(badProvider.status, 400);
-    // 模型必须在这套 agy 配置里。
+    // 模型必须在所选接口的模型列表里。
     const badModel = await call(harness, "PATCH", `/api/sessions/${id}`, {
-      agyAdvisor: { providerId: "agy1", model: "not-a-model" },
+      advisor: { providerId: "agy1", model: "not-a-model" },
     });
     assert.equal(badModel.status, 400);
     // 校验失败不覆盖已设置的参谋。
-    const stillSet = await call<{ session: { agyAdvisor?: { model: string } } }>(
+    const stillSet = await call<{ session: { advisor?: { model: string } } }>(
       harness, "GET", `/api/sessions/${id}`,
     );
-    assert.equal(stillSet.data.session.agyAdvisor?.model, "gemini-4-neon-high");
+    assert.equal(stillSet.data.session.advisor?.model, "gemini-4-neon-high");
 
-    const cleared = await call<{ session: { agyAdvisor?: unknown } }>(
-      harness, "PATCH", `/api/sessions/${id}`, { agyAdvisor: null },
+    const cleared = await call<{ session: { advisor?: unknown } }>(
+      harness, "PATCH", `/api/sessions/${id}`, { advisor: null },
     );
     assert.equal(cleared.status, 200);
-    assert.equal(cleared.data.session.agyAdvisor, undefined);
+    assert.equal(cleared.data.session.advisor, undefined);
   } finally {
     await harness.close();
   }

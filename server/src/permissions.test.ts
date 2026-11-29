@@ -54,9 +54,9 @@ test("会话记忆工具只读，在所有权限级别都直接通过", () => {
   );
 });
 
-test("agy 参谋工具是只读纯文本调用，在所有权限级别都直接通过", () => {
-  const toolName = "mcp__qubius-agy__agy_consult";
-  const mcpServer = { name: "qubius-agy", source: "sdk" };
+test("参谋工具是只读纯文本调用，在所有权限级别都直接通过", () => {
+  const toolName = "mcp__qubius-advisor__advisor_consult";
+  const mcpServer = { name: "qubius-advisor", source: "sdk" };
   for (const permission of ["default", "acceptEdits", "auto", "plan", "bypassPermissions"] as const) {
     assert.equal(
       decideTool({ toolName, input: { question: "分析这个方案" }, cwd: root, permission, mcpServer }),
@@ -69,7 +69,7 @@ test("agy 参谋工具是只读纯文本调用，在所有权限级别都直接�
       toolName,
       input: { question: "分析这个方案" },
       cwd: root,
-      mcpServer: { name: "qubius-agy", source: "project" },
+      mcpServer: { name: "qubius-advisor", source: "project" },
     }),
     "ask",
   );
