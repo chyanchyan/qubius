@@ -1786,20 +1786,22 @@ export function createAppServer(options: {
       const body = asRecord(await readJson(req));
       const participants = readDiscussionParticipants(body.participants, ctx.settings.current);
       const session = store.require(id);
+      if (runtime.isDiscussing(id)) throw new HttpError(409, "讨论已经在进行中");
       if (
-        session.workflow?.skill !== "discuss"
-        && session.workflow?.skill !== "dis-prl"
-        && !session.discussion
+        session.phase === "running"
+        || session.phase === "needs_input"
+        || session.turnActive
       ) {
-        throw new HttpError(409, "这个对话不是多模型讨论模式");
+        throw new HttpError(409, "对话正在运行，等这一轮结束再开始讨论");
       }
-      if (runtime.isDiscussing(id) || session.phase === "running" || session.turnActive) {
-        throw new HttpError(409, "讨论已经在进行中");
-      }
+      // 讨论可以随时开始：普通会话也允许直接发起，主题取最后一条用户消息
+      // （或进入讨论模式时记下的第一条消息）。发送区选的模式决定是否并行。
+      const requested = readWorkflow(body.workflow);
+      const strategy = requested === "dis-prl"
+        || (!requested && (session.workflow?.skill === "dis-prl" || session.discussion?.strategy === "parallel"))
+        ? "parallel"
+        : "flat";
       try {
-        const strategy = session.workflow?.skill === "dis-prl" || session.discussion?.strategy === "parallel"
-          ? "parallel"
-          : "flat";
         await runtime.startDiscussion(id, participants, strategy);
       } catch (error) {
         throw new HttpError(409, error instanceof Error ? error.message : "无法开始讨论");
@@ -1946,23 +1948,12 @@ export function createAppServer(options: {
           if (current.phase === "running" || current.phase === "needs_input" || current.turnActive) {
             throw new HttpError(409, "讨论进行中，等这一轮结束再发消息");
           }
-          const participants = current.discussion?.participants ?? [];
-          // 已有参与模型时，这条消息会直接开始新一轮讨论。先把真实在跑的
-          // 任务拒掉，避免消息已经落库、开始请求却 409，输入区和记录对不上。
-          if (participants.length > 0 && runtime.hasInFlightWork(id)) {
-            throw new HttpError(409, "还有任务在运行，等这一轮结束再发消息开始讨论");
-          }
           const images = saveImages(config.dataDir, id, input.images);
-          store.addUserMessage(id, input.text, images);
-          if (participants.length === 0) {
-            store.prepareDiscussion(id, undefined, skill);
-          } else {
-            try {
-              await runtime.startDiscussion(id, participants, skill === "dis-prl" ? "parallel" : "flat");
-            } catch (error) {
-              throw new HttpError(409, error instanceof Error ? error.message : "无法开始讨论");
-            }
-          }
+          // 讨论的触发消息不经过 SDK 队列：直接补回滚截断点，气泡才能重发。
+          store.addLocalUserMessage(id, input.text, images);
+          // 发送只定主题并进入配置阶段；模型调用由用户点「开始讨论」触发，
+          // 这样切到讨论模式后可以随时决定什么时候开始。
+          store.prepareDiscussion(id, undefined, skill);
           sendJson(res, 200, { session: withQueue(store.summary(id, true)) });
           return;
         }
@@ -1983,7 +1974,8 @@ export function createAppServer(options: {
             throw new HttpError(409, "角色团队进行中、有排队消息或后台任务仍在运行，等结束后再发消息");
           }
           const images = saveImages(config.dataDir, id, input.images);
-          store.addUserMessage(id, input.text, images);
+          // 角色团队的触发消息同样不经过 SDK 队列：补上回滚截断点。
+          store.addLocalUserMessage(id, input.text, images);
           store.prepareRoleRun(id, current.roleRun?.team);
           sendJson(res, 200, { session: withQueue(store.summary(id, true)) });
           return;
@@ -2458,6 +2450,10 @@ async function rewindSession(
     if (!target.sdkUuid || !target.forkPoint) {
       throw new HttpError(409, "这条消息不支持回滚（旧消息缺少 SDK 标记）");
     }
+    // 讨论/角色团队的触发消息不经过 SDK transcript，没有对应的文件检查点。
+    if (request.files && target.local) {
+      throw new HttpError(409, "这条消息不经过代码检查点，只能回滚对话");
+    }
     const keepImages = resolveKeepImages(target, request.keepImages, ctx.config.dataDir, id);
     // 图片必须在任何破坏性操作（dryRun/fork/rewind/stop/applyRewind）之前读完：
     // 否则文件恰好消失时会返回 400，但会话已经被回滚。
@@ -2571,11 +2567,12 @@ async function rewindSession(
       const prompt = request.prompt ?? "";
       const skill = request.workflow ?? detectWorkflowSkill(prompt) ?? undefined;
       const sdkUuid = randomUUID();
-      ctx.store.addUserMessage(id, prompt, keepImages, sdkUuid);
       if (skill === "prl-role") {
         // 角色团队不经过 SDK 队列：和 /messages 一样进入配置阶段，等用户选好四角色再开始。
+        ctx.store.addLocalUserMessage(id, prompt, keepImages, sdkUuid);
         ctx.store.prepareRoleRun(id);
       } else {
+        ctx.store.addUserMessage(id, prompt, keepImages, sdkUuid);
         const input: PromptInput = {
           text: prompt,
           images: resendImages,

@@ -7,11 +7,13 @@ import { request, type DiscussionParticipant, type Session } from "./api";
 export function startDiscussion(
   id: string,
   participants: DiscussionParticipant[],
+  /** 普通讨论或并行讨论；服务端据此决定是否拆分主题。 */
+  skill: "discuss" | "dis-prl" = "discuss",
   signal?: AbortSignal,
 ): Promise<{ session: Session }> {
   return request<{ session: Session }>(
     `/api/sessions/${encodeURIComponent(id)}/discussion/start`,
-    { method: "POST", body: JSON.stringify({ participants }) },
+    { method: "POST", body: JSON.stringify({ participants, workflow: skill }) },
     signal,
   );
 }

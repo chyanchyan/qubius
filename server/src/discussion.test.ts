@@ -6,6 +6,8 @@ import test from "node:test";
 import {
   answerPrompt,
   decomposePrompt,
+  DISCUSSION_CONTEXT_MAX_CHARS,
+  discussionContext,
   finalPrompt,
   integrationTopic,
   parseAgreement,
@@ -17,6 +19,7 @@ import {
   type Discussant,
 } from "./discussion.js";
 import { Runtime } from "./runtime.js";
+import { ROOT_FORK_POINT } from "./session-rewind.js";
 import { Store, type CreateSessionInput } from "./store.js";
 import type { DiscussionParticipant, Effort } from "./types.js";
 
@@ -111,6 +114,124 @@ test("prepareDiscussion：会话进入待配置状态，不启动模型", async 
     assert.equal(prepared.phase, "setup");
     assert.equal(prepared.workflow?.skill, "discuss");
     assert.equal(prepared.turnActive, false);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("discussionContext：渲染历史发言，跳过空正文，超长保留尾部", () => {
+  const text = discussionContext([
+    { role: "user", text: "问题一" },
+    { role: "assistant", text: "", speaker: "甲" },
+    { role: "assistant", text: "回答一", speaker: "乙" },
+  ]);
+  assert.match(text ?? "", /用户：问题一/);
+  assert.match(text ?? "", /乙：回答一/);
+  assert.doesNotMatch(text ?? "", /甲/);
+
+  const long = discussionContext([
+    { role: "user", text: `开头${"长".repeat(DISCUSSION_CONTEXT_MAX_CHARS)}结尾` },
+  ]);
+  assert.match(long ?? "", /更早的对话已省略/);
+  assert.match(long ?? "", /结尾$/);
+  assert.ok((long ?? "").length < DISCUSSION_CONTEXT_MAX_CHARS + 100);
+});
+
+test("prepareDiscussion：配置阶段的主题固定为第一条消息", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create({ ...createInput("s1", "第一主题"), sdkUuid: "sdk-first" });
+    const first = store.prepareDiscussion("s1");
+    const firstId = first.messages[0]?.id;
+    assert.equal(first.discussion?.topicMessageId, firstId);
+
+    store.addLocalUserMessage("s1", "补充说明");
+    const second = store.prepareDiscussion("s1");
+    assert.equal(second.discussion?.topicMessageId, firstId);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("讨论：第一个模型能看到主题之前的对话上下文", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "历史问题"));
+    const systemPrompts: string[] = [];
+    const runtime = makeRuntime(store, async (request) => {
+      if (request.kind === "answer") systemPrompts.push(request.systemPrompt);
+      if (request.kind === "review") return "没有阻塞性问题。\n裁定：一致";
+      return `${request.participant.name} 的回答`;
+    });
+    runtime.submit("s1", { text: "历史问题", images: [] });
+    await waitUntil(() => store!.require("s1").phase === "completed");
+
+    // 进入讨论模式后的主题消息；它之前的对话应作为上下文。
+    store.addLocalUserMessage("s1", "讨论这个");
+    store.prepareDiscussion("s1");
+    await runtime.startDiscussion("s1", [participant("甲", "m1"), participant("乙", "m2")]);
+    await waitUntil(() => store!.require("s1").discussion?.phase === "completed");
+
+    const prompt = systemPrompts[0] ?? "";
+    assert.match(prompt, /历史问题/);
+    assert.match(prompt, /先看结构/);
+    assert.doesNotMatch(prompt, /讨论这个/);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("prepareDiscussion：新建会话的首条消息补上回滚截断点", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create({ ...createInput("s1", "讨论一下"), sdkUuid: "sdk-first" });
+    const prepared = store.prepareDiscussion("s1");
+    const first = prepared.messages[0];
+    assert.equal(first?.role, "user");
+    assert.equal(first?.forkPoint, ROOT_FORK_POINT);
+    assert.equal(first?.local, true);
+    // 已经有截断点的不再重复补。
+    const again = store.prepareDiscussion("s1");
+    assert.equal(again.messages[0]?.forkPoint, ROOT_FORK_POINT);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("旧会话的讨论触发消息在加载时补上回滚指针", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "先跑一轮"));
+    store.prepareDiscussion("s1", [participant("甲", "m1")]);
+    // 模拟旧版本：触发消息没有 sdkUuid/forkPoint，后面是讨论发言。
+    store.addUserMessage("s1", "讨论这个", [], undefined);
+    store.appendDiscussionMessage("s1", {
+      speaker: "甲",
+      text: "回答",
+      round: 1,
+      kind: "answer",
+    });
+    await store.flush();
+
+    store = new Store(dataDir);
+    const trigger = [...store.require("s1").messages].reverse()
+      .find((item) => item.role === "user");
+    assert.equal(trigger?.text, "讨论这个");
+    assert.ok(trigger?.sdkUuid);
+    assert.equal(trigger?.forkPoint, ROOT_FORK_POINT);
+    assert.equal(trigger?.local, true);
   } finally {
     await store?.flush().catch(() => undefined);
     fs.rmSync(dataDir, { recursive: true, force: true });

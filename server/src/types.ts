@@ -134,6 +134,11 @@ export interface TranscriptItem {
    * 主线程 chain 条目 uuid；没有更早上下文时是 ROOT_FORK_POINT。旧消息没有。
    */
   forkPoint?: string;
+  /**
+   * 服务端内部标记：这条用户消息不经过 SDK 队列（讨论/角色团队的触发消息），
+   * 不会进 SDK transcript，因此也没有文件检查点。不发给前端。
+   */
+  local?: boolean;
   /** 只下发前端：这条用户消息是否支持回滚/分叉（服务端 strip() 计算）。 */
   rewindable?: boolean;
   /** 多模型讨论里的发言者显示名；普通对话没有。 */
@@ -198,6 +203,11 @@ export interface DiscussionState {
   round: number;
   /** 讨论的组织方式；旧数据或普通 discuss 缺省为 flat。 */
   strategy?: DiscussionStrategy;
+  /**
+   * 讨论主题对应的用户消息 id：进入讨论模式后发送的第一条消息。
+   * 缺少时（旧数据）退回「最后一条用户消息」。
+   */
+  topicMessageId?: string;
   /** 并行讨论拆分出的子任务；拆分完成前缺省。 */
   subtasks?: DiscussionSubtaskState[];
   /** 子讨论结束后正在做集成讨论。 */

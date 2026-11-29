@@ -16,6 +16,7 @@ import path from "node:path";
 import {
   answerPrompt,
   decomposePrompt,
+  discussionContext,
   discussionSystemPrompt,
   finalPrompt,
   integrationTopic,
@@ -169,11 +170,44 @@ const fakeDiscussant: Discussant = async (request) => {
   return `${request.participant.name} 的回答：针对讨论主题给出方案。`;
 };
 
-/** 讨论主题取会话里最后一条用户消息；只发图片时给一个占位说明。 */
+/** 角色团队的主题取会话里最后一条用户消息；只发图片时给一个占位说明。 */
 function discussionTopic(session: SessionCore): string | undefined {
   const last = [...session.messages].reverse().find((item) => item.role === "user");
   if (!last) return undefined;
   return last.text.trim() || "（用户只发送了图片，请结合上下文讨论）";
+}
+
+interface DiscussionSubject {
+  /** 讨论主题文本。 */
+  topic: string;
+  /** 主题消息在 messages 里的下标；它之前的消息是本轮讨论的上下文。 */
+  index: number;
+}
+
+/**
+ * 本轮讨论的主题和上下文边界。
+ *
+ * 主题优先取「进入讨论模式后发送的第一条消息」（prepareDiscussion 记下的
+ * topicMessageId）；没有时会话可能还没进讨论模式，退回最后一条用户消息，
+ * 这样切到讨论模式就能直接对当前对话开始讨论。
+ */
+function discussionSubject(session: SessionCore): DiscussionSubject | undefined {
+  const wanted = session.discussion?.topicMessageId;
+  let index = wanted ? session.messages.findIndex((item) => item.id === wanted) : -1;
+  if (index < 0) {
+    for (let cursor = session.messages.length - 1; cursor >= 0; cursor -= 1) {
+      if (session.messages[cursor]?.role === "user") {
+        index = cursor;
+        break;
+      }
+    }
+  }
+  if (index < 0) return undefined;
+  const text = session.messages[index]!.text.trim();
+  return {
+    topic: text || "（用户只发送了图片，请结合上下文讨论）",
+    index,
+  };
 }
 
 /**
@@ -593,7 +627,7 @@ export class Runtime {
     if (participants.length === 0) throw new Error("请先添加参与讨论的模型");
     // 前置校验主题：放在释放空闲 query 之前，避免没有可讨论的消息时先把
     // 本会话正常的空闲进程踢掉再报错。
-    if (!discussionTopic(initial)) throw new Error("还没有可以讨论的用户消息");
+    if (!discussionSubject(initial)) throw new Error("还没有可以讨论的用户消息");
 
     this.startingDiscussions.add(id);
     try {
@@ -630,13 +664,15 @@ export class Runtime {
       }
       if (this.active.size >= this.maxConcurrent) throw new Error("并发已满，请稍后再开始讨论");
       const session = recheckAfterAwait();
-      const topic = discussionTopic(session);
-      if (!topic) throw new Error("还没有可以讨论的用户消息");
+      const subject = discussionSubject(session);
+      if (!subject) throw new Error("还没有可以讨论的用户消息");
+      // 主题之前的发言作为上下文一起交给模型；主题之后的内容不参与本轮。
+      const context = discussionContext(session.messages.slice(0, subject.index));
       this.store.beginDiscussion(id, participants, strategy === "parallel" ? "dis-prl" : "discuss");
       const abort = new AbortController();
       this.aborters.set(id, abort);
       this.active.add(id);
-      const run = this.runDiscussion(id, participants, topic, abort.signal, strategy).finally(() => {
+      const run = this.runDiscussion(id, participants, subject.topic, context, abort.signal, strategy).finally(() => {
         this.discussions.delete(id);
         this.active.delete(id);
         if (this.aborters.get(id) === abort) this.aborters.delete(id);
@@ -653,16 +689,6 @@ export class Runtime {
   /** 这个会话是否正在跑（或正在准备启动）一支 prl-role 角色团队。 */
   isRoleRunning(id: string): boolean {
     return this.roleRuns.has(id) || this.startingRoleRuns.has(id);
-  }
-
-  /**
-   * 会话是否还有进行中的工作（不含可以释放的空闲 SDK query）。
-   *
-   * 用于「发送消息后自动开始新一轮讨论」这类先写消息再启动的路径：有真实
-   * 任务在跑时先拒绝，避免消息已经落库、开始请求却 409，输入区和记录对不上。
-   */
-  hasInFlightWork(id: string): boolean {
-    return this.roleRunBlockedBy(id);
   }
 
   /**
@@ -1079,14 +1105,15 @@ export class Runtime {
     id: string,
     participants: DiscussionParticipant[],
     topic: string,
+    context: string | undefined,
     signal: AbortSignal,
     strategy: DiscussionStrategy,
   ): Promise<void> {
     try {
       if (strategy === "parallel") {
-        await this.runParallelDiscussion(id, participants, topic, signal);
+        await this.runParallelDiscussion(id, participants, topic, context, signal);
       } else {
-        const { agreed } = await this.runFlatDiscussion(id, participants, topic, signal);
+        const { agreed } = await this.runFlatDiscussion(id, participants, topic, context, signal);
         this.store.settleDiscussion(id, { result: "success", agreed });
       }
     } catch (error) {
@@ -1110,6 +1137,7 @@ export class Runtime {
     kind: DiscussionKind,
     round: number,
     prompt: string,
+    context: string | undefined,
     signal: AbortSignal,
     scope: DiscussionScope,
   ): Promise<string> {
@@ -1127,7 +1155,7 @@ export class Runtime {
       participant,
       kind,
       round,
-      systemPrompt: discussionSystemPrompt(participant),
+      systemPrompt: discussionSystemPrompt(participant, context),
       prompt,
       cwd,
       signal,
@@ -1155,13 +1183,14 @@ export class Runtime {
     id: string,
     participants: DiscussionParticipant[],
     topic: string,
+    context: string | undefined,
     signal: AbortSignal,
     scope: DiscussionScope = {},
   ): Promise<{ agreed: boolean; conclusion: string }> {
     const entries: DiscussionEntry[] = [];
     const say = async (index: number, kind: DiscussionKind, round: number, prompt: string): Promise<string> => {
       const participant = participants[index]!;
-      const text = await this.speak(id, participant, index, kind, round, prompt, signal, scope);
+      const text = await this.speak(id, participant, index, kind, round, prompt, context, signal, scope);
       entries.push({ participant, kind, round, text });
       return text;
     };
@@ -1185,13 +1214,24 @@ export class Runtime {
     id: string,
     participants: DiscussionParticipant[],
     topic: string,
+    context: string | undefined,
     signal: AbortSignal,
   ): Promise<void> {
     const lead = participants[0]!;
-    const decomposed = await this.speak(id, lead, 0, "decompose", 1, decomposePrompt(topic), signal, {});
+    const decomposed = await this.speak(
+      id,
+      lead,
+      0,
+      "decompose",
+      1,
+      decomposePrompt(topic),
+      context,
+      signal,
+      {},
+    );
     const titles = parseSubtasks(decomposed);
     if (titles.length <= 1) {
-      const { agreed } = await this.runFlatDiscussion(id, participants, topic, signal);
+      const { agreed } = await this.runFlatDiscussion(id, participants, topic, context, signal);
       this.store.settleDiscussion(id, { result: "success", agreed });
       return;
     }
@@ -1204,6 +1244,7 @@ export class Runtime {
           id,
           participants,
           subtaskTopic(title, topic),
+          context,
           signal,
           { subtask },
         );
@@ -1228,6 +1269,7 @@ export class Runtime {
       id,
       participants,
       integrationTopic(topic, results),
+      context,
       signal,
       { integrating: true },
     );

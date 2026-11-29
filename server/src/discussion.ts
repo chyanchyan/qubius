@@ -3,7 +3,7 @@ import { callAgyText, type AgyTextDeps } from "./agy.js";
 import { claudeConnection, claudeEnv } from "./endpoint.js";
 import { resultText } from "./session-title.js";
 import { clip } from "./status.js";
-import type { DiscussionKind, DiscussionParticipant, ProviderKind } from "./types.js";
+import type { DiscussionKind, DiscussionParticipant, ProviderKind, TranscriptItem } from "./types.js";
 
 /**
  * 多模型讨论。
@@ -55,11 +55,48 @@ export const DISCUSSION_KIND_LABEL: Record<DiscussionKind, string> = {
   final: "最终结论",
 };
 
-export function discussionSystemPrompt(participant: DiscussionParticipant): string {
-  return [
+/** 传给讨论模型的对话上下文上限；超出时保留最近的部分，控制单次调用成本。 */
+export const DISCUSSION_CONTEXT_MAX_CHARS = 24_000;
+
+/**
+ * 把讨论主题之前的对话渲染成一段上下文。
+ *
+ * 讨论只拿到最后一条用户消息时，像「针对上面的评审讨论修订文档」这种追问
+ * 会完全失去依据；这里把之前的用户/助手发言（含上一场讨论的结论）拼给
+ * 模型。工具调用不展开，只保留正文；超长时截掉更早的部分。
+ */
+export function discussionContext(
+  messages: ReadonlyArray<Pick<TranscriptItem, "role" | "text" | "speaker">>,
+): string | undefined {
+  const lines: string[] = [];
+  for (const item of messages) {
+    const text = item.text.trim();
+    if (!text) continue;
+    if (item.role === "user") lines.push(`用户：${text}`);
+    else if (item.role === "assistant") lines.push(`${item.speaker?.trim() || "助手"}：${text}`);
+  }
+  if (lines.length === 0) return undefined;
+  const joined = lines.join("\n\n");
+  if (joined.length <= DISCUSSION_CONTEXT_MAX_CHARS) return joined;
+  return `…（更早的对话已省略）\n\n${joined.slice(joined.length - DISCUSSION_CONTEXT_MAX_CHARS)}`;
+}
+
+export function discussionSystemPrompt(
+  participant: DiscussionParticipant,
+  context?: string,
+): string {
+  const lines = [
     `你正在参加一场多模型讨论，你的身份是「${participant.name}」（模型 ${participant.model}）。`,
     "请独立、严谨地思考。只输出本轮要求的内容，不要输出寒暄、思考过程标记或多余的前后缀。",
-  ].join("\n");
+  ];
+  if (context) {
+    lines.push(
+      "",
+      "以下是讨论主题之前的对话记录（按时间顺序；过长时省略了更早的部分）：",
+      context,
+    );
+  }
+  return lines.join("\n");
 }
 
 export function answerPrompt(topic: string): string {

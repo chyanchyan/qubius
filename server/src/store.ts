@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { removeSessionImages } from "./images.js";
+import { ROOT_FORK_POINT } from "./session-rewind.js";
 import {
   applySdkMessage,
   assistantOutputText,
@@ -581,7 +583,7 @@ export class Store {
     text: string,
     images: ImageRef[] = [],
     sdkUuid?: string,
-    options: { queued?: boolean } = {},
+    options: { queued?: boolean; forkPoint?: string; local?: boolean } = {},
   ): SessionCore {
     const current = this.require(id);
     const now = new Date().toISOString();
@@ -593,6 +595,8 @@ export class Store {
     };
     if (images.length > 0) message.images = images;
     if (sdkUuid) message.sdkUuid = sdkUuid;
+    if (options.forkPoint !== undefined) message.forkPoint = options.forkPoint;
+    if (options.local) message.local = true;
     // 排队消息固定排在记录末尾；会立即执行的消息（插话）插到它们前面，
     // 不能接到队列后面，否则先发的那条排队消息反而排到了它后面。
     let messages: TranscriptItem[];
@@ -614,6 +618,48 @@ export class Store {
       summary: summarizeInput(text, images),
       updatedAt: now,
     });
+  }
+
+  /**
+   * 写一条不经过 SDK 队列的用户消息（讨论 / 角色团队的触发消息）。
+   *
+   * 这类消息不会有 user 回显，`forkPoint` 永远等不到，气泡因而不能回滚或
+   * 编辑重发。这里直接按当前 chain 末尾补上截断点，让它们和普通消息一样。
+   */
+  addLocalUserMessage(
+    id: string,
+    text: string,
+    images: ImageRef[] = [],
+    sdkUuid: string = randomUUID(),
+  ): SessionCore {
+    const current = this.require(id);
+    return this.addUserMessage(id, text, images, sdkUuid, {
+      forkPoint: current.lastSdkUuid ?? ROOT_FORK_POINT,
+      local: true,
+    });
+  }
+
+  /**
+   * 给刚以本地模式写进记录、还没拿到回显的用户消息补回滚截断点。
+   *
+   * 新建会话时首条消息由 create() 写入，调用方紧接着进入讨论/角色团队配置；
+   * 这条消息同样不会经过 SDK 回显，在这里补上和 addLocalUserMessage 一样的
+   * 截断点。只看最后一条用户消息，已经补过就什么都不做。
+   */
+  private backfillLocalForkPoint(current: SessionCore): TranscriptItem[] | undefined {
+    for (let index = current.messages.length - 1; index >= 0; index -= 1) {
+      const item = current.messages[index];
+      if (!item || item.role !== "user") continue;
+      if (!item.sdkUuid || item.forkPoint !== undefined) return undefined;
+      const messages = current.messages.slice();
+      messages[index] = {
+        ...item,
+        forkPoint: current.lastSdkUuid ?? ROOT_FORK_POINT,
+        local: true,
+      };
+      return messages;
+    }
+    return undefined;
   }
 
   /**
@@ -841,8 +887,16 @@ export class Store {
     const current = this.require(id);
     const now = new Date().toISOString();
     const list = participants ?? current.discussion?.participants ?? [];
+    const backfilled = this.backfillLocalForkPoint(current);
+    // 主题取「进入讨论模式后的第一条消息」：已经停在配置阶段时保持原主题；
+    // 新一轮（已完成/停止/失败或还没有讨论）记当前最后一条用户消息。
+    const entering = current.discussion?.phase !== "setup";
+    const topicMessageId = entering
+      ? lastUserMessageId(current.messages) ?? current.discussion?.topicMessageId
+      : current.discussion?.topicMessageId;
     const next: SessionCore = {
       ...current,
+      ...(backfilled ? { messages: backfilled } : {}),
       turnActive: false,
       queued: false,
       pending: null,
@@ -854,6 +908,7 @@ export class Store {
         participants: list,
         round: 0,
         strategy: discussionStrategy(skill),
+        ...(topicMessageId ? { topicMessageId } : {}),
         startedAt: now,
       },
       updatedAt: now,
@@ -886,6 +941,7 @@ export class Store {
         participants,
         round: 0,
         strategy: discussionStrategy(skill),
+        ...(current.discussion?.topicMessageId ? { topicMessageId: current.discussion.topicMessageId } : {}),
         startedAt: now,
       },
       updatedAt: now,
@@ -1071,8 +1127,10 @@ export class Store {
     const current = this.require(id);
     const now = new Date().toISOString();
     const resolved = team ?? current.roleRun?.team;
+    const backfilled = this.backfillLocalForkPoint(current);
     const next: SessionCore = {
       ...current,
+      ...(backfilled ? { messages: backfilled } : {}),
       turnActive: false,
       queued: false,
       pending: null,
@@ -1307,11 +1365,18 @@ export class Store {
       && !current.subagents.some((item) => item.status === "running");
     if (!idle) return;
     const resolved = skill ?? detectWorkflowSkill(text) ?? undefined;
-    // 角色团队停在 setup 时 workflow 没有 endedAt，但用户改发普通消息要能清掉它，
-    // 否则会一直被当成「还在跑」而提前返回。
+    // 角色团队/讨论停在 setup 时 workflow 没有 endedAt，但用户改发普通消息要能
+    // 清掉它，否则会一直被当成「还在跑」而提前返回。
     const abandonedRoleSetup = current.roleRun?.phase === "setup";
+    const abandonedDiscussionSetup = current.discussion?.phase === "setup";
     // 没有新工作流时，只清掉已经落定的旧工作流；还在跑就保留。
-    if (!resolved && !abandonedRoleSetup && current.workflow && !current.workflow.endedAt) return;
+    if (
+      !resolved
+      && !abandonedRoleSetup
+      && !abandonedDiscussionSetup
+      && current.workflow
+      && !current.workflow.endedAt
+    ) return;
 
     const now = new Date().toISOString();
     const next: SessionCore = {
@@ -1326,6 +1391,18 @@ export class Store {
     // 角色团队还停在配置阶段时用户改发别的工作流：清掉永不开始的 roleRun，
     // 否则 derivePhase 会一直显示 setup。已完成的 roleRun 保留展示。
     if (resolved !== "prl-role" && next.roleRun?.phase === "setup") delete next.roleRun;
+    // 讨论同理：配置阶段改发普通消息时丢弃这套配置，否则重新打开会话又会被
+    // 拉回讨论模式。已经跑过的讨论保留展示。
+    if (resolved !== "discuss" && resolved !== "dis-prl" && next.discussion?.phase === "setup") {
+      delete next.discussion;
+      if (
+        !resolved
+        && (next.workflow?.skill === "discuss" || next.workflow?.skill === "dis-prl")
+        && !next.workflow.endedAt
+      ) {
+        delete next.workflow;
+      }
+    }
     next.phase = derivePhase(next);
     this.commit(next);
   }
@@ -1385,6 +1462,17 @@ export class Store {
     if (skill !== "prl-role" && next.roleRun?.phase === "setup") {
       delete next.roleRun;
       if (skill === undefined && next.workflow?.skill === "prl-role" && !next.workflow.endedAt) {
+        delete next.workflow;
+      }
+    }
+    // 讨论停在配置阶段时改发普通消息：丢弃这套配置，否则工作流会一直保留。
+    if (skill !== "discuss" && skill !== "dis-prl" && next.discussion?.phase === "setup") {
+      delete next.discussion;
+      if (
+        skill === undefined
+        && (next.workflow?.skill === "discuss" || next.workflow?.skill === "dis-prl")
+        && !next.workflow.endedAt
+      ) {
         delete next.workflow;
       }
     }
@@ -2066,6 +2154,12 @@ function recover(session: SessionCore): SessionCore {
   const roleRun = recoverRoleRun(session.roleRun, normalized.updatedAt || normalized.createdAt);
   if (roleRun) normalized.roleRun = roleRun;
   else delete normalized.roleRun;
+  // 旧版本写进记录的讨论/角色团队触发消息没有 sdkUuid/forkPoint，气泡点不开；
+  // 加载时补上，部署后老会话也能继续回滚重发。
+  if (normalized.discussion || normalized.roleRun) {
+    const backfilled = backfillLastLocalMessage(normalized);
+    if (backfilled) normalized.messages = backfilled;
+  }
   // SDK 状态只属于上一个进程；重启后不能拿旧值继续把会话撑成运行中。
   delete normalized.agentState;
   const active = isActivePhase(normalized.phase)
@@ -2124,6 +2218,34 @@ function recover(session: SessionCore): SessionCore {
     next.workflow = { ...next.workflow, endedAt: new Date().toISOString() };
   }
   return withRunEnded(next);
+}
+
+/**
+ * 给旧版本写进记录的讨论/角色团队触发消息补上回滚指针。
+ *
+ * 这类消息不经过 SDK 队列，旧代码没写 sdkUuid/forkPoint，气泡因此点不开。
+ * 只处理最后一条用户消息，并且要求它之后的消息全是讨论/角色团队的本地
+ * 输出：这时 lastSdkUuid 仍然等于它发送前的 SDK 链末尾，补上的截断点才准确。
+ * 后面出现普通 SDK 输出时无法还原发送前的链末尾，保持原样。
+ */
+function backfillLastLocalMessage(session: SessionCore): TranscriptItem[] | undefined {
+  let index = session.messages.length - 1;
+  while (index >= 0 && session.messages[index]?.role !== "user") index -= 1;
+  if (index < 0) return undefined;
+  const target = session.messages[index];
+  if (!target || target.sdkUuid || target.forkPoint !== undefined) return undefined;
+  for (let cursor = index + 1; cursor < session.messages.length; cursor += 1) {
+    const item = session.messages[cursor];
+    if (item && !item.discussion && !item.roleRun) return undefined;
+  }
+  const messages = session.messages.slice();
+  messages[index] = {
+    ...target,
+    sdkUuid: randomUUID(),
+    forkPoint: session.lastSdkUuid ?? ROOT_FORK_POINT,
+    local: true,
+  };
+  return messages;
 }
 
 /**
@@ -2249,6 +2371,9 @@ function recoverDiscussion(value: unknown, fallbackTime: string): DiscussionStat
   const discussion: DiscussionState = { phase, participants, round };
   if (record.strategy === "flat" || record.strategy === "parallel") {
     discussion.strategy = record.strategy;
+  }
+  if (typeof record.topicMessageId === "string" && record.topicMessageId) {
+    discussion.topicMessageId = record.topicMessageId;
   }
   if (record.integrating === true) discussion.integrating = true;
   if (Array.isArray(record.subtasks)) {
@@ -2547,6 +2672,15 @@ function startedBeforeCut(startedAt: string | undefined, cutAt: string | undefin
 /** 还没被 agent 取走、固定在记录末尾的排队用户消息。 */
 function isQueuedUser(item: TranscriptItem | undefined): boolean {
   return Boolean(item && item.role === "user" && item.queued === true);
+}
+
+/** 最后一条用户消息的 id；用来确定讨论主题。 */
+function lastUserMessageId(messages: ReadonlyArray<TranscriptItem>): string | undefined {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const item = messages[index];
+    if (item?.role === "user") return item.id;
+  }
+  return undefined;
 }
 
 function summarizeInput(text: string, images: ImageRef[] | undefined): string {

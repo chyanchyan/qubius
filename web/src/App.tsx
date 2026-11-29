@@ -3371,9 +3371,13 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
   }, [actions]);
 
   /* 多模型讨论：提交参与模型并开始一轮讨论。讨论本身在服务端串行调用模型，
-     每一轮发言通过 SSE 追加到对话记录。 */
-  const onStartDiscussion = useCallback(async (participants: DiscussionParticipant[]) => {
-    const data = await startDiscussion(sessionId, participants);
+     每一轮发言通过 SSE 追加到对话记录。发送区选的 discuss/dis-prl 决定是否
+     走并行讨论。 */
+  const onStartDiscussion = useCallback(async (
+    participants: DiscussionParticipant[],
+    skill: "discuss" | "dis-prl",
+  ) => {
+    const data = await startDiscussion(sessionId, participants, skill);
     setSession(data.session);
   }, [sessionId]);
 
@@ -3738,16 +3742,15 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
           已恢复上次未发送的草稿
         </Notice>
       )}
-      {session.discussion && (
-        session.workflow?.skill === "discuss"
-        || session.workflow?.skill === "dis-prl"
-        || session.phase === "setup"
-      ) && (
+      {/* 面板跟随发送区当前模式：切到讨论就展开（会话还没有讨论状态也能对当前
+          对话随时开始），切回普通/prl 等模式就收起；讨论正在运行时始终显示进度。 */}
+      {(workflowMode === "discuss" || workflowMode === "dis-prl" || session.discussion?.phase === "running") && (
         <DiscussionPanel
           /* 阶段或开始时间变化时重挂载，让本地编辑表单重新读入服务端保存的参与者。 */
-          key={session.id + ":" + session.discussion.phase + ":" + (session.discussion.startedAt ?? "")}
+          key={session.id + ":" + (session.discussion?.phase ?? "none") + ":" + (session.discussion?.startedAt ?? "")}
           session={session}
           providers={settings?.providers ?? []}
+          mode={workflowMode === "discuss" || workflowMode === "dis-prl" ? workflowMode : ""}
           onStart={onStartDiscussion}
           onError={setError}
         />

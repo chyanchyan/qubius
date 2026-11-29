@@ -45,7 +45,8 @@ function errorText(reason: unknown, fallback: string): string {
 export async function sendContinue(session: Session): Promise<Session> {
   const kind = continueKind(session);
   if (kind === "discussion" && session.discussion) {
-    const data = await startDiscussion(session.id, session.discussion.participants);
+    const skill = session.discussion.strategy === "parallel" ? "dis-prl" : "discuss";
+    const data = await startDiscussion(session.id, session.discussion.participants, skill);
     return data.session;
   }
   if (kind === "role" && session.roleRun?.team) {

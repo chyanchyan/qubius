@@ -223,7 +223,7 @@ test("讨论接口：上一轮结束后空闲 query 仍占用时也能开始", a
   }
 });
 
-test("讨论接口：后台任务运行中发消息不会先落库再拒绝", async () => {
+test("讨论接口：后台任务运行时发送只进配置，点开始才被拒绝", async () => {
   const harness = await startHarness();
   try {
     const id = createDiscussionSession(harness.store);
@@ -245,14 +245,195 @@ test("讨论接口：后台任务运行中发消息不会先落库再拒绝", as
     });
     const before = harness.store.require(id).messages.length;
 
+    // 发送只记录主题并进入配置阶段，不调用模型，因此不会被后台任务挡住。
     const sent = await fetch(`${harness.url}/api/sessions/${id}/messages`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ prompt: "再讨论一轮", workflow: "discuss" }),
     });
-    assert.equal(sent.status, 409);
-    assert.equal(harness.store.require(id).messages.length, before);
+    assert.equal(sent.status, 200);
+    assert.equal(harness.store.require(id).messages.length, before + 1);
+    assert.equal(harness.store.require(id).discussion?.phase, "setup");
+
+    const start = await fetch(`${harness.url}/api/sessions/${id}/discussion/start`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ participants }),
+    });
+    assert.equal(start.status, 409);
+    assert.equal(harness.store.require(id).discussion?.phase, "setup");
+    // 拒绝启动时不能把仍在跑的后台任务收成 stopped。
     assert.equal(harness.store.require(id).backgroundTasks?.[0]?.status, "running");
+  } finally {
+    await harness.close();
+  }
+});
+
+test("讨论接口：普通会话不用先发讨论消息也能直接开始", async () => {
+  const harness = await startHarness();
+  try {
+    const id = randomUUID();
+    harness.store.create({
+      id,
+      projectId: "p1",
+      projectPath: "/tmp/project",
+      title: "普通会话",
+      providerId: "prov1",
+      providerName: "测试接口",
+      model: "m1",
+      effort: "high",
+      cwd: "/tmp/project",
+      git: false,
+      prompt: "讨论这个话题",
+      sdkUuid: randomUUID(),
+    });
+    await fetch(`${harness.url}/api/sessions/${id}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "讨论这个话题" }),
+    });
+    await waitUntil(() => harness.store.require(id).phase === "completed");
+    // 会话没有 discussion 状态，也从未在讨论模式下发过消息。
+    assert.equal(harness.store.require(id).discussion, undefined);
+    const started = await fetch(`${harness.url}/api/sessions/${id}/discussion/start`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ participants }),
+    });
+    assert.equal(started.status, 200);
+    await waitUntil(() => harness.store.require(id).discussion?.phase === "completed");
+    assert.equal(harness.store.require(id).discussion?.agreed, true);
+    assert.equal(harness.store.require(id).workflow?.skill, "discuss");
+  } finally {
+    await harness.close();
+  }
+});
+
+test("讨论接口：发送讨论消息不会自动开始", async () => {
+  const harness = await startHarness();
+  try {
+    const id = createDiscussionSession(harness.store);
+    // 先跑一轮，让参与者落库。
+    await fetch(`${harness.url}/api/sessions/${id}/discussion/start`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ participants }),
+    });
+    await waitUntil(() => harness.store.require(id).discussion?.phase === "completed");
+
+    const sent = await fetch(`${harness.url}/api/sessions/${id}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "再来一轮", workflow: "discuss" }),
+    });
+    assert.equal(sent.status, 200);
+    const session = harness.store.require(id);
+    assert.equal(session.discussion?.phase, "setup");
+    assert.equal(session.discussion?.participants.length, participants.length);
+    assert.equal(session.phase, "setup");
+  } finally {
+    await harness.close();
+  }
+});
+
+test("讨论触发消息带截断点，可以回滚但不能回滚代码", async () => {
+  const harness = await startHarness();
+  try {
+    const id = randomUUID();
+    harness.store.create({
+      id,
+      projectId: "p1",
+      projectPath: "/tmp/project",
+      title: "普通会话",
+      providerId: "prov1",
+      providerName: "测试接口",
+      model: "m1",
+      effort: "high",
+      cwd: "/tmp/project",
+      git: false,
+      prompt: "先跑一轮普通对话",
+      sdkUuid: randomUUID(),
+    });
+    await fetch(`${harness.url}/api/sessions/${id}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "先跑一轮普通对话" }),
+    });
+    await waitUntil(() => harness.store.require(id).phase === "completed");
+    const sent = await fetch(`${harness.url}/api/sessions/${id}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "讨论这个方案", workflow: "discuss" }),
+    });
+    assert.equal(sent.status, 200);
+    const target = [...harness.store.require(id).messages].reverse()
+      .find((item) => item.role === "user" && item.text === "讨论这个方案");
+    assert.ok(target);
+    assert.equal(target.local, true);
+    assert.ok(target.sdkUuid);
+    assert.ok(target.forkPoint);
+
+    // 代码回滚需要 SDK transcript 里的检查点，这类消息只能回滚对话。
+    const withFiles = await fetch(`${harness.url}/api/sessions/${id}/rewind`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ messageId: target.id, files: true }),
+    });
+    assert.equal(withFiles.status, 409);
+
+    const rewound = await fetch(`${harness.url}/api/sessions/${id}/rewind`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ messageId: target.id }),
+    });
+    assert.equal(rewound.status, 200);
+    assert.equal(harness.store.require(id).messages.some((item) => item.id === target.id), false);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("讨论停在配置阶段时改发普通消息会清掉讨论", async () => {
+  const harness = await startHarness();
+  try {
+    const id = randomUUID();
+    harness.store.create({
+      id,
+      projectId: "p1",
+      projectPath: "/tmp/project",
+      title: "普通会话",
+      providerId: "prov1",
+      providerName: "测试接口",
+      model: "m1",
+      effort: "high",
+      cwd: "/tmp/project",
+      git: false,
+      prompt: "先跑一轮普通对话",
+      sdkUuid: randomUUID(),
+    });
+    await fetch(`${harness.url}/api/sessions/${id}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "先跑一轮普通对话" }),
+    });
+    await waitUntil(() => harness.store.require(id).phase === "completed");
+    await fetch(`${harness.url}/api/sessions/${id}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "讨论这个方案", workflow: "discuss" }),
+    });
+    assert.equal(harness.store.require(id).discussion?.phase, "setup");
+
+    const normal = await fetch(`${harness.url}/api/sessions/${id}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "改回普通对话" }),
+    });
+    assert.equal(normal.status, 200);
+    await waitUntil(() => harness.store.require(id).phase === "completed");
+    const session = harness.store.require(id);
+    assert.equal(session.discussion, undefined);
+    assert.equal(session.workflow?.skill, undefined);
   } finally {
     await harness.close();
   }

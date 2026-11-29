@@ -3,6 +3,7 @@ import {
   EFFORTS,
   type DiscussionKind,
   type DiscussionParticipant,
+  type DiscussionState,
   type DiscussionSubtaskState,
   type Effort,
   type Provider,
@@ -14,9 +15,10 @@ import "./DiscussionPanel.css";
 /**
  * 多模型讨论的参与模型列表。
  *
- * 讨论模式下发送消息后，会话先停在这里：用户添加若干行（名称 / 模型 /
- * effort），点「开始讨论」后服务端依次调用这些模型。讨论结束后面板保留
- * 上一次的参与者，可以直接修改后再讨论一轮。
+ * 切到讨论模式就显示：用户添加若干行（名称 / 模型 / effort），点「开始讨论」
+ * 后服务端依次调用这些模型。发送消息只决定本轮主题，不会自动开始；讨论结束
+ * 后面板保留上一次的参与者，可以直接修改后再讨论一轮。会话还没有讨论状态
+ * 时也能显示（对当前对话随时开始）。
  */
 
 /** 与服务端 MAX_DISCUSSION_PARTICIPANTS 保持一致。 */
@@ -96,10 +98,8 @@ function subtaskStatusText(
   return "已停止";
 }
 
-function statusText(session: Session): string {
-  const discussion = session.discussion;
-  if (!discussion) return "";
-  const parallel = discussion.strategy === "parallel";
+function statusText(discussion: DiscussionState | undefined, parallel: boolean): string {
+  if (!discussion) return "添加参与讨论的模型后开始";
   if (discussion.phase === "setup") return "添加参与讨论的模型后开始";
   if (discussion.phase === "running") {
     if (parallel) {
@@ -143,21 +143,29 @@ function statusText(session: Session): string {
 export function DiscussionPanel({
   session,
   providers,
+  mode,
   onStart,
   onError,
 }: {
   session: Session;
   providers: Provider[];
-  onStart: (participants: DiscussionParticipant[]) => Promise<void>;
+  /**
+   * 发送区当前选的讨论模式：discuss / dis-prl 决定本轮怎么组织；空串表示
+   * 切到了别的工作流（面板只在讨论运行中显示），此时沿用上次的策略。
+   */
+  mode: "discuss" | "dis-prl" | "";
+  onStart: (participants: DiscussionParticipant[], skill: "discuss" | "dis-prl") => Promise<void>;
   onError: (message: string) => void;
 }) {
   const discussion = session.discussion;
   const [rows, setRows] = useState<Row[]>(() => rowsFromSession(session, providers));
   const [starting, setStarting] = useState(false);
-  if (!discussion) return null;
-  const running = discussion.phase === "running";
-  const parallel = discussion.strategy === "parallel";
-  const subtasks = discussion.subtasks ?? [];
+  const phase = discussion?.phase ?? "setup";
+  // 运行中按实际策略展示进度；配置/重跑时跟随发送区当前模式。
+  const parallel = discussion?.phase === "running"
+    ? discussion.strategy === "parallel"
+    : mode === "dis-prl";
+  const subtasks = discussion?.subtasks ?? [];
 
   function addRow() {
     setRows((current) => {
@@ -192,7 +200,7 @@ export function DiscussionPanel({
     });
     setStarting(true);
     try {
-      await onStart(participants);
+      await onStart(participants, parallel ? "dis-prl" : "discuss");
     } catch (reason) {
       onError(reason instanceof Error ? reason.message : "无法开始讨论");
     } finally {
@@ -201,12 +209,12 @@ export function DiscussionPanel({
   }
 
   return (
-    <div className="discussion-panel" data-phase={discussion.phase}>
+    <div className="discussion-panel" data-phase={phase}>
       <div className="discussion-head">
         <span className="discussion-title">{parallel ? "并行讨论" : "多模型讨论"}</span>
-        <span className="discussion-status" data-state={discussion.phase}>{statusText(session)}</span>
+        <span className="discussion-status" data-state={phase}>{statusText(discussion, parallel)}</span>
       </div>
-      {running ? (
+      {discussion?.phase === "running" ? (
         parallel && subtasks.length > 0 ? (
           <ol className="discussion-running discussion-subtasks">
             {subtasks.map((subtask) => (
@@ -330,7 +338,7 @@ export function DiscussionPanel({
             >
               {starting
                 ? "正在开始…"
-                : discussion.phase === "setup"
+                : phase === "setup"
                   ? (parallel ? "开始并行讨论" : "开始讨论")
                   : (parallel ? "重新并行讨论" : "重新讨论")}
             </button>
