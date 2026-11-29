@@ -1,4 +1,4 @@
-// Basic 认证失败的按来源 IP 限速。纯内存、无 HTTP 依赖，便于单独测试。
+// 局域网入口认证失败的按来源 IP 限速。纯内存、无 HTTP 依赖，便于单独测试。
 const DEFAULT_MAX_FAILURES = 5;
 const DEFAULT_WINDOW_MS = 5 * 60_000;
 const DEFAULT_LOCK_MS = 5 * 60_000;
