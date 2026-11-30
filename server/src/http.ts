@@ -80,6 +80,7 @@ import { redact, type Approval, type Runtime, type RuntimePrompt } from "./runti
 import { clip, configureLimits, detectWorkflowSkill } from "./status.js";
 import { MAX_DISCUSSION_PARTICIPANTS, MAX_DISCUSSION_ROUNDS } from "./discussion.js";
 import { MAX_ROLE_ROUNDS } from "./prl-role.js";
+import type { InboxStore } from "./inbox.js";
 import type { ScheduleRunner, ScheduleStore } from "./schedules.js";
 import { AgyLoginManager } from "./agy-login.js";
 import { CursorLoginManager } from "./cursor-login.js";
@@ -498,6 +499,8 @@ export function createAppServer(options: {
   agents?: AgentStore;
   /** 项目上下文存储；未注入时 /api/projects/<id>/context 返回 503。 */
   projectContexts?: ProjectContextStore;
+  /** 收件箱状态存储；未注入时 /api/inbox 返回 503。 */
+  inbox?: InboxStore;
   /** 配置文件不存在（冷启动）时为 true，部署页据此引导填写。 */
   setupRequired?: boolean;
   /** 公网入口依赖注入（测试）；生产使用默认实现。 */
@@ -2189,6 +2192,8 @@ export function createAppServer(options: {
       runtime,
       settings: ctx.settings,
       batchWatches: ctx.batchWatches,
+      schedules: ctx.schedules,
+      inbox: ctx.inbox,
       agents: ctx.agents,
       projectContexts: ctx.projectContexts,
       readJson,

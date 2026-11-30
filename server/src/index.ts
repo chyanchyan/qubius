@@ -24,6 +24,7 @@ import type { AuthTokenState } from "./credential-reset.js";
 import { ArchiveSweeper } from "./retention.js";
 import { Runtime } from "./runtime.js";
 import { AgentStore, createAgentPromptContext } from "./agents.js";
+import { InboxStore } from "./inbox.js";
 import { createPromptContext, ProjectContextStore } from "./project-context.js";
 import { ScheduleRunner, ScheduleStore } from "./schedules.js";
 import { defaultSdkConfigDir } from "./sdk-files.js";
@@ -268,6 +269,8 @@ try {
 } catch (error) {
   console.error("[project-context] 初始化项目上下文失败，项目上下文不可用:", error);
 }
+// 收件箱状态是派生数据（已读/稍后/归档），构造函数内部已对损坏文件降级为空状态。
+const inboxStore = new InboxStore(config.dataDir);
 // 技能开关与来源域发现共用同一个 store；HTTP 改开关，运行时在下一轮 query 里读过滤列表。
 const skillStore = new SkillSettings(config.dataDir);
 const claudeConfigDir = defaultSdkConfigDir();
@@ -479,6 +482,7 @@ const server = createAppServer({
   agyLogin,
   cursorLogin,
   batchWatches: batchWatchManager,
+  inbox: inboxStore,
   ...(agentStore ? { agents: agentStore } : {}),
   ...(projectContextStore ? { projectContexts: projectContextStore } : {}),
   setupRequired,

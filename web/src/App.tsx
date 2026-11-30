@@ -192,6 +192,9 @@ const SkillsPage = lazy(() =>
 const TerminalPage = lazy(() =>
   import("./components/TerminalPage").then((module) => ({ default: module.TerminalPage })),
 );
+const InboxPage = lazy(() =>
+  import("./components/InboxPage").then((module) => ({ default: module.InboxPage })),
+);
 
 function RouteFallback() {
   return (
@@ -748,6 +751,7 @@ export function App() {
     else if (path === "/deploy") setBaseTitle(`部署 · ${brand}`, 0, force);
     else if (path === "/settings") setBaseTitle(`设置 · ${brand}`, 0, force);
     else if (path === "/skills") setBaseTitle(`技能 · ${brand}`, 0, force);
+    else if (path === "/inbox") setBaseTitle(`收件箱 · ${brand}`, 0, force);
     else if (path === "/agents") setBaseTitle(`Agent · ${brand}`, 0, force);
     else if (project) setBaseTitle(`${project[1]} · ${brand}`, 0, force);
     else if (session) setBaseTitle(`对话 · ${brand}`, 0, force);
@@ -767,6 +771,7 @@ export function App() {
   } else if (path === "/deploy") page = <DeployPage />;
   else if (path === "/settings") page = <SettingsPage />;
   else if (path === "/skills") page = <SkillsPage />;
+  else if (path === "/inbox") page = <InboxPage go={go} />;
   else if (path === "/agents") page = <AgentsPage />;
   else if (path === "/terminal") {
     /* 明确关闭时不加载 TerminalPage（它一挂载就会请求 /api/terminal 并 404）；
@@ -781,10 +786,11 @@ export function App() {
   /* 只有低频页面是异步 chunk；error boundary 也只包它们。key 随 path 变化，
      切到别的路由时不会把旧的失败状态带过去；真正恢复仍靠刷新重新拿 index.html。 */
   const lazyRoute = path === "/overview" || path === "/deploy" || path === "/settings"
-    || path === "/skills" || path === "/agents" || path === "/terminal";
+    || path === "/skills" || path === "/inbox" || path === "/agents" || path === "/terminal";
 
   /* 窄屏或字号放大时，次要导航入口收进这个菜单；字号按钮常驻顶栏，不在这里。 */
   const moreItems = [
+    { id: "inbox", label: "收件箱", onSelect: () => go("/inbox") },
     { id: "overview", label: "总览", onSelect: () => go("/overview") },
     ...(terminalEnabled === true ? [{ id: "terminal", label: "命令行", onSelect: openTerminal }] : []),
     { id: "agents", label: "Agent", onSelect: () => go("/agents") },

@@ -1,0 +1,180 @@
+/* 收件箱页：待处理/最近完成两组，条目一行一条。颜色全部走全局变量。 */
+
+.inbox-toolbar {
+  display: flex;
+  align-items: center;
+  gap: calc(8px * var(--control-scale));
+  margin-bottom: calc(12px * var(--control-scale));
+}
+
+.inbox-summary {
+  flex: 1;
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--fs-12);
+}
+
+.inbox-empty {
+  margin: 0;
+  padding: calc(16px * var(--control-scale));
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  text-align: center;
+  font-size: var(--fs-12);
+}
+
+.inbox-group {
+  display: flex;
+  flex-direction: column;
+  gap: calc(6px * var(--control-scale));
+  margin-bottom: calc(18px * var(--control-scale));
+}
+
+.inbox-group-title {
+  display: flex;
+  align-items: center;
+  gap: calc(6px * var(--control-scale));
+  margin: 0;
+  font-size: var(--fs-13);
+  font-weight: 600;
+}
+
+.inbox-group-count {
+  padding: 0 calc(6px * var(--control-scale));
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: var(--fs-11);
+  font-weight: 400;
+}
+
+.inbox-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: calc(6px * var(--control-scale));
+}
+
+.inbox-item {
+  display: flex;
+  align-items: flex-start;
+  gap: calc(8px * var(--control-scale));
+  padding: calc(8px * var(--control-scale)) calc(10px * var(--control-scale));
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--elev);
+}
+
+/* 未读条目用左侧强调色边框提示，同时保留圆点。 */
+.inbox-item[data-unread="true"] {
+  border-left: 3px solid var(--blue);
+}
+
+.inbox-dot {
+  flex: none;
+  width: calc(7px * var(--control-scale));
+  height: calc(7px * var(--control-scale));
+  margin-top: calc(6px * var(--control-scale));
+  border-radius: 50%;
+  background: transparent;
+}
+
+.inbox-dot[data-on="true"] {
+  background: var(--blue);
+}
+
+.inbox-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: calc(4px * var(--control-scale));
+}
+
+.inbox-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: calc(6px * var(--control-scale));
+}
+
+.inbox-kind {
+  flex: none;
+  padding: 0 calc(6px * var(--control-scale));
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: var(--fs-11);
+  white-space: nowrap;
+}
+
+.inbox-kind[data-kind="needs_input"],
+.inbox-kind[data-kind="failed"] {
+  color: var(--red);
+  border-color: var(--red);
+}
+
+.inbox-kind[data-kind="setup"],
+.inbox-kind[data-kind="batch_paused"] {
+  color: var(--orange);
+  border-color: var(--orange);
+}
+
+.inbox-kind[data-kind="schedule_failed"] {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+
+.inbox-kind[data-kind="stopped"] {
+  color: var(--muted);
+}
+
+.inbox-kind[data-kind="completed"] {
+  color: var(--green);
+  border-color: var(--green);
+}
+
+.inbox-title {
+  flex: 1;
+  min-width: calc(120px * var(--control-scale));
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inbox-project {
+  flex: none;
+  color: var(--muted);
+  font-size: var(--fs-11);
+  white-space: nowrap;
+}
+
+.inbox-time {
+  flex: none;
+  color: var(--muted);
+  font-size: var(--fs-11);
+  white-space: nowrap;
+}
+
+.inbox-detail {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--fs-12);
+  overflow-wrap: anywhere;
+}
+
+.inbox-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: calc(6px * var(--control-scale));
+  margin-top: calc(2px * var(--control-scale));
+}
+
+@media (max-width: 640px) {
+  .inbox-title {
+    white-space: normal;
+  }
+}

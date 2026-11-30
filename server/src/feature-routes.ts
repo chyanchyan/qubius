@@ -4,11 +4,14 @@ import type { AgentStore } from "./agents.js";
 import { handleBatchWatchRoutes, type BatchWatchManager } from "./batch-watch.js";
 import type { AppConfig } from "./config.js";
 import { handleDiffCommentRoutes } from "./diff-comments.js";
+import { handleInboxRoutes } from "./inbox-http.js";
+import type { InboxStore } from "./inbox.js";
 import { handleMultiModelGroupRoutes } from "./multi-model-groups.js";
 import { handleProjectContextRoutes } from "./project-context-http.js";
 import type { ProjectContextStore } from "./project-context.js";
 import { handlePullRequestRoutes } from "./pull-request.js";
 import type { Runtime } from "./runtime.js";
+import type { ScheduleStore } from "./schedules.js";
 import type { StoredSettings } from "./settings.js";
 import type { Store } from "./store.js";
 
@@ -30,6 +33,10 @@ export interface FeatureContext {
   runtime: Runtime;
   settings: { current: StoredSettings };
   batchWatches?: BatchWatchManager;
+  /** 定时任务存储；收件箱用它聚合执行失败的任务。 */
+  schedules?: ScheduleStore;
+  /** 收件箱状态（已读/稍后/归档）；未注入时 /api/inbox 返回 503。 */
+  inbox?: InboxStore;
   agents?: AgentStore;
   projectContexts?: ProjectContextStore;
   readJson: (req: IncomingMessage) => Promise<unknown>;
@@ -50,6 +57,7 @@ const HANDLERS: FeatureHandler[] = [
   handleBatchWatchRoutes,
   handleAgentRoutes,
   handleProjectContextRoutes,
+  handleInboxRoutes,
 ];
 
 export async function handleFeatureRoutes(ctx: FeatureContext): Promise<FeatureResult | null> {
