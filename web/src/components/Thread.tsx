@@ -1582,6 +1582,9 @@ const AssistantRow = memo(function AssistantRow({
               单元 {item.roleRun.unit.index}
             </span>
           )}
+          {item.roleRun.exploring && (
+            <span className="discussion-speaker-subtask">代码探索</span>
+          )}
           {item.roleRun.integrating && (
             <span className="discussion-speaker-subtask">集成</span>
           )}

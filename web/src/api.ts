@@ -145,6 +145,8 @@ export interface RoleRunState {
   activeRole?: RoleKind;
   activeUnit?: number;
   activeTool?: string;
+  /** 编排前正在由执行模型只读探索代码。 */
+  exploring?: boolean;
   integrating?: boolean;
   agreed?: boolean;
   error?: string;
@@ -157,6 +159,7 @@ export interface RoleMessageMeta {
   kind: RoleKind;
   round: number;
   unit?: { index: number; title: string };
+  exploring?: boolean;
   integrating?: boolean;
   providerId?: string;
   providerName?: string;

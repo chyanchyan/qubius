@@ -332,6 +332,8 @@ export interface RoleRunState {
   activeUnit?: number;
   /** 正在执行的角色最近调用的工具名。 */
   activeTool?: string;
+  /** 编排前正在由执行模型只读探索代码。 */
+  exploring?: boolean;
   /** 所有单元结束后正在做集成审核。 */
   integrating?: boolean;
   /** 集成审核是否通过。 */
@@ -346,6 +348,8 @@ export interface RoleMessageMeta {
   kind: RoleKind;
   round: number;
   unit?: { index: number; title: string };
+  /** 编排前执行模型产出的只读探索简报。 */
+  exploring?: boolean;
   integrating?: boolean;
   /** 本次调用实际使用的接口，用于用量统计按真实角色归账；旧数据缺省时回退会话接口。 */
   providerId?: string;

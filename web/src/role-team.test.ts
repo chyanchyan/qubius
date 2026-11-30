@@ -209,6 +209,10 @@ test("roleRunStatusText：setup、运行中、完成、失败、停止", () => {
     "单元 3 · 第 2 轮 · 执行中 · Edit",
   );
   assert.equal(
+    roleRunStatusText({ ...base, phase: "running", exploring: true, round: 1, activeRole: "executor", activeTool: "Read" }),
+    "探索代码中 · Read",
+  );
+  assert.equal(
     roleRunStatusText({ ...base, phase: "running", integrating: true, round: 1, activeRole: "integration-reviewer" }),
     "集成审核 · 第 1 轮",
   );

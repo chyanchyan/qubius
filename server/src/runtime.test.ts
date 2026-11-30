@@ -2856,6 +2856,7 @@ test("prl-role：编排拆分、逐单元开发-审核、最后集成审核", as
     assert.equal(session.lastResult, "success");
     assert.ok(session.workflow?.endedAt);
     assert.deepEqual(calls, [
+      "executor:preset",
       "orchestrator:custom",
       "executor:preset",
       "sub-reviewer:custom",
@@ -2866,11 +2867,71 @@ test("prl-role：编排拆分、逐单元开发-审核、最后集成审核", as
     const messages = session.messages.filter((item) => item.roleRun);
     assert.deepEqual(
       messages.map((item) => item.roleRun?.kind),
-      ["orchestrator", "executor", "sub-reviewer", "executor", "sub-reviewer", "integration-reviewer"],
+      ["executor", "orchestrator", "executor", "sub-reviewer", "executor", "sub-reviewer", "integration-reviewer"],
     );
-    assert.deepEqual(messages[1]?.roleRun?.unit, { index: 1, title: "单元一" });
+    // 第一条是编排前的只读探索简报，不是工作单元。
+    assert.equal(messages[0]?.roleRun?.exploring, true);
+    assert.equal(messages[0]?.roleRun?.unit, undefined);
+    assert.deepEqual(messages[2]?.roleRun?.unit, { index: 1, title: "单元一" });
     assert.equal(messages.at(-1)?.roleRun?.integrating, true);
-    assert.match(messages[0]?.speaker ?? "", /编排/);
+    assert.match(messages[1]?.speaker ?? "", /编排/);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("prl-role：编排前先只读探索，编排提示词带上对话上下文和代码简报", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "先讨论开发计划：拆成 U1 和 U2"));
+    store.addUserMessage("s1", "现在开始根据最新的开发计划推进");
+    const calls: Array<{
+      role: string;
+      prompt: string;
+      preset: boolean;
+      tools?: string[];
+    }> = [];
+    const runtime = makeRoleRuntime(store, async (request) => {
+      calls.push({
+        role: request.role,
+        prompt: request.prompt,
+        preset: request.preset,
+        ...(request.tools ? { tools: request.tools } : {}),
+      });
+      if (request.role === "executor" && request.prompt.includes("代码现状简报")) {
+        return { text: "代码简报：a.ts 第 10 行是校验入口。", tools: ["Read"] };
+      }
+      if (request.role === "orchestrator") return { text: '["单元一"]', tools: [] };
+      if (request.role === "executor") return { text: "完成", tools: [] };
+      return { text: "结论：PASS", tools: [] };
+    });
+
+    store.prepareRoleRun("s1", roleTeam);
+    runtime.startRoleRun("s1", roleTeam);
+    await waitUntil(() => store!.require("s1").roleRun?.phase === "completed");
+
+    // 第一步是执行模型的只读探索，带上此前的对话（不含本轮触发消息）。
+    const explore = calls[0]!;
+    assert.equal(explore.role, "executor");
+    assert.equal(explore.preset, true);
+    assert.deepEqual(explore.tools, ["Read", "Grep", "Glob", "LS"]);
+    assert.match(explore.prompt, /先讨论开发计划/);
+    // 本轮触发消息只作为「用户请求」出现一次，不在对话上下文里重复。
+    assert.equal(explore.prompt.match(/现在开始根据最新的开发计划推进/g)?.length, 1);
+
+    // 编排模型拿到对话上下文和探索简报，不再凭空拆分。
+    const decompose = calls[1]!;
+    assert.equal(decompose.role, "orchestrator");
+    assert.match(decompose.prompt, /现在开始根据最新的开发计划推进/);
+    assert.match(decompose.prompt, /先讨论开发计划/);
+    assert.match(decompose.prompt, /a\.ts 第 10 行是校验入口/);
+
+    const brief = store.require("s1").messages.filter((item) => item.roleRun?.exploring);
+    assert.equal(brief.length, 1);
+    assert.match(brief[0]?.text ?? "", /a\.ts 第 10 行是校验入口/);
   } finally {
     await store?.flush().catch(() => undefined);
     fs.rmSync(dataDir, { recursive: true, force: true });
@@ -2889,6 +2950,8 @@ test("prl-role：审核先 CHANGES 后 PASS，修复轮带上问题原文", asyn
     const runtime = makeRoleRuntime(store, async (request) => {
       if (request.role === "orchestrator") return { text: '["单元一"]', tools: [] };
       if (request.role === "executor") {
+        // 编排前的只读探索不算开发轮次。
+        if (request.prompt.includes("代码现状简报")) return { text: "代码简报：a.ts 有校验函数。", tools: [] };
         devRound += 1;
         executorPrompts.push(request.prompt);
         return { text: `第 ${devRound} 轮完成`, tools: [] };
@@ -2930,6 +2993,7 @@ test("prl-role：审核一直不通过时达到上限标为需要关注", async 
     const runtime = makeRoleRuntime(store, async (request) => {
       if (request.role === "orchestrator") return { text: '["单元一"]', tools: [] };
       if (request.role === "executor") {
+        if (request.prompt.includes("代码现状简报")) return { text: "代码简报", tools: [] };
         devCalls += 1;
         return { text: "又改了一版", tools: [] };
       }
@@ -2964,6 +3028,7 @@ test("prl-role：stop 中止正在执行的角色调用", async () => {
     const runtime = makeRoleRuntime(store, async (request) => {
       if (request.role === "orchestrator") return { text: '["单元一"]', tools: [] };
       if (request.role === "executor") {
+        if (request.prompt.includes("代码现状简报")) return { text: "代码简报", tools: [] };
         request.onProgress?.({ toolName: "Edit" });
         await new Promise<void>((_, reject) => {
           if (request.signal.aborted) {
@@ -3040,6 +3105,7 @@ test("prl-role：审核没有裁定行时按未通过进入下一轮", async () 
     const runtime = makeRoleRuntime(store, async (request) => {
       if (request.role === "orchestrator") return { text: '["单元一"]', tools: [] };
       if (request.role === "executor") {
+        if (request.prompt.includes("代码现状简报")) return { text: "代码简报", tools: [] };
         executorPrompts.push(request.prompt);
         return { text: "改了一版", tools: [] };
       }
@@ -3076,6 +3142,8 @@ test("prl-role：编排/集成进度字段与每轮清理 activeTool", async () 
     store = new Store(dataDir);
     store.create(createInput("s1", "观察角色进度"));
     let orchestratorActive: string | undefined;
+    let exploringAtRecon: boolean | undefined;
+    let reconActiveTool: string | undefined;
     const toolAtExecutorEntry: Array<string | undefined> = [];
     let reviews = 0;
     let integration: import("./types.js").RoleRunState | undefined;
@@ -3085,6 +3153,13 @@ test("prl-role：编排/集成进度字段与每轮清理 activeTool", async () 
         return { text: '["单元一","单元二"]', tools: [] };
       }
       if (request.role === "executor") {
+        if (request.prompt.includes("代码现状简报")) {
+          const run = store!.require("s1").roleRun;
+          exploringAtRecon = run?.exploring;
+          reconActiveTool = run?.activeTool;
+          request.onProgress?.({ toolName: "Read" });
+          return { text: "代码简报", tools: ["Read"] };
+        }
         toolAtExecutorEntry.push(store!.require("s1").roleRun?.activeTool);
         request.onProgress?.({ toolName: "Edit" });
         return { text: "完成一轮", tools: ["Edit"] };
@@ -3105,6 +3180,8 @@ test("prl-role：编排/集成进度字段与每轮清理 activeTool", async () 
     runtime.startRoleRun("s1", roleTeam, 3);
     await waitUntil(() => store!.require("s1").roleRun?.phase === "completed");
 
+    assert.equal(exploringAtRecon, true);
+    assert.equal(reconActiveTool, undefined);
     assert.equal(orchestratorActive, "orchestrator");
     // 每次进入新一轮执行时，上一轮的 activeTool 都已被清掉。
     assert.deepEqual(toolAtExecutorEntry, [undefined, undefined, undefined, undefined]);
@@ -3229,12 +3306,12 @@ test("prl-role：各角色 usage 按实际接口落进消息并计入用量报�
       { id: "prov-b", name: "接口 B", pricing: { output: 5 } },
       { id: "prov-c", name: "接口 C", pricing: { input: 4 } },
     ]);
-    // A: 1M*2=2; B: 1M*5=5; C: (0.5M+0.5M)*4=4 => total 11
-    assert.equal(report.totals.calls, 4);
-    assert.ok(Math.abs(report.cost - 11) < 1e-9);
+    // A: 1M*2=2; B: 两次（只读探索 + 开发）各 1M*5=5 => 10; C: (0.5M+0.5M)*4=4 => total 16
+    assert.equal(report.totals.calls, 5);
+    assert.ok(Math.abs(report.cost - 16) < 1e-9);
     const byId = new Map(report.byProvider.map((item) => [item.providerId, item]));
     assert.equal(byId.get("prov-a")?.totals.calls, 1);
-    assert.equal(byId.get("prov-b")?.totals.calls, 1);
+    assert.equal(byId.get("prov-b")?.totals.calls, 2);
     assert.equal(byId.get("prov-c")?.totals.calls, 2);
     await store.flush();
   } finally {

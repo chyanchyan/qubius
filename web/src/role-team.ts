@@ -152,11 +152,18 @@ export function roleRunStatusText(state: RoleRunState): string {
   if (state.phase === "setup") return "选择角色团队后开始";
   if (state.phase === "running") {
     const parts: string[] = [];
-    if (state.integrating) parts.push("集成审核");
+    // 编排前的只读探索由执行模型完成，还没有单元和轮次。
+    if (state.exploring) parts.push("探索代码中");
+    else if (state.integrating) parts.push("集成审核");
     else if (state.activeUnit) parts.push(`单元 ${state.activeUnit}`);
-    if (state.round > 0) parts.push(`第 ${state.round} 轮`);
-    // 集成阶段由「集成审核」前缀已经说明角色，不再重复「集成审核中」。
-    if (state.activeRole && !(state.integrating && state.activeRole === "integration-reviewer")) {
+    if (!state.exploring && state.round > 0) parts.push(`第 ${state.round} 轮`);
+    // 集成阶段由「集成审核」前缀已经说明角色，不再重复「集成审核中」；
+    // 探索阶段已经写明「探索代码中」，也不重复角色。
+    if (
+      state.activeRole
+      && !state.exploring
+      && !(state.integrating && state.activeRole === "integration-reviewer")
+    ) {
       parts.push(`${ROLE_SHORT_LABEL[state.activeRole]}中`);
     }
     let text = parts.join(" · ");

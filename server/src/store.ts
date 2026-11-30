@@ -1436,6 +1436,7 @@ export class Store {
       activeRole?: RoleKind;
       activeUnit?: number;
       activeTool?: string;
+      exploring?: boolean;
       integrating?: boolean;
       clearActive?: boolean;
     },
@@ -1452,6 +1453,8 @@ export class Store {
     if (patch.activeRole !== undefined) roleRun.activeRole = patch.activeRole;
     if (patch.activeUnit !== undefined) roleRun.activeUnit = patch.activeUnit;
     if (patch.activeTool !== undefined) roleRun.activeTool = patch.activeTool;
+    if (patch.exploring === true) roleRun.exploring = true;
+    else if (patch.exploring === false) delete roleRun.exploring;
     if (patch.integrating === true) roleRun.integrating = true;
     else if (patch.integrating === false) delete roleRun.integrating;
     this.commit({ ...current, roleRun, updatedAt: new Date().toISOString() });
@@ -1496,6 +1499,7 @@ export class Store {
       role: RoleKind;
       round: number;
       unit?: { index: number; title: string };
+      exploring?: boolean;
       integrating?: boolean;
       usage?: TokenUsage;
       providerId?: string;
@@ -1519,6 +1523,7 @@ export class Store {
         kind: input.role,
         round: input.round,
         ...(input.unit ? { unit: input.unit } : {}),
+        ...(input.exploring ? { exploring: true } : {}),
         ...(input.integrating ? { integrating: true } : {}),
         ...(input.providerId ? { providerId: input.providerId } : {}),
         ...(input.providerName ? { providerName: input.providerName } : {}),
@@ -1550,6 +1555,7 @@ export class Store {
     delete roleRun.activeRole;
     delete roleRun.activeUnit;
     delete roleRun.activeTool;
+    delete roleRun.exploring;
     delete roleRun.integrating;
     // 停止或失败时，还没结束的单元也要一起落定，前端不会一直显示运行中。
     roleRun.units = roleRun.units.map((item) => (
@@ -1982,6 +1988,7 @@ export class Store {
       delete roleRun.activeRole;
       delete roleRun.activeUnit;
       delete roleRun.activeTool;
+      delete roleRun.exploring;
       delete roleRun.integrating;
       roleRun.units = roleRun.units.map((item) => (
         item.phase === "running" ? { ...item, phase: "stopped" as const } : item
@@ -2804,6 +2811,7 @@ function recoverRoleRun(value: unknown, fallbackTime: string): RoleRunState | un
     roleRun.activeUnit = record.activeUnit;
   }
   if (typeof record.activeTool === "string" && record.activeTool) roleRun.activeTool = record.activeTool;
+  if (record.exploring === true) roleRun.exploring = true;
   if (record.integrating === true) roleRun.integrating = true;
   if (record.agreed === true || record.agreed === false) roleRun.agreed = record.agreed;
   if (typeof record.startedAt === "string" && record.startedAt) roleRun.startedAt = record.startedAt;
@@ -2816,6 +2824,7 @@ function recoverRoleRun(value: unknown, fallbackTime: string): RoleRunState | un
     delete roleRun.activeRole;
     delete roleRun.activeUnit;
     delete roleRun.activeTool;
+    delete roleRun.exploring;
     delete roleRun.integrating;
     roleRun.units = roleRun.units.map((item) => (
       item.phase === "running" ? { ...item, phase: "stopped" as const } : item

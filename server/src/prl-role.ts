@@ -1,4 +1,4 @@
-import { clip } from "./status.js";
+import { capMessageText, clip } from "./status.js";
 import type { RoleBinding, RoleKind, RoleTeam } from "./types.js";
 
 /**
@@ -13,6 +13,10 @@ import type { RoleBinding, RoleKind, RoleTeam } from "./types.js";
 export const MAX_ROLE_UNITS = 4;
 /** 每个单元最多几轮「执行 → 审核」；达到上限仍有问题时标为需要关注。 */
 export const MAX_ROLE_ROUNDS = 3;
+
+/** 拼进编排提示词的对话上下文和探索简报上限，控制单次调用成本。 */
+const CONTEXT_MAX = 24_000;
+const BRIEF_MAX = 12_000;
 
 /** 角色短名，用于进度条和发言者标签。 */
 export const ROLE_LABELS: Record<RoleKind, string> = {
@@ -60,6 +64,7 @@ export function roleSystemPrompt(kind: RoleKind): string {
   if (kind === "orchestrator") {
     return [
       "你是 prl-role 团队里的编排者，只负责拆分工作，不写代码、不修改文件。",
+      "你会收到用户请求、此前的对话上下文，以及执行模型只读探索得到的代码现状简报（探索失败时可能缺省）；只依据这些信息拆分，不要假设简报里没有的文件或接口。",
       "拆分要互不重叠，尽量让每个单元能独立完成和评审。",
     ].join("\n");
   }
@@ -81,17 +86,79 @@ export function roleSystemPrompt(kind: RoleKind): string {
   ].join("\n");
 }
 
-/** 第一阶段：让编排模型把请求拆成 JSON 字符串数组。 */
-export function roleDecomposePrompt(topic: string): string {
+/**
+ * 编排前的只读探索：编排模型看不到工作区和对话记录，先由执行模型跑一次
+ * 只读探索，把真实代码现状和已有计划整理成简报，避免凭空拆分。
+ */
+export function roleExploreSystemPrompt(): string {
   return [
+    "你是 prl-role 团队里的执行模型，现在先做只读探索，为编排模型准备代码现状简报。",
+    "这一阶段不要修改任何文件，也不要运行会改变工作区的命令；只读取代码、文档和测试。",
+  ].join("\n");
+}
+
+/** 探索阶段的输入：用户请求和此前的对话上下文（可能包含已确定的开发计划）。 */
+export function roleExplorePrompt(input: { topic: string; context?: string }): string {
+  const lines = [
     "用户请求：",
-    topic.trim(),
+    input.topic.trim(),
+  ];
+  const context = input.context?.trim();
+  if (context) {
+    lines.push(
+      "",
+      "此前的对话上下文（可能省略了更早的部分）：",
+      capMessageText(context, CONTEXT_MAX),
+    );
+  }
+  lines.push(
+    "",
+    "请先只读探索工作区，输出一份「代码现状简报」，供编排模型拆分工作单元。",
+    "简报要包含：",
+    "- 仓库结构、技术栈，以及与本请求相关的关键文件和符号；",
+    "- 已有测试、验证方式，以及 CLAUDE.md、README、docs 里的相关约束；",
+    "- 如果对话上下文或文档里已经有明确的开发计划（计划文档、ADR、待办等），摘要出计划要点和涉及的路径；",
+    "- 信息不足或工作区不是 git 仓库时如实说明，不要假设不存在的文件或接口。",
+    "直接输出简报正文；不要修改文件，不要写代码，也不要自行拆分工作单元。",
+  );
+  return lines.join("\n");
+}
+
+/** 第一阶段：让编排模型结合对话上下文和探索简报，把请求拆成 JSON 字符串数组。 */
+export function roleDecomposePrompt(input: {
+  topic: string;
+  context?: string;
+  brief?: string;
+}): string {
+  const lines = [
+    "用户请求：",
+    input.topic.trim(),
+  ];
+  const context = input.context?.trim();
+  if (context) {
+    lines.push(
+      "",
+      "此前的对话上下文（可能省略了更早的部分）：",
+      capMessageText(context, CONTEXT_MAX),
+    );
+  }
+  const brief = input.brief?.trim();
+  if (brief) {
+    lines.push(
+      "",
+      "执行模型只读探索得到的代码现状简报：",
+      capMessageText(brief, BRIEF_MAX),
+    );
+  }
+  lines.push(
     "",
     "请把请求拆成互相独立、可以分别开发和评审的工作单元。",
+    "只依据上面的请求、对话上下文和代码现状简报判断；不要假设不存在的文件或接口，简报没覆盖到的部分要在单元描述里写明需要先确认。",
     `单元数量 1-${MAX_ROLE_UNITS} 个；如果本身就是一个单一改动，只输出 1 个。`,
     "每个单元的描述要能独立作为开发任务，尽量写明涉及的文件或模块。",
     '只输出 JSON 字符串数组，例如 ["单元一：修改 a.ts 的校验","单元二：补充 a.ts 的测试"]，不要输出解释、编号或代码块标记。',
-  ].join("\n");
+  );
+  return lines.join("\n");
 }
 
 /** 执行阶段：按单元、轮次和上一轮审核意见开发。 */

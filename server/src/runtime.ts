@@ -59,12 +59,14 @@ import {
   roleBindingFor,
   roleDecomposePrompt,
   roleDevelopPrompt,
+  roleExplorePrompt,
+  roleExploreSystemPrompt,
   roleIntegrationPrompt,
   roleReviewPrompt,
   roleSpeaker,
   roleSystemPrompt,
 } from "./prl-role.js";
-import type { RoleAgent } from "./role-agent.js";
+import type { RoleAgent, RoleAgentPermission } from "./role-agent.js";
 import {
   cleanGeneratedTitle,
   titleInput,
@@ -223,6 +225,15 @@ function discussionTopic(session: SessionCore): string | undefined {
   const last = [...session.messages].reverse().find((item) => item.role === "user");
   if (!last) return undefined;
   return last.text.trim() || "（用户只发送了图片，请结合上下文讨论）";
+}
+
+/** 最后一条用户消息；角色团队用它区分本轮主题和之前的对话上下文。 */
+function lastUserMessage(messages: ReadonlyArray<TranscriptItem>): TranscriptItem | undefined {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const item = messages[index]!;
+    if (item.role === "user") return item;
+  }
+  return undefined;
 }
 
 interface DiscussionSubject {
@@ -411,6 +422,23 @@ function plannerContext(
     && Boolean(item.text.trim())
   ));
   return discussionContext(eligible);
+}
+
+/** 只读角色（探索、子审核、集成审核）的工具授权：沿用 plan 级别的判断。 */
+function readOnlyPermission(cwd: string): RoleAgentPermission {
+  return async (toolName, input, options) => {
+    const decision = decideTool({
+      toolName,
+      input,
+      cwd,
+      blockedPath: options.blockedPath,
+      permission: "plan",
+      ...(options.mcpServer ? { mcpServer: options.mcpServer } : {}),
+    });
+    return decision === "allow"
+      ? { behavior: "allow" as const }
+      : { behavior: "deny" as const, message: denyMessage("plan") };
+  };
 }
 
 /** 最近一条用户请求，供动作评审参考。 */
@@ -1095,10 +1123,66 @@ export class Runtime {
     const session = this.store.require(id);
     const projectConfigRoot = session.projectPath !== session.cwd ? session.projectPath : undefined;
     try {
-      // 1. 编排：一次不带工具的调用，拆分工作单元。
+      // 0. 编排模型是独立的一次调用，看不到工作区和对话记录；先让执行模型只读
+      // 探索，拿到代码现状简报，再结合对话上下文拆分（与 prl 主模型协作同一套
+      // 思路，避免凭空拆出不存在的工作单元）。
+      const trigger = lastUserMessage(session.messages);
+      const conversation = plannerContext(session.messages, trigger?.id);
+      const executorBinding = roleBindingFor(team, "executor");
+      let brief: string | undefined;
+      this.store.setRoleRunProgress(id, {
+        clearActive: true,
+        activeRole: "executor",
+        exploring: true,
+        round: 1,
+        integrating: false,
+      });
+      try {
+        const explored = await agent({
+          role: "executor",
+          binding: executorBinding,
+          cwd: session.cwd,
+          projectConfigRoot,
+          prompt: roleExplorePrompt({
+            topic,
+            ...(conversation ? { context: conversation } : {}),
+          }),
+          systemPrompt: roleExploreSystemPrompt(),
+          preset: true,
+          tools: ["Read", "Grep", "Glob", "LS"],
+          maxTurns: 8,
+          permissionMode: "default",
+          canUseTool: readOnlyPermission(session.cwd),
+          onProgress: (progress) => {
+            this.store.setRoleRunProgress(id, { activeTool: progress.toolName });
+          },
+          signal,
+        });
+        if (signal.aborted) throw new Error("已停止");
+        brief = explored.text.trim() || undefined;
+        if (brief) {
+          this.store.appendRoleMessage(id, {
+            speaker: roleSpeaker(team, "executor"),
+            text: brief,
+            role: "executor",
+            round: 1,
+            exploring: true,
+            usage: explored.usage,
+            providerId: executorBinding.providerId,
+            providerName: executorBinding.providerName,
+            model: executorBinding.model,
+          });
+        }
+      } catch (error) {
+        // 探索失败不阻断整场运行：编排模型仍可依据对话上下文拆分。
+        if (signal.aborted) throw error;
+      }
+
+      // 1. 编排：一次不带工具的调用，结合对话上下文和探索简报拆分工作单元。
       this.store.setRoleRunProgress(id, {
         clearActive: true,
         activeRole: "orchestrator",
+        exploring: false,
         round: 1,
         integrating: false,
       });
@@ -1108,7 +1192,11 @@ export class Runtime {
         binding: orchestratorBinding,
         cwd: session.cwd,
         projectConfigRoot,
-        prompt: roleDecomposePrompt(topic),
+        prompt: roleDecomposePrompt({
+          topic,
+          ...(conversation ? { context: conversation } : {}),
+          ...(brief ? { brief } : {}),
+        }),
         systemPrompt: roleSystemPrompt("orchestrator"),
         preset: false,
         tools: [],
@@ -1156,7 +1244,6 @@ export class Runtime {
 
           // 执行者：完整工具，走现有授权流程。
           const permission = this.deps.permission(session.projectId);
-          const executorBinding = roleBindingFor(team, "executor");
           const developed = await agent({
             role: "executor",
             binding: executorBinding,
@@ -1235,19 +1322,7 @@ export class Runtime {
             tools: ["Read", "Grep", "Glob", "LS"],
             maxTurns: 8,
             permissionMode: "default",
-            canUseTool: async (toolName, input, options) => {
-              const decision = decideTool({
-                toolName,
-                input,
-                cwd: session.cwd,
-                blockedPath: options.blockedPath,
-                permission: "plan",
-                ...(options.mcpServer ? { mcpServer: options.mcpServer } : {}),
-              });
-              return decision === "allow"
-                ? { behavior: "allow" as const }
-                : { behavior: "deny" as const, message: denyMessage("plan") };
-            },
+            canUseTool: readOnlyPermission(session.cwd),
             signal,
           });
           if (signal.aborted) throw new Error("已停止");
@@ -1327,19 +1402,7 @@ export class Runtime {
         tools: ["Read", "Grep", "Glob", "LS"],
         maxTurns: 8,
         permissionMode: "default",
-        canUseTool: async (toolName, input, options) => {
-          const decision = decideTool({
-            toolName,
-            input,
-            cwd: session.cwd,
-            blockedPath: options.blockedPath,
-            permission: "plan",
-            ...(options.mcpServer ? { mcpServer: options.mcpServer } : {}),
-          });
-          return decision === "allow"
-            ? { behavior: "allow" as const }
-            : { behavior: "deny" as const, message: denyMessage("plan") };
-        },
+        canUseTool: readOnlyPermission(session.cwd),
         signal,
       });
       if (signal.aborted) throw new Error("已停止");
