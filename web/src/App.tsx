@@ -23,6 +23,7 @@ import {
 } from "./access-mode";
 import { answerBody } from "./answers";
 import { addPending, hasPending, removePending } from "./pending-actions";
+import { compareSessionOrder } from "./overview-search";
 import { willQueue } from "./queue-view";
 import { ARCHIVE_RESTORE_NOTE, deleteDetail } from "./archive-copy";
 import { filterArchivedSessions, isPendingCleanup } from "./archive-search";
@@ -975,27 +976,14 @@ function mergeSessions(
   for (const [id, removedAt] of removedIds) {
     if (requestedAt > removedAt && !incomingIds.has(id)) removedIds.delete(id);
   }
-  return [...merged.values()].sort(compareSessions);
+  return [...merged.values()].sort(compareSessionOrder);
 }
 
-/** 置顶优先，其余按创建时间倒序。 */
-function compareSessionOrder(
-  a: { pinned?: boolean; createdAt: string },
-  b: { pinned?: boolean; createdAt: string },
-): number {
-  const pinned = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
-  if (pinned !== 0) return pinned;
-  if (a.createdAt === b.createdAt) return 0;
-  return a.createdAt < b.createdAt ? 1 : -1;
-}
-
-function compareSessions(a: Session, b: Session): number {
-  return compareSessionOrder(a, b);
-}
-
-/** 占位行和监听任务混排；两者都不参与置顶。 */
+/** 占位行和监听任务混排；两者都不参与置顶，也没有用户消息时间。 */
 function compareBoardEntries(a: BoardEntry, b: BoardEntry): number {
-  const order = (entry: BoardEntry): { pinned?: boolean; createdAt: string } => {
+  const order = (
+    entry: BoardEntry,
+  ): { pinned?: boolean; createdAt: string; lastUserMessageAt?: string } => {
     if (entry.kind === "session") return entry.session;
     if (entry.kind === "watch") return { pinned: false, createdAt: entry.watch.createdAt };
     return { pinned: false, createdAt: new Date(entry.pending.startedAt).toISOString() };
@@ -1004,18 +992,22 @@ function compareBoardEntries(a: BoardEntry, b: BoardEntry): number {
 }
 
 /**
- * 把单条 SSE 更新放进列表。排序只看 pinned 和 createdAt，这两项没变时
- * 原位替换即可，避免每个 token 都对整张列表重新排序。
+ * 把单条 SSE 更新放进列表。排序只看 pinned 和最近用户消息时间，这两项
+ * 没变时原位替换即可，避免每个 token 都对整张列表重新排序。
  */
 function upsertSession(current: Session[], incoming: Session): Session[] {
   const index = current.findIndex((item) => item.id === incoming.id);
-  if (index === -1) return [...current, incoming].sort(compareSessions);
+  if (index === -1) return [...current, incoming].sort(compareSessionOrder);
   const previous = current[index];
   if (previous === incoming) return current;
   const next = current.slice();
   next[index] = incoming;
-  if (previous.pinned === incoming.pinned && previous.createdAt === incoming.createdAt) return next;
-  return next.sort(compareSessions);
+  if (
+    previous.pinned === incoming.pinned
+    && previous.lastUserMessageAt === incoming.lastUserMessageAt
+    && previous.createdAt === incoming.createdAt
+  ) return next;
+  return next.sort(compareSessionOrder);
 }
 
 /* 左滑露出的删除按钮在 100% 字号下的基准宽度；实际宽度是它乘以

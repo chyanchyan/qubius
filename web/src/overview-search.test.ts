@@ -74,11 +74,47 @@ test("删除只移除对应 id，其他行顺序不变", () => {
   assert.equal(applySessionRemoved(current, "missing"), current);
 });
 
-test("排序：置顶优先，其余按 createdAt 倒序", () => {
+test("排序：置顶优先，其余按最近一条用户消息时间倒序", () => {
+  const list = sortSessions([
+    session("a", "a", "", {
+      createdAt: "2026-01-03T00:00:00.000Z",
+      lastUserMessageAt: "2026-01-01T00:00:00.000Z",
+    }),
+    session("b", "b", "", {
+      createdAt: "2026-01-01T00:00:00.000Z",
+      lastUserMessageAt: "2026-01-02T00:00:00.000Z",
+    }),
+    session("c", "c", "", {
+      createdAt: "2026-01-02T00:00:00.000Z",
+      lastUserMessageAt: "2026-01-03T00:00:00.000Z",
+      pinned: true,
+    }),
+  ]);
+  assert.deepEqual(list.map((item) => item.id), ["c", "b", "a"]);
+});
+
+test("旧服务端没有 lastUserMessageAt 时回退到 createdAt 排序", () => {
   const list = sortSessions([
     session("a", "a", "", { createdAt: "2026-01-01T00:00:00.000Z" }),
     session("b", "b", "", { createdAt: "2026-01-02T00:00:00.000Z" }),
-    session("c", "c", "", { createdAt: "2026-01-03T00:00:00.000Z", pinned: true }),
   ]);
-  assert.deepEqual(list.map((item) => item.id), ["c", "b", "a"]);
+  assert.deepEqual(list.map((item) => item.id), ["b", "a"]);
+});
+
+test("收到更新的用户消息时间后把旧会话提到最前", () => {
+  const current = [
+    session("new", "新会话", "", {
+      createdAt: "2026-01-03T00:00:00.000Z",
+      lastUserMessageAt: "2026-01-03T00:00:00.000Z",
+    }),
+    session("old", "旧会话", "", {
+      createdAt: "2026-01-01T00:00:00.000Z",
+      lastUserMessageAt: "2026-01-01T00:00:00.000Z",
+    }),
+  ];
+  const bumped = session("old", "旧会话", "", {
+    createdAt: "2026-01-01T00:00:00.000Z",
+    lastUserMessageAt: "2026-01-04T00:00:00.000Z",
+  });
+  assert.deepEqual(applySessionUpdate(current, bumped, "").map((item) => item.id), ["old", "new"]);
 });

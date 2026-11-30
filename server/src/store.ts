@@ -344,7 +344,7 @@ export class Store {
       .map((session) => this.summaryOf(session, false, true));
   }
 
-  /** 所有项目的会话：置顶优先，其余按创建时间倒序。 */
+  /** 所有项目的会话：置顶优先，其余按最近一条用户消息时间倒序。 */
   listAll(): SessionEvent[] {
     return this.sortedForList().map((session) => this.summaryOf(session, false, true));
   }
@@ -376,14 +376,26 @@ export class Store {
       .map((session) => this.summaryOf(session, false, true));
   }
 
-  /** 置顶在前，其余 createdAt 降序（相同时间保持插入顺序）。 */
+  /**
+   * 置顶在前，其余按最近一条用户消息时间倒序（相同时间保持插入顺序）。
+   *
+   * 用最近用户消息而不是 createdAt：给旧会话发一条消息后，它应立刻浮到
+   * 列表顶部，而不是继续被新建的会话压在下面。时间先算好再排序，避免
+   * 比较器里反复扫描 transcript。
+   */
   private sortedForList(): SessionCore[] {
+    const userMessageAt = new Map<string, string>();
+    for (const session of this.sessions.values()) {
+      userMessageAt.set(session.id, lastUserMessageAtOf(session));
+    }
     return [...this.sessions.values()].sort((a, b) => {
       const pinnedA = a.pinned === true ? 1 : 0;
       const pinnedB = b.pinned === true ? 1 : 0;
       if (pinnedA !== pinnedB) return pinnedB - pinnedA;
-      if (a.createdAt === b.createdAt) return 0;
-      return a.createdAt < b.createdAt ? 1 : -1;
+      const atA = userMessageAt.get(a.id) ?? a.createdAt;
+      const atB = userMessageAt.get(b.id) ?? b.createdAt;
+      if (atA === atB) return 0;
+      return atA < atB ? 1 : -1;
     });
   }
 
@@ -2405,6 +2417,7 @@ export class Store {
       pending: null,
       createdAt: "",
       updatedAt: "",
+      lastUserMessageAt: "",
       removed: true,
     };
     for (const listener of this.listeners) this.notifyListener(listener, tombstone);
@@ -2976,6 +2989,28 @@ function validWorkflow(value: unknown): WorkflowRun | undefined {
   };
 }
 
+/**
+ * 列表排序用的最近一条用户消息时间。
+ *
+ * 取全部用户消息里 at 的最大值，而不是「数组末尾第一条」：旧版本曾把插话
+ * 写进排队消息之前（落盘顺序不是时间顺序），从末尾命中会取到更早的时间。
+ * 排队中的消息也算发送。旧数据没有用户消息或 at 无法解析时回退到 createdAt，
+ * 保证排序键始终存在。
+ */
+function lastUserMessageAtOf(session: SessionCore): string {
+  let latest = "";
+  let latestAt = Number.NEGATIVE_INFINITY;
+  for (const item of session.messages) {
+    if (item?.role !== "user") continue;
+    if (typeof item.at !== "string" || !item.at) continue;
+    const at = Date.parse(item.at);
+    if (!Number.isFinite(at) || at <= latestAt) continue;
+    latestAt = at;
+    latest = item.at;
+  }
+  return latest || session.createdAt;
+}
+
 export function toSummary(session: SessionCore, detail: boolean): SessionSummary {
   const counts = subagentCounts(session.subagents);
   const summary: SessionSummary = {
@@ -3011,6 +3046,7 @@ export function toSummary(session: SessionCore, detail: boolean): SessionSummary
     runEndedAt: session.runEndedAt,
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
+    lastUserMessageAt: lastUserMessageAtOf(session),
   };
   if (session.workflow) summary.workflow = session.workflow;
   if (session.discussion) summary.discussion = session.discussion;

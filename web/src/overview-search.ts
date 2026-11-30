@@ -9,15 +9,27 @@ import type { Session } from "./api";
  * 才从搜索结果里移除。
  */
 
+/**
+ * 置顶优先，其余按最近一条用户消息时间倒序。
+ *
+ * 用最近用户消息而不是 createdAt：给旧会话发消息后它应立刻浮到顶部。
+ * 旧版服务端没有 lastUserMessageAt，回退到 createdAt。
+ */
+export function compareSessionOrder(
+  a: { pinned?: boolean; createdAt: string; lastUserMessageAt?: string },
+  b: { pinned?: boolean; createdAt: string; lastUserMessageAt?: string },
+): number {
+  const pin = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+  if (pin !== 0) return pin;
+  const atA = a.lastUserMessageAt ?? a.createdAt;
+  const atB = b.lastUserMessageAt ?? b.createdAt;
+  if (atA === atB) return 0;
+  return atA < atB ? 1 : -1;
+}
+
 /** 服务端已按 pinned 优先排好；本地改动后重新排序，保持同一约定。 */
 export function sortSessions(list: Session[]): Session[] {
-  return [...list].sort((a, b) => {
-    const pin = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
-    if (pin !== 0) return pin;
-    if (a.createdAt < b.createdAt) return 1;
-    if (a.createdAt > b.createdAt) return -1;
-    return 0;
-  });
+  return [...list].sort(compareSessionOrder);
 }
 
 /** 只判断 title/summary 是否命中；不含 messages（SSE 摘要没有正文）。 */
@@ -50,8 +62,12 @@ export function applySessionUpdate(current: Session[], next: Session, query: str
 
   const updated = current.slice();
   updated[index] = next;
-  /* 排序只看 pinned 和 createdAt；这两项没变时原位替换即可，避免每个 token 重排。 */
-  if (existing.pinned === next.pinned && existing.createdAt === next.createdAt) return updated;
+  /* 排序只看 pinned 和最近用户消息时间；这两项没变时原位替换即可，避免每个 token 重排。 */
+  if (
+    existing.pinned === next.pinned
+    && existing.lastUserMessageAt === next.lastUserMessageAt
+    && existing.createdAt === next.createdAt
+  ) return updated;
   return sortSessions(updated);
 }
 
