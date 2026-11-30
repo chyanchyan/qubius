@@ -29,6 +29,25 @@ export interface LoginProcess {
 
 export type LoginSpawn = (args: { argv: string[]; env: NodeJS.ProcessEnv }) => LoginProcess;
 
+/** 同时最多几个进行中的登录；超出的请求直接拒绝，避免进程和缓冲失控。 */
+export const MAX_ACTIVE_LOGINS = 3;
+/** 达到并发上限时的统一文案。 */
+export const LOGIN_BUSY_MESSAGE = "同时进行的登录过多，请稍后再试";
+
+/** 单个登录进程 stdout/stderr 的累积上限；超出只保留尾部。 */
+export const MAX_LOGIN_OUTPUT = 64 * 1024;
+
+/** 追加登录输出并限制总长度；返回只保留尾部上限的新字符串。 */
+export function appendLoginOutput(
+  current: string,
+  chunk: string,
+  max = MAX_LOGIN_OUTPUT,
+): string {
+  if (!chunk) return current;
+  const next = current + chunk;
+  return next.length > max ? next.slice(next.length - max) : next;
+}
+
 export function defaultLoginSpawn(args: { argv: string[]; env: NodeJS.ProcessEnv }): LoginProcess {
   const child = spawn(args.argv[0]!, args.argv.slice(1), {
     env: { ...args.env, NO_COLOR: "1" },

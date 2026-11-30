@@ -1,20 +1,41 @@
 import { EdgeError, type EdgeRegistry, type EdgeSecrets, type RegistrySite } from "./types.js";
 
 /**
- * Caddyfile 渲染：与 edgectl 0.1.0 的 render.py 逐字节一致。
+ * Caddyfile 渲染：结构与 edgectl 0.1.0 的 render.py 一致，但做了安全硬化：
+ * - Cookie 用 `header_regexp` 按完整键值对边界匹配，不再用 `*name=secret*` 子串通配；
+ * - Set-Cookie 的 Max-Age 缩短为一天（每次通过 basic_auth 会重新下发，相当于滑动续期）；
+ * - 站点块统一加 HSTS；
+ * - 所有 reverse_proxy 覆盖设置 `X-Forwarded-For` 与可信标记 `X-Qubius-Proxied: 1`，
+ *   与 lan-proxy 使用同一套 server 侧信任契约。
  *
  * 这里只做纯字符串渲染，不执行任何命令、不读写文件。写入 VPS / 本地网关
- * 由上层决定；本单元只保证字节 parity，方便用 edgectl render 的 golden 对比。
+ * 由上层决定。
  */
 
 export const MANAGED_START = "# >>> edgectl managed block - do not edit (generated) >>>";
 export const MANAGED_END = "# <<< edgectl managed block - do not edit (generated) <<<";
 
+/** Set-Cookie 有效期；basic_auth 通过的每次请求都会重发，等价于滑动续期。 */
+const COOKIE_MAX_AGE = 86_400;
+const HSTS_VALUE = "max-age=31536000";
+
 const SITE_ADDR_RE = /^(?:[a-z][a-z0-9+.-]*:\/\/)?([^:/\s]+)(?::\d+)?$/;
+
+/**
+ * 按 RE2 规则转义成字面量：Caddy 的 header_regexp 用 Go RE2 语法，
+ * cookie 名/secret 里若带 `.`、`+`、`*` 等字符不转义会被当成元字符。
+ */
+export function re2Escape(value: string): string {
+  return value.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
+}
 
 function proxyLines(registry: EdgeRegistry, site: RegistrySite, indent: string): string[] {
   const upstream = `${registry.vps.tunnelBind}:${registry.vps.gatewayPort}`;
   const lines = [`${indent}reverse_proxy ${upstream} {`];
+  // 覆盖客户端自带的 XFF 和代理标记：VPS 看到的是真实公网客户端地址，
+  // server 只信任这里写入的值来区分回环直连与可信 Edge 流量、计算限速 key。
+  lines.push(`${indent}\theader_up X-Forwarded-For {remote_host}`);
+  lines.push(`${indent}\theader_up X-Qubius-Proxied "1"`);
   if (site.sse) lines.push(`${indent}\tflush_interval -1`);
   lines.push(`${indent}}`);
   return lines;
@@ -50,11 +71,16 @@ export function renderVpsBlock(registry: EdgeRegistry, secrets?: EdgeSecrets): s
     const addresses = site.domains.join(", ");
     lines.push(`${addresses} {`);
     lines.push("\tencode zstd gzip");
+    lines.push(`\theader Strict-Transport-Security "${HSTS_VALUE}"`);
     if (site.auth === "dev") {
       const auth = dev!;
       const cookie = `${auth.cookieName}=${auth.cookieSecret}`;
+      // 只匹配完整的 cookie 键值对：前后必须是 cookie 边界，避免别的 cookie
+      // 的值里恰好包含同一子串时被误放行。整体用反引号原样传入，保留 \s。
+      const cookiePattern =
+        `(^|;\\s*)${re2Escape(auth.cookieName)}=${re2Escape(auth.cookieSecret)}(\\s*;|$)`;
       lines.push("");
-      lines.push(`\t@auth header Cookie *${cookie}*`);
+      lines.push(`\t@auth header_regexp Cookie \`${cookiePattern}\``);
       lines.push("\thandle @auth {");
       lines.push(...proxyLines(registry, site, "\t\t"));
       lines.push("\t}");
@@ -64,7 +90,7 @@ export function renderVpsBlock(registry: EdgeRegistry, secrets?: EdgeSecrets): s
       lines.push(`\t\t\t${auth.username} ${auth.passwordHash}`);
       lines.push("\t\t}");
       lines.push(
-        `\t\theader +Set-Cookie "${cookie}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=604800"`,
+        `\t\theader +Set-Cookie "${cookie}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=${COOKIE_MAX_AGE}"`,
       );
       lines.push(...proxyLines(registry, site, "\t\t"));
       lines.push("\t}");
@@ -99,6 +125,9 @@ export function renderLocalCaddyfile(registry: EdgeRegistry): string {
     lines.push("\t\t\theader_up Host {host}");
     lines.push("\t\t\theader_up X-Forwarded-Proto {http.request.header.X-Forwarded-Proto}");
     lines.push("\t\t\theader_up X-Forwarded-Host {http.request.header.X-Forwarded-Host}");
+    // 保留 VPS 写入的真实客户端 XFF（不能让它被隧道地址替换），并补上可信标记。
+    lines.push("\t\t\theader_up X-Forwarded-For {http.request.header.X-Forwarded-For}");
+    lines.push('\t\t\theader_up X-Qubius-Proxied "1"');
     if (site.sse) lines.push("\t\t\tflush_interval -1");
     lines.push("\t\t}");
     lines.push("\t}");
@@ -199,8 +228,15 @@ export function redact(text: string, secrets: string[]): string {
   return out;
 }
 
-/** 渲染结果里需要脱敏的密钥列表。 */
+/** 渲染结果里需要脱敏的密钥列表；长串优先，避免短串先替换后漏掉更长形式。 */
 export function secretValues(secrets: EdgeSecrets | undefined): string[] {
   if (!secrets) return [];
-  return [secrets.passwordHash, secrets.cookieSecret].filter((value) => Boolean(value));
+  // Cookie secret 在 header_regexp 里以 RE2 转义形式出现（例如 `.` → `\.`），
+  // 原始值和转义值都要脱敏，否则 plan diff / edge-plan.json / 日志会泄露。
+  const values = [
+    secrets.passwordHash,
+    secrets.cookieSecret,
+    re2Escape(secrets.cookieSecret),
+  ].filter((value) => Boolean(value));
+  return [...new Set(values)].sort((a, b) => b.length - a.length);
 }

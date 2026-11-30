@@ -523,6 +523,8 @@ function TokenPrompt({ onClose }: { onClose: () => void }) {
   const [value, setValue] = useState(() => readApiToken());
   /** 自动生成的令牌在数据目录的 auth-token；健康检查只返回路径，不返回令牌。 */
   const [tokenFile, setTokenFile] = useState("");
+  const [error, setError] = useState("");
+  const [submitting, setSubmitting] = useState(false);
   useEffect(() => {
     let cancelled = false;
     fetch("/api/health")
@@ -537,12 +539,20 @@ function TokenPrompt({ onClose }: { onClose: () => void }) {
       cancelled = true;
     };
   }, []);
-  function onSubmit(event: FormEvent) {
+  async function onSubmit(event: FormEvent) {
     event.preventDefault();
     // 按钮在空值时已禁用；这里再挡一次隐式提交（例如回车）。
-    if (!value.trim()) return;
-    writeApiToken(value);
-    window.location.reload();
+    if (!value.trim() || submitting) return;
+    setSubmitting(true);
+    setError("");
+    // 先等登录请求把 HttpOnly Cookie 写好；失败时不要刷新，避免 401 循环。
+    const ok = await writeApiToken(value);
+    if (ok) {
+      window.location.reload();
+      return;
+    }
+    setSubmitting(false);
+    setError("令牌不正确或服务无法连接，请检查后重试。");
   }
   return createPortal(
     <div className="dialog-backdrop">
@@ -560,6 +570,9 @@ function TokenPrompt({ onClose }: { onClose: () => void }) {
         {tokenFile && (
           <p className="dialog-description mono">令牌文件：{tokenFile}</p>
         )}
+        {error && (
+          <p className="dialog-description" role="alert">{error}</p>
+        )}
         <label className="field dialog-field">
           <span>访问令牌</span>
           <SecretInput
@@ -573,7 +586,9 @@ function TokenPrompt({ onClose }: { onClose: () => void }) {
         </label>
         <div className="dialog-actions">
           <button type="button" className="btn" onClick={onClose}>稍后</button>
-          <button type="submit" className="btn-primary" disabled={!value.trim()}>保存并重试</button>
+          <button type="submit" className="btn-primary" disabled={!value.trim() || submitting}>
+            {submitting ? "验证中…" : "保存并重试"}
+          </button>
         </div>
       </form>
     </div>,

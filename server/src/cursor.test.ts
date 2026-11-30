@@ -122,6 +122,33 @@ test("callCursorText：配置里的 API key 通过 CURSOR_API_KEY 传入", async
   assert.equal(captured?.env.CURSOR_API_KEY, "cr-secret");
 });
 
+test("callCursorText：子进程环境去掉服务端凭据，CURSOR_API_KEY 单独注入", async () => {
+  let captured: CursorRunInput | undefined;
+  await callCursorText(
+    {
+      findCursor: () => "/opt/cursor-agent",
+      env: {
+        PATH: "/usr/bin",
+        QUBIUS_AUTH_TOKEN: "qubius-token-value",
+        ANTHROPIC_API_KEY: "anthropic-key-value",
+        CURSOR_API_KEY: "env-cursor-key",
+      },
+      runner: runner({
+        stdout: stdoutOf([{ type: "result", subtype: "success", result: "好" }]),
+      }, (value) => {
+        captured = value;
+      }),
+    },
+    input(),
+  );
+  assert.ok(captured);
+  assert.equal(captured.env.PATH, "/usr/bin");
+  assert.equal(captured.env.QUBIUS_AUTH_TOKEN, undefined);
+  assert.equal(captured.env.ANTHROPIC_API_KEY, undefined);
+  // Cursor 自己的业务密钥在过滤后仍要传给子进程。
+  assert.equal(captured.env.CURSOR_API_KEY, "env-cursor-key");
+});
+
 test("callCursorText：超长提示词会截断到安全长度", async () => {
   let captured: CursorRunInput | undefined;
   const long = "a".repeat(200_000);

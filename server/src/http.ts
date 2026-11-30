@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { isIP } from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { constants as zlibConstants, createGzip } from "node:zlib";
@@ -62,7 +64,12 @@ import {
   saveImages,
   type IncomingImage,
 } from "./images.js";
-import { isPermission, type PermissionLevel } from "./permissions.js";
+import {
+  createAuthThrottle,
+  isLoopbackAddress,
+  type AuthThrottle,
+} from "./auth-throttle.js";
+import { isInside, isPermission, type PermissionLevel } from "./permissions.js";
 import { resolvePermission, saveProjectPermissions } from "./project-permissions.js";
 import { appendProjectToFile, readProjectsFile, removeProjectFromFile } from "./project-source.js";
 import { describeProject } from "./projects.js";
@@ -194,7 +201,12 @@ function securityHeaders(): Record<string, string> {
 }
 
 export class HttpError extends Error {
-  constructor(readonly status: number, message: string) {
+  constructor(
+    readonly status: number,
+    message: string,
+    /** 额外响应头；目前用于限速的 Retry-After 和登录 Set-Cookie。 */
+    readonly headers?: Record<string, string>,
+  ) {
     super(message);
   }
 }
@@ -263,13 +275,6 @@ function throwSkillError(error: unknown): never {
 function headerValue(value: string | string[] | undefined): string {
   if (Array.isArray(value)) return value[0] ?? "";
   return value ?? "";
-}
-
-/** 内部运维接口只接受本机连接（IPv4、IPv6 以及 IPv4-mapped 写法）。 */
-function isLoopbackAddress(address: string | undefined): boolean {
-  if (!address) return false;
-  const normalized = address.toLowerCase();
-  return normalized === "127.0.0.1" || normalized === "::1" || normalized === "::ffff:127.0.0.1";
 }
 
 function splitHost(value: string): { host: string; hostname: string; hasPort: boolean } {
@@ -362,6 +367,221 @@ function originAllowed(req: IncomingMessage, allowedHosts: readonly string[] | u
   });
 }
 
+/** 请求是否经 HTTPS（直连 TLS 或代理声明 x-forwarded-proto=https）。 */
+function requestUsesHttps(req: IncomingMessage): boolean {
+  const forwardedProto = headerValue(req.headers["x-forwarded-proto"])
+    .split(",")[0]?.trim().toLowerCase();
+  return (req.socket as { encrypted?: boolean }).encrypted === true || forwardedProto === "https";
+}
+
+/** 除 x-forwarded-* 之外，代理还可能注入的转发头。 */
+const PROXY_HEADER_NAMES = ["forwarded", "x-real-ip", "x-qubius-proxied"] as const;
+
+/** 任何 x-forwarded-*（含 proto/host/for）或其它转发头都说明经过了代理。 */
+function hasProxyHeaders(req: IncomingMessage): boolean {
+  for (const name of PROXY_HEADER_NAMES) {
+    if (headerValue(req.headers[name]).trim() !== "") return true;
+  }
+  return Object.entries(req.headers).some(([name, value]) => (
+    name.startsWith("x-forwarded-") && headerValue(value).trim() !== ""
+  ));
+}
+
+/**
+ * 真正的本机直连（fail-closed）：回环来源，且没有任何代理转发头。
+ * lan-proxy 对 HTTP/1.0 等请求可能不写 x-forwarded-host，但会始终注入
+ * `x-qubius-proxied: 1`；缺少任一协议标记时不能当作本机，否则局域网请求
+ * 会被误判为直连，拿到 health 详情和运维写权限。
+ */
+export function isDirectLocalRequest(req: IncomingMessage): boolean {
+  return isLoopbackAddress(req.socket.remoteAddress) && !hasProxyHeaders(req);
+}
+
+/** allowedHosts 里只有回环主机名（含端口写法）才算本机访问。 */
+export function isLoopbackHostEntry(entry: string): boolean {
+  let host = entry.trim().toLowerCase();
+  if (!host) return false;
+  if (host.startsWith("[")) {
+    const end = host.indexOf("]");
+    if (end >= 0) host = host.slice(1, end);
+  } else {
+    const colon = host.lastIndexOf(":");
+    if (colon > 0 && host.indexOf(":") === colon && /^\d+$/.test(host.slice(colon + 1))) {
+      host = host.slice(0, colon);
+    }
+  }
+  if (host.startsWith("::ffff:")) host = host.slice("::ffff:".length);
+  return host === "127.0.0.1" || host === "::1" || host === "localhost" || host.endsWith(".localhost");
+}
+
+/**
+ * 未启用令牌时，allowedHosts 中可被本机以外访问的主机列表。
+ * 非空就说明任何人都能操作服务，index.ts 启动时据此告警。
+ */
+export function exposedHostsWithoutAuth(
+  authToken: string | undefined,
+  hosts: readonly string[],
+): string[] {
+  if (authToken) return [];
+  return hosts.filter((host) => !isLoopbackHostEntry(host));
+}
+
+/**
+ * 未启用令牌却允许非回环主机访问时输出高优先级告警。
+ * 返回被暴露的主机列表，便于启动日志和测试断言。
+ */
+export function warnInsecureExposure(
+  authToken: string | undefined,
+  hosts: readonly string[],
+  warn: (message: string) => void = (message) => console.warn(message),
+): string[] {
+  const exposed = exposedHostsWithoutAuth(authToken, hosts);
+  if (exposed.length > 0) {
+    warn(
+      "[security] 未启用访问令牌，但 allowedHosts 含非回环主机："
+        + `${exposed.join("、")}。任何能访问这些主机的人都能直接操作服务；`
+        + "请设置 QUBIUS_AUTH=1（或 QUBIUS_AUTH_TOKEN）启用令牌，或移除公网/局域网 allowedHosts。",
+    );
+  }
+  return exposed;
+}
+
+/** 取 X-Forwarded-For 第一个地址；只接受合法 IP，非法值返回 undefined。 */
+function forwardedClientIp(header: string | string[] | undefined): string | undefined {
+  let candidate = headerValue(header).split(",")[0]?.trim() ?? "";
+  if (!candidate) return undefined;
+  if (candidate.startsWith("[")) {
+    const end = candidate.indexOf("]");
+    if (end >= 0) candidate = candidate.slice(1, end);
+  } else {
+    const colon = candidate.lastIndexOf(":");
+    // 仅当形如 1.2.3.4:5678 时去掉端口；裸 IPv6 不动。
+    if (colon > 0 && candidate.indexOf(":") === colon && /^\d+$/.test(candidate.slice(colon + 1))) {
+      candidate = candidate.slice(0, colon);
+    }
+  }
+  // 带 zone 的链路本地 IPv6（fe80::1%eth0）先去掉 %zone 再校验。
+  const zone = candidate.indexOf("%");
+  if (zone > 0) candidate = candidate.slice(0, zone);
+  return isIP(candidate) ? candidate : undefined;
+}
+
+/**
+ * 认证失败限速的客户端 key：
+ * - 非回环来源直接用 remoteAddress；
+ * - 回环 + `x-qubius-proxied: 1` 表示经代理转发，取 X-Forwarded-For 中第一个
+ *   **合法 IP** 作为 key（lan-proxy 会把它设为真实客户端 IP），这样局域网客户端
+ *   按各自的 IP 计数；
+ * - XFF 缺失或不是合法 IP 时回退 remoteAddress；回环地址在限速器内部豁免。
+ *   也就是说 marker 存在但 XFF 缺失时不会凭空造 key，而是退回 127.0.0.1 并放行，
+ *   避免代理配置不完整时把所有局域网用户锁在一起。
+ */
+function authThrottleKey(req: IncomingMessage): string | undefined {
+  const remote = req.socket.remoteAddress;
+  if (!isLoopbackAddress(remote)) return remote;
+  if (headerValue(req.headers["x-qubius-proxied"]).trim() !== "1") return remote;
+  return forwardedClientIp(req.headers["x-forwarded-for"]) ?? remote;
+}
+
+/**
+ * 部署/Edge 等运维写操作的管理边界：
+ * - QUBIUS_ADMIN_API=1/true/yes 时显式允许（适用于远程管理且已由代理终止认证的场景）；
+ * - 否则只允许真正的本机直连，不接受经 lan-proxy/edge 转发来的请求。
+ */
+export function adminApiAllowed(
+  req: IncomingMessage,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const flag = (env.QUBIUS_ADMIN_API ?? "").trim().toLowerCase();
+  if (flag === "1" || flag === "true" || flag === "yes") return true;
+  return isDirectLocalRequest(req);
+}
+
+function isAdminApiPath(pathname: string): boolean {
+  return pathname === "/api/deploy"
+    || pathname.startsWith("/api/deploy/")
+    || pathname === "/api/edge"
+    || pathname.startsWith("/api/edge/")
+    || pathname === "/api/secondary/sync"
+    || pathname === "/api/secondary/rollback";
+}
+
+/** 允许创建项目的根目录：QUBIUS_PROJECT_ROOTS（path.delimiter 分隔）优先，否则 home + 配置/数据目录。 */
+function projectRoots(
+  config: Pick<AppConfig, "configDir" | "dataDir">,
+  env: NodeJS.ProcessEnv,
+): string[] {
+  const raw = env.QUBIUS_PROJECT_ROOTS ?? "";
+  // 未设置或显式置空视为“沿用默认根目录”；只写分隔符/空白也算显式配置，
+  // 不能悄悄回退到更宽的家目录默认值，否则打成空值的配置会变成放行。
+  if (!raw.trim()) {
+    return [os.homedir(), config.configDir, config.dataDir];
+  }
+  const items = raw
+    .split(path.delimiter)
+    .map((item) => item.trim())
+    .filter(Boolean);
+  // `~user` 没有可靠解析方式，配置里出现时忽略，避免被当成 cwd 下的相对目录。
+  const configured = items
+    .filter((item) => !isTildeUserPath(item))
+    .map((item) => path.resolve(expandHomePath(item, env)));
+  if (configured.length === 0) {
+    // 显式配置了根目录但全部无效时不能回退到更宽的家目录默认值：宁可全拒绝。
+    console.warn(
+      `[projects] QUBIUS_PROJECT_ROOTS 没有可用条目（${raw}）；新增项目将全部被拒绝`,
+    );
+    return [];
+  }
+  return configured;
+}
+
+function projectPathAllowed(
+  target: string,
+  config: Pick<AppConfig, "configDir" | "dataDir">,
+  env: NodeJS.ProcessEnv,
+): boolean {
+  return projectRoots(config, env).some((root) => (
+    isInside(root, target)
+    // isInside 依赖 realpath：目标的父路径是普通文件时会因 ENOTDIR 判为 false。
+    // 这种情况下创建目录必然失败（后续会给 400），按字面位置放行以便报出真实原因。
+    || (lexicallyInside(root, target) && blockedByRegularFile(target))
+  ));
+}
+
+/** 纯字面路径判断；不跟随软链接，只用于上面 ENOTDIR 的兜底。 */
+function lexicallyInside(root: string, target: string): boolean {
+  const relative = path.relative(path.resolve(root), path.resolve(target));
+  return relative === ""
+    || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`));
+}
+
+/** 目标最近的已存在祖先是否为非符号链接的普通文件（此时无法在其下创建目录）。 */
+function blockedByRegularFile(target: string): boolean {
+  let dir = path.dirname(path.resolve(target));
+  for (;;) {
+    try {
+      const stat = fs.lstatSync(dir);
+      // 符号链接一律不放行，避免绕过 isInside 的 realpath 校验。
+      return !stat.isDirectory() && !stat.isSymbolicLink();
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") return false;
+      const parent = path.dirname(dir);
+      if (parent === dir) return false;
+      dir = parent;
+    }
+  }
+}
+
+function requireAdminForBypass(req: IncomingMessage, permission: unknown): void {
+  if (permission !== "bypassPermissions") return;
+  if (adminApiAllowed(req, process.env)) return;
+  throw new HttpError(
+    403,
+    "只有管理接口可以设置 bypassPermissions；远程管理可设置 QUBIUS_ADMIN_API=1",
+  );
+}
+
 /**
  * 令牌重置后的 60 秒宽限期只放行不敏感的只读请求。
  * 旧令牌不能用来读取当前令牌明文、设置（含 API key 明文）、部署和终端，
@@ -371,16 +591,36 @@ function tokenGraceAllowed(method: string, pathname: string): boolean {
   const upper = method.toUpperCase();
   if (upper !== "GET" && upper !== "HEAD") return false;
   // /api/instance 会带 secondary.logTail 原文，可能含部署输出/仓库地址。
+  // /api/events、/api/edge、/api/sessions、/api/archive、/api/skills、/api/push、
+  // /api/schedules 会暴露会话内容、归档、技能/推送配置或建立长连接；轮换令牌后
+  // 旧令牌不能在宽限期内继续读取或建立这些流，否则泄漏场景下的轮换形同虚设。
   const sensitivePrefixes = [
     "/api/config/token",
     "/api/settings",
     "/api/deploy",
     "/api/terminal",
     "/api/instance",
+    "/api/events",
+    "/api/edge",
+    "/api/sessions",
+    "/api/archive",
+    "/api/skills",
+    "/api/push",
+    "/api/schedules",
+    // 收件箱（会话摘要/待确认请求）、agent 档案（系统提示）、webhook 配置
+    // 都属于轮换后旧令牌不该继续读取的内容。
+    "/api/inbox",
+    "/api/agents",
+    "/api/hooks",
   ];
-  return !sensitivePrefixes.some(
+  if (sensitivePrefixes.some(
     (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
-  );
+  )) {
+    return false;
+  }
+  // 项目作用域下的会话与定时任务同样敏感；用正则精确匹配项目 id，避免把
+  // 其它 /api/projects 子路径一刀切。
+  return !/^\/api\/projects\/[a-z0-9][a-z0-9-]{0,62}\/(sessions|schedules|context)(?:\/|$)/.test(pathname);
 }
 
 /**
@@ -400,18 +640,54 @@ function validateApiRequest(
   allowedHosts: readonly string[] | undefined,
   tokenState: AuthTokenState,
   pathname: string,
+  throttle?: AuthThrottle,
+  /** 登录接口自己校验 body 里的令牌，跳过这里的令牌检查但仍走来源/Host/JSON 校验。 */
+  skipToken = false,
 ): void {
   const fetchSite = headerValue(req.headers["sec-fetch-site"]).trim().toLowerCase();
   if (fetchSite === "cross-site") {
     throw new HttpError(403, "跨站请求被拒绝");
   }
-  // 浏览器带了 Sec-Fetch-Site 时已经声明了来源关系（lan-proxy 会把 Host 改写成回环，
-  // 再按 Origin 比较会误杀局域网访问），只在缺失/为空时回退到 Origin/Referer。
-  if (!fetchSite && !originAllowed(req, allowedHosts)) {
+  if (fetchSite === "same-site") {
+    // 同站其它子域不能直接信任，必须通过 allowedHosts 校验；写请求还必须带 Origin，
+    // 避免只靠 Referer 或无来源头的同站写请求。
+    if (!originAllowed(req, allowedHosts)) {
+      throw new HttpError(403, "来源不被允许");
+    }
+    if (
+      method !== "GET"
+      && method !== "HEAD"
+      && !headerValue(req.headers.origin).trim()
+    ) {
+      throw new HttpError(403, "同站写请求必须携带 Origin");
+    }
+  } else if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
+    // 白名单之外的取值（包括拼写错误）一律拒绝，不能因为不认识就放行。
+    throw new HttpError(403, "来源不被允许");
+  } else if (!fetchSite && !originAllowed(req, allowedHosts)) {
+    // 浏览器没带 Sec-Fetch-Site 时回退到 Origin/Referer。
     throw new HttpError(403, "来源不被允许");
   }
   if (!hostAllowed(allowedHosts, headerValue(req.headers.host))) {
     throw new HttpError(403, "Host 不被允许");
+  }
+  // 写请求统一要求 JSON（登录/登出也一样），在跳过令牌检查前先完成。
+  if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+    const contentType = headerValue(req.headers["content-type"]).trim().toLowerCase();
+    if (!contentType.startsWith("application/json")) {
+      throw new HttpError(415, "请求必须使用 application/json");
+    }
+  }
+  // 登录/登出自己校验 body 里的令牌：必须跳过前置限速，否则一旦被锁就再也
+  // 无法用正确令牌登录来解锁。
+  if (skipToken) return;
+  // 锁定期间直接 429，连令牌比较都不做；回环来源在限速器内部被豁免。
+  const throttleKey = authThrottleKey(req);
+  const gate = throttle?.check(throttleKey);
+  if (gate && !gate.allowed) {
+    throw new HttpError(429, "认证失败次数过多，请稍后重试", {
+      "Retry-After": String(gate.retryAfter),
+    });
   }
   // /api/health 供部署脚本探活，不要求令牌；其余 API 在启用令牌后必须匹配。
   // 刚重置令牌时旧令牌有 60 秒宽限，避免在途请求/页面自动刷新立刻 401。
@@ -421,19 +697,18 @@ function validateApiRequest(
     ? tokenState.previous
     : undefined;
   const grace = previous !== undefined && tokenGraceAllowed(method, pathname) ? previous : undefined;
-  if (
-    current
-    && pathname !== "/api/health"
-    && !tokenMatches(current, provided)
-    && !(grace && tokenMatches(grace, provided))
-  ) {
-    throw new HttpError(401, "需要访问令牌");
-  }
-  if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
-    const contentType = headerValue(req.headers["content-type"]).trim().toLowerCase();
-    if (!contentType.startsWith("application/json")) {
-      throw new HttpError(415, "请求必须使用 application/json");
+  if (current && pathname !== "/api/health") {
+    if (!tokenMatches(current, provided) && !(grace && tokenMatches(grace, provided))) {
+      // 只有“带了令牌但不对”才计入失败；未带令牌的首屏请求/SSE 重连不能打满限速，
+      // 否则正常用户会把自己锁在门外。
+      if (provided) throttle?.fail(throttleKey);
+      throw new HttpError(401, "需要访问令牌");
     }
+    // 令牌正确时清掉该 IP 的历史失败。
+    throttle?.succeed(throttleKey);
+  } else if (!current) {
+    // 认证关闭时没有失败可言，顺手清掉旧记录。
+    throttle?.succeed(throttleKey);
   }
 }
 
@@ -530,6 +805,35 @@ export function createAppServer(options: {
     ...(options.authTokenSource ? { source: options.authTokenSource } : {}),
     ...(options.authTokenFile ? { file: options.authTokenFile } : {}),
   };
+  /**
+   * 失败令牌限速：按 remoteAddress 计，5 分钟 20 次后锁 5 分钟。
+   * 只对非回环来源生效（见 auth-throttle.ts 的说明）。
+   */
+  const authThrottle = createAuthThrottle();
+  /**
+   * 已建立的 /api/events SSE 响应。令牌轮换后要主动断开这些长连接，
+   * 否则用旧令牌建立的流会一直推送新会话内容。
+   */
+  const activeEventStreams = new Set<ServerResponse>();
+  const trackEventStream = (res: ServerResponse): void => {
+    activeEventStreams.add(res);
+    const forget = (): void => {
+      activeEventStreams.delete(res);
+    };
+    res.once("close", forget);
+    res.once("error", forget);
+  };
+  /** 重置令牌成功后主动 destroy 所有 SSE，并结束终端会话。 */
+  const endEventStreams = (): void => {
+    for (const stream of activeEventStreams) {
+      try {
+        stream.destroy();
+      } catch {
+        // 已经断开的流忽略。
+      }
+    }
+    activeEventStreams.clear();
+  };
   /** 技能开关落在 dataDir；测试也可以注入独立的 store/configDir。 */
   const skillStore = options.skills?.store ?? new SkillSettings(config.dataDir);
   const skillConfigDir = options.skills?.configDir;
@@ -577,7 +881,13 @@ export function createAppServer(options: {
     } catch (error) {
       const status = error instanceof HttpError ? error.status : 500;
       const message = error instanceof Error ? error.message : "服务器错误";
-      sendJson(res, status, { error: redact(message, options.settings.current.providers.map((provider) => provider.apiKey)) });
+      const headers = error instanceof HttpError ? error.headers : undefined;
+      sendJson(
+        res,
+        status,
+        { error: redact(message, options.settings.current.providers.map((provider) => provider.apiKey)) },
+        headers,
+      );
     }
   });
 
@@ -591,7 +901,8 @@ export function createAppServer(options: {
       const expected = options.shutdownToken;
       const provided = headerValue(req.headers["x-qubius-shutdown-token"]);
       if (!expected || !options.shutdown) throw new HttpError(404, "未启用");
-      if (!isLoopbackAddress(req.socket.remoteAddress)) throw new HttpError(403, "只允许本机连接");
+      // 只认真正的本机直连；经代理转发（哪怕来源是回环）不能触发停机。
+      if (!isDirectLocalRequest(req)) throw new HttpError(403, "只允许本机连接");
       if (!tokenMatches(expected, provided)) throw new HttpError(403, "令牌不正确");
       sendJson(res, 202, { ok: true });
       // 先让响应发出去，再开始收尾；收尾会关掉监听套接字并最终退出进程。
@@ -602,16 +913,43 @@ export function createAppServer(options: {
       // 直接构造 AppConfig 的测试夹具没写 allowedHosts 时也使用默认回环白名单；
       // 显式空数组同样回退到默认白名单（而不是关闭校验）。
       const allowedHosts = config.allowedHosts?.length ? config.allowedHosts : DEFAULT_ALLOWED_HOSTS;
-      // 显式配置的 authToken 也直接生效；自动生成令牌仍由 index.ts 完成。
+      // 登录接口自己校验 body 里的令牌；其它接口在启用令牌后必须匹配。
+      // 登录/登出接口自己处理 Cookie，跳过访问令牌检查但仍走来源/Host/JSON 校验。
+      const publicAuthPath = url.pathname === "/api/auth/login"
+        || url.pathname === "/api/auth/logout";
       validateApiRequest(
         req,
         method,
         allowedHosts,
         tokenState,
         url.pathname,
+        authThrottle,
+        publicAuthPath,
       );
+      // 部署/Edge 的写操作是运维接口：鉴权后、进入路由前再检查管理边界。
+      if (
+        method !== "GET"
+        && method !== "HEAD"
+        && isAdminApiPath(url.pathname)
+        && !adminApiAllowed(req, process.env)
+      ) {
+        throw new HttpError(
+          403,
+          "该运维接口只允许本机直连；远程管理可设置 QUBIUS_ADMIN_API=1",
+        );
+      }
     }
     if (url.pathname === "/api/health" && method === "GET") {
+      // 部署脚本探活不需要令牌，也不该看到内部细节：只有本机直连或携带有效
+      // 当前令牌时才返回完整字段，其余（例如经 lan-proxy 的局域网访问）只给
+      // ok/authRequired，避免泄露路径、内存和会话数。
+      const current = tokenState.current;
+      const detailed = isDirectLocalRequest(req)
+        || (current !== undefined && tokenMatches(current, tokenFromRequest(req)));
+      if (!detailed) {
+        sendJson(res, 200, { ok: true, authRequired: Boolean(current) });
+        return;
+      }
       sendJson(res, 200, {
         ok: true,
         role: config.role,
@@ -625,9 +963,44 @@ export function createAppServer(options: {
         // 排队/运行/等待确认的会话数；部署脚本据此避免静默打断正在工作的 agent。
         activeSessions: store.activeCount(),
         // 登录框还没拿到令牌时用它提示「令牌文件在哪」；只暴露路径，不暴露令牌。
-        authRequired: Boolean(tokenState.current),
+        authRequired: Boolean(current),
         ...(tokenState.file ? { authTokenFile: tokenState.file } : {}),
       });
+      return;
+    }
+    if (url.pathname === "/api/auth/login" && method === "POST") {
+      // 用 body 里的令牌换取 HttpOnly Cookie；页面刷新后 EventSource 也能认证。
+      // 令牌不匹配计入失败限速（非回环来源），避免登录接口成为暴力破解入口。
+      const remoteAddress = authThrottleKey(req);
+      // 锁定期间先返回 429，绝不能继续执行令牌比较：否则攻击者无视限速，
+      // 仍可逐次猜测（配置允许的短令牌只有 16 个字符时尤其危险）。
+      const gate = authThrottle.check(remoteAddress);
+      if (!gate.allowed) {
+        throw new HttpError(429, "认证失败次数过多，请稍后重试", {
+          "Retry-After": String(gate.retryAfter),
+        });
+      }
+      const body = asRecord(await readJson(req));
+      const provided = typeof body.token === "string" ? body.token.trim() : "";
+      const current = tokenState.current;
+      if (!current || !tokenMatches(current, provided)) {
+        // 只统计“提交了非空令牌但不对”；空 body 不计数，避免误锁正常页面。
+        if (provided) authThrottle.fail(remoteAddress);
+        throw new HttpError(401, "令牌不正确");
+      }
+      authThrottle.succeed(remoteAddress);
+      const secure = requestUsesHttps(req);
+      const cookie = `qubius_token=${encodeURIComponent(current)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800${secure ? "; Secure" : ""}`;
+      // 响应里不回显令牌，只写 Cookie。
+      sendJson(res, 200, { ok: true }, { "Set-Cookie": cookie });
+      return;
+    }
+    if (url.pathname === "/api/auth/logout" && method === "POST") {
+      // 无条件下发过期 Cookie，让 HttpOnly 令牌真正失效；不要求访问令牌，
+      // 但请求仍经过 Host/来源/Content-Type/body 大小校验。body 只用于限额校验。
+      await readJson(req);
+      const cookie = `qubius_token=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${requestUsesHttps(req) ? "; Secure" : ""}`;
+      sendJson(res, 200, { ok: true }, { "Set-Cookie": cookie });
       return;
     }
     if (url.pathname === "/api/instance" && method === "GET") {
@@ -735,6 +1108,10 @@ export function createAppServer(options: {
           ...(options.configFile ? { configFile: options.configFile } : {}),
         });
         sendJson(res, 200, { ok: true, ...result });
+        // 令牌轮换后断开用旧令牌建立的 SSE 和终端会话；先发响应，避免把重置
+        // 接口自己的连接一起收掉。旧令牌在宽限期内不能再建这些流（见 tokenGraceAllowed）。
+        endEventStreams();
+        ctx.terminal?.closeAll();
       } catch (error) {
         throw new HttpError(400, error instanceof Error ? error.message : "重置令牌失败");
       }
@@ -930,13 +1307,13 @@ export function createAppServer(options: {
           ? typeof body.data === "string" && body.data.length > 0 && terminal.input(id, body.data)
           : terminal.resize(id, body.cols, body.rows);
         if (!ok) throw new HttpError(400, "输入无效或命令行已结束");
-        res.writeHead(204);
+        res.writeHead(204, securityHeaders());
         res.end();
         return;
       }
       if (method !== "DELETE") throw new HttpError(405, "方法不被允许");
       if (!terminal.close(id)) throw new HttpError(404, "命令行不存在");
-      res.writeHead(204);
+      res.writeHead(204, securityHeaders());
       res.end();
       return;
     }
@@ -1168,7 +1545,7 @@ export function createAppServer(options: {
         const body = await readJson(req);
         let count: number;
         try {
-          ({ count } = push.subscribe(body));
+          ({ count } = await push.subscribe(body));
         } catch (error) {
           if (error instanceof PushError) throw new HttpError(400, error.message);
           throw error;
@@ -1228,11 +1605,19 @@ export function createAppServer(options: {
       if (!isPermission(permission)) {
         throw new HttpError(400, "permission 必须是 default、acceptEdits、plan、auto 或 bypassPermissions");
       }
+      requireAdminForBypass(req, permission);
       if (config.projects.some((project) => project.id === id)) {
         throw new HttpError(409, `项目 id 已存在：${id}`);
       }
       // 允许 ~/ 写法：与部署 env 的路径展开一致，避免把 ~ 当作配置目录下的名字。
       const projectPath = path.resolve(config.configDir, expandProjectPath(rawPath, "路径"));
+      // 只允许在受控根目录下新增项目，防止把任意路径（含 ../、符号链接逃逸）暴露给 agent。
+      if (!projectPathAllowed(projectPath, config, process.env)) {
+        throw new HttpError(
+          403,
+          `目标路径不在允许的项目根目录内：${projectPath}；可设置 QUBIUS_PROJECT_ROOTS（${path.delimiter} 分隔）`,
+        );
+      }
       // 先预检额外项目文件：文件损坏或 id 已占用时不要先在磁盘上建出目录/仓库。
       const projectsFile = config.projectsFile ?? path.join(config.configDir, "projects.yaml");
       const precheck = readProjectsFile(projectsFile, config.configDir);
@@ -1315,6 +1700,7 @@ export function createAppServer(options: {
       if (!isPermission(permission)) {
         throw new HttpError(400, "permission 必须是 default、acceptEdits、plan、auto 或 bypassPermissions");
       }
+      requireAdminForBypass(req, permission);
       const projectsFile = config.projectsFile ?? path.join(config.configDir, "projects.yaml");
       const existing = readProjectsFile(projectsFile, config.configDir);
       if (existing.error) {
@@ -1327,6 +1713,12 @@ export function createAppServer(options: {
           path.resolve(config.configDir, expandProjectPath(rawParent, "目录路径")),
           name,
         );
+        if (!projectPathAllowed(target, config, process.env)) {
+          throw new HttpError(
+            403,
+            `目标路径不在允许的项目根目录内：${target}；可设置 QUBIUS_PROJECT_ROOTS（${path.delimiter} 分隔）`,
+          );
+        }
         await createGitRepo(target);
       } catch (error) {
         if (error instanceof RepoCreateError) throw new HttpError(error.status, error.message);
@@ -1359,6 +1751,7 @@ export function createAppServer(options: {
       if (!isPermission(body.permission)) {
         throw new HttpError(400, "permission 必须是 default、acceptEdits、plan、auto 或 bypassPermissions");
       }
+      requireAdminForBypass(req, body.permission);
       ctx.permissions.current = { ...ctx.permissions.current, [project.id]: body.permission };
       saveProjectPermissions(config.dataDir, ctx.permissions.current);
       sendJson(res, 200, {
@@ -1406,6 +1799,10 @@ export function createAppServer(options: {
       const rawSession = url.searchParams.get("session");
       const session = rawSession === null ? null : rawSession.toLowerCase();
       if (session !== null && !ID_RE.test(session)) throw new HttpError(400, "对话 id 无效");
+      // 先登记这条 SSE 再等待 repairForkPoints：令牌轮换可能正好发生在等待
+      // 期间，若登记放在 await 之后，重置扫描不到它，旧令牌的长连接会继续
+      // 推送新内容。登记后若被重置销毁，await 返回时会按已断开处理。
+      trackEventStream(res);
       // 打开会话时先补一次回滚截断点：被停止/抢占的轮次没有 user 回显，
       // 消息会一直不可回滚；首帧必须带上修好的状态，气泡才能点。
       if (session !== null) {
@@ -1430,6 +1827,7 @@ export function createAppServer(options: {
         }
         if (clientClosed || req.destroyed || res.destroyed || res.writableEnded) return;
       }
+      // 已在进入前登记，令牌轮换时主动断开；normal 结束/断开时自动移除。
       streamEvents(req, res, store, session, withQueue, currentLimits().historyPage);
       return;
     }
@@ -3388,13 +3786,19 @@ async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unk
   }
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders?: Record<string, string>,
+): void {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     ...securityHeaders(),
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
     "Content-Length": Buffer.byteLength(payload),
+    ...extraHeaders,
   });
   res.end(payload);
 }

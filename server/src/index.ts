@@ -16,7 +16,7 @@ import {
 import { envCompat, envFlag } from "./env.js";
 import { deployConfigDir, parseEnvFile } from "./deploy.js";
 import { scanLegacyConfigs } from "./legacy-config.js";
-import { createAppServer, createSession } from "./http.js";
+import { createAppServer, createSession, warnInsecureExposure } from "./http.js";
 import { loadProjectPermissions, resolvePermission } from "./project-permissions.js";
 import { PushService, warnDefaultVapidSubject } from "./push.js";
 import { mergeProjectLists, readProjectsFile } from "./project-source.js";
@@ -143,6 +143,11 @@ console.log(
   `[config] 访问令牌：${authToken ? `已启用（来源：${authTokenSource}${authTokenFile ? `，文件：${authTokenFile}` : ""}）` : "未启用"}`
     + `；归档：${config.archive ? config.archive.dir : "未启用"}`,
 );
+/**
+ * 未启用令牌却允许非回环主机访问时，任何能连上该主机的人都能操作服务。
+ * 不默认 fail-closed（会破坏现有部署），但必须高优先级提醒。
+ */
+warnInsecureExposure(authToken, effectiveHosts);
 // 旧版默认配置目录（%APPDATA%\qubius、~/.config/qubius 等）只提示，不自动迁移：
 // 迁移会删除旧目录里的配置文件，必须由用户在部署页确认。
 for (const legacy of scanLegacyConfigs({

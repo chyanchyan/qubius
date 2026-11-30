@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { childEnv, redactEnvValues } from "./child-env.js";
 import type { ProjectConfig, WorktreeConfig } from "./config.js";
 import {
   normalizeRelativeWorktreePath,
@@ -279,6 +280,153 @@ test(".worktreeinclude 是目录时降级为 warning", async () => {
   const result = await prepareWorktree({ project: project(repo), worktreePath: worktree });
   assert.equal(result.warnings.length, 1);
   assert.match(result.warnings[0] ?? "", /目录/);
+});
+
+test("childEnv 去掉凭据、保留 PATH/HOME 等基础变量", () => {
+  const env = childEnv({
+    PATH: "/usr/bin",
+    HOME: "/home/test",
+    SSH_AUTH_SOCK: "/tmp/agent.sock",
+    GIT_TERMINAL_PROMPT: "0",
+    PWD: "/work",
+    QUBIUS_AUTH_TOKEN: "qubius-token-value",
+    ANTHROPIC_API_KEY: "anthropic-key-value",
+    GITEA_TOKEN: "gitea-token-value",
+    DATABASE_URL: "postgres://user:pass@localhost/db",
+    HTTPS_PROXY: "http://proxy-user:proxy-pass@proxy.local:3128",
+    NO_PROXY: "localhost,127.0.0.1",
+  });
+  assert.equal(env.PATH, "/usr/bin");
+  assert.equal(env.HOME, "/home/test");
+  assert.equal(env.SSH_AUTH_SOCK, "/tmp/agent.sock");
+  assert.equal(env.GIT_TERMINAL_PROMPT, "0");
+  assert.equal(env.PWD, "/work");
+  // 代理凭据是子进程出网必需的配置，保留；服务令牌仍然剔除。
+  assert.equal(env.HTTPS_PROXY, "http://proxy-user:proxy-pass@proxy.local:3128");
+  assert.equal(env.NO_PROXY, "localhost,127.0.0.1");
+  for (const name of ["QUBIUS_AUTH_TOKEN", "ANTHROPIC_API_KEY", "GITEA_TOKEN", "DATABASE_URL"]) {
+    assert.equal(env[name], undefined, name);
+  }
+});
+
+test("redactEnvValues 替换敏感值，跳过短值且按长度降序", () => {
+  const env: NodeJS.ProcessEnv = {
+    QUBIUS_AUTH_TOKEN: "qubius-token-value",
+    ANTHROPIC_API_KEY: "anthropic-key-value",
+    // 长度 < 8 的敏感值不参与替换，避免误伤普通文本。
+    SHORT_TOKEN: "short",
+    PATH: "/usr/bin",
+  };
+  assert.equal(
+    redactEnvValues(
+      "token=qubius-token-value key=anthropic-key-value short=short path=/usr/bin",
+      env,
+    ),
+    "token=*** key=*** short=short path=/usr/bin",
+  );
+});
+
+test("setup 子进程不继承凭据，失败输出里的令牌值被脱敏", async () => {
+  const repo = initRepo();
+  fs.writeFileSync(path.join(repo, "README.md"), "readme\n");
+  commitAll(repo);
+  const names = ["QUBIUS_AUTH_TOKEN", "ANTHROPIC_API_KEY"] as const;
+  const saved = names.map((name) => [name, process.env[name]] as const);
+  process.env.QUBIUS_AUTH_TOKEN = "qubius-token-value-xyz";
+  process.env.ANTHROPIC_API_KEY = "anthropic-key-value-xyz";
+  try {
+    const probe = makeWorktree();
+    await prepareWorktree({
+      project: project(repo, {
+        setup: "node -e \"require('fs').writeFileSync('seen-env.json', JSON.stringify({token: process.env.QUBIUS_AUTH_TOKEN || null, key: process.env.ANTHROPIC_API_KEY || null, path: process.env.PATH || null}))\"",
+        setupTimeoutSeconds: 30,
+      }),
+      worktreePath: probe,
+    });
+    const seen = JSON.parse(fs.readFileSync(path.join(probe, "seen-env.json"), "utf8")) as {
+      token: string | null;
+      key: string | null;
+      path: string | null;
+    };
+    assert.equal(seen.token, null);
+    assert.equal(seen.key, null);
+    assert.ok(seen.path, "PATH 应保留");
+
+    const failing = makeWorktree();
+    await assert.rejects(
+      prepareWorktree({
+        project: project(repo, {
+          // 输出里打印与敏感环境变量相同的值，必须替换成 ***。
+          setup: "node -e \"console.error('qubius-token-value-xyz'); process.exit(2)\"",
+          setupTimeoutSeconds: 30,
+        }),
+        worktreePath: failing,
+      }),
+      (error: Error) => {
+        assert.match(error.message, /退出码 2/);
+        assert.ok(!error.message.includes("qubius-token-value-xyz"));
+        assert.match(error.message, /\*\*\*/);
+        return true;
+      },
+    );
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+});
+
+test("setup 失败输出里的 git 凭据 URL 会被脱敏", async () => {
+  const repo = initRepo();
+  fs.writeFileSync(path.join(repo, "README.md"), "readme\n");
+  commitAll(repo);
+  const worktree = makeWorktree();
+  await assert.rejects(
+    prepareWorktree({
+      project: project(repo, {
+        // 模拟 npm ci / git clone 失败时 stderr 打印带 userinfo 的远端 URL。
+        setup: "node -e \"console.error('fatal: could not read https://user:secret-token-value@github.com/o/r.git'); process.exit(1)\"",
+        setupTimeoutSeconds: 30,
+      }),
+      worktreePath: worktree,
+    }),
+    (error: Error) => {
+      assert.match(error.message, /退出码 1/);
+      assert.ok(!error.message.includes("secret-token-value"));
+      assert.match(error.message, /\*\*\*@github\.com/);
+      return true;
+    },
+  );
+});
+
+test("setup 超时输出里的令牌值也被脱敏", async () => {
+  const repo = initRepo();
+  fs.writeFileSync(path.join(repo, "README.md"), "readme\n");
+  commitAll(repo);
+  const saved = process.env.QUBIUS_AUTH_TOKEN;
+  process.env.QUBIUS_AUTH_TOKEN = "qubius-timeout-secret-xyz";
+  try {
+    const worktree = makeWorktree();
+    await assert.rejects(
+      prepareWorktree({
+        project: project(repo, {
+          setup: "node -e \"console.error('qubius-timeout-secret-xyz'); setTimeout(() => {}, 60000)\"",
+          setupTimeoutSeconds: 1,
+        }),
+        worktreePath: worktree,
+      }),
+      (error: Error) => {
+        assert.match(error.message, /超时（1 秒）/);
+        assert.ok(!error.message.includes("qubius-timeout-secret-xyz"));
+        assert.match(error.message, /\*\*\*/);
+        return true;
+      },
+    );
+  } finally {
+    if (saved === undefined) delete process.env.QUBIUS_AUTH_TOKEN;
+    else process.env.QUBIUS_AUTH_TOKEN = saved;
+  }
 });
 
 test("worktree 配置校验和相对路径规范化", () => {

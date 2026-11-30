@@ -257,7 +257,7 @@ code.example.com {
 
 手机推送和语音输入都要求页面通过 HTTPS 打开。
 
-**局域网入口。** 仓库里的 `deploy/lan-proxy.mjs` 是一个带登录页、长期 Cookie 和失败锁定的小型代理。它使用明文 HTTP，只适合可信的局域网，用法见 [双实例部署与运维](docs/deployment.md)。
+**局域网入口。** 仓库里的 `deploy/lan-proxy.mjs` 是一个带登录页、长期 Cookie 和失败锁定的小型代理。默认使用明文 HTTP，只适合可信的局域网；设置 `LAN_PROXY_TLS_CERT` / `LAN_PROXY_TLS_KEY`（证书与私钥路径，两个都要）可改用 HTTPS，Cookie 会自动带 `Secure`。用法见 [双实例部署与运维](docs/deployment.md)。
 
 ## 使用说明
 

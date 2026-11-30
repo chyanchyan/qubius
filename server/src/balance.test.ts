@@ -54,6 +54,76 @@ test("Gemini 返回不支持，并提示到控制台查看", async () => {
   assert.match(result.detail, /控制台/);
 });
 
+test("默认拒绝本机/内网余额地址，不发起请求", async () => {
+  let called = false;
+  const fakeFetch = (async () => {
+    called = true;
+    return new Response("{}", { status: 200 });
+  }) as unknown as typeof fetch;
+  const result = await queryProviderBalance(
+    { baseUrl: "https://api.deepseek.com/anthropic", apiKey: "sk-test" },
+    { endpoint: "http://127.0.0.1:9/user/balance", fetch: fakeFetch, allowPrivate: false },
+  );
+  assert.equal(result.ok, false);
+  assert.equal(result.supported, true);
+  assert.equal(called, false);
+  assert.match(result.detail, /本机或内网/);
+});
+
+test("域名解析到内网时拒绝余额请求且不 fetch", async () => {
+  let called = false;
+  const fakeFetch = (async () => {
+    called = true;
+    return new Response("{}", { status: 200 });
+  }) as unknown as typeof fetch;
+  const result = await queryProviderBalance(
+    { baseUrl: "https://api.deepseek.com/anthropic", apiKey: "sk-test" },
+    {
+      endpoint: "https://balance.internal.example.com/user/balance",
+      fetch: fakeFetch,
+      resolver: async () => [{ address: "10.0.0.5" }],
+    },
+  );
+  assert.equal(result.ok, false);
+  assert.equal(called, false);
+  assert.match(result.detail, /本机或内网/);
+});
+
+test("放行内网后可查询本机余额，链路本地元数据永远拒绝", async () => {
+  const server = await startServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({
+      is_available: true,
+      balance_infos: [{ currency: "CNY", total_balance: "1.00" }],
+    }));
+  });
+  try {
+    const result = await queryProviderBalance(
+      { baseUrl: "https://api.deepseek.com/anthropic", apiKey: "sk-test" },
+      { endpoint: `${server.url}/user/balance`, allowPrivate: true },
+    );
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.balances, [{ currency: "CNY", total: "1.00" }]);
+  } finally {
+    await server.close();
+  }
+
+  let called = false;
+  const fakeFetch = (async () => {
+    called = true;
+    return new Response("{}", { status: 200 });
+  }) as unknown as typeof fetch;
+  const metadata = await queryProviderBalance(
+    { baseUrl: "https://api.deepseek.com/anthropic", apiKey: "sk-test" },
+    { endpoint: "http://169.254.169.254/latest/meta-data", fetch: fakeFetch, allowPrivate: true },
+  );
+  assert.equal(metadata.ok, false);
+  assert.equal(called, false);
+  // 永久拒绝的地址不提示放行开关。
+  assert.match(metadata.detail, /链路本地/);
+  assert.doesNotMatch(metadata.detail, /QUBIUS_UPSTREAM_ALLOW_PRIVATE/);
+});
+
 test("查询 DeepSeek 余额并带上 Bearer 头", async () => {
   let captured: { method?: string; url?: string; authorization?: string | string[] } = {};
   const server = await startServer((req, res) => {
@@ -76,7 +146,7 @@ test("查询 DeepSeek 余额并带上 Bearer 头", async () => {
   try {
     const result = await queryProviderBalance(
       { baseUrl: "https://api.deepseek.com/anthropic", apiKey: "sk-test" },
-      { endpoint: `${server.url}/user/balance` },
+      { endpoint: `${server.url}/user/balance`, allowPrivate: true },
     );
     assert.equal(result.ok, true);
     assert.equal(result.supported, true);
@@ -106,7 +176,7 @@ test("余额不足时仍返回金额，并说明账户不可用", async () => {
   try {
     const result = await queryProviderBalance(
       { baseUrl: "https://api.deepseek.com", apiKey: "sk-test" },
-      { endpoint: `${server.url}/user/balance` },
+      { endpoint: `${server.url}/user/balance`, allowPrivate: true },
     );
     assert.equal(result.ok, true);
     assert.deepEqual(result.balances, [{ currency: "USD", total: "0" }]);
@@ -125,7 +195,7 @@ test("鉴权失败不回显密钥", async () => {
   try {
     const result = await queryProviderBalance(
       { baseUrl: "https://api.deepseek.com", apiKey },
-      { endpoint: `${server.url}/user/balance` },
+      { endpoint: `${server.url}/user/balance`, allowPrivate: true },
     );
     assert.equal(result.ok, false);
     assert.equal(result.supported, true);
@@ -144,7 +214,7 @@ test("余额响应不是 JSON 时给出可读提示", async () => {
   try {
     const result = await queryProviderBalance(
       { baseUrl: "https://api.deepseek.com", apiKey: "sk-test" },
-      { endpoint: `${server.url}/user/balance` },
+      { endpoint: `${server.url}/user/balance`, allowPrivate: true },
     );
     assert.equal(result.ok, false);
     assert.equal(result.supported, true);
@@ -162,7 +232,7 @@ test("没有可识别的余额字段时返回失败", async () => {
   try {
     const result = await queryProviderBalance(
       { baseUrl: "https://api.deepseek.com", apiKey: "sk-test" },
-      { endpoint: `${server.url}/user/balance` },
+      { endpoint: `${server.url}/user/balance`, allowPrivate: true },
     );
     assert.equal(result.ok, false);
     assert.equal(result.supported, true);

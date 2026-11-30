@@ -756,7 +756,12 @@ function validateProjects(value: unknown): DeployProject[] {
     const isolated = isolatedProvided ? record.isolated : false;
     if (typeof isolated !== "boolean") fail(`projects[${index}].isolated 必须是布尔值`);
     const extras = readExtras(record);
-    if (extras && extrasExceed(extras)) {
+    // worktree 是服务端内部配置：worktree-prep 会用 shell 执行其中的 setup，
+    // HTTP 提交一律丢弃（无论是对象还是旧版 JSON 字符串）。磁盘上已有的
+    // worktree 由 mergeProjects 从 prev.extras 保留，不受影响。
+    if (extras) delete extras.worktree;
+    const safeExtras = extras && Object.keys(extras).length > 0 ? extras : undefined;
+    if (safeExtras && extrasExceed(safeExtras)) {
       fail(`projects[${index}] 的未建模字段过多或过大（最多 ${EXTRAS_MAX_KEYS} 个键、${EXTRAS_MAX_BYTES} 字节）`);
     }
     projects.push({
@@ -766,7 +771,7 @@ function validateProjects(value: unknown): DeployProject[] {
       permission,
       isolated,
       isolatedProvided,
-      ...(extras ? { extras } : {}),
+      ...(safeExtras ? { extras: safeExtras } : {}),
     });
   }
   return projects;
@@ -1565,6 +1570,15 @@ export function deployJobSpec(options: {
  * 路径里的 % 会被 cmd 当成变量展开，转义成 %%。
  */
 export function consoleLauncherScript(repoRoot: string, nodeBin: string, script: string): string {
+  for (const [label, value] of [
+    ["仓库目录", repoRoot],
+    ["Node 路径", nodeBin],
+    ["部署脚本", script],
+  ] as const) {
+    if (/["\r\n]/.test(value)) {
+      throw new Error(`Windows 部署启动器不支持包含双引号或换行的${label}：${JSON.stringify(value)}`);
+    }
+  }
   const quote = (value: string) => `"${value.replace(/%/g, "%%")}"`;
   return [
     "@echo off",
@@ -1580,10 +1594,13 @@ export function consoleLauncherScript(repoRoot: string, nodeBin: string, script:
   ].join("\r\n");
 }
 
-/** 启动器写到系统临时目录，同一 checkout 复用同一个文件，避免堆垃圾。 */
-export function consoleLauncherPath(repoRoot: string): string {
+/**
+ * 启动器写到配置目录（0700），同一 checkout 复用同一个文件，避免堆垃圾。
+ * 不再写到可预测的系统临时目录：那里任何本地用户都可能抢先放置同名文件。
+ */
+export function consoleLauncherPath(configDir: string, repoRoot: string): string {
   const digest = createHash("sha1").update(path.resolve(repoRoot)).digest("hex").slice(0, 10);
-  return path.join(os.tmpdir(), `qubius-deploy-${digest}.cmd`);
+  return path.join(configDir, `deploy-launcher-${digest}.cmd`);
 }
 
 export interface StartDeployOptions {
@@ -1682,8 +1699,9 @@ export function startDeployJob(options: StartDeployOptions): { jobId: string } |
       /* 用 cmd 的 start 打开一个新控制台窗口：服务端本身可能已经是无控制台
          的后台进程，直接把 node 挂上去用户看不到输出，也收不到交互输入。
          启动器负责设置 UTF-8 代码页、退出后暂停。 */
-      const launcher = consoleLauncherPath(repoRoot);
-      fs.writeFileSync(launcher, consoleLauncherScript(repoRoot, spec.command, spec.script));
+      const launcher = consoleLauncherPath(configDir, repoRoot);
+      fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(launcher, consoleLauncherScript(repoRoot, spec.command, spec.script), { mode: 0o600 });
       child = spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", "start", "", launcher], {
         cwd: repoRoot,
         detached: true,

@@ -560,7 +560,7 @@ export interface PublicProvider {
   name: string;
   kind: ProviderKind;
   baseUrl: string;
-  /** 保存的密钥明文：设置页需要能通过「显示明文」查看原文。 */
+  /** 服务端不再下发密钥，恒为空串；是否已配置请看 hasApiKey。 */
   apiKey: string;
   hasApiKey: boolean;
   models: string[];

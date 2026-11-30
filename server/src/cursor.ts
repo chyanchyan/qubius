@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { childEnv } from "./child-env.js";
 import type { TokenUsage } from "./types.js";
 
 /**
@@ -375,10 +376,12 @@ export async function callCursorText(
     ...(input.model.trim() ? ["--model", input.model.trim()] : []),
     prompt,
   ];
-  const apiKey = input.apiKey?.trim();
+  // 过滤服务端凭据；CURSOR_API_KEY 是 Cursor 的业务密钥，过滤后单独注入
+  // （优先用调用方给的 key，否则沿用服务进程里的 CURSOR_API_KEY）。
+  const apiKey = input.apiKey?.trim() || env.CURSOR_API_KEY;
   const run = await runner({
     argv,
-    env: apiKey ? { ...env, CURSOR_API_KEY: apiKey } : env,
+    env: apiKey ? { ...childEnv(env), CURSOR_API_KEY: apiKey } : childEnv(env),
     timeoutMs: input.timeoutMs,
     signal: input.signal,
   });

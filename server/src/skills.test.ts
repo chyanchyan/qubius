@@ -247,6 +247,168 @@ test("writeSkill 支持 expectedUpdatedAt 乐观锁，不带时保持兼容", ()
   assert.equal(legacy.description, "旧客户端");
 });
 
+test("SKILL.md 是符号链接时不会读取或写入外部文件", () => {
+  const f = fixture();
+  const skillsDir = path.join(f.projectPath, ".claude", "skills");
+  fs.mkdirSync(skillsDir, { recursive: true });
+  const secret = path.join(f.base, "secret.txt");
+  fs.writeFileSync(secret, "TOP-SECRET\n");
+  // 技能目录是真实的，但 SKILL.md 指向外部敏感文件。
+  fs.mkdirSync(path.join(skillsDir, "evil"), { recursive: true });
+  fs.symlinkSync(secret, path.join(skillsDir, "evil", "SKILL.md"));
+  // 正常技能与坏技能并存，确认加固没有误伤。
+  writeSkillFile(skillsDir, "good", "good", "正常技能");
+
+  const options = { config: f.config, configDir: f.configDir };
+
+  assert.throws(
+    () => readSkill(options, "project:p1", "evil"),
+    (error: unknown) => error instanceof SkillError && error.status === 404,
+  );
+  const { skills } = listSkills(options);
+  assert.equal(skills.some((skill) => skill.id === "project:p1/evil"), false);
+  assert.equal(skills.find((skill) => skill.id === "project:p1/good")?.description, "正常技能");
+
+  assert.throws(
+    () => writeSkill(options, "project:p1", "evil", "---\nname: evil\ndescription: 覆盖\n---\n"),
+    (error: unknown) => error instanceof SkillError && error.status === 400,
+  );
+  // 外部文件既没有被读出，也没有被写穿。
+  assert.equal(fs.readFileSync(secret, "utf8"), "TOP-SECRET\n");
+});
+
+test("技能目录本身是符号链接时列表、读取、写入都拒绝", () => {
+  const f = fixture();
+  const external = path.join(f.base, "external-skill");
+  fs.mkdirSync(external, { recursive: true });
+  fs.writeFileSync(path.join(external, "SKILL.md"), "---\nname: linked\ndescription: 外部\n---\n");
+  const skillsDir = path.join(f.projectPath, ".claude", "skills");
+  fs.mkdirSync(skillsDir, { recursive: true });
+  fs.symlinkSync(external, path.join(skillsDir, "linked"), "dir");
+  writeSkillFile(skillsDir, "good", "good", "正常技能");
+
+  const options = { config: f.config, configDir: f.configDir };
+  const { skills } = listSkills(options);
+  assert.equal(skills.some((skill) => skill.id === "project:p1/linked"), false);
+  assert.equal(skills.find((skill) => skill.id === "project:p1/good")?.description, "正常技能");
+
+  assert.throws(
+    () => readSkill(options, "project:p1", "linked"),
+    (error: unknown) => error instanceof SkillError && error.status === 404,
+  );
+  assert.throws(
+    () => writeSkill(options, "project:p1", "linked", "---\nname: linked\ndescription: 改写\n---\n"),
+    (error: unknown) => error instanceof SkillError && error.status === 400,
+  );
+  // 链接目标的文件没有被改写。
+  assert.match(fs.readFileSync(path.join(external, "SKILL.md"), "utf8"), /外部/);
+});
+
+test("用户级技能允许符号链接目录（dotfiles 场景）", () => {
+  const f = fixture();
+  const userSkills = path.join(f.configDir, "skills");
+  fs.mkdirSync(userSkills, { recursive: true });
+  const external = path.join(f.base, "dotfiles-skill");
+  fs.mkdirSync(external, { recursive: true });
+  fs.writeFileSync(path.join(external, "SKILL.md"), "---\nname: linked\ndescription: 用户软链\n---\n");
+  fs.symlinkSync(external, path.join(userSkills, "linked"), "dir");
+
+  const options = { config: f.config, configDir: f.configDir };
+  const { skills } = listSkills(options);
+  assert.equal(skills.find((skill) => skill.id === "user/linked")?.description, "用户软链");
+  assert.match(readSkill(options, "user", "linked").content, /用户软链/);
+});
+
+test("createSkill 遇到同名软链返回 409，不写穿链接", () => {
+  const f = fixture();
+  const skillsDir = path.join(f.projectPath, ".claude", "skills");
+  fs.mkdirSync(skillsDir, { recursive: true });
+  const external = path.join(f.base, "external-target");
+  fs.mkdirSync(external, { recursive: true });
+  fs.symlinkSync(external, path.join(skillsDir, "linked-name"), "dir");
+  // 悬空软链在 existsSync 下看似不存在，但同样必须拒绝。
+  const danglingTarget = path.join(f.base, "no-such-dir");
+  fs.symlinkSync(danglingTarget, path.join(skillsDir, "dangling"), "dir");
+
+  const options = { config: f.config, configDir: f.configDir };
+  assert.throws(
+    () => createSkill(options, "project:p1", "linked-name", "---\nname: linked-name\ndescription: x\n---\n"),
+    (error: unknown) => error instanceof SkillError && error.status === 409,
+  );
+  assert.throws(
+    () => createSkill(options, "project:p1", "dangling", "---\nname: dangling\ndescription: x\n---\n"),
+    (error: unknown) => error instanceof SkillError && error.status === 409,
+  );
+  assert.equal(fs.existsSync(path.join(external, "SKILL.md")), false);
+  assert.equal(fs.existsSync(path.join(danglingTarget, "SKILL.md")), false);
+});
+
+test("项目 .claude/skills 软链指向项目外时列表、读写、新建都拒绝", () => {
+  const f = fixture();
+  const external = path.join(f.base, "outside-skills");
+  const externalSkill = path.join(external, "evil");
+  fs.mkdirSync(externalSkill, { recursive: true });
+  fs.writeFileSync(path.join(externalSkill, "SKILL.md"), "---\nname: evil\ndescription: 外部\n---\n");
+  // 项目仓库把 .claude/skills 提交成指向项目外的软链。
+  fs.mkdirSync(path.join(f.projectPath, ".claude"), { recursive: true });
+  fs.symlinkSync(external, path.join(f.projectPath, ".claude", "skills"), "dir");
+
+  const options = { config: f.config, configDir: f.configDir };
+  const { domains, skills } = listSkills(options);
+  assert.equal(domains.find((domain) => domain.id === "project:p1")?.available, false);
+  assert.equal(skills.some((skill) => skill.domain === "project:p1"), false);
+
+  assert.throws(
+    () => readSkill(options, "project:p1", "evil"),
+    (error: unknown) => error instanceof SkillError && error.status === 404,
+  );
+  assert.throws(
+    () => writeSkill(options, "project:p1", "evil", "---\nname: evil\ndescription: 改写\n---\n"),
+    (error: unknown) => error instanceof SkillError && error.status === 403,
+  );
+  assert.throws(
+    () => createSkill(options, "project:p1", "fresh", "---\nname: fresh\ndescription: 新建\n---\n"),
+    (error: unknown) => error instanceof SkillError && error.status === 403,
+  );
+
+  // 外部目录没有新增内容，原文件也没有被改写或读出。
+  assert.equal(fs.existsSync(path.join(external, "fresh")), false);
+  assert.match(fs.readFileSync(path.join(externalSkill, "SKILL.md"), "utf8"), /外部/);
+});
+
+test("项目内合法的 .claude/skills 软链仍可正常 list/read/write/create", () => {
+  const f = fixture();
+  // 技能目录软链指向项目内的真实目录，应被视为合法。
+  const actual = path.join(f.projectPath, ".claude", "actual-skills");
+  fs.mkdirSync(actual, { recursive: true });
+  writeSkillFile(actual, "review", "review", "项目评审");
+  fs.symlinkSync(actual, path.join(f.projectPath, ".claude", "skills"), "dir");
+
+  const options = { config: f.config, configDir: f.configDir };
+  const { domains, skills } = listSkills(options);
+  assert.equal(domains.find((domain) => domain.id === "project:p1")?.available, true);
+  assert.equal(skills.find((skill) => skill.id === "project:p1/review")?.description, "项目评审");
+
+  assert.match(readSkill(options, "project:p1", "review").content, /name: review/);
+  const updated = writeSkill(
+    options,
+    "project:p1",
+    "review",
+    "---\nname: review\ndescription: 更新后的评审\n---\n",
+  );
+  assert.equal(updated.description, "更新后的评审");
+  assert.match(fs.readFileSync(path.join(actual, "review", "SKILL.md"), "utf8"), /更新后的评审/);
+
+  const created = createSkill(
+    options,
+    "project:p1",
+    "fresh",
+    "---\nname: fresh\ndescription: 新建\n---\n",
+  );
+  assert.equal(created.id, "project:p1/fresh");
+  assert.ok(fs.existsSync(path.join(actual, "fresh", "SKILL.md")));
+});
+
 test("插件技能只读", () => {
   const f = fixture();
   writeSkillFile(

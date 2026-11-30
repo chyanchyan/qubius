@@ -1,8 +1,17 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import https from "node:https";
+import { isIP } from "node:net";
 import path from "node:path";
 import * as webpush from "web-push";
+import {
+  defaultAddressResolver,
+  isBlockedAddress,
+  isBlockedAddressList,
+  isLocalHostname,
+  stripHostBrackets,
+  type ResolvedAddress,
+} from "./outbound-url.js";
 import type { PendingRequest, Phase } from "./types.js";
 
 /**
@@ -61,6 +70,14 @@ export interface PushSessionEvent {
 
 /** 可注入的发送器，测试里用它避免真的访问推送服务。 */
 export type PushSender = (subscription: PushSubscriptionInput, payload: string) => Promise<void>;
+
+/**
+ * 推送地址解析器。生产环境用异步 DNS；测试注入同步返回值即可固定结果，
+ * 避免真实解析。同步结果让 subscribe 能在返回前完成校验并落盘。
+ */
+export type PushAddressResolver = (
+  host: string,
+) => ReadonlyArray<ResolvedAddress> | Promise<ReadonlyArray<ResolvedAddress>>;
 
 /** 订阅校验失败等用户可修正的错误。 */
 export class PushError extends Error {}
@@ -124,6 +141,7 @@ export class PushService {
   private readonly subscriptionsFile: string;
   private readonly vapidSubject: string;
   private readonly send?: PushSender;
+  private readonly resolver: PushAddressResolver;
   private subscriptions: PushSubscriptionInput[];
   private vapid: VapidKeys | null = null;
   /** 每个会话上次处理过的轮次结束计数；只在计数增加时推送完成/失败。 */
@@ -131,12 +149,16 @@ export class PushService {
   /** 每个会话最近一次已通知的 pending.requestId，避免同一个确认重复推送。 */
   private readonly pendingNotified = new Map<string, string>();
 
-  constructor(dataDir: string, deps: { send?: PushSender } = {}) {
+  constructor(
+    dataDir: string,
+    deps: { send?: PushSender; resolver?: PushAddressResolver } = {},
+  ) {
     this.pushDir = path.join(dataDir, "push");
     this.vapidFile = path.join(this.pushDir, "vapid.json");
     this.subscriptionsFile = path.join(this.pushDir, "subscriptions.json");
     this.vapidSubject = vapidSubject();
     this.send = deps.send;
+    this.resolver = deps.resolver ?? defaultAddressResolver;
     this.subscriptions = this.loadSubscriptions();
   }
 
@@ -145,9 +167,23 @@ export class PushService {
     return { publicKey: keys.publicKey, count: this.subscriptions.length };
   }
 
-  /** 保存浏览器推送订阅；input 来自 HTTP 请求体，必须做严格校验。 */
-  subscribe(input: unknown): { count: number } {
+  /**
+   * 保存浏览器推送订阅；input 来自 HTTP 请求体，必须做严格校验。
+   *
+   * endpoint 必须是公网 https 地址：订阅时完成格式与 DNS 校验，全部通过后才落盘；
+   * 被拒时抛出 PushError，由 HTTP 层返回 400。发送前还会再校验一次（防 DNS rebinding）。
+   */
+  async subscribe(input: unknown): Promise<{ count: number }> {
     const subscription = readSubscription(input);
+    const exists = this.subscriptions.some((item) => item.endpoint === subscription.endpoint);
+    if (!exists && this.subscriptions.length >= MAX_SUBSCRIPTIONS) {
+      throw new PushError(`推送订阅最多 ${MAX_SUBSCRIPTIONS} 条，请先删除不用的设备`);
+    }
+    await assertPushEndpointAllowed(subscription.endpoint, this.resolver);
+    return this.persistSubscription(subscription);
+  }
+
+  private persistSubscription(subscription: PushSubscriptionInput): { count: number } {
     const index = this.subscriptions.findIndex((item) => item.endpoint === subscription.endpoint);
     let next: PushSubscriptionInput[];
     if (index >= 0) {
@@ -249,6 +285,14 @@ export class PushService {
     let failed = 0;
     const gone: string[] = [];
     await Promise.all(subscriptions.map(async (subscription) => {
+      try {
+        // 发送前再解析一次：订阅后 DNS 可能被改成内网地址（rebinding）。
+        await assertPushEndpointAllowed(subscription.endpoint, this.resolver);
+      } catch {
+        // 本次解析不安全（或解析失败）：跳过这一条并计入失败，不影响其它订阅。
+        failed += 1;
+        return;
+      }
       try {
         if (this.send) await this.send(subscription, payload);
         // 对端长期不响应时及时失败，避免通知 promise 无限挂起。
@@ -427,6 +471,44 @@ function readEndpoint(value: unknown): string {
   if (url.protocol !== "https:") throw new PushError("推送订阅地址必须是 https 地址");
   if (url.username || url.password) throw new PushError("推送订阅地址不能包含用户名或密码");
   return endpoint;
+}
+
+function endpointHost(endpoint: string): string {
+  return stripHostBrackets(new URL(endpoint).hostname);
+}
+
+/** 订阅地址指向本机/内网：对外文案不包含解析出的具体 IP。 */
+function endpointBlockedError(): PushError {
+  return new PushError("推送订阅地址指向本机或内网，已拒绝");
+}
+
+function endpointUnresolvedError(): PushError {
+  return new PushError("推送订阅地址无法解析，已拒绝");
+}
+
+/** 推送订阅永远拒绝本机/私网/链路本地/组播/元数据地址，不提供放行开关。 */
+function assertPublicPushAddresses(addresses: ReadonlyArray<ResolvedAddress>): void {
+  if (isBlockedAddressList(addresses)) throw endpointBlockedError();
+}
+
+/** 订阅时和发送前共用的完整校验（含域名解析）。 */
+async function assertPushEndpointAllowed(
+  endpoint: string,
+  resolver: PushAddressResolver,
+): Promise<void> {
+  const host = endpointHost(endpoint);
+  if (isLocalHostname(host)) throw endpointBlockedError();
+  if (isIP(host)) {
+    if (isBlockedAddress(host)) throw endpointBlockedError();
+    return;
+  }
+  let addresses: ReadonlyArray<ResolvedAddress>;
+  try {
+    addresses = await resolver(host);
+  } catch {
+    throw endpointUnresolvedError();
+  }
+  assertPublicPushAddresses(addresses);
 }
 
 function readKey(value: unknown, field: string, bytes: number): string {

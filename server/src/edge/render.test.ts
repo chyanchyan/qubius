@@ -8,6 +8,7 @@ import {
   findConflictingSiteBlocks,
   MANAGED_END,
   MANAGED_START,
+  re2Escape,
   redact,
   renderLocalCaddyfile,
   renderVpsBlock,
@@ -16,7 +17,7 @@ import {
   spliceManaged,
 } from "./render.js";
 import { loadEdgeSecrets } from "./secrets.js";
-import { EdgeError } from "./types.js";
+import { EdgeError, type EdgeSecrets } from "./types.js";
 
 const FIXTURES = path.join(import.meta.dirname, "fixtures");
 const REGISTRY = path.join(FIXTURES, "registry", "edgectl.yaml");
@@ -33,14 +34,79 @@ function fixture() {
   return { registry, secrets };
 }
 
-test("VPS 托管块与 edgectl render 逐字节一致", () => {
+test("VPS 托管块与仓库 golden 一致", () => {
   const { registry, secrets } = fixture();
   const actual = renderVpsCaddyfile(registry, secrets);
   const golden = fs.readFileSync(path.join(GOLDEN, "vps.managed.Caddyfile"), "utf8");
   assert.equal(actual, golden);
 });
 
-test("本地网关 Caddyfile 与 edgectl render 逐字节一致", () => {
+test("VPS 托管块做 Cookie 边界匹配、短 Cookie 与 HSTS 硬化", () => {
+  const { registry, secrets } = fixture();
+  const actual = renderVpsBlock(registry, secrets);
+  // 不再用子串通配。
+  assert.equal(actual.includes("*edgectl_dev="), false);
+  assert.equal(actual.includes("header Cookie"), false);
+  // 只匹配完整 cookie 键值对边界。
+  const pattern =
+    "@auth header_regexp Cookie `(^|;\\s*)edgectl_dev=fedcba9876543210fedcba9876543210(\\s*;|$)`";
+  assert.equal(actual.split(pattern).length - 1, 3);
+  // Max-Age 缩短到一天，不再是一周。
+  assert.equal(actual.split("Max-Age=86400").length - 1, 3);
+  assert.equal(actual.includes("Max-Age=604800"), false);
+  // 每个 reverse_proxy 都覆盖真实客户端 XFF 并写入可信代理标记。
+  // dev 站点各有两个 reverse_proxy（@auth + route），共 7 个。
+  assert.equal(actual.split("header_up X-Forwarded-For {remote_host}").length - 1, 7);
+  assert.equal(actual.split('header_up X-Qubius-Proxied "1"').length - 1, 7);
+  // 每个站点块（含非 dev 站点）都有 HSTS。
+  assert.equal(actual.split('header Strict-Transport-Security "max-age=31536000"').length - 1, 4);
+});
+
+test("本地网关透传 VPS 写入的 XFF 并补可信代理标记", () => {
+  const { registry } = fixture();
+  const actual = renderLocalCaddyfile(registry);
+  // 4 个站点各一个 reverse_proxy。
+  assert.equal(
+    actual.split("header_up X-Forwarded-For {http.request.header.X-Forwarded-For}").length - 1,
+    4,
+  );
+  assert.equal(actual.split('header_up X-Qubius-Proxied "1"').length - 1, 4);
+  // 本地网关不能把 VPS 写入的真实 XFF 换成隧道地址。
+  assert.equal(actual.includes("{remote_host}"), false);
+  // 原有的 Host/XFP/XFH 覆盖仍在。
+  assert.equal(actual.split("header_up Host {host}").length - 1, 4);
+  assert.equal(
+    actual.split("header_up X-Forwarded-Proto {http.request.header.X-Forwarded-Proto}").length - 1,
+    4,
+  );
+});
+
+test("re2Escape 转义 RE2 元字符", () => {
+  assert.equal(
+    re2Escape("a.b+c*(d)[e]{f}|g^h$i\\j"),
+    "a\\.b\\+c\\*\\(d\\)\\[e\\]\\{f\\}\\|g\\^h\\$i\\\\j",
+  );
+  assert.equal(re2Escape("plain_name-1~x"), "plain_name-1~x");
+});
+
+test("Cookie 名/secret 里的正则元字符会被转义", () => {
+  const { registry } = fixture();
+  const secrets: EdgeSecrets = {
+    passwordHash: "$2a$14$FakeSaltValue123456789FakeHashValue1234567890ABCDEFGH",
+    cookieSecret: "s3cr.et+tok*en",
+    secretsSha: "",
+    passwordHashSource: "process",
+    cookieSecretSource: "process",
+  };
+  const block = renderVpsBlock(registry, secrets);
+  assert.ok(
+    block.includes(
+      "@auth header_regexp Cookie `(^|;\\s*)edgectl_dev=s3cr\\.et\\+tok\\*en(\\s*;|$)`",
+    ),
+  );
+});
+
+test("本地网关 Caddyfile 与仓库 golden 一致", () => {
   const { registry } = fixture();
   const actual = renderLocalCaddyfile(registry);
   const golden = fs.readFileSync(path.join(GOLDEN, "local.Caddyfile"), "utf8");
@@ -155,5 +221,28 @@ test("redact 替换所有非空密钥", () => {
   const out = redact(text, secretValues(secrets));
   assert.equal(out.includes(secrets.passwordHash), false);
   assert.equal(out.includes(secrets.cookieSecret), false);
+  assert.equal(out.match(/<redacted>/g)?.length, 2);
+});
+
+test("secret 含正则元字符时原始值与 RE2 转义值都被脱敏", () => {
+  const secrets: EdgeSecrets = {
+    passwordHash: "$2a$14$FakeSaltValue123456789FakeHashValue1234567890ABCDEFGH",
+    cookieSecret: "s3cr.et+tok*en",
+    secretsSha: "",
+    passwordHashSource: "process",
+    cookieSecretSource: "process",
+  };
+  const escaped = re2Escape(secrets.cookieSecret);
+  assert.notEqual(escaped, secrets.cookieSecret);
+  const values = secretValues(secrets);
+  assert.ok(values.includes(secrets.cookieSecret));
+  assert.ok(values.includes(escaped));
+  // 转义值更长，必须排在原始值之前替换。
+  assert.ok(values.indexOf(escaped) < values.indexOf(secrets.cookieSecret));
+
+  const text = `raw=${secrets.cookieSecret} regex=${escaped}`;
+  const out = redact(text, values);
+  assert.equal(out.includes(secrets.cookieSecret), false);
+  assert.equal(out.includes(escaped), false);
   assert.equal(out.match(/<redacted>/g)?.length, 2);
 });

@@ -916,3 +916,123 @@ test("旧配置迁移：冲突默认拒绝，确认覆盖后备份并替换", as
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("/api/health 未认证且非本机直连时只返回 ok/authRequired", async () => {
+  const token = "0123456789abcdef0123456789abcdef";
+  const tokenFile = path.join(os.tmpdir(), "qubius-health-token-test");
+  const harness = await startHarness({ authToken: token, authTokenFile: tokenFile });
+  try {
+    // 经 lan-proxy/edge 转发（有 x-forwarded-host）且没带令牌：收敛为最小字段。
+    const limited = await (await fetch(`${harness.url}/api/health`, {
+      headers: { "x-forwarded-host": "lan.example" },
+    })).json() as Record<string, unknown>;
+    assert.deepEqual(limited, { ok: true, authRequired: true });
+
+    // Forwarded 头同样视为经过代理。
+    const forwarded = await (await fetch(`${harness.url}/api/health`, {
+      headers: { forwarded: "for=203.0.113.9" },
+    })).json() as Record<string, unknown>;
+    assert.deepEqual(forwarded, { ok: true, authRequired: true });
+
+    // 只有代理标记、没有 x-forwarded-host（HTTP/1.0 场景）也必须 fail-closed。
+    const proxied = await (await fetch(`${harness.url}/api/health`, {
+      headers: { "x-qubius-proxied": "1", "x-forwarded-for": "203.0.113.9" },
+    })).json() as Record<string, unknown>;
+    assert.deepEqual(proxied, { ok: true, authRequired: true });
+
+    // 只有 x-real-ip 也要视为代理。
+    const realIp = await (await fetch(`${harness.url}/api/health`, {
+      headers: { "x-real-ip": "203.0.113.9" },
+    })).json() as Record<string, unknown>;
+    assert.deepEqual(realIp, { ok: true, authRequired: true });
+
+    // 只有 x-forwarded-proto 也算代理，不能因为“没带 forwarded-host”就放行。
+    const protoOnly = await (await fetch(`${harness.url}/api/health`, {
+      headers: { "x-forwarded-proto": "https" },
+    })).json() as Record<string, unknown>;
+    assert.deepEqual(protoOnly, { ok: true, authRequired: true });
+
+    // 携带有效当前令牌时即使经代理也返回完整字段。
+    const authed = await (await fetch(`${harness.url}/api/health`, {
+      headers: { "x-forwarded-host": "lan.example", "x-qubius-token": token },
+    })).json() as Record<string, unknown>;
+    assert.equal(authed.authTokenFile, tokenFile);
+    assert.equal(typeof authed.activeSessions, "number");
+    assert.ok(authed.memory);
+
+    // 本机直连（部署脚本探活）不需要令牌也保留完整字段。
+    const local = await (await fetch(`${harness.url}/api/health`)).json() as Record<string, unknown>;
+    assert.equal(local.authTokenFile, tokenFile);
+    assert.equal(typeof local.dataDirWritable, "boolean");
+  } finally {
+    await harness.close();
+  }
+});
+
+test("部署/Edge 运维写接口只允许本机直连，代理转发返回 403", async () => {
+  const harness = await startHarness();
+  try {
+    const proxied = await fetch(`${harness.url}/api/deploy/apply`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-host": "lan.example" },
+      body: "{}",
+    });
+    assert.equal(proxied.status, 403);
+    const proxiedBody = await proxied.json() as { error: string };
+    assert.match(proxiedBody.error, /QUBIUS_ADMIN_API/);
+
+    const edge = await fetch(`${harness.url}/api/edge/plan`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-host": "lan.example" },
+      body: "{}",
+    });
+    assert.equal(edge.status, 403);
+
+    // 只有代理标记（没有 x-forwarded-host）也不能拿到管理权限。
+    for (const pathname of ["/api/deploy/apply", "/api/edge/plan", "/api/secondary/sync", "/api/secondary/rollback"]) {
+      const proxied = await fetch(`${harness.url}${pathname}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-qubius-proxied": "1" },
+        body: "{}",
+      });
+      assert.equal(proxied.status, 403, `${pathname} 不应允许代理请求`);
+    }
+
+    // 只带 x-forwarded-proto 也视为代理，不能拿到运维写权限。
+    const protoOnly = await fetch(`${harness.url}/api/deploy/apply`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-proto": "https" },
+      body: "{}",
+    });
+    assert.equal(protoOnly.status, 403);
+
+    // 读接口不受影响，部署页仍可展示。
+    const read = await fetch(`${harness.url}/api/deploy`, {
+      headers: { "x-forwarded-host": "lan.example" },
+    });
+    assert.equal(read.status, 200);
+
+    // 本机直连放行到既有业务校验（非法 body 返回 400，而不是 403）。
+    const local = await call(harness, "POST", "/api/deploy/apply", {});
+    assert.equal(local.status, 400);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("QUBIUS_ADMIN_API=1 允许代理转发的运维写请求", async () => {
+  const harness = await startHarness();
+  process.env.QUBIUS_ADMIN_API = "1";
+  try {
+    const proxied = await fetch(`${harness.url}/api/deploy/apply`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-host": "lan.example" },
+      body: "{}",
+    });
+    // 已越过管理边界，进入既有校验：非法 body 返回 400。
+    assert.equal(proxied.status, 400);
+  } finally {
+    delete process.env.QUBIUS_ADMIN_API;
+    await harness.close();
+  }
+});

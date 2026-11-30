@@ -6,6 +6,7 @@
 //   LAN_PROXY_PORT=<角色端口> LAN_PROXY_UPSTREAM_PORT=<角色端口>  # 主实例 qubius / 副实例 co-qubius
 //   LAN_PROXY_CREDENTIALS=<配置目录>/lan-proxy.credentials
 //   LAN_PROXY_SESSION_DAYS=<登录保留天数，默认 30>
+//   LAN_PROXY_TLS_CERT / LAN_PROXY_TLS_KEY=<证书/私钥路径；两个都设置时启用 HTTPS>
 // 两个实例分别以 QUBIUS_SECONDARY=0/1 启动，默认值 8787 只作为直接运行时的兜底。
 //
 // 浏览器首次访问任意页面会看到登录表单；登录成功后写入 HttpOnly Cookie，默认 30 天内
@@ -14,6 +15,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { lanAddress } from "./deploy-lib.mjs";
@@ -47,10 +49,41 @@ function loadCredential() {
 const expected = Buffer.from(loadCredential());
 const host = lanAddress();
 const port = Number(process.env.LAN_PROXY_PORT || 8787);
+
+/**
+ * 可选 TLS：两个环境变量都设置时走 HTTPS，否则维持明文 HTTP。
+ * 只设一个、或证书/私钥读不出来时直接失败，避免静默退回明文而让人误以为已加密。
+ */
+function loadTlsOptions() {
+  const certPath = (process.env.LAN_PROXY_TLS_CERT || "").trim();
+  const keyPath = (process.env.LAN_PROXY_TLS_KEY || "").trim();
+  if (!certPath && !keyPath) return null;
+  if (!certPath || !keyPath) {
+    throw new Error(
+      "局域网入口 TLS 配置不完整：LAN_PROXY_TLS_CERT 和 LAN_PROXY_TLS_KEY 必须同时设置。",
+    );
+  }
+  try {
+    return { cert: fs.readFileSync(certPath), key: fs.readFileSync(keyPath) };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(`无法读取局域网入口 TLS 证书/私钥：${reason}（LAN_PROXY_TLS_CERT/LAN_PROXY_TLS_KEY）`);
+  }
+}
+
+let tlsOptions;
+try {
+  tlsOptions = loadTlsOptions();
+} catch (error) {
+  console.error(`${new Date().toISOString()} ${error instanceof Error ? error.message : error}`);
+  // 78 = 配置错误（sysexits EX_CONFIG）：lan-proxy.sh 不会为它重试，避免刷屏两分钟。
+  process.exit(78);
+}
+const scheme = tlsOptions ? "https" : "http";
 const allowedOrigins = new Set([
-  `http://${host}:${port}`,
-  `http://127.0.0.1:${port}`,
-  `http://localhost:${port}`,
+  `${scheme}://${host}:${port}`,
+  `${scheme}://127.0.0.1:${port}`,
+  `${scheme}://localhost:${port}`,
 ]);
 
 // 环境变量解析失败时回退默认值，避免一个手误把限速关掉或设成不可用。
@@ -83,7 +116,8 @@ function signSessionExpiry(expiresAt) {
 function sessionCookie(expiresAt) {
   const value = `${expiresAt}.${signSessionExpiry(expiresAt)}`;
   const maxAge = Math.floor(sessionMaxAgeMs / 1000);
-  return `${SESSION_COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}`;
+  const secure = tlsOptions ? "; Secure" : "";
+  return `${SESSION_COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure}`;
 }
 
 function headerValue(value) {
@@ -140,6 +174,17 @@ const HOP_BY_HOP = new Set([
   "upgrade",
 ]);
 
+/** Origin 的主机是否与请求 Host 完全一致（同源）。 */
+function originMatchesHost(req) {
+  const origin = headerValue(req.headers.origin);
+  if (!origin || origin === "null") return false;
+  try {
+    return new URL(origin).host === headerValue(req.headers.host);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 跨站请求一律拒绝；Origin 白名单只覆盖配置的局域网地址，所以登录 POST 只查
  * Sec-Fetch-Site，再由 loginOriginAllowed 单独校验 Origin（见下）。
@@ -148,7 +193,11 @@ function sameSite(req, { strictOrigin = true } = {}) {
   if (req.headers["sec-fetch-site"] === "cross-site") return false;
   if (!strictOrigin) return true;
   const origin = req.headers.origin;
-  if (typeof origin === "string" && origin && !allowedOrigins.has(origin)) return false;
+  if (typeof origin === "string" && origin && !allowedOrigins.has(origin)) {
+    // TLS 下可能用证书的 DNS 名访问（不在自动选出的局域网地址里）；
+    // Origin 主机与请求 Host 一致时按同源放行，避免正常页面被 403。
+    return tlsOptions !== null && originMatchesHost(req);
+  }
   return true;
 }
 
@@ -173,18 +222,61 @@ function loginOriginAllowed(req) {
   }
 }
 
-/** Basic 认证失败才计入暴力破解；Bearer 等其它方案交给上游，不能锁住 API 客户端。 */
+/** 是否携带 Basic 认证头（值本身不在这里比较）。Bearer 等其它方案交给上游，不计数。 */
 function isBasicAttempt(req) {
   const header = req.headers.authorization;
   return typeof header === "string" && /^Basic\s/i.test(header);
 }
 
-/** 浏览器导航和命令行客户端（没有 Sec-Fetch-Mode）才计入失败。 */
-function countsAsAuthFailure(req) {
-  if (!isBasicAttempt(req)) return false;
-  const mode = headerValue(req.headers["sec-fetch-mode"]).trim().toLowerCase();
-  return !mode || mode === "navigate";
+/**
+ * Basic 认证失败去重：同一来源 IP + 同一 Authorization 原文在短时间内只计一次。
+ *
+ * 不能按 Sec-Fetch-Mode 过滤——那是客户端可控的头，攻击者加 `Sec-Fetch-Mode: cors`
+ * 就能绕过限速无限试密码。改密后浏览器一次页面加载里会带同一份旧 Basic 的子资源，
+ * 这里按原文去重，避免这一批请求把用户自己锁住；不同密码原文各自计数。
+ * 用 sha256 做 key，避免把 Authorization（含密码）长期留在内存里。
+ */
+const AUTH_FAIL_DEDUP_MS = 10_000;
+const AUTH_FAIL_DEDUP_MAX = 10_000;
+/** key -> 首次计入失败的时间；插入顺序即时间顺序，便于从头清理过期项。 */
+const authFailSeen = new Map();
+
+function pruneAuthFailSeen(now) {
+  for (const [key, at] of authFailSeen) {
+    if (now - at < AUTH_FAIL_DEDUP_MS) break;
+    authFailSeen.delete(key);
+  }
 }
+
+function recordBasicAuthFailure(ip, header) {
+  const now = Date.now();
+  pruneAuthFailSeen(now);
+  const digest = crypto.createHash("sha256").update(header).digest("hex");
+  const key = `${ip}\u0000${digest}`;
+  if (authFailSeen.has(key)) return; // 仍在去重窗口内：不重复计数。
+  authFailSeen.set(key, now);
+  while (authFailSeen.size > AUTH_FAIL_DEDUP_MAX) {
+    authFailSeen.delete(authFailSeen.keys().next().value);
+  }
+  limiter.fail(ip);
+}
+
+/** 认证成功或已有有效会话时清掉该 IP 的去重记录，让后续错误凭据重新计数。 */
+function clearBasicAuthFailures(ip) {
+  const prefix = `${ip}\u0000`;
+  for (const key of authFailSeen.keys()) {
+    if (key.startsWith(prefix)) authFailSeen.delete(key);
+  }
+}
+
+/** 客户端可以自带但不能信任的转发头：一律丢弃，由代理重新写入。 */
+const CLIENT_FORWARD_HEADERS = new Set([
+  "forwarded",
+  "x-forwarded-for",
+  "x-forwarded-proto",
+  "x-real-ip",
+  "x-qubius-proxied",
+]);
 
 function forwardHeaders(req) {
   const headers = {};
@@ -195,6 +287,7 @@ function forwardHeaders(req) {
       lower === "host"
       || lower === "authorization"
       || lower === "x-forwarded-host"
+      || CLIENT_FORWARD_HEADERS.has(lower)
       || HOP_BY_HOP.has(lower)
     ) {
       continue;
@@ -211,6 +304,13 @@ function forwardHeaders(req) {
     }
     if (value !== undefined) headers[name] = value;
   }
+  // 上游用它做 fail-closed 的本机直连判定：必须始终存在且不能被客户端覆盖。
+  headers["x-qubius-proxied"] = "1";
+  // 真实局域网客户端 IP，供上游按真实来源限速；IPv6 原样传递，不加映射。
+  const remoteAddress = req.socket.remoteAddress;
+  if (remoteAddress) headers["x-forwarded-for"] = remoteAddress;
+  // 上游据此决定是否给 Cookie 加 Secure；TLS 模式由本代理终止。
+  headers["x-forwarded-proto"] = tlsOptions ? "https" : "http";
   // 原始 Host（局域网地址）留给 server 在缺少 Sec-Fetch-Site 时做同源回退校验；
   // Host 本身改写成上游回环地址，上游只监听 127.0.0.1。
   const originalHost = req.headers.host;
@@ -400,12 +500,28 @@ function redirectWithSession(res, next, expiresAt) {
   res.end();
 }
 
-function handleLoginPage(req, res, url) {
+function handleLoginPage(req, res, ip, url) {
   const next = safeNext(url.searchParams.get("next"));
   const loggedIn = sessionExpiry(req) > 0 || basicAuthorized(req);
   if (loggedIn) {
+    limiter.succeed(ip);
+    clearBasicAuthFailures(ip);
     redirectWithSession(res, next, Date.now() + sessionMaxAgeMs);
     return;
+  }
+  // 带错误 Basic 的 GET/HEAD 登录页同样是爆破尝试，与其它路径共用去重计数；
+  // 不能因为这里直接返回登录页就把这条路径漏掉。
+  if (isBasicAttempt(req)) {
+    recordBasicAuthFailure(ip, req.headers.authorization);
+    const gate = limiter.check(ip);
+    if (!gate.allowed) {
+      servePage(
+        res,
+        429,
+        loginPage({ next, error: `尝试次数过多，请 ${gate.retryAfter ?? 1} 秒后再试。` }),
+      );
+      return;
+    }
   }
   servePage(res, 200, loginPage({ next }));
 }
@@ -446,10 +562,11 @@ async function handleLogin(req, res, ip, url) {
   }
 
   limiter.succeed(ip);
+  clearBasicAuthFailures(ip);
   redirectWithSession(res, next, Date.now() + sessionMaxAgeMs);
 }
 
-const server = http.createServer((req, res) => {
+const handler = (req, res) => {
   const ip = req.socket.remoteAddress || "unknown";
   const gate = limiter.check(ip);
   if (!gate.allowed) {
@@ -486,7 +603,7 @@ const server = http.createServer((req, res) => {
       return;
     }
     if (req.method === "GET" || req.method === "HEAD") {
-      handleLoginPage(req, res, url);
+      handleLoginPage(req, res, ip, url);
       return;
     }
     deny(res, 405, "方法不支持\n", { allow: "GET, HEAD, POST" });
@@ -496,10 +613,10 @@ const server = http.createServer((req, res) => {
   const expiry = sessionExpiry(req);
   const viaBasic = expiry === 0 && basicAuthorized(req);
   if (expiry === 0 && !viaBasic) {
-    // 只有 Basic 方案在导航/命令行请求里失败才算暴力破解尝试。浏览器首屏、
-    // 无凭据的 manifest/图标请求、以及改密后一次加载里批量带旧 Basic 的子资源
-    // 都不能逐个计数，否则正常用户刷新几次就会被锁住；Bearer 等其它方案交给上游。
-    if (countsAsAuthFailure(req)) limiter.fail(ip);
+    // 只要请求带了 Basic 且验证失败就计数，不再看客户端可控的 Sec-Fetch-Mode；
+    // 同一 IP 上同一份错误凭据的短时间重复（改密后整页子资源）由去重表吸收。
+    // Bearer 等其它方案交给上游，不计数；已有有效会话的请求也不计数。
+    if (isBasicAttempt(req)) recordBasicAuthFailure(ip, req.headers.authorization);
     if (wantsLoginPage(req)) {
       servePage(res, 200, loginPage({ next: safeNext(req.url || "/") }));
       return;
@@ -516,6 +633,7 @@ const server = http.createServer((req, res) => {
     return;
   }
   limiter.succeed(ip);
+  clearBasicAuthFailures(ip);
 
   // Cookie 快到期时顺手续期；刚用 Basic 登录成功的请求也种一个长期 Cookie，
   // 这样浏览器输入一次密码后就不用反复弹窗。
@@ -559,7 +677,17 @@ const server = http.createServer((req, res) => {
   req.on("aborted", () => upstream.destroy());
   res.on("close", () => upstream.destroy());
   req.pipe(upstream);
-});
+};
+
+let server;
+try {
+  server = tlsOptions ? https.createServer(tlsOptions, handler) : http.createServer(handler);
+} catch (error) {
+  const reason = error instanceof Error ? error.message : String(error);
+  console.error(`${new Date().toISOString()} 无法创建局域网入口服务（TLS 证书/私钥可能损坏或与私钥不匹配）：${reason}`);
+  // 同样按配置错误退出，交给服务管理器报错，不无限重试。
+  process.exit(78);
+}
 
 server.requestTimeout = 0;
 server.headersTimeout = 60_000;
@@ -568,7 +696,7 @@ server.keepAliveTimeout = 65_000;
 
 server.listen(port, host, () => {
   const now = new Date().toISOString();
-  console.log(`${now} lan-proxy listening on http://${host}:${port} -> http://${upstreamHost}:${upstreamPort}`);
+  console.log(`${now} lan-proxy listening on ${scheme}://${host}:${port} -> http://${upstreamHost}:${upstreamPort}`);
 });
 
 function shutdown(signal) {

@@ -125,6 +125,34 @@ test("callAgyText：拼接 system prompt，argv 带 --model，stdin 是 stream-j
   assert.equal(payload.message.content, "你是审阅者\n\n结论：PASS");
 });
 
+test("callAgyText：子进程环境去掉服务端凭据，保留 PATH/HOME", async () => {
+  let captured: AgyRunInput | undefined;
+  await callAgyText(
+    {
+      findAgy: () => "/opt/agy",
+      env: {
+        PATH: "/usr/bin",
+        HOME: "/home/test",
+        QUBIUS_AUTH_TOKEN: "qubius-token-value",
+        ANTHROPIC_API_KEY: "anthropic-key-value",
+        GITEA_TOKEN: "gitea-token-value",
+      },
+      runner: runner({
+        stdout: stdoutOf([{ event: "result", result: { status: "SUCCESS", response: "好" } }]),
+      }, (value) => {
+        captured = value;
+      }),
+    },
+    input(),
+  );
+  assert.ok(captured);
+  assert.equal(captured.env.PATH, "/usr/bin");
+  assert.equal(captured.env.HOME, "/home/test");
+  for (const name of ["QUBIUS_AUTH_TOKEN", "ANTHROPIC_API_KEY", "GITEA_TOKEN"]) {
+    assert.equal(captured.env[name], undefined, name);
+  }
+});
+
 test("agyTextOnlySettings：拒绝文件、命令、网络和 MCP 操作", () => {
   const parsed = JSON.parse(agyTextOnlySettings()) as {
     permissions: { allow: string[]; ask: string[]; deny: string[] };

@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 import { sha256Hex } from "./canonical.js";
@@ -260,6 +261,13 @@ export interface CandidateRunResult {
   dryRunStdoutSha: string | null;
   /** 已脱敏的 dry-run stdout，用于展示。 */
   dryRunStdout: string;
+  /** `edgectl render` 的结果；validate 失败时为占位结果。 */
+  render: CliResult;
+  /**
+   * CLI 自己渲染出的 `vps.managed.Caddyfile` 原文（含密钥；调用方只能用于
+   * 计算/splice，写盘前必须脱敏）。失败或缺少文件时为 null。
+   */
+  renderText: string | null;
 }
 
 function skippedCli(argv: string[]): CliResult {
@@ -267,8 +275,47 @@ function skippedCli(argv: string[]): CliResult {
 }
 
 /**
- * 在注册表同目录写候选文件，依次执行 `validate --strict` 和
- * `apply-vps --dry-run`。validate 失败时直接跳过 dry-run（不浪费一次 CLI/ssh），
+ * `edgectl render --config <candidate> --output <tmpdir>` 读取 CLI 自己渲染的
+ * 托管块。用词：CLI 用 apply-vps 时写远端的正是这份内容，CLI 模式必须拿它对
+ * expectedRemoteContent 做校验，否则 native 与 CLI 的渲染分叉会让 sha 永远不一致。
+ */
+function runRenderCandidate(
+  candidate: string,
+  options: CliOptions,
+): { result: CliResult; text: string | null } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qubius-edge-render-"));
+  try {
+    const { result } = runCli(options, ["render", "--config", candidate, "--output", dir]);
+    if (!result.ok) return { result, text: null };
+    try {
+      return {
+        result,
+        text: fs.readFileSync(path.join(dir, "vps.managed.Caddyfile"), "utf8"),
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        result: {
+          ...result,
+          ok: false,
+          stderr: redactText(`读取 edgectl render 输出失败：${message}`, options.secrets),
+        },
+        text: null,
+      };
+    }
+  } finally {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // 临时目录清理失败不影响结果。
+    }
+  }
+}
+
+/**
+ * 在注册表同目录写候选文件，依次执行 `validate --strict`、
+ * `apply-vps --dry-run`，以及 `render` 读取 CLI 自己会写入远端的托管块。
+ * validate 失败时直接跳过 dry-run 和 render（不浪费一次 CLI/ssh），
  * 候选文件在返回前删除（finally），异常路径同样清理。
  */
 export function runDryRunCandidate(
@@ -291,6 +338,8 @@ export function runDryRunCandidate(
           dryRunSkipped: true,
           dryRunStdoutSha: null,
           dryRunStdout: "",
+          render: skippedCli(["--skipped", "render", "--config", candidate]),
+          renderText: null,
         };
       }
       const { result: dryRun, rawStdout } = runCli(options, [
@@ -299,12 +348,15 @@ export function runDryRunCandidate(
         "--config",
         candidate,
       ]);
+      const rendered = runRenderCandidate(candidate, options);
       return {
         validate,
         dryRun,
         dryRunSkipped: false,
         dryRunStdoutSha: sha256Hex(rawStdout),
         dryRunStdout: redactText(rawStdout, options.secrets),
+        render: rendered.result,
+        renderText: rendered.text,
       };
     },
   );

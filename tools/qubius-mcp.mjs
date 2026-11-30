@@ -214,7 +214,8 @@ async function callTool(id, params, client) {
   if (typeof name !== "string" || !name) {
     return fail(id, -32602, "tools/call 缺少工具名");
   }
-  const handler = HANDLERS[name];
+  // 不能用 HANDLERS[name] 直接取：constructor、toString 等原型属性会被当成工具。
+  const handler = hasOwn(HANDLERS, name) ? HANDLERS[name] : undefined;
   if (!handler) return fail(id, -32602, `未知工具：${name}`);
 
   const args = params.arguments && typeof params.arguments === "object"

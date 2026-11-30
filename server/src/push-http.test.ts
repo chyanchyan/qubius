@@ -56,7 +56,9 @@ async function startHarness(options: { withPush?: boolean } = {}): Promise<Harne
   const send: PushSender = async (subscription, payload) => {
     sent.push({ subscription, payload });
   };
-  const push = withPush ? new PushService(dataDir, { send }) : undefined;
+  // 同步解析到公网地址：订阅时立即校验并落盘，测试不访问真实 DNS。
+  const resolver = () => [{ address: "93.184.216.34" }];
+  const push = withPush ? new PushService(dataDir, { send, resolver }) : undefined;
   const server = createAppServer({
     config,
     store,
@@ -133,6 +135,27 @@ test("推送接口：公钥、订阅、退订和测试发送", async () => {
     const afterDelete = await json(`${harness.url}/api/push`);
     assert.equal(afterDelete.status, 200);
     assert.equal(afterDelete.body.count, 0);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("私网/元数据推送地址在订阅时返回 400", async () => {
+  const harness = await startHarness();
+  try {
+    for (const endpoint of [
+      "https://10.0.0.5/sub",
+      "https://169.254.169.254/latest/meta-data",
+      "https://[::1]/sub",
+    ]) {
+      const subscribed = await json(`${harness.url}/api/push/subscriptions`, {
+        method: "POST",
+        body: JSON.stringify({ ...VALID_SUBSCRIPTION, endpoint }),
+      });
+      assert.equal(subscribed.status, 400, endpoint);
+      assert.match(String(subscribed.body.error), /[一-鿿]/, endpoint);
+    }
+    assert.equal(harness.push?.status().count, 0);
   } finally {
     await harness.close();
   }

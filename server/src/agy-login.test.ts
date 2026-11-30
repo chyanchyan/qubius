@@ -8,6 +8,7 @@ import {
   type LoginProcess,
   type LoginSpawn,
 } from "./agy-login.js";
+import { MAX_LOGIN_OUTPUT } from "./login-process.js";
 
 class FakeStream {
   private listeners: Array<(chunk: string) => void> = [];
@@ -174,6 +175,84 @@ test("complete：无效 id 或空授权码返回失败", async () => {
   const empty = await manager.complete(started.id, "   ");
   assert.equal(empty.ok, false);
   assert.match(empty.detail, /授权码/);
+});
+
+test("start：登录子进程环境去掉服务端凭据，PATH 保留", async () => {
+  const proc = new FakeProcess();
+  let captured: { argv: string[]; env: NodeJS.ProcessEnv } | undefined;
+  const manager = new AgyLoginManager({
+    findAgy: () => "/opt/agy",
+    spawn: (args) => {
+      captured = args;
+      return proc;
+    },
+    env: {
+      PATH: "/usr/bin",
+      QUBIUS_AUTH_TOKEN: "qubius-token-value",
+      ANTHROPIC_API_KEY: "anthropic-key-value",
+    },
+  });
+  const pending = manager.start();
+  proc.stdout.emit(prompt());
+  await pending;
+  assert.ok(captured);
+  assert.equal(captured.env.PATH, "/usr/bin");
+  assert.equal(captured.env.QUBIUS_AUTH_TOKEN, undefined);
+  assert.equal(captured.env.ANTHROPIC_API_KEY, undefined);
+  manager.cancelAll();
+});
+
+test("start：最多 3 个进行中登录，第 4 个直接拒绝", async () => {
+  const procs: FakeProcess[] = [];
+  const manager = new AgyLoginManager({
+    findAgy: () => "/opt/agy",
+    spawn: () => {
+      const proc = new FakeProcess();
+      procs.push(proc);
+      return proc;
+    },
+  });
+  try {
+    const started = [];
+    for (let index = 0; index < 3; index += 1) {
+      const pending = manager.start();
+      procs.at(-1)!.stdout.emit(prompt());
+      started.push(await pending);
+    }
+    await assert.rejects(manager.start(), /同时进行的登录过多/);
+    // 取消一个后释放名额。
+    await manager.cancel(started[0]!.id);
+    const pending = manager.start();
+    procs.at(-1)!.stdout.emit(prompt());
+    assert.ok((await pending).id);
+  } finally {
+    manager.cancelAll();
+  }
+});
+
+test("输出上限：只保留尾部，仍能提取 URL 和失败原因", async () => {
+  const proc = new FakeProcess();
+  const { manager } = managerWith(proc);
+  const pending = manager.start();
+  proc.stdout.emit("x".repeat(MAX_LOGIN_OUTPUT + 10_000));
+  proc.stdout.emit(prompt());
+  const started = await pending;
+  assert.equal(started.url, LOGIN_URL);
+  const active = manager as unknown as {
+    active: Map<string, { stdout: string; stderr: string }>;
+  };
+  const entry = active.active.get(started.id);
+  assert.ok(entry);
+  assert.ok(entry.stdout.length <= MAX_LOGIN_OUTPUT);
+
+  const done = manager.complete(started.id, "code");
+  proc.stderr.emit("e".repeat(MAX_LOGIN_OUTPUT + 5_000));
+  proc.stderr.emit("invalid_grant\n");
+  proc.emitClose(1);
+  const result = await done;
+  assert.equal(result.ok, false);
+  assert.match(result.detail, /invalid_grant/);
+  assert.ok(entry.stderr.length <= MAX_LOGIN_OUTPUT);
 });
 
 test("cancel：结束挂起的 complete 并杀掉进程", async () => {

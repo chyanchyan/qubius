@@ -892,8 +892,12 @@ export function DeployPage() {
     setFormError("");
     try {
       const result = await resetAuthTokenApi();
-      // 先更新浏览器令牌，避免重置后页面自己的请求收到 401。
-      writeApiToken(result.token);
+      // 先更新浏览器令牌，避免重置后页面自己的请求收到 401；等待 Cookie 写入
+      // 完成（或失败）再继续，别让后续刷新/请求抢在登录请求之前。
+      const cookieWritten = await writeApiToken(result.token);
+      if (!cookieWritten) {
+        setFormError("令牌已重置，但浏览器登录 Cookie 写入失败，请重新粘贴令牌。");
+      }
       update({ authMode: "custom", authToken: "", authTokenSet: true });
       setResetSecret({
         title: "新的 API 访问令牌",

@@ -5,7 +5,9 @@ import test from "node:test";
 import {
   CursorLoginManager,
   extractCursorLoginUrl,
+  MAX_RETAINED_LOGINS,
 } from "./cursor-login.js";
+import { MAX_LOGIN_OUTPUT } from "./login-process.js";
 import type { LoginProcess, LoginSpawn } from "./login-process.js";
 
 class FakeStream {
@@ -120,6 +122,105 @@ test("start：更新提示和登录链接分块到达时，等真正的授权链
   proc.stdout.emit(`\nOpen a browser and navigate to this link: ${LOGIN_URL}`);
   const started = await pending;
   assert.equal(started.url, LOGIN_URL);
+});
+
+test("start：登录子进程环境去掉服务端凭据，PATH 保留", async () => {
+  const proc = new FakeProcess();
+  const { manager, getCaptured } = managerWith(proc, {
+    PATH: "/usr/bin",
+    QUBIUS_AUTH_TOKEN: "qubius-token-value",
+    ANTHROPIC_API_KEY: "anthropic-key-value",
+  });
+  const pending = manager.start();
+  proc.stdout.emit(prompt());
+  await pending;
+  const captured = getCaptured();
+  assert.ok(captured);
+  assert.equal(captured.env.PATH, "/usr/bin");
+  assert.equal(captured.env.NO_OPEN_BROWSER, "1");
+  assert.equal(captured.env.QUBIUS_AUTH_TOKEN, undefined);
+  assert.equal(captured.env.ANTHROPIC_API_KEY, undefined);
+});
+
+test("start：最多 3 个进行中登录，第 4 个直接拒绝；完成后释放名额", async () => {
+  const procs: FakeProcess[] = [];
+  const manager = new CursorLoginManager({
+    findCursor: () => "/opt/cursor-agent",
+    spawn: () => {
+      const proc = new FakeProcess();
+      procs.push(proc);
+      return proc;
+    },
+  });
+  try {
+    for (let index = 0; index < 3; index += 1) {
+      const pending = manager.start();
+      procs.at(-1)!.stdout.emit(prompt());
+      await pending;
+    }
+    await assert.rejects(manager.start(), /同时进行的登录过多/);
+    // 第一个登录结束后结果仍保留在 map 里，但不再占用并发名额。
+    procs[0]!.emitClose(0);
+    const pending = manager.start();
+    procs.at(-1)!.stdout.emit(prompt());
+    assert.ok((await pending).id);
+  } finally {
+    manager.cancelAll();
+  }
+});
+
+test("结果保留上限：已完成条目超过上限时淘汰最旧", async () => {
+  const procs: FakeProcess[] = [];
+  const manager = new CursorLoginManager({
+    findCursor: () => "/opt/cursor-agent",
+    spawn: () => {
+      const proc = new FakeProcess();
+      procs.push(proc);
+      return proc;
+    },
+  });
+  try {
+    const ids: string[] = [];
+    for (let index = 0; index < MAX_RETAINED_LOGINS + 5; index += 1) {
+      const pending = manager.start();
+      const proc = procs.at(-1)!;
+      proc.stdout.emit(prompt());
+      const started = await pending;
+      ids.push(started.id);
+      proc.emitClose(0);
+    }
+    const active = manager as unknown as { active: Map<string, unknown> };
+    // 已完成条目按上限保留，最旧的被淘汰，最新的仍可轮询到结果。
+    assert.equal(active.active.size, MAX_RETAINED_LOGINS);
+    assert.equal(manager.status(ids[0]!).status, "expired");
+    assert.equal(manager.status(ids.at(-1)!).status, "success");
+  } finally {
+    manager.cancelAll();
+  }
+});
+
+test("输出上限：只保留尾部，仍能提取 URL 和错误尾部", async () => {
+  const proc = new FakeProcess();
+  const { manager } = managerWith(proc);
+  const pending = manager.start();
+  proc.stdout.emit("x".repeat(MAX_LOGIN_OUTPUT + 10_000));
+  proc.stdout.emit(prompt());
+  const started = await pending;
+  assert.equal(started.url, LOGIN_URL);
+  const active = manager as unknown as {
+    active: Map<string, { stdout: string; stderr: string }>;
+  };
+  const entry = active.active.get(started.id);
+  assert.ok(entry);
+  assert.ok(entry.stdout.length <= MAX_LOGIN_OUTPUT);
+
+  proc.stderr.emit("e".repeat(MAX_LOGIN_OUTPUT + 5_000));
+  proc.stderr.emit("Login failed or timed out\n");
+  proc.emitClose(1);
+  const status = manager.status(started.id);
+  assert.equal(status.status, "error");
+  assert.match(status.detail ?? "", /Login failed or timed out/);
+  assert.ok(entry.stderr.length <= MAX_LOGIN_OUTPUT);
 });
 
 test("start：拿到 URL 前进程退出会报错", async () => {

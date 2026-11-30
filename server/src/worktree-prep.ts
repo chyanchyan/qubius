@@ -1,7 +1,9 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { childEnv, redactEnvValues } from "./child-env.js";
 import type { ProjectConfig, WorktreeConfig } from "./config.js";
+import { redactGitCredentials } from "./worktree.js";
 
 /**
  * 新 worktree 创建后的准备步骤：
@@ -152,6 +154,7 @@ function runGit(projectPath: string, args: string[]): Promise<GitResult> {
     const child = spawn("git", ["-C", projectPath, ...args], {
       stdio: ["ignore", "ignore", "pipe"],
       windowsHide: true,
+      env: childEnv(process.env),
     });
     let stderr = "";
     child.stderr?.on("data", (chunk: Buffer) => {
@@ -184,7 +187,9 @@ async function isIgnored(projectPath: string, relativePath: string): Promise<boo
   if (result.code === 0) return true;
   if (result.code === 1) return false;
   throw new Error(
-    `git check-ignore 检查 ${relativePath} 失败（退出码 ${result.code}）：${result.stderr.trim()}`,
+    `git check-ignore 检查 ${relativePath} 失败（退出码 ${result.code}）：${
+      redactEnvValues(redactGitCredentials(result.stderr.trim()))
+    }`,
   );
 }
 
@@ -263,10 +268,17 @@ async function linkSharedDirectories(
   }
 }
 
+/** 子进程输出/命令回显前统一脱敏：先去掉 URL 内嵌凭证，再替换敏感环境变量值。 */
+function redactChildText(text: string): string {
+  return redactEnvValues(redactGitCredentials(text));
+}
+
 function setupFailure(command: string, reason: string, output: Buffer): Error {
-  const tail = output.toString("utf8").trim();
+  // setup 命令可能把从服务进程继承的凭据值，或 npm ci / git clone 的
+  // https://user:token@... 输出打印出来；错误信息回显前统一脱敏。
+  const tail = redactChildText(output.toString("utf8").trim());
   return new Error(
-    `worktree setup 命令失败：${command}（${reason}）${tail ? `\n${tail}` : ""}`,
+    `worktree setup 命令失败：${redactChildText(command)}（${reason}）${tail ? `\n${tail}` : ""}`,
   );
 }
 
@@ -289,6 +301,7 @@ function killProcessTree(child: ChildProcess): void {
       const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
         stdio: "ignore",
         windowsHide: true,
+        env: childEnv(process.env),
       });
       killer.on("error", () => {
         try {
@@ -330,7 +343,8 @@ function runSetup(command: string, cwd: string, timeoutSeconds: number): Promise
     const child = spawn(command, {
       shell: true,
       cwd,
-      env: process.env,
+      // setup 是项目配置里的任意命令，不能让它看到服务进程的凭据。
+      env: childEnv(process.env),
       detached,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
@@ -357,7 +371,9 @@ function runSetup(command: string, cwd: string, timeoutSeconds: number): Promise
     child.stdout?.on("data", append);
     child.stderr?.on("data", append);
     child.on("error", (error) => {
-      finish(new Error(`worktree setup 命令无法启动：${command}：${messageOf(error)}`));
+      finish(new Error(
+        `worktree setup 命令无法启动：${redactChildText(command)}：${redactChildText(messageOf(error))}`,
+      ));
     });
     child.on("close", (code, signal) => {
       if (timedOut) {

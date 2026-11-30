@@ -23,6 +23,20 @@ function errorText(reason: unknown, fallback: string): string {
   return reason instanceof Error && reason.message ? reason.message : fallback;
 }
 
+/**
+ * 只把 http/https 链接渲染成可点击的外链：服务端已经做过协议白名单，
+ * 前端再兜一层，避免历史数据或其它注入路径把 javascript:/data: 变成 href。
+ */
+function safeHttpUrl(value?: string): string | undefined {
+  if (!value) return undefined;
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:" || url.protocol === "https:" ? url.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function stateLabel(state?: string): string {
   switch ((state ?? "").toLowerCase()) {
     case "open":
@@ -377,8 +391,9 @@ export function PullRequestPanel({ sessionId }: { sessionId: string }) {
   const merge = mergeableLabel(status?.mergeable);
   const failedChecks = status?.checks.filter(isFailedCheck) ?? [];
   const showMonitor = status?.supported !== false;
+  const statusUrl = safeHttpUrl(status?.url);
   // 创建成功但随后读取状态失败时，服务端仍会带 created + url；保留链接入口。
-  const showCreatedLink = status?.exists === false && status.created === true && Boolean(status.url);
+  const showCreatedLink = status?.exists === false && status.created === true && Boolean(statusUrl);
 
   return (
     <section className="pr-panel" aria-label="PR/MR">
@@ -422,8 +437,8 @@ export function PullRequestPanel({ sessionId }: { sessionId: string }) {
           {status.exists && (
             <div className="pr-summary">
               <div className="pr-title-row">
-                {status.url ? (
-                  <a className="pr-link" href={status.url} target="_blank" rel="noreferrer">
+                {statusUrl ? (
+                  <a className="pr-link" href={statusUrl} target="_blank" rel="noreferrer">
                     {status.number ? `#${status.number} ` : ""}
                     {status.title || "查看 PR/MR"}
                   </a>
@@ -445,11 +460,12 @@ export function PullRequestPanel({ sessionId }: { sessionId: string }) {
                 <ul className="pr-checks">
                   {status.checks.map((check, index) => {
                     const tone = checkTone(check);
+                    const checkUrl = safeHttpUrl(check.url);
                     return (
                       <li key={`${check.name}-${index}`} className={`pr-check ${tone}`}>
                         <span className="pr-check-dot" aria-hidden="true" />
-                        {check.url ? (
-                          <a className="pr-check-name" href={check.url} target="_blank" rel="noreferrer">
+                        {checkUrl ? (
+                          <a className="pr-check-name" href={checkUrl} target="_blank" rel="noreferrer">
                             {check.name}
                           </a>
                         ) : (
@@ -477,10 +493,10 @@ export function PullRequestPanel({ sessionId }: { sessionId: string }) {
             </div>
           )}
 
-          {showCreatedLink && (
+          {showCreatedLink && statusUrl && (
             <div className="pr-summary">
               <div className="pr-title-row">
-                <a className="pr-link" href={status.url} target="_blank" rel="noreferrer">
+                <a className="pr-link" href={statusUrl} target="_blank" rel="noreferrer">
                   {status.number ? `#${status.number} ` : ""}
                   {status.title || "查看 PR/MR"}
                 </a>

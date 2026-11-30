@@ -862,63 +862,70 @@ export const SUBAGENT_LABEL: Record<Subagent["status"], string> = {
 
 /** 本地保存的 API 访问令牌（服务端启用 auth 时才需要）。 */
 export const API_TOKEN_KEY = "qubius.apiToken";
-/** 同令牌的 cookie 名；浏览器原生请求不便加头时靠它。 */
+/** 同令牌的 cookie 名；服务端用 HttpOnly 写入，前端读不到也不该读。 */
 export const API_TOKEN_COOKIE = "qubius_token";
 /** 任一请求收到 401 时在 window 上广播，App 据此弹出令牌输入框。 */
 export const UNAUTHORIZED_EVENT = "qubius:unauthorized";
 
-/* 没有 localStorage（node 测试、隐私模式写入失败）时退回内存，
-   同一页面内的后续请求仍然能带上令牌。 */
+/*
+ * 令牌只保存在模块内存里：页面刷新后靠服务端写入的 HttpOnly Cookie 认证，
+ * EventSource 也会自动带 Cookie。这样 localStorage 里不再有可被 XSS 读走的令牌。
+ */
 let memoryApiToken = "";
 
-/** 读取访问令牌：优先 localStorage，取不到时退回本页内存。 */
+/** 读取访问令牌：只读本页内存；刷新后为空，由 Cookie 承担认证。 */
 export function readApiToken(): string {
-  try {
-    if (typeof localStorage !== "undefined") {
-      const stored = localStorage.getItem(API_TOKEN_KEY);
-      if (stored !== null) return stored;
-    }
-  } catch {
-    // 存储不可用（隐私模式等）时继续用内存值。
-  }
   return memoryApiToken;
 }
 
+/** 登录/登出请求的超时；避免离线或坏网络时 TokenPrompt 一直转圈。 */
+const AUTH_COOKIE_TIMEOUT_MS = 10_000;
+
 /**
- * 保存访问令牌：trim 后写入 localStorage、同名 cookie 和内存。
- * 空字符串表示清除；没有 document 时只更新内存。
+ * 保存或清除访问令牌：只更新内存，并异步让服务端写入/清除 HttpOnly Cookie。
+ * 空字符串表示登出（POST /api/auth/logout）。
+ * 返回是否成功（HTTP 2xx）；网络失败/超时返回 false，不抛出。
+ * 失败时会清空内存令牌：否则错误的 X-Qubius-Token 头会遮住仍然有效的 Cookie。
+ * 同步调用方可以忽略返回值，需要刷新页面时则应 await。
  */
-export function writeApiToken(token: string): void {
+export async function writeApiToken(token: string): Promise<boolean> {
   const value = token.trim();
   memoryApiToken = value;
-  try {
-    if (typeof localStorage !== "undefined") {
-      if (value) localStorage.setItem(API_TOKEN_KEY, value);
-      else localStorage.removeItem(API_TOKEN_KEY);
-    }
-  } catch {
-    // 存储失败不影响本页使用。
+  if (typeof fetch !== "function") {
+    memoryApiToken = "";
+    return false;
   }
-  if (typeof document === "undefined") return;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), AUTH_COOKIE_TIMEOUT_MS);
   try {
-    let cookie = `${API_TOKEN_COOKIE}=${encodeURIComponent(value)}; Path=/; SameSite=Strict`;
-    if (typeof window !== "undefined" && window.location?.protocol === "https:") cookie += "; Secure";
-    if (!value) cookie += "; Max-Age=0";
-    document.cookie = cookie;
+    const response = await fetch(value ? "/api/auth/login" : "/api/auth/logout", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(value ? { token: value } : {}),
+      // 同源请求默认会带上/接收 Cookie；显式写出来避免被调用方 init 覆盖。
+      credentials: "same-origin",
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      memoryApiToken = "";
+      return false;
+    }
+    return true;
   } catch {
-    // 令牌含孤立代理项时 encodeURIComponent 会抛 URIError；cookie 种不上，
-    // 但请求头仍可用，内存/localStorage 已在上方更新，下次启动还会再试。
+    // 认证关闭（401）、超时或网络失败：清空内存，交给调用方决定是否提示。
+    memoryApiToken = "";
+    return false;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
 /**
- * 浏览器重启后会话 cookie 可能已经丢失，而 EventSource 不能自定义请求头，
- * 只能靠 cookie；启动时用已保存的令牌重新种一次。没有令牌或没有 document
- * 时安全地什么都不做。
+ * 兼容旧导出：Cookie 改由服务端在登录时写入，这里不再需要前端种 Cookie。
+ * 保留空实现，避免旧代码引用时报错。
  */
 export function ensureApiTokenCookie(): void {
-  const token = readApiToken();
-  if (token) writeApiToken(token);
+  // no-op
 }
 
 const REQUEST_TIMEOUT_MS = 15_000;
