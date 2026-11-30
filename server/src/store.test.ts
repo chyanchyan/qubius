@@ -2890,7 +2890,7 @@ test("列表/Board 帧按结束时间裁剪，长任务和失败条目不会丢�
     assert.equal(latest.subagents.some((item) => item.taskId === "fast-0"), true);
     assert.equal(latest.subagents.some((item) => item.taskId === "fast-1"), false);
 
-    // 后台 shell 任务同样只在列表/Board 帧裁剪，详情仍完整。
+    // 后台 shell 任务不进列表/Board 帧，只带计数；详情仍完整。
     for (let index = 0; index < 25; index += 1) {
       const taskId = `bg-${index}`;
       startTask(taskId, `bg-start-${index}`, "2026-01-01T04:00:00.000Z", "local_bash");
@@ -2898,9 +2898,14 @@ test("列表/Board 帧按结束时间裁剪，长任务和失败条目不会丢�
     }
     const listedWithBackground = store.list()[0];
     assert.ok(listedWithBackground);
-    assert.equal(listedWithBackground.backgroundTasks?.length, 20);
-    assert.equal(listedWithBackground.backgroundTasks?.some((item) => item.taskId === "bg-0"), false);
-    assert.equal(listedWithBackground.backgroundTasks?.some((item) => item.taskId === "bg-24"), true);
+    assert.equal(listedWithBackground.backgroundTasks, undefined);
+    assert.deepEqual(listedWithBackground.backgroundTaskCounts, {
+      running: 0,
+      completed: 25,
+      failed: 0,
+      stopped: 0,
+      total: 25,
+    });
     assert.equal(store.detailSummary("s1").backgroundTasks?.length, 25);
   } finally {
     await store.flush().catch(() => undefined);

@@ -453,12 +453,12 @@ export class Store {
   private summaryOf(session: SessionCore, detail: boolean, compact = false): SessionSummary {
     const summary = toSummary(session, detail);
     if (compact) {
-      // 只有列表/Board 广播帧做裁剪：长会话积累的历史子任务/后台命令会无限
-      // 撑大每次广播。详情读取（summary(id, true)/detailSummary/detailSlice）
-      // 必须保留完整历史，否则前端“显示更早/全部”和 workflow-progress 统计
-      // 会永久丢数据；落盘和归档同样保留完整数组。
+      // 只有列表/Board 广播帧做裁剪：长会话积累的历史子任务会无限撑大每次
+      // 广播。后台任务数组本身不进列表帧（只带 backgroundTaskCounts），详情
+      // 读取（summary(id, true)/detailSummary/detailSlice）必须保留完整历史，
+      // 否则前端“显示更早/全部”和 workflow-progress 统计会永久丢数据；
+      // 落盘和归档同样保留完整数组。
       summary.subagents = capEndedInSummary(summary.subagents);
-      if (summary.backgroundTasks) summary.backgroundTasks = capEndedInSummary(summary.backgroundTasks);
     }
     const tokensPerSecond = Math.round(this.tokenRates.get(session.id)?.rate() ?? 0);
     if (tokensPerSecond > 0) summary.tokensPerSecond = tokensPerSecond;
