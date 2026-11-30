@@ -78,6 +78,7 @@ import { MAX_DISCUSSION_PARTICIPANTS, MAX_DISCUSSION_ROUNDS } from "./discussion
 import { MAX_ROLE_ROUNDS } from "./prl-role.js";
 import type { ScheduleRunner, ScheduleStore } from "./schedules.js";
 import { AgyLoginManager } from "./agy-login.js";
+import { CursorLoginManager } from "./cursor-login.js";
 import type { ArchiveSweeper } from "./retention.js";
 import { readSecondaryStatus, startSecondaryAction } from "./secondary.js";
 import { readSubagentTranscript } from "./subagent-detail.js";
@@ -453,6 +454,8 @@ export function createAppServer(options: {
   scheduleRunner?: ScheduleRunner;
   /** agy 登录编排；未注入时登录接口返回 503。 */
   agyLogin?: AgyLoginManager;
+  /** cursor 登录编排；未注入时登录接口返回 503。 */
+  cursorLogin?: CursorLoginManager;
   batchWatches?: BatchWatchManager;
   /** 配置文件不存在（冷启动）时为 true，部署页据此引导填写。 */
   setupRequired?: boolean;
@@ -946,6 +949,31 @@ export function createAppServer(options: {
       const body = asRecord(await readJson(req));
       const id = typeof body.id === "string" ? body.id.trim() : "";
       await ctx.agyLogin.cancel(id);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+    if (url.pathname === "/api/settings/cursor-login" && method === "POST") {
+      if (!ctx.cursorLogin) throw new HttpError(503, "cursor 登录不可用");
+      try {
+        sendJson(res, 200, await ctx.cursorLogin.start());
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : "无法开始 cursor 登录");
+      }
+      return;
+    }
+    if (url.pathname === "/api/settings/cursor-login/status" && method === "GET") {
+      if (!ctx.cursorLogin) throw new HttpError(503, "cursor 登录不可用");
+      const id = url.searchParams.get("id")?.trim() ?? "";
+      if (!id) throw new HttpError(400, "缺少登录会话 id");
+      sendJson(res, 200, ctx.cursorLogin.status(id));
+      return;
+    }
+    if (url.pathname === "/api/settings/cursor-login/cancel" && method === "POST") {
+      if (!ctx.cursorLogin) throw new HttpError(503, "cursor 登录不可用");
+      const body = asRecord(await readJson(req));
+      const id = typeof body.id === "string" ? body.id.trim() : "";
+      if (!id) throw new HttpError(400, "缺少登录会话 id");
+      await ctx.cursorLogin.cancel(id);
       sendJson(res, 200, { ok: true });
       return;
     }

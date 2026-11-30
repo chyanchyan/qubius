@@ -15,8 +15,10 @@ import type { TokenUsage } from "./types.js";
  * 2. `--mode ask` 只做问答/只读行为，不进入 agent 模式。
  * 3. 进程放在独立进程组里，超时/中止整组杀掉。
  *
- * 认证用 CURSOR_API_KEY（优先用配置里的 API key，否则继承服务环境变量）。
- * 因为配置目录是隔离的，cursor-agent 的交互登录状态不会被读取。
+ * 认证用 CURSOR_API_KEY（优先用配置里的 API key，否则继承服务环境变量），
+ * 也可以不填 key，在设置页完成 `cursor-agent login` 的浏览器登录。登录凭据
+ * 由 Cursor CLI 写到用户级凭据文件（Linux 是 `$XDG_CONFIG_HOME/cursor/auth.json`，
+ * macOS 在钥匙串），不在 CURSOR_CONFIG_DIR 里，所以隔离配置目录不影响读取登录。
  *
  * 官方无头调用：`cursor-agent -p <prompt> --mode ask --output-format
  * stream-json --trust --model <id>`，stdout 是 NDJSON，最后一条 result
@@ -317,10 +319,10 @@ function isAuthText(text: string): boolean {
   return /auth|login|api[ _-]?key|unauthorized|not logged in|invalid key|401/i.test(text);
 }
 
+const LOGIN_HINT = "请在设置页的「问答模型登录」里登录 Cursor，或给 Cursor 接口填 API key / 设置 CURSOR_API_KEY";
+
 function authNote(text: string): string {
-  return isAuthText(text)
-    ? "（未登录或 API key 无效：请在设置页给 Cursor 接口填 API key，或在服务环境里设置 CURSOR_API_KEY）"
-    : "";
+  return isAuthText(text) ? `（未登录或 API key 无效：${LOGIN_HINT}）` : "";
 }
 
 /** 控制提示词长度：Windows 命令行约 32k 字符；Unix 单个 argv 约 128KB。 */
@@ -406,7 +408,7 @@ export async function callCursorText(
   const text = ((fromResult ?? parsed.accumulated) || fallback).trim();
   if (!text) {
     if (isAuthText(stderr) || isAuthText(run.stdout)) {
-      throw new Error(`cursor-agent 未登录或 API key 无效${authNote(`${stderr}\n${run.stdout}`) || "：请在设置页给 Cursor 接口填 API key，或在服务环境里设置 CURSOR_API_KEY"}`);
+      throw new Error(`cursor-agent 未登录或 API key 无效：${LOGIN_HINT}`);
     }
     const status = result && typeof result.status === "string" ? result.status : "";
     const detail = status && status !== "SUCCESS" ? `status=${status}` : "";

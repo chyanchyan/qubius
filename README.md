@@ -18,7 +18,7 @@ qubius 是一个自托管的 Claude Agent 网页控制台。它运行在你自�
 - **CLI 与 MCP**：`node tools/qubius.mjs` 可以在脚本里创建对话、发消息、等待结果；`node tools/qubius-mcp.mjs` 把 qubius 作为 MCP server 暴露给其他 agent。
 - **消息回滚与分叉**：每条用户消息的「⋯」菜单可以回滚到它之前（可同时按检查点恢复 agent 用编辑工具改过的文件）、编辑后重新发送，或分叉出一个保留这条消息及之前内容的新对话；git 项目分叉时会新建独立 worktree 和分支。
 - **状态一目了然**：排队、进行中、等待确认、本轮完成、失败、已停止。「总览」页按状态汇总所有项目的对话，等待确认的问题可以直接在列表里回答。
-- **多套模型接口**：在设置页保存多套 Anthropic 兼容、Gemini 或 Antigravity（agy）接口，每个对话可以随时切换接口、模型和 effort（`low` 到 `max`）。agy 走本机 Antigravity CLI 无头模式（无需 API key），cursor 走本机 Cursor CLI 无头模式（API key 可选，或用 `CURSOR_API_KEY`）；两者只做纯文本问答，可以作为普通对话的主模型（此时必须再选一个执行模型），也可以用于 prl-role 只读角色和多模型讨论，所有调用都被严格限制为纯文本问答。
+- **多套模型接口**：在设置页保存多套 Anthropic 兼容、Gemini 或 Antigravity（agy）接口，每个对话可以随时切换接口、模型和 effort（`low` 到 `max`）。agy 走本机 Antigravity CLI 无头模式（无需 API key），cursor 走本机 Cursor CLI 无头模式（可以在设置页完成浏览器登录，也可以填 API key 或设置 `CURSOR_API_KEY`）；两者只做纯文本问答，可以作为普通对话的主模型（此时必须再选一个执行模型），也可以用于 prl-role 只读角色和多模型讨论，所有调用都被严格限制为纯文本问答。
 - **工作流**：除普通模式外，内置 `prl`（并行开发加评审）、`ser`（串行开发加评审）和 `plan`（只出计划）三种工作流，并显示各单元的进度。
 - **后台任务**：agent 在后台运行的下载、安装等耗时命令会显示进度和输出，可以随时停止。
 - **附件与语音**：可以粘贴图片、附加文本文件；iPhone Safari 上可以按住麦克风说话输入。

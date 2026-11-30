@@ -34,6 +34,7 @@ import { createSdkTitleSummarizer } from "./session-title.js";
 import { createDiscussantDispatcher } from "./discussion.js";
 import { createRoleAgentDispatcher } from "./role-agent.js";
 import { AgyLoginManager } from "./agy-login.js";
+import { CursorLoginManager } from "./cursor-login.js";
 import { GeminiBridge } from "./gemini-bridge.js";
 import { findProvider, loadSettings, providerKind } from "./settings.js";
 import type { ProviderKind } from "./types.js";
@@ -416,6 +417,7 @@ try {
   console.warn(`无法写入 ${shutdownTokenFile}，Windows 部署将退回强制结束进程`, error);
 }
 const agyLogin = new AgyLoginManager();
+const cursorLogin = new CursorLoginManager();
 const server = createAppServer({
   config,
   store,
@@ -430,6 +432,7 @@ const server = createAppServer({
   schedules: scheduleStore,
   scheduleRunner,
   agyLogin,
+  cursorLogin,
   batchWatches: batchWatchManager,
   setupRequired,
   configFile,
@@ -488,6 +491,7 @@ async function shutdown(signal: string, exitCode: number): Promise<void> {
   scheduleRunner?.stop();
   batchWatchManager?.stop();
   agyLogin.cancelAll();
+  cursorLogin.cancelAll();
   runtime.beginShutdown();
   console.log(`收到 ${signal}，停止接收新请求`);
   // server.close 只停止接收新连接；SSE 这类长连接必须主动断开，否则会等满宽限。

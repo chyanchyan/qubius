@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import type { AgyLoginManager } from "./agy-login.js";
 import { BatchWatchManager, BatchWatchStore } from "./batch-watch.js";
+import type { CursorLoginManager } from "./cursor-login.js";
 import { DEFAULT_LIMITS, type AppConfig } from "./config.js";
 import { createAppServer } from "./http.js";
 import { Runtime } from "./runtime.js";
@@ -18,7 +19,10 @@ interface Harness {
   close: () => Promise<void>;
 }
 
-async function startHarness(agyLogin?: AgyLoginManager): Promise<Harness> {
+async function startHarness(
+  agyLogin?: AgyLoginManager,
+  cursorLogin?: CursorLoginManager,
+): Promise<Harness> {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "rc-agy-http-"));
   const dataDir = path.join(base, "data");
   fs.mkdirSync(dataDir, { recursive: true });
@@ -78,6 +82,7 @@ async function startHarness(agyLogin?: AgyLoginManager): Promise<Harness> {
     schedules: new ScheduleStore(dataDir),
     batchWatches,
     ...(agyLogin ? { agyLogin } : {}),
+    ...(cursorLogin ? { cursorLogin } : {}),
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address() as AddressInfo;
@@ -133,6 +138,55 @@ test("agy 登录接口：start/complete/cancel 路由", async () => {
     const cancelled = await post(`${harness.url}/api/settings/agy-login/cancel`, { id: "login-1" });
     assert.equal(cancelled.status, 200);
     assert.deepEqual(calls, ["login-1:abc", "cancel:login-1"]);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("cursor 登录接口：start/status/cancel 路由", async () => {
+  const calls: string[] = [];
+  const fake = {
+    start: async () => ({ id: "cursor-1", url: "https://cursor.com/loginDeepControl?challenge=x" }),
+    status: (id: string) => {
+      calls.push(`status:${id}`);
+      return { status: "success" as const, detail: "登录成功" };
+    },
+    cancel: async (id: string) => {
+      calls.push(`cancel:${id}`);
+    },
+  } as unknown as CursorLoginManager;
+  const harness = await startHarness(undefined, fake);
+  try {
+    const started = await post(`${harness.url}/api/settings/cursor-login`, {});
+    assert.equal(started.status, 200);
+    assert.deepEqual(await started.json(), {
+      id: "cursor-1",
+      url: "https://cursor.com/loginDeepControl?challenge=x",
+    });
+
+    const status = await fetch(`${harness.url}/api/settings/cursor-login/status?id=cursor-1`);
+    assert.equal(status.status, 200);
+    assert.deepEqual(await status.json(), { status: "success", detail: "登录成功" });
+
+    const missing = await fetch(`${harness.url}/api/settings/cursor-login/status`);
+    assert.equal(missing.status, 400);
+
+    const missingCancel = await post(`${harness.url}/api/settings/cursor-login/cancel`, {});
+    assert.equal(missingCancel.status, 400);
+
+    const cancelled = await post(`${harness.url}/api/settings/cursor-login/cancel`, { id: "cursor-1" });
+    assert.equal(cancelled.status, 200);
+    assert.deepEqual(calls, ["status:cursor-1", "cancel:cursor-1"]);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("cursor 登录接口：未注入编排器时返回 503", async () => {
+  const harness = await startHarness();
+  try {
+    const started = await post(`${harness.url}/api/settings/cursor-login`, {});
+    assert.equal(started.status, 503);
   } finally {
     await harness.close();
   }

@@ -794,6 +794,7 @@ const REQUEST_TIMEOUT_MS = 15_000;
 /** agy 登录要等浏览器授权和 token 交换，给服务端的 30s/60s 超时留出余量。 */
 const AGY_START_TIMEOUT_MS = 40_000;
 const AGY_COMPLETE_TIMEOUT_MS = 70_000;
+const CURSOR_LOGIN_START_TIMEOUT_MS = 40_000;
 // 大仓库的 diff、等待 agent 退出的 stop/delete 需要更长时间。
 const LONG_TIMEOUT_MS = 90_000;
 // 最多 4 张图片（base64 后约 27MB），慢网络上传需要更久。
@@ -1058,6 +1059,32 @@ export function completeAgyLogin(id: string, code: string, signal?: AbortSignal)
 
 export function cancelAgyLogin(id: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
   return request("/api/settings/agy-login/cancel", { method: "POST", body: JSON.stringify({ id }) }, signal);
+}
+
+export interface CursorLoginStart {
+  id: string;
+  url: string;
+}
+
+export type CursorLoginState = "pending" | "success" | "error" | "cancelled" | "expired";
+
+export interface CursorLoginStatus {
+  status: CursorLoginState;
+  detail?: string;
+}
+
+/** 起一次 cursor-agent 登录，返回需要在浏览器里打开的 Cursor 授权 URL。 */
+export function startCursorLogin(signal?: AbortSignal): Promise<CursorLoginStart> {
+  return request("/api/settings/cursor-login", { method: "POST" }, signal, CURSOR_LOGIN_START_TIMEOUT_MS);
+}
+
+/** 查询登录进度；浏览器里完成授权后服务端会返回 success。 */
+export function getCursorLoginStatus(id: string, signal?: AbortSignal): Promise<CursorLoginStatus> {
+  return request(`/api/settings/cursor-login/status?id=${encodeURIComponent(id)}`, undefined, signal);
+}
+
+export function cancelCursorLogin(id: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
+  return request("/api/settings/cursor-login/cancel", { method: "POST", body: JSON.stringify({ id }) }, signal);
 }
 
 export function getSessions(projectId: string, signal?: AbortSignal): Promise<{ sessions: Session[] }> {

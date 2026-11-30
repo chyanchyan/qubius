@@ -6,12 +6,14 @@ import {
   ARCHIVE_RETENTION_MIN,
   clampMaxConcurrent,
   cancelAgyLogin,
+  cancelCursorLogin,
   completeAgyLogin,
   DEFAULT_APPROVAL_TIMEOUT_MINUTES,
   DEFAULT_ARCHIVE_RETENTION_DAYS,
   DEFAULT_LIMITS,
   DEFAULT_MAX_CONCURRENT,
   EFFORTS,
+  getCursorLoginStatus,
   getSettings,
   isTextOnlyProviderKind,
   LIMIT_RANGES,
@@ -21,6 +23,7 @@ import {
   saveSettings,
   SETTINGS_SAVED_EVENT,
   startAgyLogin,
+  startCursorLogin,
   writeApiToken,
   type AgyLoginResult,
   type Effort,
@@ -365,6 +368,10 @@ export function SettingsPage() {
   const [agyLoginCode, setAgyLoginCode] = useState("");
   const [agyLoginBusy, setAgyLoginBusy] = useState(false);
   const [agyLoginResult, setAgyLoginResult] = useState<AgyLoginResult | null>(null);
+  /** cursor 登录：浏览器完成后由轮询自动收口，不需要贴授权码。 */
+  const [cursorLogin, setCursorLogin] = useState<{ id: string; url: string } | null>(null);
+  const [cursorLoginBusy, setCursorLoginBusy] = useState(false);
+  const [cursorLoginResult, setCursorLoginResult] = useState<AgyLoginResult | null>(null);
 
   const mounted = useRef(true);
 
@@ -374,6 +381,44 @@ export function SettingsPage() {
       mounted.current = false;
     };
   }, []);
+
+  /* cursor 登录在浏览器里完成后进程自己退出；这里轮询服务端状态，
+     拿到结果后收起登录提示。 */
+  useEffect(() => {
+    if (!cursorLogin) return;
+    let stopped = false;
+    /* 网络抖动、短暂 5xx 或服务重启不代表登录失败；连续失败几次再收口，
+       避免把仍在服务端进行的登录误报成失败。 */
+    let failures = 0;
+    const poll = async () => {
+      try {
+        const status = await getCursorLoginStatus(cursorLogin.id);
+        failures = 0;
+        if (stopped || !mounted.current || status.status === "pending") return;
+        setCursorLogin(null);
+        setCursorLoginResult(
+          status.status === "success"
+            ? { ok: true, detail: "登录成功" }
+            : { ok: false, detail: status.detail ?? "登录失败" },
+        );
+      } catch (reason) {
+        if (stopped || !mounted.current) return;
+        failures += 1;
+        if (failures < 3) return;
+        setCursorLogin(null);
+        setCursorLoginResult({
+          ok: false,
+          detail: `${readableError(reason, "查询登录状态失败")}；登录可能仍会在服务端完成`,
+        });
+      }
+    };
+    const timer = window.setInterval(() => void poll(), 2_000);
+    void poll();
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [cursorLogin]);
 
   useEffect(() => {
     getSettings().then((data) => {
@@ -515,6 +560,32 @@ export function SettingsPage() {
     setAgyLogin(null);
     setAgyLoginCode("");
     setAgyLoginResult(null);
+  }
+
+  async function onStartCursorLogin() {
+    if (cursorLoginBusy) return;
+    setCursorLoginBusy(true);
+    setCursorLoginResult(null);
+    try {
+      const started = await startCursorLogin();
+      if (mounted.current) setCursorLogin(started);
+    } catch (reason) {
+      if (mounted.current) setCursorLoginResult({ ok: false, detail: readableError(reason, "启动登录失败") });
+    } finally {
+      if (mounted.current) setCursorLoginBusy(false);
+    }
+  }
+
+  async function onCancelCursorLogin() {
+    if (cursorLogin) {
+      try {
+        await cancelCursorLogin(cursorLogin.id);
+      } catch {
+        // 服务端可能已经过期；本地照常收起。
+      }
+    }
+    setCursorLogin(null);
+    setCursorLoginResult(null);
   }
 
   async function onSave(event: FormEvent) {
@@ -1047,7 +1118,7 @@ export function SettingsPage() {
                   : provider.kind === "agy"
                     ? "先在下方「Antigravity（agy）登录」里登录；模型 ID 以 agy 中可用的为准。agy 可作为普通对话的主模型（此时必须再选一个执行模型），也可用于 prl-role 只读角色和多模型讨论；它本身不能调用工具，不能作为执行模型。"
                     : provider.kind === "cursor"
-                      ? "本机 cursor-agent 的模型 ID。需要 Cursor API key（填在这里或服务环境变量 CURSOR_API_KEY）；cursor 可作为普通对话的主模型（此时必须再选一个执行模型），也可用于 prl-role 只读角色和多模型讨论；它本身不能调用工具，不能作为执行模型。"
+                      ? "本机 cursor-agent 的模型 ID。可以在下方「Cursor 登录」里登录，或填 Cursor API key（这里或服务环境变量 CURSOR_API_KEY）；cursor 可作为普通对话的主模型（此时必须再选一个执行模型），也可用于 prl-role 只读角色和多模型讨论；它本身不能调用工具，不能作为执行模型。"
                       : "模型名会原样传给接口。"}
               </p>
             </div>
@@ -1322,6 +1393,39 @@ export function SettingsPage() {
         {agyLoginResult && (
           <Notice tone={agyLoginResult.ok ? "success" : "error"} onDismiss={() => setAgyLoginResult(null)}>
             {agyLoginResult.ok ? "登录成功" : agyLoginResult.detail}
+          </Notice>
+        )}
+      </article>
+      <article className="provider" aria-label="Cursor 登录">
+        <strong>Cursor 登录</strong>
+        <p className="muted">
+          Cursor 接口走本机 Cursor CLI。可以在这里完成 Cursor 账号登录，登录凭据只保存在这台开发机上；
+          也可以不登录，改为在接口配置里填 API key。
+          点「开始登录」后在浏览器里完成授权，页面会自动确认结果，不需要复制授权码。
+        </p>
+        {!cursorLogin ? (
+          <div className="actions">
+            <button type="button" className="btn" disabled={cursorLoginBusy} onClick={() => void onStartCursorLogin()}>
+              {cursorLoginBusy ? "正在开始…" : "开始登录"}
+            </button>
+          </div>
+        ) : (
+          <div className="stack">
+            <p className="muted">
+              <a href={cursorLogin.url} target="_blank" rel="noreferrer">在浏览器中打开 Cursor 登录页</a>
+              （如果链接点不开，复制地址到浏览器：{cursorLogin.url}）
+            </p>
+            <p className="muted">浏览器里显示登录完成后，这里会自动结束。等待中…</p>
+            <div className="actions">
+              <button type="button" className="btn" onClick={() => void onCancelCursorLogin()}>
+                取消
+              </button>
+            </div>
+          </div>
+        )}
+        {cursorLoginResult && (
+          <Notice tone={cursorLoginResult.ok ? "success" : "error"} onDismiss={() => setCursorLoginResult(null)}>
+            {cursorLoginResult.ok ? "登录成功" : cursorLoginResult.detail}
           </Notice>
         )}
       </article>
