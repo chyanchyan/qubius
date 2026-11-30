@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import {
   answerSession,
   deleteSession,
+  getArchiveStatus,
   getProjects,
   PHASE_LABEL,
   recheckArchiveTargets,
@@ -15,7 +16,7 @@ import { addPending, hasPending, removePending } from "../pending-actions";
 import { listAllSessions, patchSession } from "../api-sessions";
 import { Approval } from "./Approval";
 import { BranchBadge } from "./BranchBadge";
-import { ARCHIVE_RESTORE_NOTE, deleteDetail } from "../archive-copy";
+import { archiveRestoreNote, archiveWording, deleteDetail } from "../archive-copy";
 import { formatMessageFullTime, formatRelativeTime } from "../format";
 import { applySessionRemoved, applySessionUpdate, sortSessions } from "../overview-search";
 import {
@@ -119,6 +120,9 @@ function acceptsAfterDelete(
 
 export function OverviewPage({ go, children }: Props) {
   const [sessions, setSessions] = useState<Session[] | null>(null);
+  /* 服务端是否配置了归档目录；未开启（含加载失败）时按钮实际执行永久删除。 */
+  const [archiveEnabled, setArchiveEnabled] = useState(false);
+  const wording = archiveWording(archiveEnabled);
   /* 供归档确认后按最新列表复查 phase；ref 不参与依赖，避免 SSE 更新让回调重建。 */
   const sessionsRef = useRef<Session[] | null>(null);
   sessionsRef.current = sessions;
@@ -246,6 +250,24 @@ export function OverviewPage({ go, children }: Props) {
     refreshSessions();
     return () => abortRef.current?.abort();
   }, [loadProjects, refreshSessions]);
+
+  /* 只读加载归档开关：失败静默按未开启处理，避免把永久删除说成归档。 */
+  useEffect(() => {
+    let cancelled = false;
+    const controller = new AbortController();
+    getArchiveStatus(controller.signal)
+      .then((result) => {
+        if (cancelled) return;
+        setArchiveEnabled(result.archive.enabled === true);
+      })
+      .catch(() => {
+        /* 静默保留默认 false。 */
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, []);
 
   useEffect(() => {
     listErrorRef.current = listError;
@@ -410,9 +432,9 @@ export function OverviewPage({ go, children }: Props) {
     if (busyId) return;
     const name = session.title || "未命名对话";
     const ok = await dialogs.confirm({
-      title: "归档对话",
-      message: `将归档「${name}」：${deleteDetail(session)}。${ARCHIVE_RESTORE_NOTE}`,
-      confirmLabel: "归档",
+      title: wording.title,
+      message: `${wording.verb}「${name}」：${deleteDetail(session, wording.enabled)}。${archiveRestoreNote(wording.enabled)}`,
+      confirmLabel: wording.verb,
       cancelLabel: "取消",
       danger: true,
     });
@@ -422,7 +444,7 @@ export function OverviewPage({ go, children }: Props) {
     // 列表里已不存在时仍按用户确认发请求（交由服务端给出最终结果）。
     const check = recheckArchiveTargets([session], sessionsRef.current ?? []);
     if (check.running.length > 0) {
-      setActionError(`「${check.running[0].title || name}」正在运行，等结束后再归档`);
+      setActionError(`「${check.running[0].title || name}」正在运行，等结束后再${wording.verb}`);
       return;
     }
     setBusyId(session.id);
@@ -438,7 +460,7 @@ export function OverviewPage({ go, children }: Props) {
       /* 立即用服务端权威结果重建，顺带清掉不再需要的 tombstone。 */
       refreshSessions();
     } catch (reason) {
-      setActionError(errorText(reason, "归档失败"));
+      setActionError(errorText(reason, `${wording.verb}失败`));
     } finally {
       setBusyId("");
     }
@@ -623,7 +645,7 @@ export function OverviewPage({ go, children }: Props) {
                             },
                             {
                               id: "delete",
-                              label: "归档",
+                              label: wording.verb,
                               onSelect: () => void removeSession(session),
                               disabled: actionsDisabled,
                               danger: true,

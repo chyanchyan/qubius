@@ -14,6 +14,7 @@ import { formatMessageTime } from "../format";
 import { queueEntryPreview, queueSummary } from "../queue-view";
 import { runExport } from "../session-export";
 import { canContinue } from "../session-selection";
+import { archiveWording } from "../archive-copy";
 import { Menu, Notice, useDialogs, type MenuItem } from "../ui";
 import "./OverviewPage.css";
 
@@ -208,6 +209,7 @@ export function SessionActionsMenu({
   onToggleGit,
   onDelete,
   deleting,
+  archiveEnabled,
   externallyLocked = false,
 }: {
   session: Session;
@@ -216,9 +218,12 @@ export function SessionActionsMenu({
   onToggleGit: () => void;
   onDelete: () => void;
   deleting: boolean;
+  /** 服务端是否开启冷归档；未开启时菜单项实际是永久删除。 */
+  archiveEnabled: boolean;
   /** 页面级的发送/消息操作在途时一并锁定，避免与「继续上次」等操作并发。 */
   externallyLocked?: boolean;
 }) {
+  const wording = archiveWording(archiveEnabled);
   const busy = actions.busy;
   const locked = busy !== "" || deleting || externallyLocked;
   const resumable = canContinue(session);
@@ -269,7 +274,7 @@ export function SessionActionsMenu({
   items.push(
     {
       id: "delete",
-      label: deleting ? "归档中" : "归档",
+      label: deleting ? wording.busy : wording.verb,
       disabled: locked,
       danger: true,
       separatorBefore: true,

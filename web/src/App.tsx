@@ -14,7 +14,6 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
-import { createPortal } from "react-dom";
 import {
   accessModeForHost,
   accessModeTooltip,
@@ -25,7 +24,7 @@ import { answerBody } from "./answers";
 import { addPending, hasPending, removePending } from "./pending-actions";
 import { compareSessionOrder } from "./overview-search";
 import { willQueue } from "./queue-view";
-import { ARCHIVE_RESTORE_NOTE, deleteDetail } from "./archive-copy";
+import { archiveBulkDetail, archiveRestoreNote, archiveWording, deleteDetail } from "./archive-copy";
 import { filterArchivedSessions, isPendingCleanup } from "./archive-search";
 import {
   boardEntryMatches,
@@ -109,10 +108,11 @@ import { isStaleChunkError } from "./chunk-error";
 import { setBaseTitle } from "./title";
 import { useDraftPersistence } from "./useDraftPersistence";
 import { useEventStream } from "./useEventStream";
-import { ConnectionBanner, ErrorState, InlineLoading, Menu, Notice, PageLoading, SecretInput, useDialogs, type MenuItem } from "./ui";
+import { ConnectionBanner, Dialog, ErrorState, InlineLoading, Menu, Notice, PageLoading, SecretInput, useDialogs, type MenuItem } from "./ui";
 import { onVisibleViewportChange, useVisibleViewport } from "./viewport";
 import {
   answerSession,
+  API_TOKEN_CHANGED_EVENT,
   clampMaxConcurrent,
   createSession,
   DEFAULT_MAX_CONCURRENT,
@@ -529,8 +529,22 @@ function AgentBadge({ running, limit, speed, onSaveLimit }: {
  */
 function TokenPrompt({ onClose }: { onClose: () => void }) {
   const [value, setValue] = useState(() => readApiToken());
+  const [checking, setChecking] = useState(false);
+  const [error, setError] = useState("");
   /** 自动生成的令牌在数据目录的 auth-token；健康检查只返回路径，不返回令牌。 */
   const [tokenFile, setTokenFile] = useState("");
+  /* 在途探测：关闭弹窗或卸载时 abort，避免半开连接让请求一直挂着。 */
+  const probeRef = useRef<AbortController | null>(null);
+  const probeTimer = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      window.clearTimeout(probeTimer.current);
+      probeRef.current?.abort();
+    };
+  }, []);
   useEffect(() => {
     let cancelled = false;
     fetch("/api/health")
@@ -545,26 +559,58 @@ function TokenPrompt({ onClose }: { onClose: () => void }) {
       cancelled = true;
     };
   }, []);
-  function onSubmit(event: FormEvent) {
+  async function onSubmit(event: FormEvent) {
     event.preventDefault();
-    // 按钮在空值时已禁用；这里再挡一次隐式提交（例如回车）。
-    if (!value.trim()) return;
-    writeApiToken(value);
-    window.location.reload();
+    const token = value.trim();
+    if (!token || checking) return;
+    setChecking(true);
+    setError("");
+    const controller = new AbortController();
+    probeRef.current = controller;
+    let timedOut = false;
+    window.clearTimeout(probeTimer.current);
+    probeTimer.current = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 15_000);
+    try {
+      // /api/health 不需要令牌，无法验证；/api/settings 不在 tokenGraceAllowed
+      // 的 60 秒旧令牌宽限名单里，能真正区分新旧令牌。
+      const response = await fetch("/api/settings", {
+        headers: { "X-Qubius-Token": token, Accept: "application/json" },
+        signal: controller.signal,
+      });
+      if (response.status === 401) {
+        setError("令牌无效，请检查后重试");
+        return;
+      }
+      if (!response.ok) {
+        setError(`验证令牌失败：服务端返回 ${response.status}`);
+        return;
+      }
+      writeApiToken(token);
+      window.location.reload();
+    } catch {
+      // 用户关闭弹窗/组件卸载触发的 abort：不写 token、不刷新、不提示。
+      if (!timedOut && controller.signal.aborted) return;
+      setError(timedOut ? "验证超时，请检查网络后重试" : "无法连接服务端，请检查网络后重试");
+    } finally {
+      window.clearTimeout(probeTimer.current);
+      if (probeRef.current === controller) probeRef.current = null;
+      if (mountedRef.current) setChecking(false);
+    }
   }
-  return createPortal(
-    <div className="dialog-backdrop">
-      <form
-        className="dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="token-prompt-title"
-        onSubmit={onSubmit}
-      >
-        <h2 className="dialog-title" id="token-prompt-title">需要访问令牌</h2>
-        <p className="dialog-description">
-          服务端启用了访问令牌（auth / QUBIUS_AUTH_TOKEN），请输入后继续。
-        </p>
+  return (
+    <Dialog
+      open
+      title="需要访问令牌"
+      description="服务端启用了访问令牌（auth / QUBIUS_AUTH_TOKEN），请输入后继续。"
+      showActions={false}
+      initialFocus="input"
+      onConfirm={() => {}}
+      onClose={onClose}
+    >
+      <form onSubmit={onSubmit}>
         {tokenFile && (
           <p className="dialog-description mono">令牌文件：{tokenFile}</p>
         )}
@@ -573,19 +619,20 @@ function TokenPrompt({ onClose }: { onClose: () => void }) {
           <SecretInput
             revealLabel="访问令牌"
             autoComplete="off"
-            autoFocus
             value={value}
             placeholder="粘贴访问令牌"
             onChange={(event) => setValue(event.target.value)}
           />
         </label>
+        {error && <p className="error" role="alert">{error}</p>}
         <div className="dialog-actions">
           <button type="button" className="btn" onClick={onClose}>稍后</button>
-          <button type="submit" className="btn-primary" disabled={!value.trim()}>保存并重试</button>
+          <button type="submit" className="btn-primary" disabled={!value.trim() || checking}>
+            {checking ? "验证中…" : "保存并重试"}
+          </button>
         </div>
       </form>
-    </div>,
-    document.body,
+    </Dialog>
   );
 }
 
@@ -601,13 +648,35 @@ export function App() {
   const attention = useGlobalAttention();
   /* 令牌不对时任何请求都会广播 401；布尔 state 天然去重，并发请求只弹一个框。 */
   const [needsToken, setNeedsToken] = useState(false);
+  /* 用户主动关掉令牌弹窗后 60 秒内不再被后台轮询的 401 立刻顶出来；路由变化或
+     令牌被写入（例如部署页自动写入一次性令牌）时恢复。 */
+  const tokenDismissedAt = useRef(0);
+  const closeTokenPrompt = useCallback(() => {
+    tokenDismissedAt.current = Date.now();
+    setNeedsToken(false);
+  }, []);
   useEffect(() => {
     function onUnauthorized() {
+      if (Date.now() - tokenDismissedAt.current < 60_000) return;
       setNeedsToken(true);
     }
+    function onTokenChanged() {
+      /* 令牌刚写入后进入短抑制窗口：万一这个令牌仍触发 401（轮换/重启竞争），
+         不要立刻再弹出覆盖一次性凭据。 */
+      tokenDismissedAt.current = Date.now();
+      setNeedsToken(false);
+    }
     window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
-    return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+    window.addEventListener(API_TOKEN_CHANGED_EVENT, onTokenChanged);
+    return () => {
+      window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+      window.removeEventListener(API_TOKEN_CHANGED_EVENT, onTokenChanged);
+    };
   }, []);
+  /* 路由切换后允许新的 401 重新弹出令牌框。 */
+  useEffect(() => {
+    tokenDismissedAt.current = 0;
+  }, [path]);
   /* 并发上限来自设置；顶栏的 agent 上限共用这个值。设置页保存后通过事件即时同步。 */
   const [sessionLimit, setSessionLimit] = useState(DEFAULT_MAX_CONCURRENT);
   useEffect(() => {
@@ -943,7 +1012,7 @@ export function App() {
           </>
         )}
       </main>
-      {needsToken && <TokenPrompt onClose={() => setNeedsToken(false)} />}
+      {needsToken && <TokenPrompt onClose={closeTokenPrompt} />}
     </div>
   );
 }
@@ -1047,6 +1116,7 @@ const SwipeRow = memo(function SwipeRow({
   onDelete,
   busy,
   deleteLabel,
+  archiveEnabled,
   hasContinue = false,
   children,
 }: {
@@ -1055,10 +1125,13 @@ const SwipeRow = memo(function SwipeRow({
   onDelete: () => void;
   busy: boolean;
   deleteLabel: string;
+  /** 服务端是否开启冷归档；未开启时按钮实际是永久删除。 */
+  archiveEnabled: boolean;
   /** 行内已有「继续」按钮时，桌面的归档按钮左移，避免两个入口重叠。 */
   hasContinue?: boolean;
   children: ReactNode;
 }) {
+  const wording = archiveWording(archiveEnabled);
   const [dragX, setDragX] = useState<number | null>(null);
   const dragRef = useRef<number | null>(null);
   const gesture = useRef<{ x: number; y: number; base: number; axis: "x" | "y" | null; width: number } | null>(null);
@@ -1150,7 +1223,7 @@ const SwipeRow = memo(function SwipeRow({
           disabled={busy}
           onClick={onDelete}
         >
-          {busy ? "归档中" : "归档"}
+          {busy ? wording.busy : wording.verb}
         </button>
       )}
       <div
@@ -1191,11 +1264,11 @@ const SwipeRow = memo(function SwipeRow({
         type="button"
         className="convo-del-inline"
         aria-label={deleteLabel}
-        title={busy ? "正在归档" : "归档对话"}
+        title={busy ? `正在${wording.verb}` : wording.title}
         disabled={busy}
         onClick={onDelete}
       >
-        {busy ? "归档中" : "归档"}
+        {busy ? wording.busy : wording.verb}
       </button>
     </div>
   );
@@ -1218,6 +1291,7 @@ const BoardSessionRow = memo(function BoardSessionRow({
   onDelete,
   onContinue,
   onToggleSelect,
+  archiveEnabled,
   go,
 }: {
   session: Session;
@@ -1233,8 +1307,10 @@ const BoardSessionRow = memo(function BoardSessionRow({
   onDelete: (session: Session) => void;
   onContinue: (session: Session) => void;
   onToggleSelect: (id: string) => void;
+  archiveEnabled: boolean;
   go: (to: string) => void;
 }) {
+  const wording = archiveWording(archiveEnabled);
   const handleOpen = useCallback(
     (value: boolean) => onToggleOpen(session.id, value),
     [onToggleOpen, session.id],
@@ -1265,7 +1341,8 @@ const BoardSessionRow = memo(function BoardSessionRow({
       onOpen={handleOpen}
       onDelete={handleDelete}
       busy={busy}
-      deleteLabel={`归档对话「${session.title}」`}
+      deleteLabel={`${wording.verb}对话「${session.title}」`}
+      archiveEnabled={archiveEnabled}
       hasContinue={resumable}
     >
       <div className={`convo-row${resumable ? " has-continue" : ""}${selectMode ? " selecting" : ""}`}>
@@ -1477,6 +1554,9 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   const mergeBase = mergeStatus?.base ?? undefined;
   const [archived, setArchived] = useState<ArchivedSession[]>([]);
   const [archiveStatus, setArchiveStatus] = useState<ArchiveStatus | null>(null);
+  /* 所有「归档/删除」文案按服务端是否开启冷归档切换：未开启时实际是永久删除。 */
+  const archiveEnabled = archiveStatus?.enabled === true;
+  const wording = useMemo(() => archiveWording(archiveEnabled), [archiveEnabled]);
   const [showArchive, setShowArchive] = useState(false);
   const [archiveQuery, setArchiveQuery] = useState("");
   const visibleArchived = useMemo(
@@ -1807,28 +1887,28 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     // 勾选项默认打开：只归档已合入、且没有未提交改动的会话（含浅绿灯分支）。
     const defaultTargets = pickArchiveTargets(sessions, canFilter, mergedBranches, dirtyBranches);
     if (candidates.length === 0) {
-      reportActionError("没有可归档的对话：运行中的会话会保留");
+      reportActionError(`没有可${wording.verb}的对话：运行中的会话会保留`);
       return;
     }
     const choice = await dialogs.confirmChoice({
-      title: "全部归档",
+      title: wording.all,
       message:
         (canFilter
-          ? `归档「${project?.name || projectId}」下的对话？共 ${sessions.length} 个，可归档 ${candidates.length} 个；默认只归档已合入 ${base} 且改过代码的 ${defaultTargets.length} 个。`
-          : `归档「${project?.name || projectId}」下的对话？共 ${sessions.length} 个，可归档 ${candidates.length} 个。`
-            + (isGitProject ? "\n\n找不到 main 分支，无法判断哪些会话已合入，将归档所有可归档的对话。" : ""))
+          ? `${wording.verb}「${project?.name || projectId}」下的对话？共 ${sessions.length} 个，可${wording.verb} ${candidates.length} 个；默认只${wording.verb}已合入 ${base} 且改过代码的 ${defaultTargets.length} 个。`
+          : `${wording.verb}「${project?.name || projectId}」下的对话？共 ${sessions.length} 个，可${wording.verb} ${candidates.length} 个。`
+            + (isGitProject ? `\n\n找不到 main 分支，无法判断哪些会话已合入，将${wording.verb}所有可${wording.verb}的对话。` : ""))
         + (runningCount > 0 ? `\n\n运行中的 ${runningCount} 个对话会保留。` : "")
-        + `\n\n每个对话的记录、图片，以及它自己的目录或 git worktree 和分支都会从 SSD 删除，开启归档时只保留对话记录、图片和 transcript。${ARCHIVE_RESTORE_NOTE}`,
+        + `\n\n${archiveBulkDetail(wording.enabled)}${wording.enabled ? archiveRestoreNote(true) : ""}`,
       checkbox: canFilter
         ? {
-            label: `仅归档已合入 ${base} 的会话`,
+            label: `仅${wording.verb}已合入 ${base} 的会话`,
             checked: true,
             description: candidates.length > defaultTargets.length
-              ? `取消勾选会把可归档的 ${candidates.length} 个对话全部归档（多 ${candidates.length - defaultTargets.length} 个），包括尚未合入 ${base} 和有未提交改动的会话。`
+              ? `取消勾选会把可${wording.verb}的 ${candidates.length} 个对话全部${wording.verb}（多 ${candidates.length - defaultTargets.length} 个），包括尚未合入 ${base} 和有未提交改动的会话。`
               : undefined,
           }
         : undefined,
-      confirmLabel: "全部归档",
+      confirmLabel: wording.all,
       danger: true,
     });
     if (!choice.confirmed) return;
@@ -1843,8 +1923,8 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     if (targets.length === 0) {
       reportActionError(
         canFilter && choice.checked
-          ? `没有已合入 ${base || "main"} 的对话可归档`
-          : "没有可归档的对话：运行中的会话会保留",
+          ? `没有已合入 ${base || "main"} 的对话可${wording.verb}`
+          : `没有可${wording.verb}的对话：运行中的会话会保留`,
       );
       return;
     }
@@ -1867,19 +1947,19 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     void refreshArchive();
     const skipped = result.running.length > 0 ? `，${result.running.length} 个正在运行已跳过` : "";
     // skipped 只在一处提示：归档成功时跟随成功提示，什么都没归档时才进错误。
-    if (result.archived > 0) setArchiveNotice(`已归档 ${result.archived} 个对话${skipped}`);
+    if (result.archived > 0) setArchiveNotice(`${wording.done} ${result.archived} 个对话${skipped}`);
     if (result.failed.length > 0) {
       const tail = result.archived === 0 ? skipped : "";
-      reportActionError(`${result.failed.length} 个对话没有归档：${result.failed.join("、")}${tail}`);
+      reportActionError(`${result.failed.length} 个对话没有${wording.verb}：${result.failed.join("、")}${tail}`);
       return;
     }
     if (result.archived === 0 && skipped) {
-      reportActionError(`没有归档：${result.running.length} 个对话正在运行，已跳过`);
+      reportActionError(`没有${wording.verb}：${result.running.length} 个对话正在运行，已跳过`);
     } else if (result.archived === 0 && result.missing > 0) {
-      reportActionError("没有归档：对话已不在列表里");
+      reportActionError(`没有${wording.verb}：对话已不在列表里`);
     } else if (result.archived === 0) {
       // 目标都在别的流程里处理中（deletingIds/removedIds 跳过）：至少给个反馈。
-      reportActionError("没有可归档的对话");
+      reportActionError(`没有可${wording.verb}的对话`);
     }
   }
 
@@ -1888,11 +1968,11 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     const targets = pickSelected(selectedIds, sessions);
     if (targets.length === 0) return;
     const confirmed = await dialogs.confirm({
-      title: "批量归档",
+      title: `批量${wording.verb}`,
       message:
-        `归档选中的 ${targets.length} 个对话？\n\n`
-        + `每个对话的记录、图片，以及它自己的目录或 git worktree 和分支都会从 SSD 删除，开启归档时只保留对话记录、图片和 transcript。${ARCHIVE_RESTORE_NOTE}`,
-      confirmLabel: "归档",
+        `${wording.verb}选中的 ${targets.length} 个对话？\n\n`
+        + `${archiveBulkDetail(wording.enabled)}${wording.enabled ? archiveRestoreNote(true) : ""}`,
+      confirmLabel: wording.verb,
       danger: true,
     });
     if (!confirmed) return;
@@ -1922,23 +2002,23 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     void refreshArchive();
     const skipped = result.running.length > 0 ? `，${result.running.length} 个正在运行已跳过` : "";
     // skipped 只在一处提示：归档成功时跟随成功提示，什么都没归档时才进错误。
-    if (result.archived > 0) setArchiveNotice(`已归档 ${result.archived} 个对话${skipped}`);
+    if (result.archived > 0) setArchiveNotice(`${wording.done} ${result.archived} 个对话${skipped}`);
     if (result.failed.length > 0) {
       // 失败项仍在选中集合里，方便直接重试；保持选择模式。
       const tail = result.archived === 0 ? skipped : "";
-      reportActionError(`${result.failed.length} 个对话没有归档：${result.failed.join("、")}${tail}`);
+      reportActionError(`${result.failed.length} 个对话没有${wording.verb}：${result.failed.join("、")}${tail}`);
       return;
     }
     if (result.running.length > 0) {
       // 运行中的目标仍在列表和选中集合里：保留选择模式，等它结束后可以直接重试。
       if (result.archived === 0) {
-        reportActionError(`没有归档：${result.running.length} 个对话正在运行，已跳过`);
+        reportActionError(`没有${wording.verb}：${result.running.length} 个对话正在运行，已跳过`);
       }
       return;
     }
     if (result.archived === 0) {
       // 目标都已不存在（别的端先归档）或没有可归档项：反馈一次并退出选择模式。
-      reportActionError(result.missing > 0 ? "没有归档：选中的对话已不在列表里" : "没有可归档的对话");
+      reportActionError(result.missing > 0 ? `没有${wording.verb}：选中的对话已不在列表里` : `没有可${wording.verb}的对话`);
     }
     setSelectMode(false);
   }
@@ -2003,9 +2083,9 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   const onDeleteSession = useCallback(async (target: Session) => {
     if (clearingRef.current || deletingIdsRef.current.has(target.id)) return;
     const confirmed = await dialogs.confirm({
-      title: "归档对话",
-      message: `归档「${target.title}」？\n\n${deleteDetail(target)}。${ARCHIVE_RESTORE_NOTE}`,
-      confirmLabel: "归档",
+      title: wording.title,
+      message: `${wording.verb}「${target.title || "未命名对话"}」？\n\n${deleteDetail(target, wording.enabled)}。${archiveRestoreNote(wording.enabled)}`,
+      confirmLabel: wording.verb,
       danger: true,
     });
     if (!confirmed) return;
@@ -2013,7 +2093,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     // 运行中就跳过并提示，避免停掉当前轮、连 worktree/分支一起删掉。
     const latest = sessionsRef.current.find((item) => item.id === target.id);
     if (latest && isActivePhase(latest.phase)) {
-      reportActionError(`「${latest.title || target.title}」正在运行，等结束后再归档`);
+      reportActionError(`「${latest.title || target.title}」正在运行，等结束后再${wording.verb}`);
       return;
     }
     deletingIdsRef.current.add(target.id);
@@ -2025,15 +2105,15 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
       removedIds.current.set(target.id, Date.now());
       setSessions((current) => current.filter((item) => item.id !== target.id));
       setSwipeOpenId((current) => (current === target.id ? "" : current));
-      setArchiveNotice(`已归档「${target.title}」`);
+      setArchiveNotice(`${wording.done}「${target.title}」`);
       void refreshArchive();
     } catch (reason) {
-      reportActionError(reason instanceof Error ? reason.message : "归档失败");
+      reportActionError(reason instanceof Error ? reason.message : `${wording.verb}失败`);
     } finally {
       deletingIdsRef.current.delete(target.id);
       setDeletingIds(new Set(deletingIdsRef.current));
     }
-  }, [dialogs, refreshArchive, reportActionError]);
+  }, [dialogs, refreshArchive, reportActionError, wording]);
 
   /* 稳定的按 id 分发：memo 行不需要因为父组件重渲染而换回调。 */
   const onToggleSwipe = useCallback((id: string, open: boolean) => {
@@ -2520,7 +2600,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     },
     {
       id: "clear-all",
-      label: clearing ? "归档中" : "全部归档",
+      label: clearing ? wording.busy : wording.all,
       danger: true,
       disabled: clearing || sessions.length === 0,
       onSelect: () => void onClearAll(),
@@ -2626,7 +2706,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
           disabled={clearing || sessions.length === 0}
           onClick={() => void onClearAll()}
         >
-          {clearing ? "归档中" : "全部归档"}
+          {clearing ? wording.busy : wording.all}
         </button>
         {archiveStatus?.enabled && (
           <div className="archive-bar chat-archive-wide">
@@ -2826,7 +2906,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
             disabled={clearing || selectedIds.size === 0}
             onClick={() => void onArchiveSelected()}
           >
-            {clearing ? "归档中" : `归档 (${selectedIds.size})`}
+            {clearing ? wording.busy : `${wording.verb} (${selectedIds.size})`}
           </button>
         </div>
       )}
@@ -2903,6 +2983,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
                 onDelete={onDeleteSession}
                 onContinue={onContinueSession}
                 onToggleSelect={onToggleSelect}
+                archiveEnabled={archiveEnabled}
                 go={go}
               />
               {entry.session.pending && !selectMode && (
@@ -3047,6 +3128,22 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
   const [showJump, setShowJump] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  /* 服务端是否开启冷归档：未开启时确认框和菜单按永久删除措辞。 */
+  const [archiveEnabled, setArchiveEnabled] = useState(false);
+  const wording = useMemo(() => archiveWording(archiveEnabled), [archiveEnabled]);
+  useEffect(() => {
+    let cancelled = false;
+    getArchiveStatus()
+      .then((status) => {
+        if (!cancelled) setArchiveEnabled(status.archive.enabled === true);
+      })
+      .catch(() => {
+        // 读不到状态时按未开启处理，避免把删除承诺成可恢复的归档。
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   /* 回滚/编辑重发/分叉共用一份 busy，避免同时触发多个记录变更。 */
   const [messageBusy, setMessageBusy] = useState(false);
   const [messageNotice, setMessageNotice] = useState("");
@@ -3520,10 +3617,18 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
     event.preventDefault();
     if (operationBusyRef.current) return;
     if ((!prompt.trim() && attachments.images.length === 0 && attachments.texts.length === 0) || attachments.busy) return;
+    /* merge 超过长度上限会同步抛错：必须在置位 busy 之前处理，否则不会进入
+       下面的 try/finally，按钮和消息操作会永久禁用。 */
+    let text: string;
+    try {
+      text = mergeTextAttachments(prompt, attachments.texts);
+    } catch (reason) {
+      setError(reason instanceof Error && reason.message ? reason.message : "发送失败");
+      return;
+    }
     operationBusyRef.current = true;
     setSending(true);
     setError("");
-    const text = mergeTextAttachments(prompt, attachments.texts);
     /* 清空输入区要用的快照；发送失败时据此恢复，用户可以直接重发。 */
     const draftText = prompt;
     const draftImages = attachments.images;
@@ -4033,9 +4138,9 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
   async function onDelete() {
     if (!session) return;
     const confirmed = await dialogs.confirm({
-      title: "归档对话",
-      message: `归档这个对话？\n\n${deleteDetail(session)}。${ARCHIVE_RESTORE_NOTE}`,
-      confirmLabel: "归档",
+      title: wording.title,
+      message: `${wording.verb}这个对话？\n\n${deleteDetail(session, wording.enabled)}。${archiveRestoreNote(wording.enabled)}`,
+      confirmLabel: wording.verb,
       danger: true,
     });
     if (!confirmed) return;
@@ -4043,7 +4148,7 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
     // 不做 phase 保护，会直接停掉当前轮并删掉 worktree/分支。运行中就跳过。
     const latest = sessionRef.current;
     if (latest && isActivePhase(latest.phase)) {
-      setError("这个对话正在运行，等结束后再归档");
+      setError(`这个对话正在运行，等结束后再${wording.verb}`);
       return;
     }
     setDeleting(true);
@@ -4052,7 +4157,7 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
       await deleteSession(sessionId);
       go(`/projects/${session.projectId}`);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "归档失败");
+      setError(reason instanceof Error ? reason.message : `${wording.verb}失败`);
     } finally {
       setDeleting(false);
     }
@@ -4166,6 +4271,7 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
           onDelete={() => void onDelete()}
           deleting={deleting}
           externallyLocked={messageBusy || sending}
+          archiveEnabled={archiveEnabled}
         />
       </div>
       <ConnectionBanner status={connection} onRetry={reconnect} />

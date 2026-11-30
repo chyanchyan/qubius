@@ -17,6 +17,7 @@ import {
   type ReviewLine,
   type ReviewSection,
 } from "../diff-review";
+import { useDialogs } from "../ui";
 
 /*
  * 可评论的 unified diff：按文件折叠、显示 old/new 行号，每行可以写行级评论，
@@ -63,6 +64,7 @@ function lineKey(file: ReviewFile, line: ReviewLine, index: number): string {
 
 export function DiffReview({ sessionId, text }: { sessionId: string; text: string }) {
   const files = useMemo(() => parseReviewDiff(text), [text]);
+  const dialogs = useDialogs();
 
   const [state, setState] = useState<CommentState>({
     sessionId,
@@ -218,14 +220,24 @@ export function DiffReview({ sessionId, text }: { sessionId: string; text: strin
     if (busyId) return;
     setBusyId(comment.id);
     setActionError(null);
+    const sid = sessionId;
     try {
-      await deleteDiffComment(sessionId, comment.id);
+      /* 删除不可恢复，先确认；确认框打开期间 busyId 保持占用，防重复点击。 */
+      const confirmed = await dialogs.confirm({
+        title: "删除评论",
+        message: "删除这条行级评论？删除后无法恢复。",
+        confirmLabel: "删除",
+        danger: true,
+      });
+      /* 确认期间可能已切走会话或已有别的操作，此时不再发删除请求。 */
+      if (!confirmed || sessionRef.current !== sid) return;
+      await deleteDiffComment(sid, comment.id);
       removeComment(comment.id);
       if (editing?.id === comment.id) setEditing(null);
     } catch (error) {
       setActionError(`删除评论失败：${errorText(error)}`);
     } finally {
-      setBusyId(null);
+      if (sessionRef.current === sid) setBusyId(null);
     }
   }
 
@@ -354,7 +366,7 @@ export function DiffReview({ sessionId, text }: { sessionId: string; text: strin
           </button>
           <button
             type="button"
-            className="text-btn"
+            className="text-btn danger"
             disabled={busy}
             onClick={() => void remove(comment)}
           >
@@ -540,7 +552,9 @@ export function DiffReview({ sessionId, text }: { sessionId: string; text: strin
               <span className="diff-review-del">-{file.removed}</span>
             </summary>
             <div className="diff-review-body">
-              {file.lines.map((line, lineIndex) => renderLine(file, line, lineIndex))}
+              <div className="diff-review-inner">
+                {file.lines.map((line, lineIndex) => renderLine(file, line, lineIndex))}
+              </div>
             </div>
           </details>
         );
