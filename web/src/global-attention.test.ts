@@ -7,6 +7,7 @@ import {
   countRunningAgents,
   mergeAttentionSessions,
   needsAttention,
+  pruneSpeedSamples,
   SPEED_HOLD_MS,
   sumTokenSpeed,
 } from "./global-attention";
@@ -136,23 +137,69 @@ test("归档恢复：清掉删除墓碑后同 id 可以重新合并进来", () =
 });
 
 test("sumTokenSpeed 汇总各会话速度，并在保持期内线性衰减到 0", () => {
-  const speed = (tokensPerSecond: number | undefined, ageMs: number) => ({
+  const speed = (id: string, tokensPerSecond: number | undefined, ageMs: number) => ({
+    id,
     updatedAt: new Date(NOW - ageMs).toISOString(),
     tokensPerSecond,
-  }) as unknown as Pick<Session, "updatedAt" | "tokensPerSecond">;
+  }) as unknown as Pick<Session, "id" | "updatedAt" | "tokensPerSecond">;
 
   assert.equal(sumTokenSpeed([], NOW), 0);
   // 刚更新过的两个会话直接相加。
-  assert.equal(sumTokenSpeed([speed(30, 0), speed(12, 0)], NOW), 42);
+  assert.equal(sumTokenSpeed([speed("a", 30, 0), speed("b", 12, 0)], NOW), 42);
   // 半个保持期前：线性衰减到一半。
-  assert.equal(sumTokenSpeed([speed(40, SPEED_HOLD_MS / 2)], NOW), 20);
+  assert.equal(sumTokenSpeed([speed("a", 40, SPEED_HOLD_MS / 2)], NOW), 20);
   // 超过保持期视为停止输出。
-  assert.equal(sumTokenSpeed([speed(40, SPEED_HOLD_MS)], NOW), 0);
+  assert.equal(sumTokenSpeed([speed("a", 40, SPEED_HOLD_MS)], NOW), 0);
   // 没有速度、非法值或无效时间都不计入。
   assert.equal(sumTokenSpeed([
-    speed(undefined, 0),
-    speed(Number.NaN, 0),
-    speed(-3, 0),
-    { updatedAt: "garbage", tokensPerSecond: 10 } as unknown as Pick<Session, "updatedAt" | "tokensPerSecond">,
+    speed("a", undefined, 0),
+    speed("b", Number.NaN, 0),
+    speed("c", -3, 0),
+    { id: "d", updatedAt: "garbage", tokensPerSecond: 10 } as unknown as Pick<Session, "id" | "updatedAt" | "tokensPerSecond">,
   ], NOW), 0);
+});
+
+test("sumTokenSpeed 用客户端记下的速度样本：不受时钟偏差影响，也不怕后续帧省略字段", () => {
+  const session = (id: string, updatedAt: string, tokensPerSecond?: number) => ({ id, updatedAt, tokensPerSecond });
+
+  // 客户端时钟比服务器快 30 秒：updatedAt 看起来很旧，但样本是本机刚收到的。
+  const fastClock = session("a", new Date(NOW - 30_000).toISOString());
+  assert.equal(sumTokenSpeed([fastClock], NOW, new Map([["a", { rate: 40, at: NOW }]])), 40);
+  // 工具执行时服务端省略了 tokensPerSecond（会话上字段为空），保留最后速度并衰减。
+  const toolGap = session("b", new Date(NOW).toISOString());
+  assert.equal(
+    sumTokenSpeed([toolGap], NOW, new Map([["b", { rate: 40, at: NOW - SPEED_HOLD_MS / 2 }]])),
+    20,
+  );
+  // 样本已超过保持期：即使会话本身看起来刚更新过也视为停止输出。
+  const stale = session("c", new Date(NOW).toISOString(), 40);
+  assert.equal(sumTokenSpeed([stale], NOW, new Map([["c", { rate: 40, at: NOW - SPEED_HOLD_MS }]])), 0);
+  // 没有样本时退回会话上的 tokensPerSecond/updatedAt。
+  assert.equal(sumTokenSpeed([session("d", new Date(NOW).toISOString(), 25)], NOW, new Map()), 25);
+});
+
+test("sumTokenSpeed 忽略晚于本机当前时间的样本和时间，避免时钟回拨后一直满速", () => {
+  const lookAhead = {
+    id: "a",
+    updatedAt: new Date(NOW + 10_000).toISOString(),
+    tokensPerSecond: 30,
+  };
+  assert.equal(sumTokenSpeed([lookAhead], NOW), 0);
+  assert.equal(
+    sumTokenSpeed(
+      [{ id: "b", updatedAt: new Date(NOW).toISOString() }],
+      NOW,
+      new Map([["b", { rate: 40, at: NOW + 1_000 }]]),
+    ),
+    0,
+  );
+});
+
+test("pruneSpeedSamples 清掉快照里已不存在的会话，避免断线期间删除后留下永久样本", () => {
+  const samples = new Map([
+    ["live", { rate: 10, at: NOW }],
+    ["gone", { rate: 20, at: NOW }],
+  ]);
+  pruneSpeedSamples(samples, new Map([["live", null]]));
+  assert.deepEqual([...samples.keys()], ["live"]);
 });

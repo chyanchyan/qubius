@@ -86,32 +86,82 @@ export function mergeAttentionSessions(
 export const TOKEN_RATE_WINDOW_MS = 2_000;
 
 /**
- * 客户端保留最后一次速度的时长。服务端输出一停就不再补发 0，2 秒窗口会让
- * 顶栏在工具执行、换段思考的空隙里频繁闪断；这里把最后速度再保持 5 秒并
- * 线性衰减，观感上稳定得多，同时停止输出后仍会自然归零。
+ * 客户端保留最后一次速度的时长。服务端只在有新增量时才带上 tokensPerSecond，
+ * 没有输出时直接省略；若客户端每帧跟着会话对象一起丢掉这个字段，顶栏会在
+ * 工具执行、换段思考的空隙里频繁闪断。这里把最后测到的速度再保持 5 秒并线性
+ * 衰减，观感上稳定得多，同时停止输出后仍会自然归零。
  */
 export const SPEED_HOLD_MS = 5_000;
 
-type SpeedSession = Pick<Session, "updatedAt" | "tokensPerSecond">;
+type SpeedSession = Pick<Session, "id" | "updatedAt" | "tokensPerSecond">;
+
+/** 客户端记住的一次速度：服务端测到的值 + 本机收到的时刻。 */
+export interface TokenSpeedSample {
+  rate: number;
+  at: number;
+}
+
+/**
+ * 记录一个会话的最新速度样本。
+ *
+ * 服务端在没有新增量时会直接省略 tokensPerSecond（不是发 0），而客户端每收到
+ * 一帧就整体替换会话对象，所以不能只靠会话上的字段——那样工具一开始执行、
+ * 下一帧来了字段就没了，保持期形同虚设。这里单独记住最后一次非零速度，只在
+ * 收到新的非零值时更新；衰减由 sumTokenSpeed 按本机收到的时刻计算。
+ */
+function noteSpeedSample(
+  samples: Map<string, TokenSpeedSample>,
+  session: Pick<Session, "id" | "tokensPerSecond">,
+  at: number,
+): void {
+  const rate = session.tokensPerSecond;
+  if (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0) return;
+  samples.set(session.id, { rate, at });
+}
+
+/**
+ * 全表对齐后清掉已不在列表里的会话样本。断线期间被删除或归档的会话收不到
+ * SSE removed 事件，只能靠快照淘汰；不清理的话样本会随断线次数无上限增长。
+ */
+export function pruneSpeedSamples(
+  samples: Map<string, TokenSpeedSample>,
+  sessions: ReadonlyMap<string, unknown>,
+): void {
+  for (const id of samples.keys()) {
+    if (!sessions.has(id)) samples.delete(id);
+  }
+}
 
 /**
  * 所有会话当前输出速度之和（tokens/s）。
  *
- * 服务端只在有新增量时更新 tokensPerSecond，输出停止后不会补发 0。这里以
- * updatedAt 作为最后一次增量的时间，把窗口内的速度按剩余窗口线性衰减；
- * 超过窗口后视为 0。顶栏因此不需要额外请求，也不依赖服务端定时器。
+ * 优先用客户端记下的样本（见 noteSpeedSample）：样本带着本机收到的时间，不依赖
+ * 两端时钟一致，也不怕后续帧省略了 tokensPerSecond。没有样本时退回会话上的
+ * tokensPerSecond 与 updatedAt（纯函数调用和测试的兜底）。速度在保持期内线性
+ * 衰减，超过保持期视为 0，顶栏因此不需要额外请求或服务端定时器。
  */
-export function sumTokenSpeed(sessions: Iterable<SpeedSession>, now = Date.now()): number {
+export function sumTokenSpeed(
+  sessions: Iterable<SpeedSession>,
+  now = Date.now(),
+  samples?: ReadonlyMap<string, TokenSpeedSample>,
+): number {
   let total = 0;
   for (const session of sessions) {
-    const rate = session.tokensPerSecond;
+    const sample = samples?.get(session.id);
+    const rate = sample ? sample.rate : session.tokensPerSecond;
     if (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0) continue;
-    const updatedAt = Date.parse(session.updatedAt);
-    if (!Number.isFinite(updatedAt)) continue;
-    const age = now - updatedAt;
-    if (age >= SPEED_HOLD_MS) continue;
+    let seenAt = sample?.at;
+    if (seenAt === undefined) {
+      const updatedAt = Date.parse(session.updatedAt);
+      seenAt = Number.isFinite(updatedAt) ? updatedAt : undefined;
+    }
+    if (seenAt === undefined) continue;
+    const age = now - seenAt;
+    // 时刻晚于本机当前时间说明系统时钟被回拨（或两端偏差过大），按已过期处理，
+    // 否则在墙上时钟追平之前会一直按满速显示。
+    if (age < 0 || age >= SPEED_HOLD_MS) continue;
     // 服务端算的是 2 秒窗口平均值；停顿后的保持期内按线性衰减近似。
-    total += age <= 0 ? rate : rate * (1 - age / SPEED_HOLD_MS);
+    total += rate * (1 - age / SPEED_HOLD_MS);
   }
   return total;
 }
@@ -140,6 +190,8 @@ export function useGlobalAttention(): GlobalAttention {
   const sessions = useRef(new Map<string, Session>());
   const removedIds = useRef(new Set<string>());
   const touchedAt = useRef(new Map<string, number>());
+  /* 每个会话最后一次非零速度及收到时刻；保持期据此衰减，不依赖两端时钟。 */
+  const speedSamples = useRef(new Map<string, TokenSpeedSample>());
   const expiryTimer = useRef(0);
   const expiryAt = useRef(Number.POSITIVE_INFINITY);
   const recomputeRef = useRef<() => void>(() => {});
@@ -187,10 +239,8 @@ export function useGlobalAttention(): GlobalAttention {
     const now = Date.now();
     let active = false;
     for (const session of sessions.current.values()) {
-      const rate = session.tokensPerSecond;
-      if (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0) continue;
-      const updatedAt = Date.parse(session.updatedAt);
-      if (Number.isFinite(updatedAt) && now - updatedAt < SPEED_HOLD_MS) {
+      const sample = speedSamples.current.get(session.id);
+      if (sample && now >= sample.at && now - sample.at < SPEED_HOLD_MS) {
         active = true;
         break;
       }
@@ -214,7 +264,7 @@ export function useGlobalAttention(): GlobalAttention {
       runningAgentsRef.current = nextAgents;
       setRunningAgents(nextAgents);
     }
-    const nextSpeed = Math.round(sumTokenSpeed(sessions.current.values(), now));
+    const nextSpeed = Math.round(sumTokenSpeed(sessions.current.values(), now, speedSamples.current));
     if (nextSpeed !== tokenSpeedRef.current) {
       /* 归零立即发布，其它变化按秒节流；App 不会因为流式令牌每 50ms 重渲染。 */
       if (nextSpeed === 0 || now - speedPublishedAt.current >= SPEED_PUBLISH_MS) {
@@ -270,6 +320,15 @@ export function useGlobalAttention(): GlobalAttention {
           removedIds.current,
           touchedAt.current,
         );
+        // 快照里已经没有的会话不会再有 removed 事件，顺手清掉它的速度样本。
+        pruneSpeedSamples(speedSamples.current, sessions.current);
+        /* 快照里的速度是服务端在响应这一刻算的，按到达时间记为新鲜，避免
+           两端时钟不一致把刚拿到的速度直接判成过期。 */
+        const receivedAt = Date.now();
+        for (const item of data.sessions) {
+          if (removedIds.current.has(item.id)) continue;
+          noteSpeedSample(speedSamples.current, item, receivedAt);
+        }
         seeded.current = true;
         clearRetry();
         recompute();
@@ -305,6 +364,7 @@ export function useGlobalAttention(): GlobalAttention {
         if (data.removed) {
           removedIds.current.add(data.id);
           sessions.current.delete(data.id);
+          speedSamples.current.delete(data.id);
           recompute();
           return;
         }
@@ -313,7 +373,9 @@ export function useGlobalAttention(): GlobalAttention {
         const previous = sessions.current.get(data.id);
         // SSE 帧按顺序到达；忽略明显更旧的帧，避免快照回退。
         if (previous && previous.updatedAt > data.updatedAt) return;
-        touchedAt.current.set(data.id, Date.now());
+        const receivedAt = Date.now();
+        touchedAt.current.set(data.id, receivedAt);
+        noteSpeedSample(speedSamples.current, data, receivedAt);
         sessions.current.set(data.id, data);
         recompute();
       },
