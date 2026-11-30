@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  MAX_PRL_REVIEW_ROUNDS,
   PRL_DECOMPOSE_SYSTEM_PROMPT,
   PRL_INTEGRATION_SYSTEM_PROMPT,
   PRL_REVIEW_SYSTEM_PROMPT,
@@ -9,7 +10,9 @@ import {
   PRIMARY_CONSULT_TOOL_NAME,
   createPrimaryConsultServer,
   formatPrlDecomposition,
+  parsePrlUnitFiles,
   parsePrlVerdict,
+  prlConsultGateError,
   prlConsultHeader,
   prlConsultPrompt,
   prlConsultSystemPrompt,
@@ -18,6 +21,7 @@ import {
 } from "./prl-consult.js";
 import type {
   PrlConsultKind,
+  PrlGateState,
   PrlVerdict,
   PrimaryConsultArgs,
   PrimaryConsultDeps,
@@ -46,6 +50,7 @@ interface RecordedReview {
   integration?: boolean;
   round?: number;
   verdict: PrlVerdict;
+  token?: string;
   usage?: TokenUsage;
 }
 
@@ -54,6 +59,7 @@ interface RecordedFailure {
   text: string;
   unit?: { index: number; title: string };
   round?: number;
+  token?: string;
 }
 
 interface RecordedNote {
@@ -305,6 +311,9 @@ test("parsePrlVerdict 只解析最后一条非空行", () => {
   assert.deepEqual(parsePrlVerdict("\n  结论：PASS  \n\n"), { pass: true, unknown: false });
   // 常见 Markdown 包裹符号会先剥掉再匹配。
   assert.deepEqual(parsePrlVerdict("**结论：PASS**"), { pass: true, unknown: false });
+  assert.deepEqual(parsePrlVerdict("**结论：PASS**。"), { pass: true, unknown: false });
+  assert.deepEqual(parsePrlVerdict("结论：**PASS**"), { pass: true, unknown: false });
+  assert.deepEqual(parsePrlVerdict("结论：PASS。"), { pass: true, unknown: false });
   assert.deepEqual(parsePrlVerdict("`结论：CHANGES_REQUESTED`"), {
     pass: false,
     unknown: false,
@@ -379,6 +388,107 @@ test("formatPrlDecomposition 格式化 JSON 数组并在无法解析时退回原
   assert.equal(formatPrlDecomposition(invalidShape), invalidShape);
 });
 
+test("parsePrlUnitFiles 容忍前后说明、无围栏 JSON 和列表兜底", () => {
+  const json = JSON.stringify([
+    { index: 1, title: "改造校验", files: ["src/a.ts"] },
+    { index: 2, title: "补充测试", files: ["src/a.test.ts"] },
+  ]);
+  const expected = [
+    { index: 1, title: "改造校验", files: ["src/a.ts"] },
+    { index: 2, title: "补充测试", files: ["src/a.test.ts"] },
+  ];
+
+  // 围栏前后各有一句说明。
+  assert.deepEqual(
+    parsePrlUnitFiles("好的，拆解如下：\n```json\n" + json + "\n```\n以上是全部单元。"),
+    expected,
+  );
+
+  // 没有围栏，JSON 数组混在说明文字里。
+  assert.deepEqual(
+    parsePrlUnitFiles("拆解结果：\n" + json + "\n希望有帮助。"),
+    expected,
+  );
+
+  // 完全没有 JSON 时按列表行兜底，并从每行提取文件路径。
+  const list = [
+    "拆解结果如下：",
+    "- 单元一：修复校验（files: src/a.ts, src/a.test.ts）",
+    "2. 单元二：补充文档（files: docs/readme.md）",
+  ].join("\n");
+  const fallback = parsePrlUnitFiles(list);
+  assert.ok(fallback);
+  assert.deepEqual(
+    fallback.map((unit) => unit.index),
+    [1, 2],
+  );
+  assert.deepEqual(fallback[0]!.files, ["src/a.ts", "src/a.test.ts"]);
+  assert.deepEqual(fallback[1]!.files, ["docs/readme.md"]);
+
+  // 单行围栏：语言标记和 body 同行，后面还有一对方括号说明。
+  assert.deepEqual(
+    parsePrlUnitFiles('```json [{"index":1,"title":"单行","files":["inline.ts"]}] ```\n另见 [文档]'),
+    [{ index: 1, title: "单行", files: ["inline.ts"] }],
+  );
+
+  // 无围栏数组后面另有方括号说明：不能因为取到最后一个 ] 而整体失败。
+  assert.deepEqual(
+    parsePrlUnitFiles('[{"index":1,"title":"方括号","files":["b.ts"]}]\n另见 [文档]'),
+    [{ index: 1, title: "方括号", files: ["b.ts"] }],
+  );
+  // 说明文字里先出现 [1]、[2] 这类非对象数组，也要继续扫描到真正的数组。
+  assert.deepEqual(
+    parsePrlUnitFiles('参考 [1]、[2]：\n[{"index":1,"title":"数组","files":["c.ts"]}]'),
+    [{ index: 1, title: "数组", files: ["c.ts"] }],
+  );
+
+  // 失败说明里的列表既没有文件路径也没有单元关键词，不能当成工作单元。
+  assert.equal(parsePrlUnitFiles("抱歉，无法拆解：\n- 信息不足"), undefined);
+  assert.equal(
+    parsePrlUnitFiles("无法拆解：\n- 需要更多信息\n- 请补充需求"),
+    undefined,
+  );
+  // 英文关键词要求词边界：unittest 不能当成 unit。
+  assert.equal(parsePrlUnitFiles("无法拆解：\n- 补充 unittest 失败原因"), undefined);
+  // 含文件路径的拒绝条目同样不能当成工作单元。
+  assert.equal(parsePrlUnitFiles("无法拆解：\n- 无法读取 src/config.ts"), undefined);
+  assert.equal(parsePrlUnitFiles("抱歉，不能完成：\n- 配置缺失 src/config.ts"), undefined);
+
+  // 空数组不能短路列表兜底，也不算解析成功。
+  assert.equal(parsePrlUnitFiles("抱歉，无法拆解 []：\n- 信息不足"), undefined);
+  assert.deepEqual(parsePrlUnitFiles("说明 []：\n- 单元一：修改 a.ts"), [
+    { index: 1, title: "单元一：修改 a.ts", files: ["a.ts"] },
+  ]);
+  assert.equal(parsePrlUnitFiles("[]"), undefined);
+
+  // 确实解析不出对象数组时仍然返回 undefined。
+  assert.equal(parsePrlUnitFiles("这是一段普通说明，没有可拆分的单元。"), undefined);
+});
+
+test("parsePrlUnitFiles 对大量方括号保持可控耗时", () => {
+  const json = JSON.stringify([
+    { index: 1, title: "单元一", files: ["src/a.ts"] },
+  ]);
+  const expected = [{ index: 1, title: "单元一", files: ["src/a.ts"] }];
+
+  // 1000 个顺序成对的普通方括号，后面跟真正的对象数组。
+  const pairs = Array.from({ length: 1000 }, (_, index) => `[a${index}]`).join(" ");
+  const started = process.hrtime.bigint();
+  assert.deepEqual(parsePrlUnitFiles(pairs + "\n" + json), expected);
+  const pairMs = Number(process.hrtime.bigint() - started) / 1e6;
+  assert.ok(pairMs < 1000, `1000 对方括号耗时 ${pairMs.toFixed(1)}ms，应小于 1s`);
+
+  // 1000 层嵌套方括号也不能触发平方级扫描。
+  const nested = "[".repeat(1000) + "x" + "]".repeat(1000);
+  const nestedStarted = process.hrtime.bigint();
+  assert.deepEqual(parsePrlUnitFiles(nested + "\n" + json), expected);
+  const nestedMs = Number(process.hrtime.bigint() - nestedStarted) / 1e6;
+  assert.ok(
+    nestedMs < 1000,
+    `1000 层嵌套方括号耗时 ${nestedMs.toFixed(1)}ms，应小于 1s`,
+  );
+});
+
 test("runPrimaryConsult decompose 成功：走主模型、记录计划并返回 header", async () => {
   const decomposition = JSON.stringify([
     {
@@ -422,8 +532,33 @@ test("runPrimaryConsult decompose 成功：走主模型、记录计划并返回 
   assert.equal(typeof calls.notes[0]!.startedAt, "number");
 
   assert.equal(result.text.startsWith(prlConsultHeader({ kind: "decompose", request: "" })), true);
-  assert.ok(result.text.includes(decomposition));
+  // 工具结果返回归一后的计划，而不是原始模型 JSON：执行模型按 1..n 调 review_unit。
+  assert.ok(result.text.includes("工作单元 1：改造校验"));
+  assert.ok(!result.text.includes('"index"'));
   assert.ok(!result.text.includes("【判定】"));
+});
+
+test("runPrimaryConsult decompose 工具结果按位置归一编号", async () => {
+  const decomposition = JSON.stringify([
+    { index: 0, title: "零号", files: ["a.ts"] },
+    { index: 3, title: "三号", files: ["b.ts"] },
+    { index: 3, title: "重复三号", files: ["c.ts"] },
+    { index: 3.5, title: "小数", files: ["d.ts"] },
+  ]);
+  const { deps } = makeDeps({ consultText: decomposition });
+  const result = await runPrimaryConsult(
+    { kind: "decompose", context: "代码简报" },
+    deps,
+  );
+  assert.equal(result.isError, undefined);
+  for (let index = 1; index <= 4; index += 1) {
+    assert.ok(
+      result.text.includes(`工作单元 ${index}：`),
+      `工具结果缺少工作单元 ${index}`,
+    );
+  }
+  assert.doesNotMatch(result.text, /工作单元 0：/);
+  assert.doesNotMatch(result.text, /工作单元 3\.5：/);
 });
 
 test("runPrimaryConsult review_unit 成功：读取 diff、记录评审并附带判定", async () => {
@@ -503,6 +638,40 @@ test("decompose 记住单元文件，review_unit 缺省 files 时按单元过滤
   assert.ok(calls.consults[1]!.prompt.includes("src/a.test.ts"));
 });
 
+test("review_unit 的 files 先净化：无效项被丢弃，净化后为空时回退拆解清单", async () => {
+  const decomposition = JSON.stringify([
+    { index: 1, title: "改造校验", files: ["src/a.ts"] },
+  ]);
+  const { deps, calls } = makeDeps({ consultText: decomposition });
+  await runPrimaryConsult({ kind: "decompose", context: "代码简报" }, deps);
+
+  // 绝对路径、`..`、pathspec magic 和空白全部净化掉；为空时回退到记住的清单。
+  await runPrimaryConsult(
+    {
+      kind: "review_unit",
+      unitIndex: 1,
+      unitTitle: "改造校验",
+      files: ["/etc/passwd", "../escape.ts", ":(exclude)src/a.ts", "   "],
+    },
+    deps,
+  );
+  assert.deepEqual(calls.diffFiles[0], ["src/a.ts"]);
+
+  // 合法项统一 `./`、反斜杠并去重，主模型看到的是净化后的清单。
+  await runPrimaryConsult(
+    {
+      kind: "review_unit",
+      unitIndex: 1,
+      unitTitle: "改造校验",
+      files: ["./src/b.ts", "src\\b.ts", "src/b.ts"],
+    },
+    deps,
+  );
+  assert.deepEqual(calls.diffFiles[1], ["src/b.ts"]);
+  assert.ok(calls.consults[2]!.prompt.includes("src/b.ts"));
+  assert.ok(!calls.consults[2]!.prompt.includes("src\\b.ts"));
+});
+
 test("review_unit 没有文件清单时提示主模型忽略其它并行单元的改动", async () => {
   const { deps, calls } = makeDeps();
   await runPrimaryConsult(
@@ -546,6 +715,142 @@ test("runPrimaryConsult 拒绝超过 5 轮的复审", async () => {
   assert.match(result.text, /最多 5 轮/);
   assert.equal(calls.consults.length, 0);
   assert.equal(calls.diffCalls, 0);
+});
+
+test("nextReviewRound 按服务端真实轮次拦截第 6 次复审，round 恒传 1 也拦得住", async () => {
+  let roundCalls = 0;
+  const { deps, calls } = makeDeps({
+    overrides: {
+      nextReviewRound: () => {
+        roundCalls += 1;
+        return roundCalls;
+      },
+    },
+  });
+
+  for (let expected = 1; expected <= MAX_PRL_REVIEW_ROUNDS; expected += 1) {
+    const result = await runPrimaryConsult(
+      // 模型每轮都自报 1，真实轮次完全由服务端记录。
+      { kind: "review_unit", unitIndex: 1, unitTitle: "单元一", round: 1 },
+      deps,
+    );
+    assert.equal(result.isError, undefined);
+    assert.ok(
+      result.text.includes(`第 ${expected} 轮`),
+      `第 ${expected} 次调用要用服务端真实轮次`,
+    );
+    assert.equal(calls.consults.at(-1)!.round, expected);
+    assert.equal(calls.reviews.at(-1)!.round, expected);
+  }
+
+  const rejected = await runPrimaryConsult(
+    { kind: "review_unit", unitIndex: 1, unitTitle: "单元一", round: 1 },
+    deps,
+  );
+  assert.equal(rejected.isError, true);
+  assert.match(rejected.text, /最多 5 轮/);
+  assert.match(rejected.text, /第 6 轮/);
+  // 第 6 次在读取 diff / 调用主模型之前就被拦住。
+  assert.equal(roundCalls, MAX_PRL_REVIEW_ROUNDS + 1);
+  assert.equal(calls.consults.length, MAX_PRL_REVIEW_ROUNDS);
+  assert.equal(calls.diffCalls, MAX_PRL_REVIEW_ROUNDS);
+  assert.equal(calls.reviews.length, MAX_PRL_REVIEW_ROUNDS);
+});
+
+test("nextReviewRound 接收 kind/unitIndex，集成评审同样计数", async () => {
+  const inputs: Array<{ kind: string; unitIndex?: number }> = [];
+  let roundCalls = 0;
+  const { deps, calls } = makeDeps({
+    overrides: {
+      nextReviewRound: (input) => {
+        roundCalls += 1;
+        inputs.push(input);
+        return roundCalls;
+      },
+    },
+  });
+
+  await runPrimaryConsult(
+    { kind: "review_unit", unitIndex: 3, unitTitle: "单元三" },
+    deps,
+  );
+  const integration = await runPrimaryConsult(
+    { kind: "review_integration", context: "验证结果" },
+    deps,
+  );
+  assert.deepEqual(inputs, [
+    { kind: "review_unit", unitIndex: 3 },
+    { kind: "review_integration" },
+  ]);
+  assert.equal(roundCalls, 2);
+  assert.ok(integration.text.includes("第 2 轮"));
+  assert.equal(calls.consults[1]!.kind, "review_integration");
+  assert.equal(calls.consults[1]!.round, 2);
+  assert.equal(calls.reviews[1]!.round, 2);
+});
+
+test("decompose 不消耗服务端评审轮次", async () => {
+  const inputs: Array<{ kind: string; unitIndex?: number }> = [];
+  let roundCalls = 0;
+  const { deps, calls } = makeDeps({
+    overrides: {
+      nextReviewRound: (input) => {
+        roundCalls += 1;
+        inputs.push(input);
+        return roundCalls;
+      },
+    },
+  });
+
+  await runPrimaryConsult({ kind: "decompose", context: "代码简报" }, deps);
+  assert.equal(roundCalls, 0);
+  assert.deepEqual(inputs, []);
+
+  const review = await runPrimaryConsult(
+    { kind: "review_unit", unitIndex: 1, unitTitle: "单元一" },
+    deps,
+  );
+  assert.equal(roundCalls, 1);
+  assert.deepEqual(inputs, [{ kind: "review_unit", unitIndex: 1 }]);
+  assert.ok(review.text.includes("第 1 轮"));
+  assert.equal(calls.reviews[0]!.round, 1);
+});
+
+test("decompose 带前后说明时仍记住单元文件", async () => {
+  const decomposition = JSON.stringify([
+    { index: 1, title: "改造校验", files: ["src/a.ts"] },
+  ]);
+  const { deps, calls } = makeDeps({
+    consultText: "好的，拆解如下：\n```json\n" + decomposition + "\n```\n以上。",
+  });
+  await runPrimaryConsult({ kind: "decompose", context: "简报" }, deps);
+  assert.deepEqual(calls.rememberedUnits[0], [
+    { index: 1, title: "改造校验", files: ["src/a.ts"] },
+  ]);
+  assert.ok(calls.plans[0]!.text.includes("工作单元 1：改造校验"));
+});
+
+test("decompose 失败说明里的列表不会被当成工作单元，按失败返回且不记录计划", async () => {
+  const failureText = "抱歉，无法拆解：\n- 信息不足";
+  const { deps, calls } = makeDeps({ consultText: failureText });
+  const result = await runPrimaryConsult({ kind: "decompose", context: "简报" }, deps);
+  // 没有可识别的单元：不写 rememberUnits/recordPlan，返回可重试的错误。
+  assert.equal(calls.rememberedUnits.length, 0);
+  assert.equal(calls.plans.length, 0);
+  assert.equal(result.isError, true);
+  assert.equal(calls.failures.length, 1);
+  assert.equal(calls.failures[0]!.kind, "decompose");
+  assert.match(calls.failures[0]!.text, /没有可识别的工作单元/);
+});
+
+test("decompose 回复里的空数组不会触发 rememberUnits，按失败返回", async () => {
+  const failureText = "抱歉，无法拆解 []：\n- 信息不足";
+  const { deps, calls } = makeDeps({ consultText: failureText });
+  const result = await runPrimaryConsult({ kind: "decompose", context: "简报" }, deps);
+  assert.equal(calls.rememberedUnits.length, 0);
+  assert.equal(calls.plans.length, 0);
+  assert.equal(result.isError, true);
+  assert.equal(calls.failures.length, 1);
 });
 
 test("runPrimaryConsult 修正判定与集成评审的命名", async () => {
@@ -759,14 +1064,19 @@ test("runPrimaryConsult 全 0 usage 不写入记录", async () => {
   assert.equal(calls.reviews[0]!.usage, undefined);
   assert.ok(!("usage" in calls.reviews[0]!));
 
+  // decompose 必须是可解析的单元数组，否则会按失败处理（不记录计划）。
+  const decomposed = makeDeps({
+    consultText: '[{"title":"单元一","files":["src/a.ts"]}]',
+    usage: zeroUsage,
+  });
   const decomposition = await runPrimaryConsult(
     { kind: "decompose", context: "简报" },
-    deps,
+    decomposed.deps,
   );
   assert.equal(decomposition.isError, undefined);
-  assert.equal(calls.plans.length, 1);
-  assert.equal(calls.plans[0]!.usage, undefined);
-  assert.ok(!("usage" in calls.plans[0]!));
+  assert.equal(decomposed.calls.plans.length, 1);
+  assert.equal(decomposed.calls.plans[0]!.usage, undefined);
+  assert.ok(!("usage" in decomposed.calls.plans[0]!));
 });
 
 test("runPrimaryConsult 依赖 active/request 抛错时返回脱敏 isError", async () => {
@@ -903,9 +1213,10 @@ test("prlPrimaryCollabInstruction 覆盖 prl 协作步骤", () => {
   assert.ok(text.includes("并行调用"));
   assert.ok(text.includes("清单外"));
   assert.ok(text.includes("非 git 工作区"));
-  // 清单外路径只给主模型参考，执行模型要自己核对。
+  // 清单外路径会附在工具结果里，执行模型据此补齐 files。
   assert.ok(text.includes("git status --short"));
-  assert.ok(text.includes("只给主模型参考"));
+  assert.ok(text.includes("会附在工具结果里"));
+  assert.ok(!text.includes("只给主模型参考"));
   // 集成评审退回后，affected 单元必须先复审通过，再重新验证和集成复审。
   assert.ok(text.includes("受影响单元"));
   assert.ok(text.includes("重新调用 consult_primary"));
@@ -931,4 +1242,230 @@ test("PrimaryConsultArgs 与 runPrimaryConsult 的入参形状兼容", async () 
   const { deps } = makeDeps({ consultText: "结论：PASS" });
   const result = await runPrimaryConsult(args, deps);
   assert.equal(result.isError, undefined);
+});
+
+test("prlConsultGateError：decompose 始终放行", () => {
+  assert.equal(prlConsultGateError(undefined, { kind: "decompose" }), undefined);
+  assert.equal(
+    prlConsultGateError(
+      { decomposed: true, unitCount: 2, verdicts: {}, stale: ["1"] },
+      { kind: "decompose" },
+    ),
+    undefined,
+  );
+});
+
+test("prlConsultGateError：未拆解时拒绝单元和集成评审", () => {
+  const unit = prlConsultGateError(undefined, {
+    kind: "review_unit",
+    unitIndex: 1,
+    unitTitle: "单元一",
+  });
+  assert.match(unit ?? "", /请先调用 consult_primary/);
+  assert.match(unit ?? "", /decompose/);
+
+  const integration = prlConsultGateError(undefined, { kind: "review_integration" });
+  assert.match(integration ?? "", /请先调用 consult_primary/);
+  assert.match(integration ?? "", /decompose/);
+});
+
+test("prlConsultGateError：review_unit 校验单元序号范围", () => {
+  const state: PrlGateState = { decomposed: true, unitCount: 3, verdicts: {} };
+  for (const unitIndex of [undefined, 0, -1, 1.5, Number.NaN]) {
+    const error = prlConsultGateError(state, {
+      kind: "review_unit",
+      unitIndex,
+      unitTitle: "单元",
+    });
+    assert.ok(error, `unitIndex=${String(unitIndex)} 应被拒绝`);
+    assert.match(error!, /unitIndex/);
+  }
+  const overflow = prlConsultGateError(state, {
+    kind: "review_unit",
+    unitIndex: 4,
+    unitTitle: "单元四",
+  });
+  assert.match(overflow ?? "", /超出拆解范围/);
+  assert.match(overflow ?? "", /共 3 个单元/);
+  assert.equal(
+    prlConsultGateError(state, { kind: "review_unit", unitIndex: 3, unitTitle: "单元三" }),
+    undefined,
+  );
+});
+
+test("prlConsultGateError：集成评审要求全部单元 PASS 且无待复审单元", () => {
+  const base: PrlGateState = {
+    decomposed: true,
+    unitCount: 3,
+    verdicts: { "1": "pass", "2": "changes" },
+    stale: [],
+  };
+  const pending = prlConsultGateError(base, { kind: "review_integration" });
+  assert.match(pending ?? "", /尚未通过评审/);
+  assert.match(pending ?? "", /单元 2、单元 3/);
+
+  const allPass: PrlGateState = {
+    decomposed: true,
+    unitCount: 2,
+    verdicts: { "1": "pass", "2": "pass" },
+    stale: [],
+  };
+  assert.equal(prlConsultGateError(allPass, { kind: "review_integration" }), undefined);
+
+  const stale = prlConsultGateError(
+    { ...allPass, stale: ["2", "2", "1"] },
+    { kind: "review_integration" },
+  );
+  assert.match(stale ?? "", /需要先复审/);
+  assert.match(stale ?? "", /单元 1、单元 2/);
+
+  const noUnits = prlConsultGateError(
+    { decomposed: true, unitCount: 0, verdicts: {}, stale: [] },
+    { kind: "review_integration" },
+  );
+  assert.match(noUnits ?? "", /请先调用 consult_primary/);
+});
+
+test("parsePrlUnitFiles / formatPrlDecomposition 按数组位置归一编号", () => {
+  const raw = JSON.stringify([
+    { index: 0, title: "零号", files: ["a.ts"] },
+    { index: 3, title: "三号", files: ["b.ts"] },
+    { index: 3, title: "重复三号", files: ["c.ts"] },
+    { index: 3.5, title: "小数", files: ["d.ts"] },
+  ]);
+  assert.deepEqual(
+    parsePrlUnitFiles(raw)?.map((unit) => unit.index),
+    [1, 2, 3, 4],
+  );
+  const formatted = formatPrlDecomposition(raw);
+  for (let index = 1; index <= 4; index += 1) {
+    assert.ok(formatted.includes(`工作单元 ${index}：`), `缺少工作单元 ${index}`);
+  }
+  assert.doesNotMatch(formatted, /工作单元 0：/);
+  assert.doesNotMatch(formatted, /工作单元 3\.5：/);
+});
+
+test("prlConsultGateError：decomposed 但 unitCount 缺失/非法按未拆解拒绝", () => {
+  for (const unitCount of [undefined, 0, -1, 1.5, Number.NaN]) {
+    const state: PrlGateState = {
+      decomposed: true,
+      unitCount,
+      verdicts: {},
+      stale: [],
+    };
+    const unit = prlConsultGateError(state, {
+      kind: "review_unit",
+      unitIndex: 1,
+      unitTitle: "单元一",
+    });
+    assert.match(unit ?? "", /decompose/, `unitCount=${String(unitCount)}`);
+    const integration = prlConsultGateError(state, { kind: "review_integration" });
+    assert.match(integration ?? "", /decompose/, `unitCount=${String(unitCount)}`);
+  }
+});
+
+test("runPrimaryConsult 把 nextReviewRound 的 token 透传给记录回调", async () => {
+  const { deps, calls } = makeDeps({
+    overrides: {
+      nextReviewRound: () => ({ round: 2, token: "tok-success" }),
+    },
+  });
+  await runPrimaryConsult(
+    { kind: "review_unit", unitIndex: 1, unitTitle: "单元一" },
+    deps,
+  );
+  assert.equal(calls.reviews[0]!.round, 2);
+  assert.equal(calls.reviews[0]!.token, "tok-success");
+
+  // 调用失败时也要带着令牌记录，运行时才能丢弃晚到的失败。
+  const failing = makeDeps({
+    overrides: {
+      nextReviewRound: () => ({ round: 3, token: "tok-failure" }),
+      consult: async () => {
+        throw new Error("boom");
+      },
+    },
+  });
+  const result = await runPrimaryConsult(
+    { kind: "review_unit", unitIndex: 1, unitTitle: "单元一" },
+    failing.deps,
+  );
+  assert.equal(result.isError, true);
+  assert.equal(failing.calls.failures[0]!.round, 3);
+  assert.equal(failing.calls.failures[0]!.token, "tok-failure");
+});
+
+test("runPrimaryConsult 中止时通过 releaseToken 释放评审令牌", async () => {
+  const released: string[] = [];
+  // 空文本 + 已中止：走 recordFailure 之前的 abort 分支。
+  const emptyController = new AbortController();
+  const empty = makeDeps({
+    overrides: {
+      nextReviewRound: () => ({ round: 1, token: "tok-empty-abort" }),
+      releaseToken: (token) => released.push(token),
+      signal: emptyController.signal,
+      consult: async () => {
+        emptyController.abort();
+        return { text: "" };
+      },
+    },
+  });
+  const emptyResult = await runPrimaryConsult(
+    { kind: "review_unit", unitIndex: 1, unitTitle: "单元一" },
+    empty.deps,
+  );
+  assert.equal(emptyResult.isError, true);
+  assert.equal(emptyResult.text, "主模型调用已停止。");
+  assert.deepEqual(released, ["tok-empty-abort"]);
+  assert.equal(empty.calls.failures.length, 0);
+
+  // 抛错 + 已中止：走 catch 里的 abort 分支。
+  const throwController = new AbortController();
+  const thrown = makeDeps({
+    overrides: {
+      nextReviewRound: () => ({ round: 2, token: "tok-throw-abort" }),
+      releaseToken: (token) => released.push(token),
+      signal: throwController.signal,
+      consult: async () => {
+        throwController.abort();
+        throw new Error("boom");
+      },
+    },
+  });
+  const thrownResult = await runPrimaryConsult(
+    { kind: "review_unit", unitIndex: 1, unitTitle: "单元一" },
+    thrown.deps,
+  );
+  assert.equal(thrownResult.isError, true);
+  assert.equal(thrownResult.text, "主模型调用已停止。");
+  assert.deepEqual(released, ["tok-empty-abort", "tok-throw-abort"]);
+  assert.equal(thrown.calls.failures.length, 0);
+});
+
+test("runPrimaryConsult：门禁拒绝时不计数、不读 diff、不调用主模型", async () => {
+  let roundCalls = 0;
+  const { deps, calls } = makeDeps({
+    overrides: {
+      gate: () => "请先调用 decompose 完成需求拆解。",
+      nextReviewRound: () => {
+        roundCalls += 1;
+        return 1;
+      },
+    },
+  });
+
+  const result = await runPrimaryConsult(
+    { kind: "review_unit", unitIndex: 1, unitTitle: "单元一" },
+    deps,
+  );
+
+  assert.equal(result.isError, true);
+  assert.match(result.text, /请先调用 decompose/);
+  assert.equal(roundCalls, 0);
+  assert.equal(calls.consults.length, 0);
+  assert.equal(calls.diffCalls, 0);
+  assert.deepEqual(calls.order, []);
+  assert.equal(calls.waits.length, 0);
+  assert.equal(calls.reviews.length, 0);
+  assert.equal(calls.failures.length, 0);
 });

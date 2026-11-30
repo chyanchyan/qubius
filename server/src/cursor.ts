@@ -328,21 +328,62 @@ function authNote(text: string): string {
   return isAuthText(text) ? `（未登录或 API key 无效：${LOGIN_HINT}）` : "";
 }
 
+const PROMPT_ELISION_MARKER = "\n\n…（内容过长，中间部分已省略）…\n\n";
+
+/** UTF-8 续字节（10xxxxxx）。 */
+function isUtf8ContinuationByte(byte: number): boolean {
+  return (byte & 0xc0) === 0x80;
+}
+
+/** UTF-16 高代理（0xD800-0xDBFF），代理对的前半个。 */
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+/** UTF-16 低代理（0xDC00-0xDFFF），代理对的后半个。 */
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/**
+ * 按预算截断提示词：保留头 60%、尾 35%，中间插入省略标记。
+ *
+ * mode 为 "bytes" 时按 UTF-8 字节预算（Unix argv），"units" 时按 UTF-16
+ * code unit 预算（Windows 命令行）。两种模式的切点都会回退/前移到字符起始：
+ * 字节模式跳过续字节（10xxxxxx），unit 模式跳过被截断的代理对，避免输出
+ * U+FFFD 或孤立代理。只在字符边界取舍，因此结果可能略少于预算。
+ */
+export function clipPromptFor(text: string, maxUnits: number, mode: "bytes" | "units"): string {
+  if (mode === "bytes") {
+    if (Buffer.byteLength(text, "utf8") <= maxUnits) return text;
+    const buffer = Buffer.from(text, "utf8");
+    let headEnd = Math.floor(maxUnits * 0.6);
+    // 切点落在续字节上说明前一个字符被切开，向前回退到字符起始。
+    while (headEnd > 0 && isUtf8ContinuationByte(buffer[headEnd])) headEnd -= 1;
+    let tailStart = buffer.length - Math.floor(maxUnits * 0.35);
+    // 起点落在续字节上说明该字符的前半被截掉，向后前移到下一个字符起始。
+    while (tailStart < buffer.length && isUtf8ContinuationByte(buffer[tailStart])) tailStart += 1;
+    const head = buffer.subarray(0, headEnd).toString("utf8");
+    const tail = buffer.subarray(tailStart).toString("utf8");
+    return `${head}${PROMPT_ELISION_MARKER}${tail}`;
+  }
+  if (text.length <= maxUnits) return text;
+  let headEnd = Math.floor(maxUnits * 0.6);
+  // 头段末尾是高代理说明代理对的下半被截掉，回退 1 排除这个高代理。
+  if (headEnd > 0 && isHighSurrogate(text.charCodeAt(headEnd - 1))) headEnd -= 1;
+  let tailStart = text.length - Math.floor(maxUnits * 0.35);
+  // 尾段起点是低代理说明代理对的上半被截掉，前进 1 排除这个低代理。
+  if (tailStart < text.length && isLowSurrogate(text.charCodeAt(tailStart))) tailStart += 1;
+  const head = text.slice(0, headEnd);
+  const tail = text.slice(tailStart);
+  return `${head}${PROMPT_ELISION_MARKER}${tail}`;
+}
+
 /** 控制提示词长度：Windows 命令行约 32k 字符；Unix 单个 argv 约 128KB。 */
 export function clipPrompt(text: string): string {
-  const max = process.platform === "win32" ? 20_000 : 100_000;
-  const size = process.platform === "win32" ? text.length : Buffer.byteLength(text, "utf8");
-  if (size <= max) return text;
-  const marker = "\n\n…（内容过长，中间部分已省略）…\n\n";
-  if (process.platform === "win32") {
-    const head = text.slice(0, Math.floor(max * 0.6));
-    const tail = text.slice(text.length - Math.floor(max * 0.35));
-    return `${head}${marker}${tail}`;
-  }
-  const buffer = Buffer.from(text, "utf8");
-  const head = buffer.subarray(0, Math.floor(max * 0.6)).toString("utf8");
-  const tail = buffer.subarray(buffer.length - Math.floor(max * 0.35)).toString("utf8");
-  return `${head}${marker}${tail}`;
+  return process.platform === "win32"
+    ? clipPromptFor(text, 20_000, "units")
+    : clipPromptFor(text, 100_000, "bytes");
 }
 
 function stderrTail(text: string): string {

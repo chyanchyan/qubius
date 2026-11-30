@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { query, type Options, type Query } from "@anthropic-ai/claude-agent-sdk";
-import { createSdkDiscussant, type DiscussantRequest } from "./discussion.js";
+import { createSdkDiscussant, discussantText, type DiscussantRequest } from "./discussion.js";
 
 function request(signal = new AbortController().signal): DiscussantRequest {
   return {
@@ -90,5 +90,5 @@ test("createSdkDiscussant：正常返回 result 正文", async () => {
     credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
     queryFn: fakeQuery(() => resultQuery("讨论结论")),
   });
-  assert.equal(await holdEventLoop(discussant(request())), "讨论结论");
+  assert.equal(discussantText(await holdEventLoop(discussant(request()))), "讨论结论");
 });

@@ -147,6 +147,8 @@ export interface RoleRunState {
   activeRole?: RoleKind;
   activeUnit?: number;
   activeTool?: string;
+  /** 纯文本角色（agy / cursor）的进行中说明；没有工具名时展示。 */
+  activeMessage?: string;
   /** 编排前正在由执行模型只读探索代码。 */
   exploring?: boolean;
   integrating?: boolean;
@@ -396,10 +398,10 @@ export interface PlannerState {
   providerName: string;
   model: string;
   /**
-   * prl 主模型协作的节点；普通规划没有这个字段。前端据此显示拆解 / 单元评审 /
-   * 集成评审等更具体的等待提示。
+   * 主模型正在进行的节点；普通规划没有这个字段。前端据此显示拆解 / 单元评审 /
+   * 集成评审 / 动作评审等更具体的等待提示。
    */
-  stage?: "decompose" | "review_unit" | "review_integration";
+  stage?: "decompose" | "review_unit" | "review_integration" | "review";
   /** review_unit：工作单元序号。 */
   unitIndex?: number;
   /** review_unit：工作单元标题。 */
@@ -423,6 +425,11 @@ export interface Session {
   executor?: Executor;
   /** 主模型正在规划当前消息；规划结束后省略。 */
   planning?: PlannerState;
+  /**
+   * 并行 consult 时全部活跃等待，按进入顺序排列；planning 是其中最后一项。
+   * 旧服务端没有这个字段，只下发 planning。
+   */
+  plannings?: PlannerState[];
   /** 主模型评审动作的级别；缺省视为 off。 */
   reviewLevel?: ReviewLevel;
   /** 创建会话时选用的 agent 档案；普通会话没有这两个字段。 */
@@ -602,6 +609,9 @@ export function mergeSessionFrame(prev: Session | null, frame: Session): Session
   // 规划结束/取消时服务端直接删掉 planning；展开合并会保留本地旧值，
   // 不显式删除会让“主模型规划中”一直挂到下一轮，并且每秒重渲染。
   if (!frame.planning) delete merged.planning;
+  // 并行 consult 的等待列表在全部结束时也会被服务端省略；显式删除，
+  // 避免旧列表残留导致单元一直显示「评审中」。
+  if (!frame.plannings) delete merged.plannings;
   // 新一轮开始或成功结束时服务端把 lastError 置空，JSON 里没有这个字段。
   // 保留旧值会让上一轮的失败提示和「重试」停在界面上。
   if (!frame.lastError) delete merged.lastError;

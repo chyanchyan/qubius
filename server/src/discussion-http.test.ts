@@ -6,8 +6,10 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { DEFAULT_LIMITS, type AppConfig } from "./config.js";
+import type { Discussant } from "./discussion.js";
 import { createAppServer } from "./http.js";
 import { Runtime } from "./runtime.js";
+import { tryLockSession, unlockSession } from "./session-lock.js";
 import type { StoredSettings } from "./settings.js";
 import { Store, type CreateSessionInput } from "./store.js";
 
@@ -17,7 +19,7 @@ interface Harness {
   close: () => Promise<void>;
 }
 
-async function startHarness(): Promise<Harness> {
+async function startHarness(options: { discussant?: Discussant } = {}): Promise<Harness> {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "rc-discussion-http-"));
   const dataDir = path.join(base, "data");
   fs.mkdirSync(dataDir, { recursive: true });
@@ -51,6 +53,7 @@ async function startHarness(): Promise<Harness> {
     credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
     permission: () => "default",
     secrets: () => [],
+    ...(options.discussant ? { discussant: options.discussant } : {}),
   });
   const server = createAppServer({
     config,
@@ -223,7 +226,63 @@ test("讨论接口：上一轮结束后空闲 query 仍占用时也能开始", a
   }
 });
 
-test("讨论接口：后台任务运行时发送只进配置，点开始才被拒绝", async () => {
+function fakeDiscussionReply(kind: string, name: string): string {
+  switch (kind) {
+    case "decompose":
+      return `["子任务一","子任务二"]`;
+    case "review":
+      return "审阅意见：当前方案可以执行，没有发现阻塞性问题。\n\n裁定：一致";
+    case "final":
+      return `最终结论：${name} 整合讨论结果后给出最终答复。`;
+    case "rebuttal":
+      return `${name} 采纳了审阅意见并修订了方案。`;
+    default:
+      return `${name} 的回答：针对讨论主题给出方案。`;
+  }
+}
+
+test("讨论接口：讨论进行中再发消息返回 409", async () => {
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  // 用可阻塞的替身把讨论停在「进行中」，避免假实现瞬间跑完导致竞态。
+  const discussant: Discussant = async (request) => {
+    await gate;
+    return { text: fakeDiscussionReply(request.kind, request.participant.name) };
+  };
+  const harness = await startHarness({ discussant });
+  let sessionId: string | undefined;
+  try {
+    const id = createDiscussionSession(harness.store);
+    sessionId = id;
+    const started = await fetch(`${harness.url}/api/sessions/${id}/discussion/start`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ participants }),
+    });
+    assert.equal(started.status, 200);
+    assert.equal(harness.store.require(id).discussion?.phase, "running");
+    const before = harness.store.require(id).messages.length;
+
+    const sent = await fetch(`${harness.url}/api/sessions/${id}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "讨论中插话", workflow: "discuss" }),
+    });
+    assert.equal(sent.status, 409);
+    assert.equal(harness.store.require(id).messages.length, before);
+  } finally {
+    release();
+    if (sessionId) {
+      const doneId = sessionId;
+      await waitUntil(() => harness.store.require(doneId).discussion?.phase === "completed").catch(() => undefined);
+    }
+    await harness.close();
+  }
+});
+
+test("讨论接口：后台任务运行时发讨论消息被拒", async () => {
   const harness = await startHarness();
   try {
     const id = createDiscussionSession(harness.store);
@@ -245,25 +304,79 @@ test("讨论接口：后台任务运行时发送只进配置，点开始才被�
     });
     const before = harness.store.require(id).messages.length;
 
-    // 发送只记录主题并进入配置阶段，不调用模型，因此不会被后台任务挡住。
+    // 有运行中的后台任务时不能再发讨论消息改写主题进入配置阶段。
     const sent = await fetch(`${harness.url}/api/sessions/${id}/messages`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ prompt: "再讨论一轮", workflow: "discuss" }),
     });
-    assert.equal(sent.status, 200);
-    assert.equal(harness.store.require(id).messages.length, before + 1);
-    assert.equal(harness.store.require(id).discussion?.phase, "setup");
+    assert.equal(sent.status, 409);
+    assert.equal(harness.store.require(id).messages.length, before);
+    assert.equal(harness.store.require(id).discussion?.phase, "completed");
 
+    // 点开始同样被后台任务挡住，且不能把仍在跑的后台任务收成 stopped。
     const start = await fetch(`${harness.url}/api/sessions/${id}/discussion/start`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ participants }),
     });
     assert.equal(start.status, 409);
-    assert.equal(harness.store.require(id).discussion?.phase, "setup");
-    // 拒绝启动时不能把仍在跑的后台任务收成 stopped。
     assert.equal(harness.store.require(id).backgroundTasks?.[0]?.status, "running");
+  } finally {
+    await harness.close();
+  }
+});
+
+test("讨论接口：会话排队时发讨论消息被拒", async () => {
+  const harness = await startHarness();
+  try {
+    const id = createDiscussionSession(harness.store);
+    const started = await fetch(`${harness.url}/api/sessions/${id}/discussion/start`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ participants }),
+    });
+    assert.equal(started.status, 200);
+    await waitUntil(() => harness.store.require(id).discussion?.phase === "completed");
+    harness.store.markQueued(id);
+    assert.equal(harness.store.require(id).phase, "queued");
+    const before = harness.store.require(id).messages.length;
+
+    const sent = await fetch(`${harness.url}/api/sessions/${id}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "排队时再讨论", workflow: "discuss" }),
+    });
+    assert.equal(sent.status, 409);
+    assert.equal(harness.store.require(id).messages.length, before);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("讨论接口：启动讨论期间占锁，结束后释放", async () => {
+  const harness = await startHarness();
+  try {
+    const id = createDiscussionSession(harness.store);
+    const started = await fetch(`${harness.url}/api/sessions/${id}/discussion/start`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ participants }),
+    });
+    assert.equal(started.status, 200);
+    // startDiscussion 已经返回，锁必须在 finally 里释放，不能长期挡住归档/删除。
+    assert.equal(tryLockSession(id), true);
+    unlockSession(id);
+
+    await waitUntil(() => harness.store.require(id).discussion?.phase === "completed");
+    // 锁没有残留时，同一会话可以再次开始一轮讨论。
+    const again = await fetch(`${harness.url}/api/sessions/${id}/discussion/start`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ participants }),
+    });
+    assert.equal(again.status, 200);
+    await waitUntil(() => harness.store.require(id).discussion?.phase === "completed");
   } finally {
     await harness.close();
   }

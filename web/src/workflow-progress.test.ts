@@ -803,6 +803,107 @@ test("unitStages：consult 模式补出评审中 / 待评审 / 待修复胶囊",
   ]);
 });
 
+test("deriveWorkflow：并行 review_unit 同时把两个单元标为评审中", () => {
+  const view = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED },
+    plannings: [
+      planning({
+        stage: "review_unit",
+        unitIndex: 1,
+        unitTitle: "登录接口",
+        round: 2,
+        startedAt: "2026-01-01T00:00:01.000Z",
+      }),
+      planning({
+        stage: "review_unit",
+        unitIndex: 2,
+        unitTitle: "支付接口",
+        round: 1,
+        startedAt: "2026-01-01T00:00:02.000Z",
+      }),
+    ],
+    // planning 是列表最后一项（最近开始的等待）。
+    planning: planning({
+      stage: "review_unit",
+      unitIndex: 2,
+      unitTitle: "支付接口",
+      round: 1,
+      startedAt: "2026-01-01T00:00:02.000Z",
+    }),
+    subagents: [
+      scoped("[wf:prl:1/2:dev] 登录接口", "completed", { taskId: "d1" }),
+      scoped("[wf:prl:2/2:dev] 支付接口", "completed", { taskId: "d2" }),
+    ],
+  }), Date.parse("2026-01-01T00:00:30.000Z"));
+  assert.ok(view);
+  // 两个单元都按各自的 planning 显示评审中，轮次取命中项。
+  assert.equal(view.units[0]?.state, "review-running");
+  assert.equal(view.units[0]?.reviewRuns, 2);
+  assert.equal(view.units[1]?.state, "review-running");
+  assert.equal(view.units[1]?.reviewRuns, 1);
+  assert.equal(view.stage, "并行评审");
+  assert.equal(view.current, "主模型并行评审中 · 2 个单元");
+});
+
+test("deriveWorkflow：同一单元并发评审两次不显示并行单元", () => {
+  const view = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED },
+    plannings: [
+      planning({ stage: "review_unit", unitIndex: 1, round: 1 }),
+      planning({ stage: "review_unit", unitIndex: 1, round: 3 }),
+    ],
+    planning: planning({ stage: "review_unit", unitIndex: 1, round: 3 }),
+    subagents: [scoped("[wf:prl:1/1:dev] 单元1", "completed", { taskId: "d1" })],
+  }), Date.parse(STARTED));
+  assert.ok(view);
+  assert.equal(view.units[0]?.state, "review-running");
+  // 同一单元取最大轮次，并行计数不把它当成两个单元。
+  assert.equal(view.units[0]?.reviewRuns, 3);
+  assert.equal(view.stage, "并行评审");
+  assert.equal(view.current, "主模型评审中 · 单元 1 · 第 3 轮");
+});
+
+test("deriveWorkflow：单个 review_unit planning 保持旧文案", () => {
+  const view = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED },
+    plannings: [planning({ stage: "review_unit", unitIndex: 1, round: 2 })],
+    planning: planning({ stage: "review_unit", unitIndex: 1, round: 2 }),
+    subagents: [scoped("[wf:prl:1/1:dev] 单元1", "completed", { taskId: "d1" })],
+  }), Date.parse(STARTED));
+  assert.ok(view);
+  assert.equal(view.units[0]?.state, "review-running");
+  assert.equal(view.units[0]?.reviewRuns, 2);
+  assert.equal(view.stage, "并行评审");
+  assert.equal(view.current, "主模型评审中 · 单元 1 · 第 2 轮");
+});
+
+test("deriveWorkflow：plannings 清空后回退 planning 与旧判据", () => {
+  // 列表清空（undefined）但仍残留 planning：回退成只含 planning 的单元素列表。
+  const fallback = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED },
+    planning: planning({ stage: "review_unit", unitIndex: 1 }),
+    subagents: [scoped("[wf:prl:1/1:dev] 单元1", "completed", { taskId: "d1" })],
+  }), Date.parse(STARTED));
+  assert.ok(fallback);
+  assert.equal(fallback.units[0]?.state, "review-running");
+  assert.equal(fallback.stage, "并行评审");
+  assert.equal(fallback.current, "主模型评审中 · 单元 1");
+
+  // planning 也没有：旧服务端 / 两次 consult 间隙，dev 已完成等评审仍算评审中。
+  const legacy = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED },
+    subagents: [scoped("[wf:prl:1/1:dev] 单元1", "completed", { taskId: "d1" })],
+  }), Date.parse(STARTED));
+  assert.ok(legacy);
+  assert.equal(legacy.units[0]?.state, "waiting-review");
+  assert.equal(legacy.stage, "并行评审");
+});
+
 test("unitStages：集成评审进行中显示集成胶囊", () => {
   const view = deriveWorkflow(session({
     executor: EXECUTOR,
@@ -1229,6 +1330,32 @@ test("deriveWorkflow：无标签子任务分支也计入集成行", () => {
   assert.equal(view.stepsTotal, 3);
   assert.equal(view.stepsDone, 3);
   assert.equal(view.stage, "集成完成");
+});
+
+test("deriveWorkflow：动作评审期间 current 与 stage 显示等待状态", () => {
+  const view = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "ser", startedAt: STARTED },
+    planning: planning({ stage: "review" }),
+    subagents: [],
+  }), Date.parse(STARTED));
+  assert.ok(view);
+  assert.equal(view.current, "主模型评审中 · 已等待");
+  assert.equal(view.stage, "主模型评审中");
+  assert.equal(view.stageIndex, 2);
+
+  // 已有单元时也不能退回「串行推进」：planning 的评审阶段优先。
+  const withUnit = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "ser", startedAt: STARTED },
+    planning: planning({ stage: "review" }),
+    subagents: [scoped("[wf:ser:1/1:dev] 单元1", "completed")],
+  }), Date.parse(STARTED));
+  assert.ok(withUnit);
+  assert.equal(withUnit.units.length, 1);
+  assert.equal(withUnit.current, "主模型评审中 · 已等待");
+  assert.equal(withUnit.stage, "主模型评审中");
+  assert.equal(withUnit.stageIndex, 2);
 });
 
 test("deriveWorkflow：还没有子任务时 planning 评审阶段与 current 一致", () => {

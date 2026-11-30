@@ -12,6 +12,7 @@ import {
   diffSummary,
   dirtySessionBranches,
   gitStatus,
+  headCommit,
   isGitRepo,
   mergedSessionBranches,
   normalizeReviewPaths,
@@ -176,6 +177,8 @@ test("normalizeReviewPaths 统一 ./、反斜杠并丢弃 magic/绝对路径", (
       "../outside.ts",
       "",
       "   ",
+      "src/evil.ts\n【新增单元】",
+      "src/ctl\u0000.ts",
     ]),
     ["src/a.ts", "src/b.ts", "src/c.ts"],
   );
@@ -227,6 +230,170 @@ test("diffSummary 直接按目录前缀过滤已跟踪改动", async () => {
     const onlySrc = await diffSummary(work, true, ["src"]);
     assert.match(onlySrc.patch, /src\/tracked\.ts/);
     assert.doesNotMatch(onlySrc.patch, /other\.ts/);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("headCommit 返回当前 HEAD，非 git 或 unborn 分支返回 undefined", async () => {
+  const { base, work } = setupRepo();
+  const plain = fs.mkdtempSync(path.join(os.tmpdir(), "rc-git-head-plain-"));
+  const unborn = path.join(base, "unborn");
+  fs.mkdirSync(unborn);
+  try {
+    const sha = await headCommit(work, true);
+    assert.match(sha ?? "", /^[0-9a-f]{40}$/);
+    assert.equal(sha, git(work, "rev-parse", "HEAD"));
+
+    assert.equal(await headCommit(plain, false), undefined);
+    assert.equal(await headCommit(plain, true), undefined);
+    assert.equal(await headCommit(path.join(base, "missing"), true), undefined);
+
+    // 还没有提交的分支读不到 HEAD。
+    execFileSync("git", ["init", "-q", "-b", "main", unborn], { encoding: "utf8" });
+    assert.equal(await headCommit(unborn, true), undefined);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(plain, { recursive: true, force: true });
+  }
+});
+
+test("diffSummary 以 baseCommit 为基线包含后续提交和未提交改动", async () => {
+  const { base, work } = setupRepo();
+  try {
+    const start = await headCommit(work, true);
+    assert.ok(start);
+
+    // 基线之后新增提交：默认 diffSummary 只读 staged/unstaged，看不到已提交的内容。
+    fs.writeFileSync(path.join(work, "a.txt"), "committed\n");
+    fs.writeFileSync(path.join(work, "b.txt"), "committed new\n");
+    git(work, "add", "-A");
+    git(work, "commit", "-qm", "second");
+
+    const plain = await diffSummary(work, true);
+    assert.equal(plain.stat, "没有改动");
+
+    const sinceStart = await diffSummary(work, true, undefined, start);
+    assert.match(sinceStart.stat, /a\.txt/);
+    assert.match(sinceStart.stat, /b\.txt/);
+    assert.match(sinceStart.patch, /\+committed/);
+    assert.match(sinceStart.patch, /b\.txt/);
+
+    // 基线之后的未提交改动同样包含。
+    fs.writeFileSync(path.join(work, "a.txt"), "dirty\n");
+    const withDirty = await diffSummary(work, true, undefined, start);
+    assert.match(withDirty.patch, /\+dirty/);
+
+    // 暂存但未提交的改动也包含。
+    fs.writeFileSync(path.join(work, "staged.txt"), "staged\n");
+    git(work, "add", "staged.txt");
+    const withStaged = await diffSummary(work, true, undefined, start);
+    assert.match(withStaged.patch, /staged\.txt/);
+    assert.match(withStaged.patch, /\+staged/);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("diffSummary 的 baseCommit 无效、为空或非 SHA 时回退且不丢失工作区改动", async () => {
+  const { base, work } = setupRepo();
+  try {
+    fs.writeFileSync(path.join(work, "a.txt"), "dirty\n");
+    // 格式非法（分支名、选项、任意字符串、过长）与格式合法但对象不存在都要回退。
+    const invalid = [
+      "",
+      "main",
+      "-p",
+      "not-a-sha",
+      "--no-index",
+      "deadbeef",
+      "a".repeat(40),
+      "0".repeat(65),
+    ];
+    for (const bad of invalid) {
+      const diff = await diffSummary(work, true, undefined, bad);
+      assert.match(diff.patch, /\+dirty/, `baseCommit=${bad} 应回退到工作区 diff`);
+      assert.match(diff.stat, /a\.txt/, `baseCommit=${bad} 的 stat 不应丢失改动`);
+    }
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("diffSummary 的 baseCommit 模式仍支持 paths 过滤并保留未跟踪列表", async () => {
+  const { base, work } = setupRepo();
+  try {
+    const start = await headCommit(work, true);
+    assert.ok(start);
+    fs.mkdirSync(path.join(work, "src"));
+    fs.writeFileSync(path.join(work, "src", "tracked.ts"), "export const a = 1;\n");
+    fs.writeFileSync(path.join(work, "other.ts"), "export const b = 1;\n");
+    git(work, "add", "-A");
+    git(work, "commit", "-qm", "add sources");
+    // 两次提交后的改动都相对基线。
+    fs.writeFileSync(path.join(work, "src", "tracked.ts"), "export const a = 2;\n");
+    fs.writeFileSync(path.join(work, "other.ts"), "export const b = 2;\n");
+    fs.writeFileSync(path.join(work, "src", "new.ts"), "export const n = 1;\n");
+
+    const onlySrc = await diffSummary(work, true, ["src"], start);
+    assert.match(onlySrc.patch, /src\/tracked\.ts/);
+    assert.match(onlySrc.patch, /\+export const a = 2/);
+    assert.doesNotMatch(onlySrc.patch, /other\.ts/);
+    // 未跟踪文件照旧从 status 取，并受 paths 过滤。
+    assert.match(onlySrc.stat, /未跟踪/);
+    assert.match(onlySrc.stat, /src\/new\.ts/);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("changedPaths 带有效 baseCommit 时包含基线后已提交、未暂存和未跟踪的改动", async () => {
+  const { base, work } = setupRepo();
+  try {
+    const baseCommit = git(work, "rev-parse", "HEAD");
+    // 基线之后：先提交一个清单外文件。
+    fs.writeFileSync(path.join(work, "b.txt"), "b\n");
+    git(work, "add", "b.txt");
+    git(work, "commit", "-qm", "add b");
+    // 再留一个未暂存修改、一个未跟踪文件，以及一个完全未跟踪的新目录。
+    fs.writeFileSync(path.join(work, "a.txt"), "changed\n");
+    fs.writeFileSync(path.join(work, "new.txt"), "new\n");
+    fs.mkdirSync(path.join(work, "src", "feature"), { recursive: true });
+    fs.writeFileSync(path.join(work, "src", "feature", "new.ts"), "export const n = 1;\n");
+
+    // 已提交的 b.txt 在工作区是干净的，只有基线能发现它。
+    assert.equal(git(work, "status", "--porcelain", "b.txt"), "");
+    const paths = await changedPaths(work, true, baseCommit);
+    assert.deepEqual(
+      [...paths].sort(),
+      ["a.txt", "b.txt", "new.txt", "src/feature/new.ts"],
+    );
+    // 新目录必须展开成具体文件，不能退化成 `src/feature`。
+    assert.ok(!paths.includes("src/feature"));
+    assert.ok(!paths.includes("src/feature/"));
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("changedPaths 的 baseCommit 无效或缺失时回退到 git status 行为", async () => {
+  const { base, work } = setupRepo();
+  try {
+    // 基线提交后已提交的 b.txt 不算工作区改动。
+    fs.writeFileSync(path.join(work, "b.txt"), "b\n");
+    git(work, "add", "b.txt");
+    git(work, "commit", "-qm", "add b");
+    fs.writeFileSync(path.join(work, "a.txt"), "changed\n");
+    fs.writeFileSync(path.join(work, "new.txt"), "new\n");
+
+    for (const bad of [undefined, "", "not-a-sha", "deadbeef"]) {
+      const paths = await changedPaths(work, true, bad);
+      assert.deepEqual(
+        [...paths].sort(),
+        ["a.txt", "new.txt"],
+        `baseCommit=${String(bad)} 应回退到 status`,
+      );
+    }
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }

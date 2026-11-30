@@ -230,6 +230,30 @@ export function capMessageText(text: string, max = limits.messageText): string {
 }
 
 /**
+ * 截断过长的正文，保留最近的内容并在开头加一条说明。
+ * 不压缩空白，避免破坏代码/日志等原始排版；用于讨论记录等「最新内容更重要」
+ * 的场景（对比 capMessageText 保留开头）。
+ */
+export function capTailText(text: string, max = limits.messageText): string {
+  if (typeof text !== "string") return "";
+  if (text.length <= max) return text;
+  const note = `…[内容过长，已截断更早的 ${text.length - max} 字符]\n\n`;
+  let keep = max - note.length;
+  if (keep < 1) {
+    // 上限本身比说明还短：只能硬截尾部。
+    let start = text.length - Math.max(1, max);
+    const code = text.charCodeAt(start);
+    if (code >= 0xdc00 && code <= 0xdfff) start += 1;
+    return text.slice(start);
+  }
+  let start = text.length - keep;
+  // 不要从代理对中间切开。
+  const code = text.charCodeAt(start);
+  if (code >= 0xdc00 && code <= 0xdfff) start += 1;
+  return `${note}${text.slice(start)}`;
+}
+
+/**
  * 每条消息序列化后的字节数按对象缓存。消息对象在本模块内是不可变替换的
  *（流式增量也会先复制再改），所以对象一旦创建，其序列化结果就不会再变；
  * 被替换后旧对象自然从 WeakMap 里消失，不会造成额外的失效处理。

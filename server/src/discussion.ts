@@ -2,9 +2,16 @@ import { query, type Options, type Query } from "@anthropic-ai/claude-agent-sdk"
 import { callAgyText, type AgyTextDeps } from "./agy.js";
 import { callCursorText, type CursorTextDeps } from "./cursor.js";
 import { claudeConnection, claudeEnv } from "./endpoint.js";
+import { roleAgentUsage } from "./role-agent.js";
 import { resultText } from "./session-title.js";
-import { clip } from "./status.js";
-import type { DiscussionKind, DiscussionParticipant, ProviderKind, TranscriptItem } from "./types.js";
+import { capMessageText, capTailText, clip } from "./status.js";
+import type {
+  DiscussionKind,
+  DiscussionParticipant,
+  ProviderKind,
+  TokenUsage,
+  TranscriptItem,
+} from "./types.js";
 
 /**
  * 多模型讨论。
@@ -51,8 +58,30 @@ export interface DiscussantRequest {
   signal: AbortSignal;
 }
 
-/** 单次模型调用；抛错表示这一轮讨论失败。测试里注入假实现。 */
-export type Discussant = (request: DiscussantRequest) => Promise<string>;
+/** 单次模型调用成功后的文本和用量。 */
+export interface DiscussantOutput {
+  text: string;
+  usage?: TokenUsage;
+}
+
+/**
+ * 单次模型调用；抛错表示这一轮讨论失败。测试里注入假实现。
+ *
+ * 老的替身仍然可以返回裸字符串；内置实现返回带 usage 的对象，供会话用量
+ * 统计使用。
+ */
+export type DiscussantResult = string | DiscussantOutput;
+export type Discussant = (request: DiscussantRequest) => Promise<DiscussantResult>;
+
+/** 取出讨论发言的正文，兼容返回裸字符串的旧替身。 */
+export function discussantText(result: DiscussantResult): string {
+  return typeof result === "string" ? result : result.text;
+}
+
+/** 取出讨论发言的用量；返回裸字符串的旧替身没有用量。 */
+export function discussantUsage(result: DiscussantResult): TokenUsage | undefined {
+  return typeof result === "string" ? undefined : result.usage;
+}
 
 export const DISCUSSION_KIND_LABEL: Record<DiscussionKind, string> = {
   decompose: "拆分",
@@ -203,12 +232,13 @@ function discussionTranscript(entries: DiscussionEntry[]): string {
       const round = entry.round > 1 ? ` · 第 ${entry.round} 轮` : "";
       return [
         `【${entry.participant.name} · ${DISCUSSION_KIND_LABEL[entry.kind]}${round}】`,
-        clip(entry.text, 6_000),
+        // 保留换行/代码块/【发言人】结构，不要把整段发言压成一行。
+        capMessageText(entry.text, 6_000),
       ].join("\n");
     })
     .join("\n\n");
   // 上下文过长时保留最近的部分，早期的结论通常已经被后续发言覆盖。
-  return clip(body, 24_000);
+  return capTailText(body, 24_000);
 }
 
 export function reviewPrompt(topic: string, entries: DiscussionEntry[]): string {
@@ -253,14 +283,43 @@ export function finalPrompt(topic: string, entries: DiscussionEntry[], agreed: b
 }
 
 /**
- * 从审阅回复里解析裁定。取最后一次出现的「一致/不一致」；没有裁定时按
- * “不一致”处理，宁可多讨论一轮，也不要把没表态当成同意。
+ * 从审阅回复里解析裁定。
+ *
+ * 只锚定最后一条有效行（允许行首尾空白，跳过空行和补在结论后的闭合围栏/
+ * 分隔线），避免把正文里引用的旧「裁定：一致/不一致」当成最终结论；没有
+ * 裁定行时按“不一致”处理，宁可多讨论一轮，也不要把没表态当成同意。
+ * 末行回溯写法与 prl-role.ts 的 parseRoleVerdict 保持一致。
  */
 export function parseAgreement(text: string): boolean {
-  const matches = [...text.matchAll(/裁定\s*[：:]\s*(不\s*一致|一致)/g)];
-  const last = matches[matches.length - 1];
-  if (!last) return false;
-  return last[1] === "一致";
+  const fenceOrRule = /^(?:`{3,}|~{3,}|-{3,}|\*{3,}|_{3,})$/;
+  let lastLine = "";
+  const lines = text.split(/\r?\n/);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const trimmed = lines[index]!.trim();
+    if (!trimmed) continue;
+    // 模型偶尔会用 **裁定：一致**。 这类 Markdown 包裹和句末标点；迭代剥离。
+    const unwrapped = stripVerdictWrappers(trimmed);
+    if (fenceOrRule.test(trimmed) || fenceOrRule.test(unwrapped)) continue;
+    lastLine = unwrapped;
+    break;
+  }
+  // 「不一致」必须排在「一致」前面，否则前缀会被抢先匹配；值本身也可能被
+  // 加粗（裁定：**一致**），正则允许值两侧残留的 Markdown 符号。
+  const match = /^裁定\s*[：:]\s*[*_`\s]*(不\s*一致|一致)[*_`\s]*$/.exec(lastLine);
+  return match?.[1] === "一致";
+}
+
+/** 去掉结论行的 Markdown 包裹与句末标点，反复到稳定。 */
+function stripVerdictWrappers(line: string): string {
+  let text = line.trim();
+  for (;;) {
+    const before = text;
+    text = text
+      .replace(/^[\s*_`~]+/, "")
+      .replace(/[\s*_`~]+$/, "")
+      .replace(/[。．.!！?？,，;；:：)）\]】」』"'”’]+$/, "");
+    if (text === before) return text;
+  }
 }
 
 /** 用 SDK 起一次性 agent 做一次讨论发言：和标题总结一样不带工具、不落盘。 */
@@ -323,7 +382,9 @@ export function createSdkDiscussant(deps: {
           const detail = reported || (message.subtype === "success" ? "模型没有返回内容" : "模型调用失败");
           throw new Error(clip(detail, 300));
         }
-        return text;
+        // SDK 的 result 消息带 usage；讨论发言同样要计入会话用量。
+        const usage = message.usage ? roleAgentUsage(message.usage) : undefined;
+        return { text, ...(usage ? { usage } : {}) };
       }
       if (timedOut && !input.signal.aborted) throw timeoutError();
       throw new Error("模型没有返回内容");
@@ -348,7 +409,7 @@ export function createAgyDiscussant(deps: AgyTextDeps = {}): Discussant {
       timeoutMs: DISCUSSION_CALL_TIMEOUT_MS,
       signal: input.signal,
     });
-    return result.text;
+    return { text: result.text, ...(result.usage ? { usage: result.usage } : {}) };
   };
 }
 
@@ -363,7 +424,7 @@ export function createCursorDiscussant(deps: CursorTextDeps = {}, apiKey?: strin
       signal: input.signal,
       ...(apiKey !== undefined ? { apiKey } : {}),
     });
-    return result.text;
+    return { text: result.text, ...(result.usage ? { usage: result.usage } : {}) };
   };
 }
 

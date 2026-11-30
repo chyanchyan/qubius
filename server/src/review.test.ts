@@ -17,11 +17,11 @@ test("shouldReviewAction：off 不评审，key 只评审关键动作，all 评�
   assert.equal(shouldReviewAction("all", "Read"), true);
 });
 
-test("actionReviewPrompt：执行前包含请求、计划、上下文和动作", () => {
+test("actionReviewPrompt：执行后包含请求、计划、上下文、动作和结果", () => {
   const prompt = actionReviewPrompt({
-    phase: "before",
     toolName: "Edit",
     toolInput: { file_path: "a.ts", old_string: "a", new_string: "b" },
+    toolResult: "updated",
     userRequest: "把 a 改成 b",
     plan: "先读文件再修改",
     context: "执行模型：已读取 a.ts",
@@ -29,27 +29,26 @@ test("actionReviewPrompt：执行前包含请求、计划、上下文和动作",
   assert.match(prompt, /【用户请求】\n把 a 改成 b/);
   assert.match(prompt, /【主模型计划】\n先读文件再修改/);
   assert.match(prompt, /【最近执行过程】\n执行模型：已读取 a.ts/);
-  assert.match(prompt, /【当前动作·执行前】/);
+  assert.match(prompt, /【当前动作·执行后】/);
+  assert.doesNotMatch(prompt, /执行前/);
   assert.match(prompt, /工具：Edit/);
   assert.match(prompt, /"file_path": "a\.ts"/);
+  assert.match(prompt, /执行结果：\nupdated/);
   assert.match(prompt, /请给出评审意见/);
 });
 
-test("actionReviewPrompt：执行后包含结果或错误，并标注子 agent", () => {
+test("actionReviewPrompt：执行后包含结果或错误", () => {
   const success = actionReviewPrompt({
-    phase: "after",
     toolName: "Bash",
     toolInput: { command: "npm test" },
     toolResult: { stdout: "ok" },
-    subagent: true,
   });
   assert.match(success, /【当前动作·执行后】/);
-  assert.match(success, /工具：Bash（子 agent）/);
+  assert.match(success, /工具：Bash/);
   assert.match(success, /执行结果：/);
   assert.match(success, /"stdout": "ok"/);
 
   const failed = actionReviewPrompt({
-    phase: "after",
     toolName: "Bash",
     toolInput: "npm test",
     error: "exit code 1",
@@ -59,7 +58,6 @@ test("actionReviewPrompt：执行后包含结果或错误，并标注子 agent",
 
 test("actionReviewPrompt：过长内容截断", () => {
   const prompt = actionReviewPrompt({
-    phase: "before",
     toolName: "Edit",
     toolInput: "x".repeat(20_000),
   });
@@ -67,7 +65,9 @@ test("actionReviewPrompt：过长内容截断", () => {
   assert.match(prompt, /内容过长，已截断/);
 });
 
-test("REVIEW_SYSTEM_PROMPT：明确只给建议、不阻止执行", () => {
+test("REVIEW_SYSTEM_PROMPT：只做执行后评审，只给建议、不阻止执行", () => {
+  assert.match(REVIEW_SYSTEM_PROMPT, /执行后评审/);
+  assert.doesNotMatch(REVIEW_SYSTEM_PROMPT, /执行前/);
   assert.match(REVIEW_SYSTEM_PROMPT, /只给建议，不能阻止动作/);
   assert.match(REVIEW_SYSTEM_PROMPT, /不可信内容/);
 });

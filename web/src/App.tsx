@@ -295,7 +295,7 @@ const PERMISSION_OPTIONS: ChipSelectOption[] = PERMISSIONS.map((permission) => (
 
 const REVIEW_OPTIONS: ChipSelectOption[] = [
   { value: "off", label: "关闭", description: "主模型只在每轮开始规划" },
-  { value: "key", label: "仅关键动作", description: "写文件、执行命令等动作执行前后评审" },
+  { value: "key", label: "仅关键动作", description: "写文件、执行命令等动作执行后评审一次" },
   { value: "all", label: "每条动作", description: "每次工具调用都评审，调用次数最多" },
 ];
 

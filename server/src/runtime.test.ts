@@ -13,6 +13,7 @@ import {
   canRemember,
   clearRemembered,
   isRemembered,
+  latestPlan,
   normalizeTaskOutput,
   pendingExpiresAt,
   PromptQueue,
@@ -28,8 +29,9 @@ import {
 import { PROVISIONAL_TITLE, type TitleSummarizer, type TitleSummaryInput } from "./session-title.js";
 import { ROOT_FORK_POINT } from "./session-rewind.js";
 import { Store, type CreateSessionInput } from "./store.js";
-import type { ReviewLevel, WorkflowSkill } from "./types.js";
-import { runPrimaryConsult, type PrimaryConsultDeps } from "./prl-consult.js";
+import type { DiscussionParticipant, ReviewLevel, TranscriptItem, WorkflowSkill } from "./types.js";
+import type { Discussant } from "./discussion.js";
+import { parsePrlUnitFiles, runPrimaryConsult, type PrimaryConsultDeps } from "./prl-consult.js";
 
 /**
  * canSubmit 是纯同步的状态检查：用临时 Store + fake 模式覆盖空会话/正常会话，
@@ -233,6 +235,23 @@ test("cursor 主模型：直接走 cursor-agent，不经过 SDK", async () => {
   }
 });
 
+/** 讨论参与者：同接口不同模型，方便按名字区分审阅顺序。 */
+function discussionParticipant(name: string, model: string): DiscussionParticipant {
+  return { name, providerId: "prov1", providerName: "服务商", model, effort: "high" };
+}
+
+/** 讨论测试用的 Runtime：并发 2，并注入可观察/可闸门的 discussant。 */
+function makeDiscussionRuntime(store: Store, discussant: Discussant): Runtime {
+  return new Runtime(store, {
+    maxConcurrent: 2,
+    fake: true,
+    credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+    permission: () => "default",
+    secrets: () => [],
+    discussant,
+  });
+}
+
 test("canSubmit：会话不存在时返回 404", async () => {
   const dataDir = tempDir();
   try {
@@ -422,6 +441,414 @@ test("讨论进行中被 schedule() 挡下的普通消息，在讨论结束后�
     assert.deepEqual(runtime.queueSnapshot("s1"), []);
     assert.equal(runtimeStore.get("s1")?.discussion?.phase, "completed");
     await runtime.stop("s1");
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("讨论审阅：所有审阅者先全部启动后才放行，不再串行等待", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  let release: () => void = () => {};
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1"));
+    store.prepareDiscussion("s1");
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started = 0;
+    let allStarted!: () => void;
+    const allStartedPromise = new Promise<void>((resolve) => {
+      allStarted = resolve;
+    });
+    const runtime = makeDiscussionRuntime(store, async (request) => {
+      if (request.kind === "review") {
+        started += 1;
+        if (started === 2) allStarted();
+        await gate;
+        return "没有阻塞性问题。\n裁定：一致";
+      }
+      if (request.kind === "final") return "最终结论";
+      return `${request.participant.name} 的回答`;
+    });
+    await runtime.startDiscussion("s1", [
+      discussionParticipant("甲", "m1"),
+      discussionParticipant("乙", "m2"),
+      discussionParticipant("丙", "m3"),
+    ]);
+    // 旧实现逐个 await：第二个审阅者永远等不到第一个 resolve（闸门只在
+    // 两人都 started 后才放行），这里会超时。
+    await within(allStartedPromise, 2000);
+    assert.equal(started, 2);
+    release();
+    await waitUntil(() => store!.get("s1")?.discussion?.phase === "completed");
+    assert.equal(store.require("s1").discussion?.agreed, true);
+  } finally {
+    release();
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("讨论审阅：各审阅者拿到同一轮快照，互相看不到本轮审阅意见", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1"));
+    store.prepareDiscussion("s1");
+    const prompts = new Map<string, string>();
+    const runtime = makeDiscussionRuntime(store, async (request) => {
+      if (request.kind === "review") {
+        prompts.set(request.participant.name, request.prompt);
+        return request.participant.name === "乙"
+          ? "乙的独立审阅意见：补充失效策略。\n裁定：不一致"
+          : "丙的独立审阅意见：同意。\n裁定：一致";
+      }
+      if (request.kind === "final") return "最终结论";
+      return `${request.participant.name}的回答正文`;
+    });
+    await runtime.startDiscussion(
+      "s1",
+      [
+        discussionParticipant("甲", "m1"),
+        discussionParticipant("乙", "m2"),
+        discussionParticipant("丙", "m3"),
+      ],
+      "flat",
+      1,
+    );
+    await waitUntil(() => store!.get("s1")?.discussion?.phase === "completed");
+    const yi = prompts.get("乙") ?? "";
+    const bing = prompts.get("丙") ?? "";
+    // 同一份快照 + 同一份提示词：只包含审阅开始前第一个模型的回答。
+    assert.equal(yi, bing);
+    assert.match(yi, /甲的回答正文/);
+    assert.doesNotMatch(bing, /乙的独立审阅意见/);
+    assert.doesNotMatch(yi, /丙的独立审阅意见/);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("讨论审阅：完成顺序相反时记录仍按参与者顺序落盘", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  let resolveYi: () => void = () => {};
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1"));
+    store.prepareDiscussion("s1");
+    const yiGate = new Promise<void>((resolve) => {
+      resolveYi = resolve;
+    });
+    const finished: string[] = [];
+    let startedYi!: () => void;
+    let startedBing!: () => void;
+    const yiStarted = new Promise<void>((resolve) => {
+      startedYi = resolve;
+    });
+    const bingStarted = new Promise<void>((resolve) => {
+      startedBing = resolve;
+    });
+    const runtime = makeDiscussionRuntime(store, async (request) => {
+      if (request.kind === "review") {
+        if (request.participant.name === "丙") {
+          startedBing();
+          finished.push("丙");
+          return "丙的审阅意见\n裁定：一致";
+        }
+        startedYi();
+        await yiGate;
+        finished.push("乙");
+        return "乙的审阅意见\n裁定：一致";
+      }
+      if (request.kind === "final") return "最终结论";
+      return `${request.participant.name} 的回答`;
+    });
+    await runtime.startDiscussion("s1", [
+      discussionParticipant("甲", "m1"),
+      discussionParticipant("乙", "m2"),
+      discussionParticipant("丙", "m3"),
+    ]);
+    await within(Promise.all([yiStarted, bingStarted]), 2000);
+    // 丙（下标 2）先返回，乙（下标 1）仍卡在闸门后。
+    await within(waitUntil(() => finished.includes("丙")), 2000);
+    assert.deepEqual(finished, ["丙"]);
+    resolveYi();
+    await waitUntil(() => store!.get("s1")?.discussion?.phase === "completed");
+    const reviews = store
+      .require("s1")
+      .messages.filter((item) => item.discussion?.kind === "review");
+    assert.deepEqual(reviews.map((item) => item.speaker), ["乙", "丙"]);
+  } finally {
+    resolveYi();
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("讨论审阅：答辩前已包含全部审阅意见，全部一致才达成一致", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1"));
+    store.prepareDiscussion("s1");
+    const rebuttalPrompts: string[] = [];
+    const runtime = makeDiscussionRuntime(store, async (request) => {
+      if (request.kind === "review") {
+        if (request.round === 1) {
+          return request.participant.name === "乙"
+            ? "乙第一轮意见：需要补充测试。\n裁定：不一致"
+            : "丙第一轮意见：同意。\n裁定：一致";
+        }
+        return `${request.participant.name}第二轮同意。\n裁定：一致`;
+      }
+      if (request.kind === "rebuttal") rebuttalPrompts.push(request.prompt);
+      if (request.kind === "final") return "最终结论";
+      return `${request.participant.name} 的回答`;
+    });
+    await runtime.startDiscussion(
+      "s1",
+      [
+        discussionParticipant("甲", "m1"),
+        discussionParticipant("乙", "m2"),
+        discussionParticipant("丙", "m3"),
+      ],
+      "flat",
+      2,
+    );
+    await waitUntil(() => store!.get("s1")?.discussion?.phase === "completed");
+    const session = store.require("s1");
+    assert.equal(session.discussion?.agreed, true);
+    // 答辩发生在第二轮审阅之前，此时记录里必须已有两位审阅者的第一轮意见。
+    assert.equal(rebuttalPrompts.length, 1);
+    assert.match(rebuttalPrompts[0]!, /乙第一轮意见/);
+    assert.match(rebuttalPrompts[0]!, /丙第一轮意见/);
+    const kinds = session.messages
+      .filter((item) => item.discussion)
+      .map((item) => item.discussion?.kind);
+    assert.deepEqual(kinds, [
+      "answer",
+      "review",
+      "review",
+      "rebuttal",
+      "review",
+      "review",
+      "final",
+    ]);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("讨论审阅：任一审阅不一致就不算达成一致", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1"));
+    store.prepareDiscussion("s1");
+    const runtime = makeDiscussionRuntime(store, async (request) => {
+      if (request.kind === "review") {
+        return request.participant.name === "乙"
+          ? "乙同意。\n裁定：一致"
+          : "丙仍有保留。\n裁定：不一致";
+      }
+      if (request.kind === "final") return "最终结论";
+      return `${request.participant.name} 的回答`;
+    });
+    await runtime.startDiscussion(
+      "s1",
+      [
+        discussionParticipant("甲", "m1"),
+        discussionParticipant("乙", "m2"),
+        discussionParticipant("丙", "m3"),
+      ],
+      "flat",
+      1,
+    );
+    await waitUntil(() => store!.get("s1")?.discussion?.phase === "completed");
+    assert.equal(store.require("s1").discussion?.agreed, false);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("讨论审阅：任一审阅者失败则整场讨论失败，不写入部分审阅记录", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1"));
+    store.prepareDiscussion("s1");
+    const runtime = makeDiscussionRuntime(store, async (request) => {
+      if (request.kind === "review") {
+        if (request.participant.name === "乙") throw new Error("乙审阅失败");
+        return "丙的审阅意见\n裁定：一致";
+      }
+      if (request.kind === "final") return "最终结论";
+      return `${request.participant.name} 的回答`;
+    });
+    await runtime.startDiscussion("s1", [
+      discussionParticipant("甲", "m1"),
+      discussionParticipant("乙", "m2"),
+      discussionParticipant("丙", "m3"),
+    ]);
+    await waitUntil(() => store!.get("s1")?.discussion?.phase === "failed");
+    const session = store.require("s1");
+    assert.equal(session.discussion?.phase, "failed");
+    assert.match(session.discussion?.error ?? "", /乙审阅失败/);
+    assert.equal(session.lastResult, "error");
+    // 成功的丙也没有被部分写入；整轮讨论直接失败。
+    assert.equal(session.messages.some((item) => item.speaker === "乙"), false);
+    assert.equal(session.messages.some((item) => item.speaker === "丙"), false);
+    assert.equal(session.messages.some((item) => item.discussion?.kind === "review"), false);
+    assert.equal(session.messages.some((item) => item.discussion?.kind === "final"), false);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("讨论发言：全 0 的 usage 占位不写入 transcript", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1"));
+    store.prepareDiscussion("s1");
+    const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    const runtime = makeDiscussionRuntime(store, async (request) => ({
+      text: request.kind === "review" ? "裁定：一致" : `${request.participant.name} 的正文`,
+      usage: zero,
+    }));
+    await runtime.startDiscussion("s1", [
+      discussionParticipant("甲", "m1"),
+      discussionParticipant("乙", "m2"),
+    ]);
+    await waitUntil(() => store!.get("s1")?.discussion?.phase === "completed");
+    const messages = store.require("s1").messages.filter((item) => item.discussion);
+    assert.ok(messages.length > 0);
+    // 回答、审阅、最终结论都经过同一层过滤，占位 usage 一律不落盘。
+    assert.equal(messages.every((item) => item.usage === undefined), true);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("讨论审阅：先 reject 的失败要等慢成功也落定后才统一失败，中途不写记录", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  let releaseBing: () => void = () => {};
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1"));
+    store.prepareDiscussion("s1");
+    const order: string[] = [];
+    let yiRejected!: () => void;
+    let bingStarted!: () => void;
+    const yiRejectedPromise = new Promise<void>((resolve) => {
+      yiRejected = resolve;
+    });
+    const bingStartedPromise = new Promise<void>((resolve) => {
+      bingStarted = resolve;
+    });
+    const bingGate = new Promise<void>((resolve) => {
+      releaseBing = resolve;
+    });
+    const runtime = makeDiscussionRuntime(store, async (request) => {
+      if (request.kind === "review") {
+        if (request.participant.name === "乙") {
+          order.push("乙:reject");
+          yiRejected();
+          throw new Error("乙先失败");
+        }
+        bingStarted();
+        await bingGate;
+        order.push("丙:resolve");
+        return "丙的审阅意见\n裁定：一致";
+      }
+      if (request.kind === "final") return "最终结论";
+      return `${request.participant.name} 的回答`;
+    });
+    await runtime.startDiscussion("s1", [
+      discussionParticipant("甲", "m1"),
+      discussionParticipant("乙", "m2"),
+      discussionParticipant("丙", "m3"),
+    ]);
+    await within(Promise.all([yiRejectedPromise, bingStartedPromise]), 2000);
+    // 乙已经 reject，丙仍卡在闸门后：allSettled 尚未落定，不能写入任何审阅记录。
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(order, ["乙:reject"]);
+    assert.equal(store.require("s1").discussion?.phase, "running");
+    assert.equal(
+      store.require("s1").messages.some((item) => item.discussion?.kind === "review"),
+      false,
+    );
+    releaseBing();
+    await waitUntil(() => store!.get("s1")?.discussion?.phase === "failed");
+    const session = store.require("s1");
+    // 慢成功也落定后，才用先失败的原因统一失败；丙的成功结果同样不写入。
+    assert.deepEqual(order, ["乙:reject", "丙:resolve"]);
+    assert.match(session.discussion?.error ?? "", /乙先失败/);
+    assert.equal(session.messages.some((item) => item.discussion?.kind === "review"), false);
+    assert.equal(session.messages.some((item) => item.speaker === "丙"), false);
+  } finally {
+    releaseBing();
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("讨论审阅：并行审阅期间中止落定为 stopped 而非 failed", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1"));
+    store.prepareDiscussion("s1");
+    let started = 0;
+    let bothStarted!: () => void;
+    const bothStartedPromise = new Promise<void>((resolve) => {
+      bothStarted = resolve;
+    });
+    const runtime = makeDiscussionRuntime(store, async (request) => {
+      if (request.kind === "review") {
+        started += 1;
+        if (started === 2) bothStarted();
+        // 两个审阅都在等；abort 后各自以 rejection 收敛，模拟真实模型调用被取消。
+        await new Promise<void>((resolve, reject) => {
+          if (request.signal.aborted) {
+            reject(new Error("已取消"));
+            return;
+          }
+          request.signal.addEventListener("abort", () => reject(new Error("已取消")), { once: true });
+        });
+        return "不会到达\n裁定：一致";
+      }
+      if (request.kind === "final") return "最终结论";
+      return `${request.participant.name} 的回答`;
+    });
+    await runtime.startDiscussion("s1", [
+      discussionParticipant("甲", "m1"),
+      discussionParticipant("乙", "m2"),
+      discussionParticipant("丙", "m3"),
+    ]);
+    await within(bothStartedPromise, 2000);
+    await runtime.stop("s1");
+    const session = store.require("s1");
+    assert.equal(started, 2);
+    assert.equal(session.discussion?.phase, "stopped");
+    assert.equal(session.lastResult, "stopped");
+    assert.equal(session.messages.some((item) => item.discussion?.kind === "review"), false);
   } finally {
     await store?.flush().catch(() => undefined);
     fs.rmSync(dataDir, { recursive: true, force: true });
@@ -1030,13 +1457,11 @@ test("preparePrompt：其它 workflow 运行中显式选 prl（被 defer）时�
 function runReviewOf(runtime: Runtime): (
   id: string,
   info: {
-    phase: "before" | "after";
     toolName: string;
     toolInput: unknown;
     toolUseId?: string;
     toolResult?: unknown;
     error?: string;
-    subagent?: boolean;
   },
   signal: AbortSignal,
 ) => Promise<string | undefined> {
@@ -1044,13 +1469,11 @@ function runReviewOf(runtime: Runtime): (
     runReview: (
       id: string,
       info: {
-        phase: "before" | "after";
         toolName: string;
         toolInput: unknown;
         toolUseId?: string;
         toolResult?: unknown;
         error?: string;
-        subagent?: boolean;
       },
       signal: AbortSignal,
     ) => Promise<string | undefined>;
@@ -1084,30 +1507,28 @@ function reviewRuntime(
 test("runReview：关键动作按级别评审，写入记录并把建议返回给执行模型", async () => {
   const dataDir = tempDir();
   try {
-    const calls: Array<{ phase: string; toolName: string; toolInput: unknown }> = [];
+    const calls: Array<{ toolName: string; toolInput: unknown }> = [];
     const { store, runtime } = reviewRuntime(dataDir, {
       reviewer: async (input) => {
-        calls.push({ phase: input.phase, toolName: input.toolName, toolInput: input.toolInput });
+        calls.push({ toolName: input.toolName, toolInput: input.toolInput });
         return "建议先确认文件内容。";
       },
     });
     const advice = await runReviewOf(runtime)("s1", {
-      phase: "before",
       toolName: "Edit",
       toolInput: { file_path: "a.ts" },
       toolUseId: "t1",
     }, new AbortController().signal);
 
-    assert.match(advice ?? "", /主模型评审·执行前·Edit/);
+    assert.match(advice ?? "", /主模型评审·执行后·Edit/);
     assert.match(advice ?? "", /建议先确认文件内容/);
     assert.equal(calls.length, 1);
-    assert.equal(calls[0]?.phase, "before");
     assert.equal(calls[0]?.toolName, "Edit");
 
     const review = store.require("s1").messages.find((item) => item.kind === "review");
     assert.ok(review);
     assert.equal(review.model, "model-x");
-    assert.equal(review.review?.phase, "before");
+    assert.equal(review.review?.phase, "after");
     assert.equal(review.review?.toolName, "Edit");
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
@@ -1131,7 +1552,6 @@ test("runReview：off、读工具、没有执行模型时都不评审", async ()
         },
       });
       const advice = await runReviewOf(runtime)("s1", {
-        phase: "before",
         toolName: ("toolName" in options ? options.toolName : "Edit") ?? "Edit",
         toolInput: {},
       }, new AbortController().signal);
@@ -1157,7 +1577,6 @@ test("runReview：all 级别评审读工具；失败时写失败评审但不阻�
       },
     });
     const ok = await runReviewOf(runtime)("s1", {
-      phase: "after",
       toolName: "Read",
       toolInput: { file_path: "a.ts" },
       toolResult: "文件内容",
@@ -1165,7 +1584,6 @@ test("runReview：all 级别评审读工具；失败时写失败评审但不阻�
     assert.match(ok ?? "", /主模型评审·执行后·Read/);
 
     const failed = await runReviewOf(runtime)("s1", {
-      phase: "after",
       toolName: "Bash",
       toolInput: { command: "false" },
       error: "exit code 1",
@@ -1195,7 +1613,6 @@ test("runReview：prl 工作流跳过逐工具评审", async () => {
     store.setWorkflow("s1", "prl");
 
     const skipped = await runReviewOf(runtime)("s1", {
-      phase: "before",
       toolName: "Edit",
       toolInput: { file_path: "a.ts" },
     }, new AbortController().signal);
@@ -1210,15 +1627,201 @@ test("runReview：prl 工作流跳过逐工具评审", async () => {
       reviewLevel: "all",
     });
     const reviewed = await runReviewOf(runtime)("s2", {
-      phase: "before",
       toolName: "Edit",
       toolInput: { file_path: "a.ts" },
     }, new AbortController().signal);
-    assert.match(reviewed ?? "", /主模型评审·执行前·Edit/);
+    assert.match(reviewed ?? "", /主模型评审·执行后·Edit/);
     assert.equal(called, true);
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
+});
+
+test("reviewHooks：不注册执行前 hook，子 agent 工具不触发评审", async () => {
+  const dataDir = tempDir();
+  try {
+    const calls: string[] = [];
+    const { store, runtime } = reviewRuntime(dataDir, {
+      reviewLevel: "all",
+      reviewer: async (input) => {
+        calls.push(input.toolName);
+        return "可以继续";
+      },
+    });
+    const hooks = (runtime as unknown as {
+      reviewHooks: (id: string) => Record<string, Array<{
+        hooks: Array<(input: unknown, toolUseID: unknown, options: unknown) => Promise<unknown>>;
+      }>>;
+    }).reviewHooks("s1");
+    assert.equal("PreToolUse" in hooks, false);
+    assert.deepEqual(Object.keys(hooks).sort(), ["PostToolUse", "PostToolUseFailure"]);
+
+    const post = hooks.PostToolUse?.[0]?.hooks[0];
+    assert.ok(post);
+    const invoke = (input: Record<string, unknown>) =>
+      post(input as never, undefined, { signal: new AbortController().signal } as never);
+
+    // 子 agent 内部工具：直接跳过，不调用主模型。
+    const skipped = await invoke({
+      hook_event_name: "PostToolUse",
+      tool_name: "Edit",
+      tool_input: {},
+      tool_use_id: "t1",
+      tool_response: "ok",
+      agent_id: "agent-1",
+    });
+    assert.deepEqual(skipped, {});
+    assert.equal(calls.length, 0);
+    assert.equal(store.require("s1").messages.some((item) => item.kind === "review"), false);
+
+    // 主 agent 的工具仍按 reviewLevel 评审。
+    const reviewed = await invoke({
+      hook_event_name: "PostToolUse",
+      tool_name: "Edit",
+      tool_input: {},
+      tool_use_id: "t2",
+      tool_response: "ok",
+    });
+    assert.equal(calls.length, 1);
+    assert.deepEqual(reviewed, {
+      hookSpecificOutput: {
+        hookEventName: "PostToolUse",
+        additionalContext: "【主模型评审·执行后·Edit】\n可以继续",
+      },
+    });
+
+    // PostToolUseFailure 收到 agent_id 时同样跳过。
+    const failure = hooks.PostToolUseFailure?.[0]?.hooks[0];
+    assert.ok(failure);
+    const skippedFailure = await failure({
+      hook_event_name: "PostToolUseFailure",
+      tool_name: "Bash",
+      tool_input: {},
+      tool_use_id: "t3",
+      error: "boom",
+      agent_id: "agent-1",
+    } as never, undefined, { signal: new AbortController().signal } as never);
+    assert.deepEqual(skippedFailure, {});
+    assert.equal(calls.length, 1);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("runReview：评审期间 planning.stage=review，结束后清除", async () => {
+  const dataDir = tempDir();
+  try {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const { store, runtime } = reviewRuntime(dataDir, {
+      reviewer: async () => {
+        await gate;
+        return "可以继续";
+      },
+    });
+    const pending = runReviewOf(runtime)("s1", {
+      toolName: "Edit",
+      toolInput: {},
+    }, new AbortController().signal);
+    const during = store.get("s1")?.planning;
+    assert.equal(during?.stage, "review");
+    assert.equal(during?.providerId, "prov1");
+    assert.equal(during?.model, "model-x");
+
+    release();
+    await pending;
+    assert.equal(store.get("s1")?.planning, undefined);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("runReview：并发评审先结束者不清后开始者的等待状态", async () => {
+  const dataDir = tempDir();
+  try {
+    const gates: Array<() => void> = [];
+    const { store, runtime } = reviewRuntime(dataDir, {
+      reviewer: async () => {
+        await new Promise<void>((resolve) => gates.push(resolve));
+        return "可以继续";
+      },
+    });
+    const signal = new AbortController().signal;
+    const first = runReviewOf(runtime)("s1", {
+      toolName: "Edit",
+      toolInput: {},
+      toolUseId: "t1",
+    }, signal);
+    const second = runReviewOf(runtime)("s1", {
+      toolName: "Edit",
+      toolInput: {},
+      toolUseId: "t2",
+    }, signal);
+    assert.equal(gates.length, 2);
+
+    // 先开始、先结束的评审不能清掉后开始者仍在进行的等待状态。
+    gates[0]!();
+    await first;
+    assert.equal(store.get("s1")?.planning?.stage, "review");
+
+    gates[1]!();
+    await second;
+    assert.equal(store.get("s1")?.planning, undefined);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("runReview：评审抛错或中止时 planning 仍被清除", async () => {
+  for (const mode of ["throw", "abort"] as const) {
+    const dataDir = tempDir();
+    try {
+      const abort = new AbortController();
+      const { store, runtime } = reviewRuntime(dataDir, {
+        reviewer: async () => {
+          if (mode === "abort") abort.abort();
+          throw new Error(mode === "abort" ? "aborted" : "评审失败");
+        },
+      });
+      await runReviewOf(runtime)("s1", {
+        toolName: "Edit",
+        toolInput: {},
+      }, abort.signal);
+      assert.equal(store.get("s1")?.planning, undefined, mode);
+    } finally {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("latestPlan：只取最后一条用户消息之后的计划，跳过失败提示", () => {
+  const previous: TranscriptItem[] = [
+    { id: "u1", role: "user", text: "上一轮" },
+    { id: "p1", role: "assistant", kind: "plan", text: "上一轮的计划" },
+  ];
+  assert.equal(latestPlan(previous), "上一轮的计划");
+  // 出现新的用户消息后，旧计划不再属于本轮。
+  assert.equal(latestPlan([
+    ...previous,
+    { id: "u2", role: "user", text: "这一轮" },
+  ]), undefined);
+
+  const failure: TranscriptItem = {
+    id: "p2",
+    role: "assistant",
+    kind: "plan",
+    text: "（主模型未能给出计划：超时）\n\n执行模型将直接按用户请求处理。",
+  };
+  assert.equal(latestPlan([
+    { id: "u2", role: "user", text: "这一轮" },
+    failure,
+  ]), undefined);
+  // 同一轮里失败提示之后还有计划时，仍取最新的有效计划。
+  assert.equal(latestPlan([
+    { id: "u2", role: "user", text: "这一轮" },
+    { id: "p3", role: "assistant", kind: "plan", text: "本轮计划" },
+    failure,
+  ]), "本轮计划");
 });
 
 /** 测试里直接调用私有的主模型协作依赖构造。 */
@@ -1536,6 +2139,10 @@ test("primaryConsultDeps：等待状态用栈恢复，失败/中止/会话删除
     });
     store.setWorkflow("s1", "prl");
     const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
+    // 门禁要求先拆解；本用例只关心等待状态栈，先写入合法的已拆解状态。
+    store.patchWorkflow("s1", {
+      prl: { decomposed: true, unitCount: 1, verdicts: { "1": "pass" }, stale: [] },
+    });
 
     // 先后两次等待：栈顶（后开始的）生效。
     const waitUnit = deps.beginWait!({
@@ -1619,6 +2226,127 @@ test("primaryConsultDeps：等待状态用栈恢复，失败/中止/会话删除
   }
 });
 
+test("primaryConsultDeps：并行 review_unit 下发完整等待列表，结束一个后剩一项", () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    store.setWorkflow("s1", "prl");
+    const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
+
+    // 两个单元并行 consult：列表按进入顺序保留两项，planning 等于最后一项。
+    const wait1 = deps.beginWait!({ kind: "review_unit", unitIndex: 1, unitTitle: "登录", round: 1 });
+    const wait2 = deps.beginWait!({ kind: "review_unit", unitIndex: 2, unitTitle: "支付", round: 2 });
+    const both = store.summary("s1");
+    assert.equal(both.plannings?.length, 2);
+    assert.deepEqual(both.plannings?.map((item) => item.unitIndex), [1, 2]);
+    assert.deepEqual(both.plannings?.map((item) => item.round), [1, 2]);
+    assert.equal(both.plannings?.[0]?.startedAt, wait1.startedAt);
+    assert.equal(both.plannings?.[1]?.startedAt, wait2.startedAt);
+    assert.deepEqual(both.planning, both.plannings?.[1]);
+
+    // 结束第一个：列表剩第二个，planning 跟着变成它。
+    deps.endWait!(wait1);
+    const one = store.summary("s1");
+    assert.equal(one.plannings?.length, 1);
+    assert.equal(one.plannings?.[0]?.unitIndex, 2);
+    assert.equal(one.plannings?.[0]?.startedAt, wait2.startedAt);
+    assert.equal(one.planning?.unitIndex, 2);
+
+    // 全部结束：plannings 和 planning 都清掉。
+    deps.endWait!(wait2);
+    const none = store.summary("s1");
+    assert.equal(none.plannings, undefined);
+    assert.equal(none.planning, undefined);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：两个 runPrimaryConsult 真正并行时列表逐个收缩", async () => {
+  const dataDir = tempDir();
+  const release = new Map<string, () => void>();
+  try {
+    const gates = new Map<string, Promise<void>>();
+    for (const title of ["登录", "支付"]) {
+      gates.set(title, new Promise<void>((resolve) => release.set(title, resolve)));
+    }
+    const entered: string[] = [];
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 2,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+      // 两个调用都停在 consultant 里，模拟真正同时在途的并行 review。
+      consultant: async (input) => {
+        const title = input.prompt.includes("支付") ? "支付" : "登录";
+        entered.push(title);
+        await gates.get(title)!;
+        return "结论：PASS";
+      },
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    store.setWorkflow("s1", "prl");
+    // 门禁要求先拆解；两个单元都可评审。
+    store.patchWorkflow("s1", {
+      prl: { decomposed: true, unitCount: 2, verdicts: { "1": "pass" }, stale: [] },
+    });
+    const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
+
+    const first = runPrimaryConsult(
+      { kind: "review_unit", unitIndex: 1, unitTitle: "登录", round: 1 },
+      deps,
+    );
+    const second = runPrimaryConsult(
+      { kind: "review_unit", unitIndex: 2, unitTitle: "支付", round: 1 },
+      deps,
+    );
+    // 两个调用都进入 consultant：此时各自的 beginWait 都已执行。
+    await waitUntil(() => entered.length === 2);
+    const both = store.summary("s1");
+    assert.equal(both.plannings?.length, 2);
+    assert.deepEqual(both.plannings?.map((item) => item.unitIndex), [1, 2]);
+    assert.deepEqual(both.planning, both.plannings?.[1]);
+
+    // 先放行单元 1：结束后列表只剩单元 2。
+    release.get("登录")!();
+    await first;
+    const one = store.summary("s1");
+    assert.equal(one.plannings?.length, 1);
+    assert.equal(one.plannings?.[0]?.unitIndex, 2);
+    assert.equal(one.planning?.unitIndex, 2);
+
+    // 再放行单元 2：全部结束，列表和 planning 一起清空。
+    release.get("支付")!();
+    await second;
+    const none = store.summary("s1");
+    assert.equal(none.plannings, undefined);
+    assert.equal(none.planning, undefined);
+  } finally {
+    // 断言失败时也要放行，避免未完成的 promise 拖住测试。
+    release.get("登录")?.();
+    release.get("支付")?.();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("Store.beginPlanning/endPlanning：owner 不匹配时不清别人的等待状态", () => {
   const dataDir = tempDir();
   try {
@@ -1691,6 +2419,7 @@ test("primaryConsultDeps：长触发消息下补充要求仍进入主模型 prom
     const request = deps.request() ?? "";
     assert.ok(request.length <= 4_000);
     assert.match(request, /EXTRA-MARKER-7f2a/);
+    deps.rememberUnits!([{ index: 1, title: "单元", files: [] }]);
 
     const result = await runPrimaryConsult(
       { kind: "review_unit", unitIndex: 1, unitTitle: "单元" },
@@ -1851,6 +2580,8 @@ test("primaryConsultDeps：recordPlan/recordReview/recordFailure 写入正确记
       ...createInput("s1"),
       executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
     });
+    // recordPlan 现在要求仍属于进行中的 prl 工作流。
+    store.setWorkflow("s1", "prl");
     const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
     const usage = { input: 10, output: 20, cacheRead: 0, cacheWrite: 0 };
     const lastOf = (kind: string) =>
@@ -1935,6 +2666,326 @@ test("primaryConsultDeps：recordPlan/recordReview/recordFailure 写入正确记
     const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
     deps.recordPlan({ text: "零用量计划", usage: zero });
     assert.deepEqual(lastOf("plan")?.usage, zero);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：服务端门禁按拆解和评审状态放行/拒绝", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    store.setWorkflow("s1", "prl");
+    const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
+    const prl = () => store.require("s1").workflow?.prl;
+
+    // 未拆解：单元/集成评审都被拒绝；decompose 本身放行。
+    assert.match(
+      deps.gate!({ kind: "review_unit", unitIndex: 1, unitTitle: "单元一" }) ?? "",
+      /请先调用 consult_primary.*decompose/,
+    );
+    assert.match(
+      deps.gate!({ kind: "review_integration" }) ?? "",
+      /请先调用 consult_primary.*decompose/,
+    );
+    assert.equal(deps.gate!({ kind: "decompose", context: "代码简报" }), undefined);
+
+    deps.rememberUnits!([
+      { index: 1, title: "单元一", files: ["src/a.ts"] },
+      { index: 2, title: "单元二", files: ["src/b.ts"] },
+    ]);
+    assert.equal(prl()?.decomposed, true);
+    assert.equal(prl()?.unitCount, 2);
+    assert.deepEqual(prl()?.verdicts, {});
+    assert.deepEqual(prl()?.stale, []);
+    assert.deepEqual(prl()?.rounds, {});
+
+    // 单元序号超出拆解范围。
+    assert.match(
+      deps.gate!({ kind: "review_unit", unitIndex: 3, unitTitle: "单元三" }) ?? "",
+      /超出拆解范围/,
+    );
+
+    // 单元一 PASS、单元二未评审：集成评审被拒并点名单元二。
+    deps.recordReview({
+      text: "结论：PASS",
+      toolName: "单元 1 · 单元一",
+      unit: { index: 1, title: "单元一" },
+      round: 1,
+      verdict: "pass",
+    });
+    assert.equal(prl()?.verdicts?.["1"], "pass");
+    assert.match(
+      deps.gate!({ kind: "review_integration" }) ?? "",
+      /单元 2.*尚未通过评审|尚未通过评审.*单元 2/,
+    );
+
+    // 单元二也 PASS 后集成放行。
+    deps.recordReview({
+      text: "结论：PASS",
+      toolName: "单元 2 · 单元二",
+      unit: { index: 2, title: "单元二" },
+      round: 1,
+      verdict: "pass",
+    });
+    assert.equal(deps.gate!({ kind: "review_integration" }), undefined);
+
+    // 集成 CHANGES 指向 src/b.ts：只有单元二进入待复审。
+    deps.recordReview({
+      text: "- [阻塞] src/b.ts:3 需要修正\n\n结论：CHANGES_REQUESTED",
+      toolName: "集成 diff",
+      integration: true,
+      round: 1,
+      verdict: "changes",
+    });
+    assert.deepEqual(prl()?.stale, ["2"]);
+    const blocked = deps.gate!({ kind: "review_integration" }) ?? "";
+    assert.match(blocked, /需要先复审/);
+    assert.match(blocked, /单元 2/);
+
+    // 复审单元二 PASS：stale 清除，集成重新放行。
+    deps.recordReview({
+      text: "结论：PASS",
+      toolName: "单元 2 · 单元二",
+      unit: { index: 2, title: "单元二" },
+      round: 2,
+      verdict: "pass",
+    });
+    assert.deepEqual(prl()?.stale, []);
+    assert.equal(deps.gate!({ kind: "review_integration" }), undefined);
+
+    // 重新拆解：结论、待复审和轮次全部重置。
+    deps.rememberUnits!([{ index: 1, title: "新单元", files: ["src/c.ts"] }]);
+    assert.deepEqual(prl()?.verdicts, {});
+    assert.deepEqual(prl()?.stale, []);
+    assert.deepEqual(prl()?.rounds, {});
+    assert.equal(prl()?.unitCount, 1);
+    assert.deepEqual(prl()?.units, { "1": ["src/c.ts"] });
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：交错评审按令牌隔离，旧结果不污染新一轮", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    store.setWorkflow("s1", "prl");
+    const signal = new AbortController().signal;
+    const depsA = primaryConsultDepsOf(runtime)("s1", signal);
+    depsA.rememberUnits!([{ index: 1, title: "旧单元", files: ["src/a.ts"] }]);
+    // A 在旧工作流里发起同一单元的评审，拿到两个令牌（评审与失败各一个）。
+    const roundA = depsA.nextReviewRound!({ kind: "review_unit", unitIndex: 1 });
+    const tokenA = typeof roundA === "object" ? roundA.token : undefined;
+    const failA = depsA.nextReviewRound!({ kind: "review_integration" });
+    const tokenFailA = typeof failA === "object" ? failA.token : undefined;
+    assert.ok(tokenA);
+    assert.ok(tokenFailA);
+
+    // 用户 stop 后开启新一轮 prl（B），对同一单元重新发起评审。
+    store.stop("s1", "停止");
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    store.setWorkflow("s1", "prl");
+    const depsB = primaryConsultDepsOf(runtime)("s1", signal);
+    depsB.rememberUnits!([{ index: 1, title: "新单元", files: ["src/b.ts"] }]);
+    const roundB = depsB.nextReviewRound!({ kind: "review_unit", unitIndex: 1 });
+    const tokenB = typeof roundB === "object" ? roundB.token : undefined;
+    assert.ok(tokenB);
+
+    // B 先完成：结论和消息都记在 B 上。
+    depsB.recordReview({
+      text: "结论：PASS",
+      toolName: "单元 1 · 新单元",
+      unit: { index: 1, title: "新单元" },
+      round: 1,
+      verdict: "pass",
+      token: tokenB,
+    });
+    const afterB = store.require("s1");
+    assert.deepEqual(afterB.workflow?.prl?.verdicts, { "1": "pass" });
+    assert.deepEqual(afterB.workflow?.prl?.stale, []);
+    const messagesAfterB = afterB.messages.length;
+
+    // A 的评审晚到：不能改 B 的 verdicts/stale，也不能追加消息。
+    depsA.recordReview({
+      text: "- [阻塞] src/a.ts:1 旧问题\n\n结论：CHANGES_REQUESTED",
+      toolName: "单元 1 · 旧单元",
+      unit: { index: 1, title: "旧单元" },
+      round: 1,
+      verdict: "changes",
+      token: tokenA,
+    });
+    // A 的失败记录晚到：同样丢弃，不追加消息。
+    depsA.recordFailure({
+      kind: "review_unit",
+      text: "旧评审失败",
+      unit: { index: 1, title: "旧单元" },
+      round: 1,
+      token: tokenFailA,
+    });
+    const afterA = store.require("s1");
+    assert.deepEqual(afterA.workflow?.prl?.verdicts, { "1": "pass" });
+    assert.deepEqual(afterA.workflow?.prl?.stale, []);
+    assert.equal(afterA.messages.length, messagesAfterB);
+
+    // 本轮工作流已结束（endedAt 已写入）后，B 自己的结果晚到也应整条丢弃。
+    const lateB = depsB.nextReviewRound!({ kind: "review_unit", unitIndex: 1 });
+    const tokenLateB = typeof lateB === "object" ? lateB.token : undefined;
+    store.stop("s1", "停止 B");
+    const messagesAfterStop = store.require("s1").messages.length;
+    depsB.recordReview({
+      text: "结论：CHANGES_REQUESTED",
+      toolName: "单元 1 · 新单元",
+      unit: { index: 1, title: "新单元" },
+      round: 2,
+      verdict: "changes",
+      token: tokenLateB,
+    });
+    assert.deepEqual(store.require("s1").workflow?.prl?.verdicts, { "1": "pass" });
+    assert.equal(store.require("s1").messages.length, messagesAfterStop);
+
+    // releaseToken 后令牌失效：记录既不改状态也不追加消息。
+    const released = depsB.nextReviewRound!({ kind: "review_unit", unitIndex: 1 });
+    const tokenReleased = typeof released === "object" ? released.token : undefined;
+    assert.ok(tokenReleased);
+    depsB.releaseToken!(tokenReleased!);
+    const beforeReleaseReview = store.require("s1").messages.length;
+    depsB.recordReview({
+      text: "结论：PASS",
+      toolName: "单元 1 · 新单元",
+      unit: { index: 1, title: "新单元" },
+      round: 3,
+      verdict: "pass",
+      token: tokenReleased,
+    });
+    assert.equal(store.require("s1").messages.length, beforeReleaseReview);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：重新 decompose 作废在途评审令牌", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    store.setWorkflow("s1", "prl");
+    const signal = new AbortController().signal;
+    const deps = primaryConsultDepsOf(runtime)("s1", signal);
+    deps.rememberUnits!([{ index: 1, title: "旧单元", files: ["src/a.ts"] }]);
+    const round = deps.nextReviewRound!({ kind: "review_unit", unitIndex: 1 });
+    const token = typeof round === "object" ? round.token : undefined;
+    assert.ok(token);
+
+    // 同一工作流（startedAt 不变）里重新拆解：旧计划的在途评审必须作废。
+    deps.rememberUnits!([{ index: 1, title: "新单元", files: ["src/b.ts"] }]);
+    const before = store.require("s1");
+    const messagesBefore = before.messages.length;
+    deps.recordReview({
+      text: "结论：PASS",
+      toolName: "单元 1 · 旧单元",
+      unit: { index: 1, title: "旧单元" },
+      round: 1,
+      verdict: "pass",
+      token,
+    });
+    const after = store.require("s1");
+    assert.deepEqual(after.workflow?.prl?.verdicts, {});
+    assert.equal(after.messages.length, messagesBefore);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：按位置归一单元编号后门禁与全 PASS 正常", () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    store.setWorkflow("s1", "prl");
+    const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
+
+    // 模型自报 0 起、1/3 不连续、重复、3.5：一律按数组位置归一到 1..4。
+    const units = parsePrlUnitFiles(
+      JSON.stringify([
+        { index: 0, title: "零号", files: ["src/a.ts"] },
+        { index: 3, title: "三号", files: ["src/b.ts"] },
+        { index: 3, title: "重复三号", files: ["src/c.ts"] },
+        { index: 3.5, title: "小数", files: ["src/d.ts"] },
+      ]),
+    )!;
+    deps.rememberUnits!(units);
+    const prl = () => store.require("s1").workflow?.prl;
+    assert.equal(prl()?.unitCount, 4);
+    assert.deepEqual(Object.keys(prl()?.units ?? {}).sort(), ["1", "2", "3", "4"]);
+
+    // 0 号和越界的 5 号都不能逃出门禁。
+    assert.match(
+      deps.gate!({ kind: "review_unit", unitIndex: 0, unitTitle: "零号" }) ?? "",
+      /unitIndex/,
+    );
+    assert.match(
+      deps.gate!({ kind: "review_unit", unitIndex: 5, unitTitle: "越界" }) ?? "",
+      /超出拆解范围/,
+    );
+
+    // 四个归一后的单元全部 PASS 后，集成评审放行。
+    for (let index = 1; index <= 4; index += 1) {
+      deps.recordReview({
+        text: "结论：PASS",
+        toolName: `单元 ${index}`,
+        unit: { index, title: `单元${index}` },
+        round: 1,
+        verdict: "pass",
+      });
+    }
+    assert.equal(deps.gate!({ kind: "review_integration" }), undefined);
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
@@ -3743,7 +4794,7 @@ test("prl-role：编排前先只读探索，编排提示词带上对话上下文
         preset: request.preset,
         ...(request.tools ? { tools: request.tools } : {}),
       });
-      if (request.role === "executor" && request.prompt.includes("代码现状简报")) {
+      if (request.role === "executor" && request.prompt.includes("请先只读探索工作区")) {
         return { text: "代码简报：a.ts 第 10 行是校验入口。", tools: ["Read"] };
       }
       if (request.role === "orchestrator") return { text: '["单元一"]', tools: [] };
@@ -3793,7 +4844,7 @@ test("prl-role：审核先 CHANGES 后 PASS，修复轮带上问题原文", asyn
       if (request.role === "orchestrator") return { text: '["单元一"]', tools: [] };
       if (request.role === "executor") {
         // 编排前的只读探索不算开发轮次。
-        if (request.prompt.includes("代码现状简报")) return { text: "代码简报：a.ts 有校验函数。", tools: [] };
+        if (request.prompt.includes("请先只读探索工作区")) return { text: "代码简报：a.ts 有校验函数。", tools: [] };
         devRound += 1;
         executorPrompts.push(request.prompt);
         return { text: `第 ${devRound} 轮完成`, tools: [] };
@@ -3835,7 +4886,7 @@ test("prl-role：审核一直不通过时达到上限标为需要关注", async 
     const runtime = makeRoleRuntime(store, async (request) => {
       if (request.role === "orchestrator") return { text: '["单元一"]', tools: [] };
       if (request.role === "executor") {
-        if (request.prompt.includes("代码现状简报")) return { text: "代码简报", tools: [] };
+        if (request.prompt.includes("请先只读探索工作区")) return { text: "代码简报", tools: [] };
         devCalls += 1;
         return { text: "又改了一版", tools: [] };
       }
@@ -3850,7 +4901,9 @@ test("prl-role：审核一直不通过时达到上限标为需要关注", async 
     await waitUntil(() => store!.require("s1").roleRun?.phase === "completed");
 
     const session = store.require("s1");
-    assert.equal(devCalls, 2);
+    // 单元两轮都 CHANGES 后，集成审核第 1 轮仍 CHANGES，意见里没有可定位路径，
+    // 保守回退把单元再派回修一次，所以执行者总共被调用 3 次。
+    assert.equal(devCalls, 3);
     assert.equal(session.roleRun?.units[0]?.phase, "needs_attention");
     assert.equal(session.roleRun?.units[0]?.verdict, "changes");
     assert.equal(session.roleRun?.agreed, false);
@@ -3870,7 +4923,7 @@ test("prl-role：stop 中止正在执行的角色调用", async () => {
     const runtime = makeRoleRuntime(store, async (request) => {
       if (request.role === "orchestrator") return { text: '["单元一"]', tools: [] };
       if (request.role === "executor") {
-        if (request.prompt.includes("代码现状简报")) return { text: "代码简报", tools: [] };
+        if (request.prompt.includes("请先只读探索工作区")) return { text: "代码简报", tools: [] };
         request.onProgress?.({ toolName: "Edit" });
         await new Promise<void>((_, reject) => {
           if (request.signal.aborted) {
@@ -3947,7 +5000,7 @@ test("prl-role：审核没有裁定行时按未通过进入下一轮", async () 
     const runtime = makeRoleRuntime(store, async (request) => {
       if (request.role === "orchestrator") return { text: '["单元一"]', tools: [] };
       if (request.role === "executor") {
-        if (request.prompt.includes("代码现状简报")) return { text: "代码简报", tools: [] };
+        if (request.prompt.includes("请先只读探索工作区")) return { text: "代码简报", tools: [] };
         executorPrompts.push(request.prompt);
         return { text: "改了一版", tools: [] };
       }
@@ -3995,7 +5048,7 @@ test("prl-role：编排/集成进度字段与每轮清理 activeTool", async () 
         return { text: '["单元一","单元二"]', tools: [] };
       }
       if (request.role === "executor") {
-        if (request.prompt.includes("代码现状简报")) {
+        if (request.prompt.includes("请先只读探索工作区")) {
           const run = store!.require("s1").roleRun;
           exploringAtRecon = run?.exploring;
           reconActiveTool = run?.activeTool;
@@ -4031,8 +5084,307 @@ test("prl-role：编排/集成进度字段与每轮清理 activeTool", async () 
     assert.equal(integration?.integrating, true);
     assert.equal(integration?.activeUnit, undefined);
     assert.equal(integration?.activeTool, undefined);
-    // 最后一个单元实际跑了两轮，集成阶段沿用这个轮次而不是固定 1。
-    assert.equal(integration?.round, 2);
+    // 集成审核按自己的轮次计数，首轮集成是第 1 轮，不再沿用最后一个单元的轮次。
+    assert.equal(integration?.round, 1);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("prl-role：集成 CHANGES 只派回受影响单元修复并重新集成", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "改两个文件"));
+    const unit1Dev: string[] = [];
+    const unit2Dev: string[] = [];
+    let subReviews = 0;
+    const integrationPrompts: string[] = [];
+    const integrationProgress: Array<{
+      round?: number;
+      activeRole?: string;
+      integrating?: boolean;
+      activeUnit?: number;
+    }> = [];
+    const fixProgress: Array<{
+      activeRole?: string;
+      activeUnit?: number;
+      round?: number;
+      integrating?: boolean;
+    }> = [];
+    const runtime = makeRoleRuntime(store, async (request) => {
+      if (request.role === "orchestrator") {
+        return {
+          text: JSON.stringify([
+            { title: "单元一", files: ["src/one.ts"] },
+            { title: "单元二", files: ["src/two.ts"] },
+          ]),
+          tools: [],
+        };
+      }
+      if (request.role === "executor") {
+        if (request.prompt.includes("请先只读探索工作区")) return { text: "代码简报", tools: [] };
+        if (request.prompt.includes("第 1 个")) {
+          unit1Dev.push(request.prompt);
+          if (unit1Dev.length > 1) {
+            const run = store!.require("s1").roleRun;
+            fixProgress.push({
+              activeRole: run?.activeRole,
+              activeUnit: run?.activeUnit,
+              round: run?.round,
+              integrating: run?.integrating,
+            });
+          }
+          return { text: `单元一第 ${unit1Dev.length} 次`, tools: [] };
+        }
+        unit2Dev.push(request.prompt);
+        return { text: "单元二完成", tools: [] };
+      }
+      if (request.role === "sub-reviewer") {
+        subReviews += 1;
+        return { text: "没有阻塞。\n\n结论：PASS", tools: [] };
+      }
+      // integration-reviewer
+      integrationPrompts.push(request.prompt);
+      const run = store!.require("s1").roleRun;
+      integrationProgress.push({
+        round: run?.round,
+        activeRole: run?.activeRole,
+        integrating: run?.integrating,
+        activeUnit: run?.activeUnit,
+      });
+      return integrationPrompts.length === 1
+        ? { text: "- [阻塞] src/one.ts:1 集成后还需要修正\n\n结论：CHANGES", tools: [] }
+        : { text: "整体通过。\n\n结论：PASS", tools: [] };
+    });
+
+    store.prepareRoleRun("s1", roleTeam);
+    runtime.startRoleRun("s1", roleTeam, 3);
+    await waitUntil(() => store!.require("s1").roleRun?.phase === "completed");
+
+    const session = store.require("s1");
+    assert.equal(session.roleRun?.agreed, true);
+    // 只有单元一被派回修复一次；单元二不重复执行。
+    assert.equal(unit1Dev.length, 2);
+    assert.equal(unit2Dev.length, 1);
+    assert.equal(subReviews, 3);
+    assert.equal(integrationPrompts.length, 2);
+
+    // 回修时执行者收到集成审核的问题原文。
+    assert.match(unit1Dev[1] ?? "", /src\/one\.ts:1/);
+    assert.match(unit1Dev[1] ?? "", /上一轮审核/);
+    // 集成提示词带轮次，第二轮带上一轮问题。
+    assert.match(integrationPrompts[0] ?? "", /这是第 1 轮集成审核/);
+    assert.match(integrationPrompts[1] ?? "", /这是第 2 轮集成审核/);
+    assert.match(integrationPrompts[1] ?? "", /上一轮集成审核提出的问题/);
+
+    // 集成进度：两轮都是 integrating、指向集成审核，轮次依次递增。
+    assert.deepEqual(integrationProgress, [
+      { round: 1, activeRole: "integration-reviewer", integrating: true, activeUnit: undefined },
+      { round: 2, activeRole: "integration-reviewer", integrating: true, activeUnit: undefined },
+    ]);
+    // 回修期间进度回到执行者并指向单元一。
+    assert.deepEqual(fixProgress, [
+      { activeRole: "executor", activeUnit: 1, round: 2, integrating: undefined },
+    ]);
+
+    // 消息轮次：单元一开发有第 1、2 轮，集成有第 1、2 轮。
+    const roleMessages = session.messages.filter((item) => item.roleRun);
+    const unit1DevelopRounds = roleMessages
+      .filter((item) => item.roleRun?.kind === "executor" && item.roleRun?.unit?.index === 1)
+      .map((item) => item.roleRun?.round);
+    assert.deepEqual(unit1DevelopRounds, [1, 2]);
+    const integrationMessageRounds = roleMessages
+      .filter((item) => item.roleRun?.kind === "integration-reviewer")
+      .map((item) => item.roleRun?.round);
+    assert.deepEqual(integrationMessageRounds, [1, 2]);
+
+    // 消息元数据只带 index/title，不把完整单元规格（files 等）持久化进 transcript。
+    const unit1Message = roleMessages.find(
+      (item) => item.roleRun?.kind === "executor" && item.roleRun?.unit?.index === 1,
+    );
+    assert.deepEqual(unit1Message?.roleRun?.unit, { index: 1, title: "单元一" });
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("prl-role：集成意见路径不匹配任何单元时保守回修全部单元", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "改两个文件"));
+    let unit1Dev = 0;
+    let unit2Dev = 0;
+    let subReviews = 0;
+    let integrations = 0;
+    const runtime = makeRoleRuntime(store, async (request) => {
+      if (request.role === "orchestrator") {
+        return {
+          text: JSON.stringify([
+            { title: "单元一", files: ["src/one.ts"] },
+            { title: "单元二", files: ["src/two.ts"] },
+          ]),
+          tools: [],
+        };
+      }
+      if (request.role === "executor") {
+        if (request.prompt.includes("请先只读探索工作区")) return { text: "代码简报", tools: [] };
+        if (request.prompt.includes("第 1 个")) {
+          unit1Dev += 1;
+          return { text: "单元一完成", tools: [] };
+        }
+        unit2Dev += 1;
+        return { text: "单元二完成", tools: [] };
+      }
+      if (request.role === "sub-reviewer") {
+        subReviews += 1;
+        return { text: "没有阻塞。\n\n结论：PASS", tools: [] };
+      }
+      integrations += 1;
+      return integrations === 1
+        ? { text: "- [阻塞] elsewhere/unknown.ts:1 看不到归属\n\n结论：CHANGES", tools: [] }
+        : { text: "整体通过。\n\n结论：PASS", tools: [] };
+    });
+
+    store.prepareRoleRun("s1", roleTeam);
+    runtime.startRoleRun("s1", roleTeam, 3);
+    await waitUntil(() => store!.require("s1").roleRun?.phase === "completed");
+
+    const session = store.require("s1");
+    assert.equal(session.roleRun?.agreed, true);
+    // 没有单元匹配时两个单元都回修一次。
+    assert.equal(unit1Dev, 2);
+    assert.equal(unit2Dev, 2);
+    assert.equal(subReviews, 4);
+    assert.equal(integrations, 2);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("prl-role：集成始终 CHANGES 时最多 maxRounds 轮后停止", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "改一处校验"));
+    let devCalls = 0;
+    let subReviews = 0;
+    let integrations = 0;
+    const runtime = makeRoleRuntime(store, async (request) => {
+      if (request.role === "orchestrator") {
+        return { text: JSON.stringify([{ title: "单元一", files: ["src/a.ts"] }]), tools: [] };
+      }
+      if (request.role === "executor") {
+        if (request.prompt.includes("请先只读探索工作区")) return { text: "代码简报", tools: [] };
+        devCalls += 1;
+        return { text: "又改了一版", tools: [] };
+      }
+      if (request.role === "sub-reviewer") {
+        subReviews += 1;
+        return { text: "没有阻塞。\n\n结论：PASS", tools: [] };
+      }
+      integrations += 1;
+      return { text: "- [阻塞] src/a.ts:1 仍然不对\n\n结论：CHANGES", tools: [] };
+    });
+
+    store.prepareRoleRun("s1", roleTeam);
+    runtime.startRoleRun("s1", roleTeam, 2);
+    await waitUntil(() => store!.require("s1").roleRun?.phase === "completed");
+
+    const session = store.require("s1");
+    assert.equal(session.roleRun?.phase, "completed");
+    assert.equal(session.roleRun?.agreed, false);
+    // 初始开发 1 次 + 第 1 轮集成 CHANGES 后的回修 1 次；第 2 轮达到上限不再回修。
+    assert.equal(devCalls, 2);
+    assert.equal(subReviews, 2);
+    // 集成调用次数有界，等于 maxRounds。
+    assert.equal(integrations, 2);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("prl-role：回修轮子审核 CHANGES 后集成 PASS 时单元记为需要关注而不是停止", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "改一处校验"));
+    let subReviews = 0;
+    let integrations = 0;
+    let devCalls = 0;
+    const runtime = makeRoleRuntime(store, async (request) => {
+      if (request.role === "orchestrator") {
+        return { text: JSON.stringify([{ title: "单元一", files: ["src/a.ts"] }]), tools: [] };
+      }
+      if (request.role === "executor") {
+        if (request.prompt.includes("请先只读探索工作区")) return { text: "代码简报", tools: [] };
+        devCalls += 1;
+        return { text: "改了一版", tools: [] };
+      }
+      if (request.role === "sub-reviewer") {
+        subReviews += 1;
+        return subReviews === 1
+          ? { text: "通过。\n\n结论：PASS", tools: [] }
+          : { text: "- [阻塞] src/a.ts:1 还有问题\n\n结论：CHANGES", tools: [] };
+      }
+      integrations += 1;
+      return integrations === 1
+        ? { text: "- [阻塞] src/a.ts:1 集成问题\n\n结论：CHANGES", tools: [] }
+        : { text: "整体通过。\n\n结论：PASS", tools: [] };
+    });
+
+    store.prepareRoleRun("s1", roleTeam);
+    runtime.startRoleRun("s1", roleTeam, 3);
+    await waitUntil(() => store!.require("s1").roleRun?.phase === "completed");
+
+    const session = store.require("s1");
+    assert.equal(session.roleRun?.agreed, true);
+    assert.equal(devCalls, 2);
+    assert.equal(integrations, 2);
+    const unit = session.roleRun?.units[0];
+    // 回修轮子审核 CHANGES 且未到轮次上限：最终不能残留 running，也不能被
+    // settleRoleRun 静默改成 stopped，而是按最后一次结论记为 needs_attention。
+    assert.equal(unit?.round, 2);
+    assert.equal(unit?.verdict, "changes");
+    assert.equal(unit?.phase, "needs_attention");
+    assert.notEqual(unit?.phase, "stopped");
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("prl-role：maxRounds 小于 1 时在入口夹到 1", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "改一处校验"));
+    const runtime = makeRoleRuntime(store, async (request) => {
+      if (request.role === "orchestrator") return { text: '["单元一"]', tools: [] };
+      if (request.role === "executor") {
+        if (request.prompt.includes("请先只读探索工作区")) return { text: "代码简报", tools: [] };
+        return { text: "完成", tools: [] };
+      }
+      return { text: "结论：PASS", tools: [] };
+    });
+
+    store.prepareRoleRun("s1", roleTeam);
+    runtime.startRoleRun("s1", roleTeam, 0);
+    await waitUntil(() => store!.require("s1").roleRun?.phase === "completed");
+
+    const session = store.require("s1");
+    assert.equal(session.roleRun?.maxRounds, 1);
+    assert.equal(session.roleRun?.agreed, true);
   } finally {
     await store?.flush().catch(() => undefined);
     fs.rmSync(dataDir, { recursive: true, force: true });
@@ -4452,5 +5804,1024 @@ test("primaryConsultDeps：rememberUnits 记住单元文件，filesForUnit 按�
     assert.equal(deps.filesForUnit?.(9), undefined);
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+/** 建一个临时 git 仓库并配好提交身份；调用方负责删除 base。 */
+function initGitRepo(): {
+  base: string;
+  cwd: string;
+  git: (...args: string[]) => string;
+} {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "rc-runtime-git-"));
+  const cwd = path.join(base, "work");
+  fs.mkdirSync(cwd);
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" });
+  execFileSync("git", ["init", "-q", "-b", "main", cwd], { encoding: "utf8" });
+  git("config", "user.name", "Test");
+  git("config", "user.email", "test@example.com");
+  return { base, cwd, git };
+}
+
+function consultRuntime(store: Store): Runtime {
+  return new Runtime(store, {
+    maxConcurrent: 1,
+    fake: true,
+    credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+    permission: () => "default",
+    secrets: () => [],
+    providerExists: () => true,
+    consultant: async () => "结论：PASS",
+  });
+}
+
+test("primaryConsultDeps：decompose 记录起点 HEAD，已有基线不覆盖", async () => {
+  const { base, cwd, git } = initGitRepo();
+  try {
+    fs.mkdirSync(path.join(cwd, "src"));
+    fs.writeFileSync(path.join(cwd, "src", "a.ts"), "export const a = 1;\n");
+    git("add", "-A");
+    git("commit", "-qm", "init");
+    const initial = git("rev-parse", "HEAD").trim();
+
+    const store = new Store(path.join(base, "data"));
+    const runtime = consultRuntime(store);
+    store.create({ ...createInput("s1"), cwd, git: true });
+    store.setWorkflow("s1", "prl");
+    const signal = new AbortController().signal;
+    const deps = primaryConsultDepsOf(runtime)("s1", signal);
+    const input = { kind: "decompose" as const, systemPrompt: "", prompt: "", signal };
+
+    await deps.consult(input);
+    assert.equal(store.require("s1").workflow?.baseCommit, initial);
+
+    // 流程中途又提交一次：既有基线不能被覆盖成新的 HEAD。
+    fs.writeFileSync(path.join(cwd, "src", "a.ts"), "export const a = 2;\n");
+    git("add", "-A");
+    git("commit", "-qm", "second");
+    await deps.consult(input);
+    assert.equal(store.require("s1").workflow?.baseCommit, initial);
+    await store.flush();
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：工作流中途 git commit 后 review diff 仍包含该提交", async () => {
+  const { base, cwd, git } = initGitRepo();
+  try {
+    fs.mkdirSync(path.join(cwd, "src"));
+    fs.writeFileSync(path.join(cwd, "src", "a.ts"), "export const a = 1;\n");
+    git("add", "-A");
+    git("commit", "-qm", "init");
+
+    const store = new Store(path.join(base, "data"));
+    const runtime = consultRuntime(store);
+    store.create({ ...createInput("s1"), cwd, git: true });
+    store.setWorkflow("s1", "prl");
+    const signal = new AbortController().signal;
+    const deps = primaryConsultDepsOf(runtime)("s1", signal);
+    await deps.consult({ kind: "decompose", systemPrompt: "", prompt: "", signal });
+
+    // 执行者中途 commit，工作区重新变干净；只看 staged/unstaged 会读成「没有改动」。
+    fs.writeFileSync(path.join(cwd, "src", "a.ts"), "export const a = 2;\n");
+    git("add", "-A");
+    git("commit", "-qm", "dev");
+    assert.equal(git("status", "--porcelain").trim(), "");
+
+    const text = await deps.diff(["src/a.ts"]);
+    assert.match(text, /export const a = 2/);
+    assert.doesNotMatch(text, /（没有改动）/);
+    await store.flush();
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("prl-role：启动记录 baseCommit，执行者中途 commit 后子审核 diff 可见", async () => {
+  const { base, cwd } = initGitRepo();
+  let store: Store | undefined;
+  try {
+    fs.mkdirSync(path.join(cwd, "src"));
+    fs.writeFileSync(path.join(cwd, "src", "a.ts"), "export const a = 1;\n");
+    execFileSync("git", ["-C", cwd, "add", "-A"], { encoding: "utf8" });
+    execFileSync("git", ["-C", cwd, "commit", "-qm", "init"], { encoding: "utf8" });
+    const initial = execFileSync("git", ["-C", cwd, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+
+    store = new Store(path.join(base, "data"));
+    store.create({ ...createInput("s1", "实现改动"), cwd, git: true });
+    let subReviewPrompt = "";
+    let committed = false;
+    const runtime = makeRoleRuntime(store, async (request) => {
+      if (request.role === "orchestrator") return { text: '["单元一"]', tools: [] };
+      if (request.role === "executor") {
+        // 探索调用带只读工具清单；开发调用不带 tools。
+        if (request.tools) return { text: "代码简报", tools: ["Read"] };
+        if (!committed) {
+          committed = true;
+          fs.writeFileSync(path.join(cwd, "src", "a.ts"), "export const a = 2;\n");
+          execFileSync("git", ["-C", cwd, "add", "-A"], { encoding: "utf8" });
+          execFileSync("git", ["-C", cwd, "commit", "-qm", "dev"], { encoding: "utf8" });
+        }
+        return { text: "完成", tools: ["Edit"] };
+      }
+      if (request.role === "sub-reviewer") {
+        subReviewPrompt = request.prompt;
+        return { text: "没有阻塞性问题。\n\n结论：PASS", tools: [] };
+      }
+      return { text: "结论：PASS", tools: [] };
+    });
+
+    store.prepareRoleRun("s1", roleTeam);
+    runtime.startRoleRun("s1", roleTeam);
+    await waitUntil(() => store!.require("s1").roleRun?.phase === "completed");
+
+    assert.equal(store.require("s1").workflow?.baseCommit, initial);
+    // 子审核的 diff 以起点 HEAD 为基线，执行者已提交的改动仍能看到。
+    assert.match(subReviewPrompt, /export const a = 2/);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：nextReviewRound 按工作流/评审类型/单元递增，新工作流重置", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = consultRuntime(store);
+    store.create(createInput("s1", "prl"));
+    store.setWorkflow("s1", "prl");
+    type WithRounds = PrimaryConsultDeps & {
+      nextReviewRound: (input: {
+        kind: "review_unit" | "review_integration";
+        unitIndex?: number;
+      }) => number | { round: number; token?: string };
+    };
+    const roundOf = (value: number | { round: number; token?: string }) =>
+      typeof value === "number" ? value : value.round;
+    const signal = new AbortController().signal;
+    const deps = primaryConsultDepsOf(runtime)("s1", signal) as WithRounds;
+
+    assert.equal(roundOf(deps.nextReviewRound({ kind: "review_unit", unitIndex: 1 })), 1);
+    assert.equal(roundOf(deps.nextReviewRound({ kind: "review_unit", unitIndex: 1 })), 2);
+    assert.equal(roundOf(deps.nextReviewRound({ kind: "review_unit", unitIndex: 2 })), 1);
+    assert.equal(roundOf(deps.nextReviewRound({ kind: "review_integration" })), 1);
+    assert.equal(roundOf(deps.nextReviewRound({ kind: "review_integration" })), 2);
+    assert.deepEqual(store.require("s1").workflow?.prl?.rounds, {
+      "review_unit:1": 2,
+      "review_unit:2": 1,
+      review_integration: 2,
+    });
+
+    // 新一轮 prl（startedAt 变化）从 1 重新计数。
+    store.stop("s1", "测试结束");
+    store.setWorkflow("s1", "prl");
+    const next = primaryConsultDepsOf(runtime)("s1", signal) as WithRounds;
+    assert.equal(roundOf(next.nextReviewRound({ kind: "review_unit", unitIndex: 1 })), 1);
+    await store.flush();
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：单元文件清单持久化，会话重载后仍可取到", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  let reloaded: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    const runtime = consultRuntime(store);
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    store.setWorkflow("s1", "prl");
+    const signal = new AbortController().signal;
+    const deps = primaryConsultDepsOf(runtime)("s1", signal);
+    deps.rememberUnits?.([
+      { index: 1, title: "登录", files: ["./src/login.ts", "src/login.test.ts"] },
+    ]);
+    assert.deepEqual(deps.filesForUnit?.(1), ["src/login.ts", "src/login.test.ts"]);
+    await store.flush();
+
+    reloaded = new Store(dataDir);
+    assert.deepEqual(reloaded.require("s1").workflow?.prl?.units, {
+      "1": ["src/login.ts", "src/login.test.ts"],
+    });
+    const reloadedRuntime = consultRuntime(reloaded);
+    const reloadedDeps = primaryConsultDepsOf(reloadedRuntime)("s1", signal);
+    assert.deepEqual(reloadedDeps.filesForUnit?.(1), ["src/login.ts", "src/login.test.ts"]);
+    await reloaded.flush();
+  } finally {
+    await reloaded?.flush().catch(() => undefined);
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：review_unit 连续传 round=1 时第 6 次被拒", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = consultRuntime(store);
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    store.setWorkflow("s1", "prl");
+    const signal = new AbortController().signal;
+    type WithRounds = PrimaryConsultDeps & {
+      nextReviewRound: (input: {
+        kind: "review_unit" | "review_integration";
+        unitIndex?: number;
+      }) => number;
+    };
+
+    // 探测并行单元是否已把 nextReviewRound 接入 prl-consult：让它直接返回
+    // 第 6 轮，接入后首次调用就会被上限拒绝。
+    let roundCalls = 0;
+    const probeDeps: WithRounds = {
+      active: () => true,
+      request: () => "需求",
+      diff: async () => "",
+      consult: async () => ({ text: "结论：PASS" }),
+      recordPlan: () => {},
+      recordReview: () => {},
+      recordFailure: () => {},
+      noteOutput: () => {},
+      signal,
+      nextReviewRound: () => {
+        roundCalls += 1;
+        return 6;
+      },
+    };
+    const probe = await runPrimaryConsult(
+      { kind: "review_unit", unitIndex: 1, unitTitle: "登录", round: 1 },
+      probeDeps,
+    );
+    assert.ok(roundCalls > 0, "prl-consult 未接入 nextReviewRound，轮次上限失效");
+    assert.equal(probe.isError, true);
+
+    const deps = primaryConsultDepsOf(runtime)("s1", signal) as WithRounds;
+    deps.rememberUnits!([{ index: 1, title: "登录", files: [] }]);
+    const args = { kind: "review_unit" as const, unitIndex: 1, unitTitle: "登录", round: 1 };
+    for (let index = 1; index <= 5; index += 1) {
+      const result = await runPrimaryConsult(args, deps);
+      assert.equal(result.isError, undefined, `第 ${index} 次应通过`);
+    }
+    const sixth = await runPrimaryConsult(args, deps);
+    assert.equal(sixth.isError, true);
+    assert.match(sixth.text, /最多 5 轮/);
+    await store.flush();
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：consult 工具结果回传清单外改动路径", async () => {
+  const { base, cwd, git } = initGitRepo();
+  try {
+    fs.mkdirSync(path.join(cwd, "src"));
+    fs.writeFileSync(path.join(cwd, "src", "owned.ts"), "export const a = 1;\n");
+    git("add", "-A");
+    git("commit", "-qm", "init");
+    fs.writeFileSync(path.join(cwd, "src", "owned.ts"), "export const a = 2;\n");
+    fs.writeFileSync(path.join(cwd, "src", "extra.ts"), "export const b = 1;\n");
+    fs.writeFileSync(path.join(cwd, "outside.ts"), "export const c = 1;\n");
+
+    const store = new Store(path.join(base, "data"));
+    const runtime = consultRuntime(store);
+    store.create({ ...createInput("s1"), cwd, git: true });
+    store.setWorkflow("s1", "prl");
+    const signal = new AbortController().signal;
+    const deps = primaryConsultDepsOf(runtime)("s1", signal);
+    deps.rememberUnits!([{ index: 1, title: "登录", files: ["src/owned.ts"] }]);
+
+    const result = await runPrimaryConsult(
+      { kind: "review_unit", unitIndex: 1, unitTitle: "登录", files: ["src/owned.ts"], round: 1 },
+      deps,
+    );
+    assert.equal(result.isError, undefined);
+    assert.match(result.text, /【未列入本单元但有改动的文件（仅路径）】/);
+    assert.match(result.text, /src\/extra\.ts/);
+    assert.match(result.text, /outside\.ts/);
+    assert.doesNotMatch(result.text, /src\/owned\.ts/);
+    // 附加段落不能破坏末行结论解析。
+    assert.match(result.text, /【判定】PASS/);
+    await store.flush();
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：baseCommit 基线后执行者提交的清单外文件仍回传", async () => {
+  const { base, cwd, git } = initGitRepo();
+  try {
+    fs.mkdirSync(path.join(cwd, "src"));
+    fs.writeFileSync(path.join(cwd, "src", "a.ts"), "export const a = 1;\n");
+    git("add", "-A");
+    git("commit", "-qm", "init");
+    const baseCommit = git("rev-parse", "HEAD").trim();
+
+    // 基线之后：修改本单元文件、修改并提交清单外的 b.ts、再留一个未跟踪的 c.ts。
+    fs.writeFileSync(path.join(cwd, "src", "a.ts"), "export const a = 2;\n");
+    fs.writeFileSync(path.join(cwd, "src", "b.ts"), "export const b = 1;\n");
+    git("add", "src/b.ts");
+    git("commit", "-qm", "add b");
+    fs.writeFileSync(path.join(cwd, "src", "c.ts"), "export const c = 1;\n");
+    // 工作区里已经看不到 b.ts 的未提交改动（已 commit），只能靠基线发现。
+    assert.equal(git("status", "--porcelain", "src/b.ts").trim(), "");
+
+    let prompt = "";
+    const store = new Store(path.join(base, "data"));
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+      consultant: async (request) => {
+        prompt = request.prompt;
+        return "结论：PASS";
+      },
+    });
+    store.create({ ...createInput("s1"), cwd, git: true });
+    store.setWorkflow("s1", "prl");
+    store.patchWorkflow("s1", { baseCommit });
+    const signal = new AbortController().signal;
+    const deps = primaryConsultDepsOf(runtime)("s1", signal);
+    deps.rememberUnits!([{ index: 1, title: "登录", files: ["src/a.ts"] }]);
+
+    const result = await runPrimaryConsult(
+      { kind: "review_unit", unitIndex: 1, unitTitle: "登录", files: ["src/a.ts"], round: 1 },
+      deps,
+    );
+    assert.equal(result.isError, undefined);
+
+    // 主模型 prompt 的清单外提示包含已提交的 b.ts 和未跟踪的 c.ts。
+    const hintStart = prompt.indexOf("【未列入本单元但有改动的文件");
+    assert.ok(hintStart >= 0, "主模型 prompt 缺少清单外改动提示");
+    const hint = prompt.slice(hintStart);
+    assert.match(hint, /src\/b\.ts/);
+    assert.match(hint, /src\/c\.ts/);
+    assert.doesNotMatch(hint, /src\/a\.ts/);
+
+    // 工具结果同样回传，执行模型能据此补齐 files。
+    assert.match(result.text, /【未列入本单元但有改动的文件（仅路径）】/);
+    assert.match(result.text, /src\/b\.ts/);
+    assert.match(result.text, /src\/c\.ts/);
+    assert.doesNotMatch(result.text, /src\/a\.ts/);
+    assert.match(result.text, /【判定】PASS/);
+    await store.flush();
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：baseCommit 模式下未跟踪新目录展开成文件、不误报目录", async () => {
+  const { base, cwd, git } = initGitRepo();
+  try {
+    fs.mkdirSync(path.join(cwd, "src"));
+    fs.writeFileSync(path.join(cwd, "src", "a.ts"), "export const a = 1;\n");
+    git("add", "-A");
+    git("commit", "-qm", "init");
+    const baseCommit = git("rev-parse", "HEAD").trim();
+
+    // 两个完全未跟踪的新目录：一个属于本单元，一个不属于。
+    fs.mkdirSync(path.join(cwd, "src", "feature"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "src", "feature", "new.ts"), "export const n = 1;\n");
+    fs.mkdirSync(path.join(cwd, "src", "other"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "src", "other", "extra.ts"), "export const e = 1;\n");
+
+    let prompt = "";
+    const store = new Store(path.join(base, "data"));
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+      consultant: async (request) => {
+        prompt = request.prompt;
+        return "结论：PASS";
+      },
+    });
+    store.create({ ...createInput("s1"), cwd, git: true });
+    store.setWorkflow("s1", "prl");
+    store.patchWorkflow("s1", { baseCommit });
+    const signal = new AbortController().signal;
+    const deps = primaryConsultDepsOf(runtime)("s1", signal);
+    deps.rememberUnits!([{ index: 1, title: "登录", files: ["src/a.ts", "src/feature/new.ts"] }]);
+
+    const result = await runPrimaryConsult(
+      {
+        kind: "review_unit",
+        unitIndex: 1,
+        unitTitle: "登录",
+        files: ["src/a.ts", "src/feature/new.ts"],
+        round: 1,
+      },
+      deps,
+    );
+    assert.equal(result.isError, undefined);
+
+    const hintStart = prompt.indexOf("【未列入本单元但有改动的文件");
+    assert.ok(hintStart >= 0, "缺少清单外改动提示");
+    const hint = prompt.slice(hintStart);
+    // 清单外的真实文件要出现；本单元目录内的文件不能被误报成目录 `src/feature`。
+    assert.match(hint, /src\/other\/extra\.ts/);
+    assert.doesNotMatch(hint, /src\/feature/);
+
+    const resultHintStart = result.text.indexOf("【未列入本单元但有改动的文件");
+    assert.ok(resultHintStart >= 0, "工具结果缺少清单外改动提示");
+    const resultHint = result.text.slice(resultHintStart);
+    assert.match(resultHint, /src\/other\/extra\.ts/);
+    assert.doesNotMatch(resultHint, /src\/feature/);
+    await store.flush();
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：清单外改动追加不改变 PASS / CHANGES_REQUESTED 判定", async () => {
+  const { base, cwd, git } = initGitRepo();
+  try {
+    fs.mkdirSync(path.join(cwd, "src"));
+    fs.writeFileSync(path.join(cwd, "src", "owned.ts"), "export const a = 1;\n");
+    git("add", "-A");
+    git("commit", "-qm", "init");
+    fs.writeFileSync(path.join(cwd, "src", "owned.ts"), "export const a = 2;\n");
+    fs.writeFileSync(path.join(cwd, "src", "extra.ts"), "export const b = 1;\n");
+
+    const store = new Store(path.join(base, "data"));
+    let reply = "";
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+      consultant: async () => reply,
+    });
+    store.create({ ...createInput("s1"), cwd, git: true });
+    store.setWorkflow("s1", "prl");
+    const signal = new AbortController().signal;
+    const deps = primaryConsultDepsOf(runtime)("s1", signal);
+    deps.rememberUnits!([{ index: 1, title: "登录", files: ["src/owned.ts"] }]);
+
+    const cases: Array<[string, RegExp]> = [
+      // 模型用 **---** / `---` 这类分隔线收尾：parsePrlVerdict 会剥壳后跳过，
+      // 追加提示必须同样识别并插在结论行之前。
+      ["没有阻塞性问题。\n\n结论：PASS\n\n**---**", /【判定】PASS/],
+      ["没有阻塞性问题。\n\n结论：PASS\n\n`---`", /【判定】PASS/],
+      ["需要修改。\n\n结论：CHANGES_REQUESTED\n\n**---**", /【判定】CHANGES_REQUESTED/],
+    ];
+    for (const [text, expected] of cases) {
+      reply = text;
+      const result = await runPrimaryConsult(
+        { kind: "review_unit", unitIndex: 1, unitTitle: "登录", files: ["src/owned.ts"], round: 1 },
+        deps,
+      );
+      assert.equal(result.isError, undefined);
+      assert.match(result.text, /【未列入本单元但有改动的文件（仅路径）】/);
+      assert.match(result.text, expected);
+      assert.doesNotMatch(result.text, /【判定】UNKNOWN/);
+    }
+    await store.flush();
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：旧 decompose 晚到时不写入新工作流的单元清单", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    let consulted = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+      consultant: async () => {
+        consulted = true;
+        await gate;
+        return "[]";
+      },
+    });
+    store.create(createInput("s1", "prl"));
+    store.setWorkflow("s1", "prl");
+    const signal = new AbortController().signal;
+    const deps = primaryConsultDepsOf(runtime)("s1", signal);
+    // 旧调用发起时取 plan 令牌，模拟真实 decompose 的 per-call 令牌。
+    const oldPlanToken = deps.beginPlan?.();
+    assert.ok(oldPlanToken);
+
+    const pending = deps.consult({
+      kind: "decompose",
+      systemPrompt: "",
+      prompt: "",
+      signal,
+    });
+    await waitUntil(() => consulted);
+    // 模型调用期间用户 stop 并开了新一轮 prl。
+    store.stop("s1", "用户停止");
+    store.setWorkflow("s1", "prl");
+    const newStartedAt = store.require("s1").workflow?.startedAt;
+    release();
+    await pending;
+
+    // 旧拆解清单在 await 之后才交回，必须被丢弃，不能写进新一轮。
+    deps.rememberUnits?.(
+      [{ index: 1, title: "旧单元", files: ["src/old.ts"] }],
+      oldPlanToken,
+    );
+    assert.equal(store.require("s1").workflow?.startedAt, newStartedAt);
+    assert.equal(store.require("s1").workflow?.prl?.units, undefined);
+    assert.equal(deps.filesForUnit?.(1), undefined);
+    // 同一份晚到的拆解也不能追加成新一轮的计划。
+    const beforePlan = store.require("s1").messages.length;
+    deps.recordPlan({ text: "旧计划", token: oldPlanToken });
+    assert.equal(store.require("s1").messages.length, beforePlan);
+    assert.equal(
+      store.require("s1").messages.some((item) => item.kind === "plan"),
+      false,
+    );
+    await store.flush();
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：重叠两次 decompose 的 per-call 令牌互不覆盖", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = consultRuntime(store);
+    store.create(createInput("s1", "prl"));
+    store.setWorkflow("s1", "prl");
+    const signal = new AbortController().signal;
+    const deps = primaryConsultDepsOf(runtime)("s1", signal);
+
+    // 第一次 decompose 发起后用户 stop 并开了新一轮，第二次 decompose 才完成。
+    const tokenA = deps.beginPlan?.();
+    assert.ok(tokenA);
+    store.stop("s1", "用户停止");
+    // startedAt 是毫秒级时间戳；等一格确保新一轮与旧轮可区分。
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    store.setWorkflow("s1", "prl");
+    const tokenB = deps.beginPlan?.();
+    assert.ok(tokenB);
+    assert.notEqual(tokenA, tokenB);
+
+    // B 属于当前轮：正常写清单和计划。
+    deps.rememberUnits?.(
+      [{ index: 1, title: "B 单元", files: ["src/b.ts"] }],
+      tokenB,
+    );
+    deps.recordPlan({ text: "B 计划", token: tokenB });
+    assert.deepEqual(store.require("s1").workflow?.prl?.units, {
+      "1": ["src/b.ts"],
+    });
+    assert.deepEqual(
+      store.require("s1").messages.filter((item) => item.kind === "plan").map((item) => item.text),
+      ["B 计划"],
+    );
+
+    // A 晚到：即使它的令牌还在表里，也不能覆盖 B 的清单或计划。
+    deps.rememberUnits?.(
+      [{ index: 1, title: "A 单元", files: ["src/a.ts"] }],
+      tokenA,
+    );
+    deps.recordPlan({ text: "A 计划", token: tokenA });
+    assert.deepEqual(store.require("s1").workflow?.prl?.units, {
+      "1": ["src/b.ts"],
+    });
+    assert.deepEqual(
+      store.require("s1").messages.filter((item) => item.kind === "plan").map((item) => item.text),
+      ["B 计划"],
+    );
+    await store.flush();
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：decompose 失败或空返回后释放 plan 令牌", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    let mode: "empty" | "throw" = "empty";
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+      consultant: async () => {
+        if (mode === "throw") throw new Error("模型失败");
+        return "";
+      },
+    });
+    store.create(createInput("s1", "prl"));
+    store.setWorkflow("s1", "prl");
+    const signal = new AbortController().signal;
+    const deps = primaryConsultDepsOf(runtime)("s1", signal);
+    // 令牌表是运行时内部状态，这里直接检查它是否被兜底清理。
+    const planTokens = () =>
+      (runtime as unknown as { prlPlanTokens: Map<string, unknown> }).prlPlanTokens;
+
+    const empty = await runPrimaryConsult({ kind: "decompose", context: "简报" }, deps);
+    assert.equal(empty.isError, true);
+    assert.equal(planTokens().size, 0, "空返回后不能残留 plan 令牌");
+
+    mode = "throw";
+    const failed = await runPrimaryConsult({ kind: "decompose", context: "简报" }, deps);
+    assert.equal(failed.isError, true);
+    assert.equal(planTokens().size, 0, "模型失败后不能残留 plan 令牌");
+    await store.flush();
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：stop 后晚到的 decompose 不写计划也不写单元", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    let consulted = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+      consultant: async () => {
+        consulted = true;
+        await gate;
+        return JSON.stringify([
+          { index: 1, title: "旧单元", files: ["src/old.ts"] },
+        ]);
+      },
+    });
+    store.create(createInput("s1", "prl"));
+    store.setWorkflow("s1", "prl");
+    const signal = new AbortController().signal;
+    const deps = primaryConsultDepsOf(runtime)("s1", signal);
+
+    const pending = runPrimaryConsult({ kind: "decompose", context: "代码简报" }, deps);
+    await waitUntil(() => consulted);
+    // 模型调用期间用户 stop：工作流写入 endedAt，但 startedAt 没变。
+    store.stop("s1", "用户停止");
+    release();
+    await pending;
+
+    const workflow = store.require("s1").workflow;
+    assert.ok(workflow?.endedAt);
+    assert.equal(workflow?.prl?.units, undefined);
+    assert.equal(workflow?.prl?.unitCount, undefined);
+    assert.equal(
+      store.require("s1").messages.some((item) => item.kind === "plan"),
+      false,
+    );
+    await store.flush();
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：review_unit 缺 unitIndex 不写 review_unit:0", () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = consultRuntime(store);
+    store.create(createInput("s1", "prl"));
+    store.setWorkflow("s1", "prl");
+    type WithRounds = PrimaryConsultDeps & {
+      nextReviewRound: (input: {
+        kind: "review_unit" | "review_integration";
+        unitIndex?: number;
+      }) => number;
+    };
+    const deps = primaryConsultDepsOf(runtime)(
+      "s1",
+      new AbortController().signal,
+    ) as WithRounds;
+
+    assert.equal(deps.nextReviewRound({ kind: "review_unit" }), 1);
+    assert.equal(deps.nextReviewRound({ kind: "review_unit" }), 1);
+    // 恢复侧不认 review_unit:0，不能留下这个 key。
+    assert.equal(store.require("s1").workflow?.prl?.rounds, undefined);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：两个单元并发递增互不串轮次", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = consultRuntime(store);
+    store.create(createInput("s1", "prl"));
+    store.setWorkflow("s1", "prl");
+    type WithRounds = PrimaryConsultDeps & {
+      nextReviewRound: (input: {
+        kind: "review_unit" | "review_integration";
+        unitIndex?: number;
+      }) => number | { round: number; token?: string };
+    };
+    const deps = primaryConsultDepsOf(runtime)(
+      "s1",
+      new AbortController().signal,
+    ) as WithRounds;
+
+    // 模拟并行 review_unit：两个单元的增量互相穿插，但各自从 1 连续递增。
+    const results = await Promise.all([
+      Promise.resolve().then(() => deps.nextReviewRound({ kind: "review_unit", unitIndex: 1 })),
+      Promise.resolve().then(() => deps.nextReviewRound({ kind: "review_unit", unitIndex: 2 })),
+      Promise.resolve().then(() => deps.nextReviewRound({ kind: "review_unit", unitIndex: 1 })),
+      Promise.resolve().then(() => deps.nextReviewRound({ kind: "review_unit", unitIndex: 2 })),
+      Promise.resolve().then(() => deps.nextReviewRound({ kind: "review_unit", unitIndex: 1 })),
+    ].map(async (call) => {
+      const value = await call;
+      return typeof value === "number" ? value : value.round;
+    }));
+    assert.deepEqual(results, [1, 1, 2, 2, 3]);
+    assert.deepEqual(store.require("s1").workflow?.prl?.rounds, {
+      "review_unit:1": 3,
+      "review_unit:2": 2,
+    });
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("prl-role：结构化拆解把单元文件与契约传给开发、审核和集成", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "先看背景：现有校验在 a.ts"));
+    store.addUserMessage("s1", "实现空值校验");
+    const prompts: Record<string, string[]> = {
+      explore: [],
+      develop: [],
+      review: [],
+      integration: [],
+    };
+    const runtime = makeRoleRuntime(store, async (request) => {
+      if (request.role === "executor" && request.prompt.includes("请先只读探索工作区")) {
+        prompts.explore!.push(request.prompt);
+        return { text: "代码简报：a.ts 是校验入口", tools: [] };
+      }
+      if (request.role === "orchestrator") {
+        return {
+          text: JSON.stringify([{
+            title: "补空值校验",
+            files: ["src/a.ts"],
+            contract: "空值返回 400",
+            acceptance: "空值用例通过",
+            avoid: "不要改 src/b.ts",
+          }]),
+          tools: [],
+        };
+      }
+      if (request.role === "executor") {
+        prompts.develop!.push(request.prompt);
+        return { text: "改了 src/a.ts，测试通过", tools: ["Edit"] };
+      }
+      if (request.role === "sub-reviewer") {
+        prompts.review!.push(request.prompt);
+        return { text: "结论：PASS", tools: [] };
+      }
+      prompts.integration!.push(request.prompt);
+      return { text: "结论：PASS", tools: [] };
+    });
+
+    store.prepareRoleRun("s1", roleTeam);
+    runtime.startRoleRun("s1", roleTeam);
+    await waitUntil(() => store!.require("s1").roleRun?.phase === "completed");
+
+    const session = store.require("s1");
+    assert.deepEqual(session.roleRun?.units[0], {
+      index: 1,
+      title: "补空值校验",
+      phase: "passed",
+      round: 1,
+      verdict: "pass",
+      issues: "结论：PASS",
+      executorSummary: "改了 src/a.ts，测试通过",
+      files: ["src/a.ts"],
+      contract: "空值返回 400",
+      acceptance: "空值用例通过",
+      avoid: "不要改 src/b.ts",
+    });
+
+    // 开发阶段拿到对话上下文、探索简报和结构化字段。
+    const develop = prompts.develop![0] ?? "";
+    assert.match(develop, /现有校验在 a\.ts/);
+    assert.match(develop, /代码简报：a\.ts 是校验入口/);
+    assert.match(develop, /src\/a\.ts/);
+    assert.match(develop, /空值返回 400/);
+    assert.match(develop, /空值用例通过/);
+    assert.match(develop, /不要改 src\/b\.ts/);
+
+    // 子审核拿到同样的背景，diff 段说明已按单元文件清单过滤。
+    const review = prompts.review![0] ?? "";
+    assert.match(review, /现有校验在 a\.ts/);
+    assert.match(review, /已按本单元文件清单过滤/);
+
+    // 非 git 工作区没有 diff：审核看到执行者自述，但明确不得降低标准。
+    assert.match(review, /以下为执行者自述/);
+    assert.match(review, /不得据此降低评审标准/);
+
+    // 集成审核也带上上下文和简报。
+    assert.match(prompts.integration![0] ?? "", /现有校验在 a\.ts/);
+    assert.match(prompts.integration![0] ?? "", /代码简报：a\.ts 是校验入口/);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("prl-role：只读探索失败时写入可见说明并继续编排", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "改一处校验"));
+    const runtime = makeRoleRuntime(store, async (request) => {
+      if (request.role === "executor" && request.prompt.includes("请先只读探索工作区")) {
+        throw new Error("无法读取工作区文件");
+      }
+      if (request.role === "orchestrator") return { text: '["单元一"]', tools: [] };
+      if (request.role === "executor") return { text: "完成", tools: [] };
+      return { text: "结论：PASS", tools: [] };
+    });
+
+    store.prepareRoleRun("s1", roleTeam);
+    runtime.startRoleRun("s1", roleTeam);
+    await waitUntil(() => store!.require("s1").roleRun?.phase === "completed");
+
+    const session = store.require("s1");
+    assert.equal(session.roleRun?.phase, "completed");
+    // 探索失败写一条可见的执行者消息，正文说明原因并标注已继续编排。
+    const notes = session.messages.filter((item) => item.roleRun?.exploring);
+    assert.equal(notes.length, 1);
+    assert.match(notes[0]?.text ?? "", /只读探索失败/);
+    assert.match(notes[0]?.text ?? "", /无法读取工作区文件/);
+    assert.match(notes[0]?.text ?? "", /已继续编排/);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("prl-role：纯文本角色的进度说明写入 activeMessage", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "改一处校验"));
+    let sawMessage = false;
+    const runtime = makeRoleRuntime(store, async (request) => {
+      if (request.role === "executor" && request.prompt.includes("请先只读探索工作区")) {
+        request.onProgress?.({ message: "调用执行中" });
+        await waitUntil(() => store!.require("s1").roleRun?.activeMessage === "调用执行中");
+        sawMessage = true;
+        return { text: "代码简报", tools: [] };
+      }
+      if (request.role === "orchestrator") return { text: '["单元一"]', tools: [] };
+      if (request.role === "executor") return { text: "完成", tools: [] };
+      return { text: "结论：PASS", tools: [] };
+    });
+
+    store.prepareRoleRun("s1", roleTeam);
+    runtime.startRoleRun("s1", roleTeam);
+    await waitUntil(() => store!.require("s1").roleRun?.phase === "completed");
+
+    assert.equal(sawMessage, true);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("prl-role：真实 git 仓库下子审核按单元文件过滤 diff，集成审核保持全量", async () => {
+  const dataDir = tempDir();
+  const repo = tempDir();
+  let store: Store | undefined;
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["-C", repo, "config", "user.email", "test@example.com"]);
+    execFileSync("git", ["-C", repo, "config", "user.name", "Test"]);
+    fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "src/a.ts"), "export const a = 1;\n");
+    fs.writeFileSync(path.join(repo, "src/b.ts"), "export const b = 1;\n");
+    execFileSync("git", ["-C", repo, "add", "."]);
+    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "init"]);
+
+    store = new Store(dataDir);
+    store.create({
+      ...createInput("s1", "改 a 和 b"),
+      projectPath: repo,
+      cwd: repo,
+      git: true,
+    });
+    const reviews: Record<string, string> = {};
+    const integrations: string[] = [];
+    // 子审核用纯文本接口，验证没 Read 时未跟踪文件内容也按单元过滤。
+    const agyTeam = {
+      ...roleTeam,
+      subReviewer: {
+        providerId: "agy",
+        providerName: "Antigravity",
+        model: "agy-model",
+        effort: "medium" as const,
+      },
+    };
+    const runtime = new Runtime(store, {
+      maxConcurrent: 2,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerKindOf: (providerId) => (providerId === "agy" ? "agy" : "anthropic"),
+      roleAgent: async (request) => {
+        if (request.role === "executor" && request.prompt.includes("请先只读探索工作区")) {
+          return { text: "代码简报", tools: [] };
+        }
+        if (request.role === "orchestrator") {
+          return {
+            text: JSON.stringify([
+              { title: "改 a", files: ["src/a.ts", "src/new-a.ts"] },
+              { title: "改 b" },
+            ]),
+            tools: [],
+          };
+        }
+        const second = request.prompt.includes("（第 2 个）");
+        if (request.role === "executor") {
+          if (second) {
+            fs.writeFileSync(path.join(repo, "src/b.ts"), "export const b = 2;\n");
+          } else {
+            fs.writeFileSync(path.join(repo, "src/a.ts"), "export const a = 2;\n");
+            fs.writeFileSync(path.join(repo, "src/new-a.ts"), "export const fresh = true;\n");
+            fs.writeFileSync(path.join(repo, "src/other.ts"), "export const other = true;\n");
+          }
+          return { text: "完成", tools: ["Edit"] };
+        }
+        if (request.role === "sub-reviewer") {
+          reviews[second ? "b" : "a"] = request.prompt;
+          return { text: "结论：PASS", tools: [] };
+        }
+        integrations.push(request.prompt);
+        return { text: "结论：PASS", tools: [] };
+      },
+    });
+
+    store.prepareRoleRun("s1", agyTeam);
+    await runtime.startRoleRun("s1", agyTeam);
+    await waitUntil(() => store!.require("s1").roleRun?.phase === "completed");
+
+    // 单元 1 只带 src/a.ts 和 src/new-a.ts：不含 b 的改动，也不含其它未跟踪文件。
+    assert.match(reviews.a ?? "", /src\/a\.ts/);
+    assert.match(reviews.a ?? "", /\+export const a = 2/);
+    assert.match(reviews.a ?? "", /未跟踪文件 src\/new-a\.ts/);
+    assert.doesNotMatch(reviews.a ?? "", /src\/b\.ts/);
+    assert.doesNotMatch(reviews.a ?? "", /src\/other\.ts/);
+    assert.match(reviews.a ?? "", /已按本单元文件清单过滤/);
+
+    // 单元 2 没有文件清单：退回整个工作区的 diff，包含 a/b 和未跟踪文件内容。
+    assert.match(reviews.b ?? "", /当前工作区的改动/);
+    assert.match(reviews.b ?? "", /\+export const b = 2/);
+    assert.match(reviews.b ?? "", /未跟踪文件 src\/other\.ts/);
+
+    // 集成审核始终全量：两个单元的已跟踪改动都在。
+    assert.match(integrations[0] ?? "", /\+export const a = 2/);
+    assert.match(integrations[0] ?? "", /\+export const b = 2/);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
   }
 });

@@ -427,6 +427,8 @@ export function normalizeReviewPaths(paths: ReadonlyArray<string> | undefined): 
     let file = raw.trim();
     while (file.startsWith("./")) file = file.slice(2);
     if (!file || file.startsWith(":") || file.startsWith("\\")) continue;
+    // 换行/控制字符会把额外行注入子审核提示词里的文件列表。
+    if (/[\u0000-\u001f\u007f]/.test(file)) continue;
     if (path.isAbsolute(file) || /^[A-Za-z]:[\\/]/.test(file)) continue;
     const segments = file.split(/[\\/]+/);
     if (segments.some((segment) => segment === "..")) continue;
@@ -443,16 +445,94 @@ function safePathspecs(paths: ReadonlyArray<string> | undefined): string[] | und
   return normalized.length > 0 ? normalized : undefined;
 }
 
+/** baseCommit 只接受完整或缩写的十六进制 SHA，拒绝分支名、选项和任意字符串。 */
+const BASE_COMMIT_RE = /^[0-9a-f]{7,64}$/i;
+
+/**
+ * 读取当前 HEAD；非 git 仓库或读取失败（含还没有提交的 unborn 分支）返回 undefined。
+ * 只读查询，失败时不打印原始错误，交给调用方按「没有基线」处理。
+ */
+export async function headCommit(cwd: string, git: boolean): Promise<string | undefined> {
+  if (!git) return undefined;
+  try {
+    const { stdout } = await exec("git", ["-C", cwd, "rev-parse", "HEAD"], {
+      windowsHide: true,
+      timeout: PROBE_TIMEOUT_MS,
+      maxBuffer: PROBE_MAX_BUFFER,
+      // 只读查询不要刷新 index / 和 agent 的 git 操作抢锁。
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+    });
+    const sha = stdout.trim();
+    return sha || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 校验 baseCommit 的格式并确认它确实解析成提交。格式非法（分支名、选项、
+ * 任意字符串）或对象不存在（bad object）都返回 undefined，由调用方回退到
+ * staged/unstaged 行为。
+ */
+async function resolveBaseCommit(cwd: string, baseCommit?: string): Promise<string | undefined> {
+  if (!baseCommit) return undefined;
+  const sha = baseCommit.trim();
+  if (!BASE_COMMIT_RE.test(sha)) return undefined;
+  try {
+    await exec(
+      "git",
+      ["-C", cwd, "rev-parse", "--verify", "--quiet", `${sha}^{commit}`],
+      {
+        windowsHide: true,
+        timeout: PROBE_TIMEOUT_MS,
+        maxBuffer: PROBE_MAX_BUFFER,
+        env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+      },
+    );
+    return sha;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 评审用的工作区改动摘要。
+ *
+ * 传入 baseCommit（工作流起始 HEAD）时，stat/patch 以该提交为基线，覆盖
+ * `baseCommit..工作区`：已提交、已暂存、未暂存都算，避免执行者 commit 后
+ * 后续评审读不到改动而「盲通过」。baseCommit 无效时完整回退到只看
+ * staged/unstaged 的旧行为，不会静默返回「没有改动」。
+ */
 export async function diffSummary(
   cwd: string,
   git: boolean,
   paths?: string[],
+  baseCommit?: string,
 ): Promise<{ stat: string; patch: string }> {
   if (!git) return { stat: "这个目录不是 git 仓库，没有 diff。", patch: "" };
   // 可选 pathspec：prl 单元评审只读该单元负责的文件，避免并行单元互相污染。
   // 先做净化，拒绝执行模型传入的绝对路径和 pathspec magic。
   const safePaths = safePathspecs(paths);
   const pathArgs = safePaths ? ["--", ...safePaths] : [];
+  const base = await resolveBaseCommit(cwd, baseCommit);
+  if (base) {
+    const [statOut, patchOut, status] = await Promise.all([
+      gitText(cwd, ["diff", "--stat", base, ...pathArgs]),
+      // `git diff <commit>` 比较该提交与工作区，天然包含已提交 + 已暂存 + 未暂存。
+      gitText(cwd, ["diff", base, ...pathArgs]),
+      gitText(cwd, ["status", "--porcelain", "-z", "--untracked-files=normal", ...pathArgs]),
+    ]);
+    const untracked = untrackedFiles(status);
+    const shown = untracked.slice(0, MAX_UNTRACKED_SHOWN);
+    const untrackedStat = shown.length > 0
+      ? `未跟踪\n${shown.map((file) => ` ${file}`).join("\n")}`
+        + (untracked.length > shown.length ? `\n … 还有 ${untracked.length - shown.length} 项` : "")
+      : "";
+    const stat = [statOut.trim(), untrackedStat].filter(Boolean).join("\n\n");
+    const patch = patchOut.trim();
+    if (!stat && !patch) return { stat: "没有改动", patch: "" };
+    return { stat: stat || "有改动", patch: clipPatch(patch) };
+  }
   const [unstagedStat, stagedStat, unstaged, staged, status] = await Promise.all([
     gitText(cwd, ["diff", "--stat", ...pathArgs]),
     gitText(cwd, ["diff", "--cached", "--stat", ...pathArgs]),
@@ -936,12 +1016,45 @@ async function readStatusEntries(cwd: string, timeoutMs = DIFF_TIMEOUT_MS): Prom
  * prl 单元评审用它发现开发在文件清单之外新建/修改了哪些文件；非 git 或读取
  * 失败时返回空数组，调用方按「没有额外改动」处理。
  *
- * 用 --untracked-files=all：normal 会把未跟踪目录折叠成 `dir/`，既会误报
- * 「清单外」，也会让按路径过滤的 diff 把整个目录带进来。路径数超过上限时
- * 返回已收集部分，避免超大工作区把 prompt 撑爆。
+ * 传入有效 baseCommit（工作流起始 HEAD）时，改为以该提交为基线：
+ * `git diff --name-only <base>` 覆盖已提交 + 已暂存 + 未暂存，再并上未跟踪
+ * 文件。这样执行者中途 git commit 后，清单外改动仍能被发现。baseCommit
+ * 缺失或无效时保持原来的 git status 行为。
+ *
+ * 未跟踪文件用 --untracked-files=all 展开到具体文件：normal 会把新目录
+ * 折叠成 `dir/`，既会让「单元文件在目录里」被误报成清单外 `dir`，也会丢掉
+ * 真实文件路径。
+ *
+ * 路径数超过上限时返回已收集部分，避免超大工作区把 prompt 撑爆。
  */
-export async function changedPaths(cwd: string, git: boolean): Promise<string[]> {
+export async function changedPaths(
+  cwd: string,
+  git: boolean,
+  baseCommit?: string,
+): Promise<string[]> {
   if (!git) return [];
+  const base = await resolveBaseCommit(cwd, baseCommit);
+  if (!base) return statusChangedPaths(cwd);
+  try {
+    const [diffOut, statusOut] = await Promise.all([
+      gitNameOnly(cwd, ["diff", "--name-only", "-z", base]),
+      gitNameOnly(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
+    ]);
+    // diff 输出的是仓库内相对路径；未跟踪文件从 status 取，合并后统一净化、
+    // 去重并保序，与评审路径共用同一套口径。
+    const combined = [
+      ...diffOut.split("\0").filter((file) => file.length > 0),
+      ...untrackedFiles(statusOut),
+    ];
+    return capChangedPaths(normalizeReviewPaths(combined));
+  } catch (error) {
+    warnChangedPathsFailed(error);
+    return [];
+  }
+}
+
+/** baseCommit 缺失/无效时的旧行为：只看 git status 的暂存、未暂存和未跟踪。 */
+async function statusChangedPaths(cwd: string): Promise<string[]> {
   let stdout: string;
   try {
     ({ stdout } = await exec(
@@ -959,8 +1072,7 @@ export async function changedPaths(cwd: string, git: boolean): Promise<string[]>
     // 超大未跟踪目录下 --untracked-files=all 可能超时或超过 maxBuffer；这时
     // 只能降级返回空数组，prl 的「清单外改动」提示会缺失。记录一条告警让
     // 运维能发现，不打印任何文件内容。
-    const detail = error instanceof Error ? error.message : String(error);
-    console.warn(`[worktree] 读取改动路径失败，清单外文件提示将缺失：${detail}`);
+    warnChangedPathsFailed(error);
     return [];
   }
   const seen = new Set<string>();
@@ -972,6 +1084,31 @@ export async function changedPaths(cwd: string, git: boolean): Promise<string[]>
     if (paths.length >= MAX_CHANGED_PATHS) break;
   }
   return paths;
+}
+
+/** 只读执行 git 查询；失败抛出，由 changedPaths 统一降级并告警。 */
+async function gitNameOnly(cwd: string, args: string[]): Promise<string> {
+  const { stdout } = await exec(
+    "git",
+    ["-C", cwd, ...READ_ONLY_GIT_CONFIG, "-c", "core.quotepath=false", ...args],
+    {
+      windowsHide: true,
+      timeout: DIFF_TIMEOUT_MS,
+      maxBuffer: DIFF_MAX_BUFFER,
+      // 只读查询不抢 index 锁，也不把服务凭据传给仓库配置里的外部进程。
+      env: { ...childEnv(process.env), GIT_OPTIONAL_LOCKS: "0" },
+    },
+  );
+  return stdout;
+}
+
+function capChangedPaths(paths: string[]): string[] {
+  return paths.length > MAX_CHANGED_PATHS ? paths.slice(0, MAX_CHANGED_PATHS) : paths;
+}
+
+function warnChangedPathsFailed(error: unknown): void {
+  const detail = error instanceof Error ? error.message : String(error);
+  console.warn(`[worktree] 读取改动路径失败，清单外文件提示将缺失：${detail}`);
 }
 
 export async function gitStatus(cwd: string): Promise<GitStatus> {

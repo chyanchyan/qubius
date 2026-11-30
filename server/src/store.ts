@@ -36,6 +36,8 @@ import {
   type ImageRef,
   type PendingRequest,
   type PlannerStage,
+  type PlannerState,
+  type PrlWorkflowState,
   type ReviewLevel,
   type RoleKind,
   type RoleRunPhase,
@@ -302,6 +304,7 @@ export class Store {
           || recovered.pinned !== parsed.pinned
           || recovered.runEndedAt !== parsed.runEndedAt
           || Boolean(parsed.planning)
+          || Boolean(parsed.plannings?.length)
           || recovered.lastSdkUuid !== parsed.lastSdkUuid
           || recovered.newSdkSession !== parsed.newSdkSession
           || forkedSdkIdsNeedPersist(parsed.forkedSdkIds, recovered.forkedSdkIds)
@@ -445,8 +448,9 @@ export class Store {
   }
 
   /**
-   * 详情连接用的元数据摘要：消息体由调用方另行分页，roleRun 和后台任务
-   * 保留全文，避免客户端用裁剪后的帧整体覆盖已有进度/任务列表。
+   * 详情连接用的元数据摘要：消息体由调用方另行分页，roleRun 的 issues/自述
+   * 和后台任务保留全文（但单元大字段仍剥离），避免客户端用裁剪后的帧整体
+   * 覆盖已有进度/任务列表。
    */
   detailSummary(id: string): SessionSummary {
     return this.detailSummaryOf(this.require(id));
@@ -458,7 +462,8 @@ export class Store {
    */
   private detailSummaryOf(session: SessionCore): SessionSummary {
     const summary = this.summaryOf(session, false);
-    if (session.roleRun) summary.roleRun = session.roleRun;
+    // 详情帧恢复完整 issues/executorSummary，但仍不下发单元的大字段。
+    if (session.roleRun) summary.roleRun = detailRoleRun(session.roleRun);
     summary.backgroundTasks = session.backgroundTasks ?? [];
     delete summary.backgroundTaskCounts;
     return summary;
@@ -636,8 +641,8 @@ export class Store {
   }
 
   /**
-   * 追加一条主模型评审：主模型在动作执行前/后给出的建议，前端按
-   * review.phase/toolName 标注阶段和工具。
+   * 追加一条主模型评审：主模型在动作执行后给出的建议，前端按
+   * review.phase/toolName 标注阶段和工具。历史记录的 phase 可能为 before。
    */
   appendReviewMessage(
     id: string,
@@ -1217,6 +1222,7 @@ export class Store {
       providerId?: string;
       providerName?: string;
       model?: string;
+      usage?: TokenUsage;
     },
   ): SessionCore {
     const current = this.require(id);
@@ -1230,6 +1236,7 @@ export class Store {
       ...(input.model ? { model: input.model } : {}),
       ...(input.providerId ? { providerId: input.providerId } : {}),
       ...(input.providerName ? { providerName: input.providerName } : {}),
+      ...(input.usage ? { usage: input.usage } : {}),
       discussion: {
         round: input.round,
         kind: input.kind,
@@ -1341,6 +1348,47 @@ export class Store {
   }
 
   /**
+   * 一次性写入全部活跃等待（并行 consult 用栈保存多个调用）。列表非空时
+   * plannings 就是整个列表，planning 取最后一项（最近开始的等待）；列表为空
+   * 时删掉 plannings，并按 owner 决定是否清掉 planning。
+   *
+   * 传 owner 时只清自己写入的 planning：并行 consult 之间 owner 相同可以互相
+   * 覆盖；动作评审等其它 owner 的 planning 不会被误清（例如动作评审仍在进行），
+   * plannings 本身仍会删掉，因为它只属于 consult。
+   */
+  setPlannings(id: string, plannings: PlannerState[], owner?: string): void {
+    const current = this.get(id);
+    if (!current) return;
+    const now = new Date().toISOString();
+    if (plannings.length > 0) {
+      // 和 beginPlanning 一致：非空写入会接管 planning。未传 owner 表示
+      // 写入方不参与 owner 隔离，清掉旧 owner，避免留下已经过期的写入方。
+      if (owner !== undefined) this.planningOwners.set(id, owner);
+      else this.planningOwners.delete(id);
+      this.commit({
+        ...current,
+        plannings,
+        planning: plannings[plannings.length - 1]!,
+        updatedAt: now,
+      });
+      return;
+    }
+    // 空列表：plannings 总是删掉。owner 未提供或与当前写入方一致时，
+    // planning 和 owner 一起清掉；否则保留别的流程仍在使用的 planning。
+    if (owner !== undefined && this.planningOwners.get(id) !== owner) {
+      const next = { ...current };
+      delete next.plannings;
+      this.commit({ ...next, updatedAt: now });
+      return;
+    }
+    this.planningOwners.delete(id);
+    const next = { ...current };
+    delete next.plannings;
+    delete next.planning;
+    this.commit({ ...next, updatedAt: now });
+  }
+
+  /**
    * 主模型的规划是整块返回的，没有流式增量：按规划起止时间把输出 token
    * 均摊进速度计，顶栏得到的是这段规划的平均速度，而不是到达瞬间的尖峰。
    */
@@ -1438,8 +1486,17 @@ export class Store {
     return this.commit(next);
   }
 
-  /** 真正开始角色团队：占用一轮运行状态，记录团队配置并清空上一场的结果。 */
-  beginRoleRun(id: string, team: RoleTeam, maxRounds: number): SessionCore {
+  /**
+   * 真正开始角色团队：占用一轮运行状态，记录团队配置并清空上一场的结果。
+   * baseCommit 是运行起点的 HEAD（调用方在启动前读取），评审 diff 以它为基线，
+   * 避免执行者在流程中途 git commit 后审核看不到改动。
+   */
+  beginRoleRun(
+    id: string,
+    team: RoleTeam,
+    maxRounds: number,
+    baseCommit?: string,
+  ): SessionCore {
     const current = this.require(id);
     const now = new Date().toISOString();
     return this.commit({
@@ -1451,7 +1508,11 @@ export class Store {
       lastError: undefined,
       runStartedAt: now,
       runEndedAt: undefined,
-      workflow: { skill: "prl-role", startedAt: now },
+      workflow: {
+        skill: "prl-role",
+        startedAt: now,
+        ...(baseCommit ? { baseCommit } : {}),
+      },
       roleRun: {
         phase: "running",
         team,
@@ -1464,19 +1525,42 @@ export class Store {
     });
   }
 
-  /** 编排完成后登记工作单元；运行已经结束时忽略。 */
-  setRoleUnits(id: string, titles: string[]): void {
+  /**
+   * 编排完成后登记工作单元；运行已经结束时忽略。
+   * 兼容旧的字符串数组，也接受带 files/contract/acceptance/avoid 的结构化单元。
+   */
+  setRoleUnits(
+    id: string,
+    units: Array<string | {
+      title: string;
+      files?: string[];
+      contract?: string;
+      acceptance?: string;
+      avoid?: string;
+    }>,
+  ): void {
     const current = this.sessions.get(id);
     if (!current?.roleRun || current.roleRun.phase !== "running") return;
-    const units: RoleUnitState[] = titles.map((title, index) => ({
-      index: index + 1,
-      title,
-      phase: "pending",
-      round: 0,
-    }));
+    const normalized: RoleUnitState[] = [];
+    for (const unit of units) {
+      const spec = typeof unit === "string" ? { title: unit } : unit;
+      const title = spec.title.trim();
+      if (!title) continue;
+      const files = spec.files?.filter((file) => file.trim().length > 0);
+      normalized.push({
+        index: normalized.length + 1,
+        title,
+        phase: "pending",
+        round: 0,
+        ...(files && files.length > 0 ? { files: [...files] } : {}),
+        ...(spec.contract ? { contract: spec.contract } : {}),
+        ...(spec.acceptance ? { acceptance: spec.acceptance } : {}),
+        ...(spec.avoid ? { avoid: spec.avoid } : {}),
+      });
+    }
     this.commit({
       ...current,
-      roleRun: { ...current.roleRun, units },
+      roleRun: { ...current.roleRun, units: normalized },
       updatedAt: new Date().toISOString(),
     });
   }
@@ -1492,6 +1576,7 @@ export class Store {
       activeRole?: RoleKind;
       activeUnit?: number;
       activeTool?: string;
+      activeMessage?: string;
       exploring?: boolean;
       integrating?: boolean;
       clearActive?: boolean;
@@ -1504,11 +1589,13 @@ export class Store {
       delete roleRun.activeRole;
       delete roleRun.activeUnit;
       delete roleRun.activeTool;
+      delete roleRun.activeMessage;
     }
     if (patch.round !== undefined) roleRun.round = patch.round;
     if (patch.activeRole !== undefined) roleRun.activeRole = patch.activeRole;
     if (patch.activeUnit !== undefined) roleRun.activeUnit = patch.activeUnit;
     if (patch.activeTool !== undefined) roleRun.activeTool = patch.activeTool;
+    if (patch.activeMessage !== undefined) roleRun.activeMessage = patch.activeMessage;
     if (patch.exploring === true) roleRun.exploring = true;
     else if (patch.exploring === false) delete roleRun.exploring;
     if (patch.integrating === true) roleRun.integrating = true;
@@ -1611,6 +1698,7 @@ export class Store {
     delete roleRun.activeRole;
     delete roleRun.activeUnit;
     delete roleRun.activeTool;
+    delete roleRun.activeMessage;
     delete roleRun.exploring;
     delete roleRun.integrating;
     // 停止或失败时，还没结束的单元也要一起落定，前端不会一直显示运行中。
@@ -1716,6 +1804,32 @@ export class Store {
       return;
     }
     this.applyWorkflow(id, skill);
+  }
+
+  /**
+   * 合并当前工作流的派生状态（例如 prl 的单元文件清单和评审轮次）。
+   *
+   * skill / startedAt 由工作流生命周期决定，调用方不能通过 patch 改写；
+   * 没有工作流时不做任何事，避免给普通对话凭空写一个 workflow。仍走
+   * commit()，因此持久化、updatedAt 和 deferred 的 setWorkflow 语义都不变。
+   */
+  patchWorkflow(
+    id: string,
+    patch: Partial<Omit<WorkflowRun, "skill" | "startedAt">>,
+  ): SessionCore | undefined {
+    const current = this.sessions.get(id);
+    if (!current?.workflow) return current;
+    const workflow: WorkflowRun = {
+      ...current.workflow,
+      ...patch,
+      skill: current.workflow.skill,
+      startedAt: current.workflow.startedAt,
+    };
+    return this.commit({
+      ...current,
+      workflow,
+      updatedAt: new Date().toISOString(),
+    });
   }
 
   /**
@@ -2044,6 +2158,7 @@ export class Store {
       delete roleRun.activeRole;
       delete roleRun.activeUnit;
       delete roleRun.activeTool;
+      delete roleRun.activeMessage;
       delete roleRun.exploring;
       delete roleRun.integrating;
       roleRun.units = roleRun.units.map((item) => (
@@ -2528,6 +2643,7 @@ function recover(session: SessionCore): SessionCore {
   // 规划状态只属于上一个进程的那次调用：重启后调用已经不存在，必须清掉，
   // 否则界面会一直显示「规划中」。
   delete normalized.planning;
+  delete normalized.plannings;
   // 评审级别来自磁盘，可能是旧版本或损坏数据；不合法就退回关闭。
   if (isReviewLevel(session.reviewLevel)) normalized.reviewLevel = session.reviewLevel;
   else delete normalized.reviewLevel;
@@ -2934,6 +3050,16 @@ function recoverRoleRun(value: unknown, fallbackTime: string): RoleRunState | un
       if (typeof raw.executorSummary === "string" && raw.executorSummary) {
         unit.executorSummary = raw.executorSummary;
       }
+      // 与 setRoleUnits 的口径一致：files 只保留非空字符串，其余字段只保留非空字符串。
+      if (Array.isArray(raw.files)) {
+        const files = raw.files.filter(
+          (file): file is string => typeof file === "string" && file.trim().length > 0,
+        );
+        if (files.length > 0) unit.files = files;
+      }
+      if (typeof raw.contract === "string" && raw.contract) unit.contract = raw.contract;
+      if (typeof raw.acceptance === "string" && raw.acceptance) unit.acceptance = raw.acceptance;
+      if (typeof raw.avoid === "string" && raw.avoid) unit.avoid = raw.avoid;
       units.push(unit);
     }
   }
@@ -2953,6 +3079,9 @@ function recoverRoleRun(value: unknown, fallbackTime: string): RoleRunState | un
     roleRun.activeUnit = record.activeUnit;
   }
   if (typeof record.activeTool === "string" && record.activeTool) roleRun.activeTool = record.activeTool;
+  if (typeof record.activeMessage === "string" && record.activeMessage) {
+    roleRun.activeMessage = record.activeMessage;
+  }
   if (record.exploring === true) roleRun.exploring = true;
   if (record.integrating === true) roleRun.integrating = true;
   if (record.agreed === true || record.agreed === false) roleRun.agreed = record.agreed;
@@ -2966,6 +3095,7 @@ function recoverRoleRun(value: unknown, fallbackTime: string): RoleRunState | un
     delete roleRun.activeRole;
     delete roleRun.activeUnit;
     delete roleRun.activeTool;
+    delete roleRun.activeMessage;
     delete roleRun.exploring;
     delete roleRun.integrating;
     roleRun.units = roleRun.units.map((item) => (
@@ -2981,6 +3111,100 @@ function isDiscussionKind(value: string): value is DiscussionKind {
     || value === "review"
     || value === "rebuttal"
     || value === "final";
+}
+
+/** baseCommit 只接受完整或缩写的十六进制 SHA；与 worktree.ts 的校验口径一致。 */
+const BASE_COMMIT_RE = /^[0-9a-f]{7,64}$/i;
+/**
+ * 拆解单元数的合理上限。拆解提示词最多给 4 个单元，这里留足余量；损坏数据
+ * 若把 unitCount 写成极大值，门禁会按 1..unitCount 逐个检查，阻塞事件循环。
+ */
+export const MAX_PRL_UNITS = 100;
+const PRL_ROUND_KEY_RE = /^(?:review_integration|review_unit:[1-9][0-9]*)$/;
+const PRL_UNIT_KEY_RE = /^[1-9][0-9]*$/;
+const PRL_VERDICTS = new Set(["pass", "changes", "unknown"]);
+
+/** 归一化磁盘上的 prl 协作状态；字段不合法就丢弃，坏数据不影响工作流本身。 */
+function recoverPrlWorkflow(value: unknown): PrlWorkflowState | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const units: Record<string, string[]> = {};
+  if (record.units && typeof record.units === "object" && !Array.isArray(record.units)) {
+    for (const [key, raw] of Object.entries(record.units as Record<string, unknown>)) {
+      const index = Number(key);
+      if (!Number.isInteger(index) || index < 1) continue;
+      if (!Array.isArray(raw)) continue;
+      const files = raw
+        .filter((file): file is string => typeof file === "string")
+        .map((file) => file.trim())
+        .filter(Boolean);
+      if (files.length > 0) units[String(index)] = files;
+    }
+  }
+  const rounds: Record<string, number> = {};
+  if (record.rounds && typeof record.rounds === "object" && !Array.isArray(record.rounds)) {
+    for (const [key, raw] of Object.entries(record.rounds as Record<string, unknown>)) {
+      if (!PRL_ROUND_KEY_RE.test(key)) continue;
+      if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1) continue;
+      rounds[key] = raw;
+    }
+  }
+  const verdicts: Record<string, "pass" | "changes" | "unknown"> = {};
+  if (record.verdicts && typeof record.verdicts === "object" && !Array.isArray(record.verdicts)) {
+    for (const [key, raw] of Object.entries(record.verdicts as Record<string, unknown>)) {
+      if (!PRL_UNIT_KEY_RE.test(key)) continue;
+      if (typeof raw !== "string" || !PRL_VERDICTS.has(raw)) continue;
+      verdicts[key] = raw as "pass" | "changes" | "unknown";
+    }
+  }
+  const stale: string[] = [];
+  if (Array.isArray(record.stale)) {
+    const seen = new Set<string>();
+    for (const raw of record.stale) {
+      if (typeof raw !== "string" || !PRL_UNIT_KEY_RE.test(raw) || seen.has(raw)) continue;
+      seen.add(raw);
+      stale.push(raw);
+    }
+  }
+  const unitCount =
+    typeof record.unitCount === "number"
+    && Number.isInteger(record.unitCount)
+    && record.unitCount >= 1
+    && record.unitCount <= MAX_PRL_UNITS
+      ? record.unitCount
+      : undefined;
+  // 按 unitCount 交叉校验：越界的单元结论/待复审项在门禁里永远无法通过，
+  // 必须丢弃，避免「要求复审 99 号单元」这类死锁。
+  if (unitCount !== undefined) {
+    for (const key of Object.keys(units)) {
+      if (Number(key) > unitCount) delete units[key];
+    }
+    for (const key of Object.keys(verdicts)) {
+      if (Number(key) > unitCount) delete verdicts[key];
+    }
+    for (let index = stale.length - 1; index >= 0; index -= 1) {
+      if (Number(stale[index]) > unitCount) stale.splice(index, 1);
+    }
+  }
+  const decomposed = typeof record.decomposed === "boolean" ? record.decomposed : undefined;
+  if (
+    Object.keys(units).length === 0
+    && Object.keys(rounds).length === 0
+    && Object.keys(verdicts).length === 0
+    && stale.length === 0
+    && unitCount === undefined
+    && decomposed === undefined
+  ) {
+    return undefined;
+  }
+  const prl: PrlWorkflowState = {};
+  if (Object.keys(units).length > 0) prl.units = units;
+  if (Object.keys(rounds).length > 0) prl.rounds = rounds;
+  if (Object.keys(verdicts).length > 0) prl.verdicts = verdicts;
+  if (stale.length > 0) prl.stale = stale;
+  if (unitCount !== undefined) prl.unitCount = unitCount;
+  if (decomposed !== undefined) prl.decomposed = decomposed;
+  return prl;
 }
 
 /** 磁盘上的 workflow 可能是旧版本/损坏数据；字段不合法就整段丢弃。 */
@@ -2999,11 +3223,19 @@ function validWorkflow(value: unknown): WorkflowRun | undefined {
   }
   if (typeof record.startedAt !== "string" || !record.startedAt) return undefined;
   if (record.endedAt !== undefined && (typeof record.endedAt !== "string" || !record.endedAt)) return undefined;
-  return {
+  const workflow: WorkflowRun = {
     skill: record.skill,
     startedAt: record.startedAt,
     ...(typeof record.endedAt === "string" ? { endedAt: record.endedAt } : {}),
   };
+  const baseCommit = typeof record.baseCommit === "string" ? record.baseCommit.trim() : "";
+  if (BASE_COMMIT_RE.test(baseCommit)) workflow.baseCommit = baseCommit;
+  // prl 状态只属于 prl 工作流；其它工作流即使磁盘上有残留也丢弃。
+  if (workflow.skill === "prl") {
+    const prl = recoverPrlWorkflow(record.prl);
+    if (prl) workflow.prl = prl;
+  }
+  return workflow;
 }
 
 /**
@@ -3040,6 +3272,7 @@ export function toSummary(session: SessionCore, detail: boolean): SessionSummary
     effort: session.effort,
     ...(session.executor ? { executor: session.executor } : {}),
     ...(session.planning ? { planning: session.planning } : {}),
+    ...(session.plannings && session.plannings.length > 0 ? { plannings: session.plannings } : {}),
     ...(session.reviewLevel ? { reviewLevel: session.reviewLevel } : {}),
     ...(session.agentId ? { agentId: session.agentId } : {}),
     ...(session.agentId && session.agentName ? { agentName: session.agentName } : {}),
@@ -3067,11 +3300,21 @@ export function toSummary(session: SessionCore, detail: boolean): SessionSummary
     updatedAt: session.updatedAt,
     lastUserMessageAt: lastUserMessageAtOf(session),
   };
-  if (session.workflow) summary.workflow = session.workflow;
+  // workflow 只下发展示需要的生命周期字段；prl 的 units/rounds/verdicts/stale
+  // 和 baseCommit 是服务端内部状态，体积大且前端不读，任何帧都不下发。
+  if (session.workflow) {
+    const { skill, startedAt, endedAt } = session.workflow;
+    summary.workflow = {
+      skill,
+      startedAt,
+      ...(endedAt !== undefined ? { endedAt } : {}),
+    };
+  }
   if (session.discussion) summary.discussion = session.discussion;
   if (session.roleRun) {
-    // 列表/board 帧不需要完整的审核原文和自述；detail 帧才下发全文。
-    summary.roleRun = detail ? session.roleRun : compactRoleRun(session.roleRun);
+    // 列表/board 帧裁剪长文本，detail 帧保留全文；两者都不下发单元的大字段
+    // files/contract/acceptance/avoid，避免每帧放大。
+    summary.roleRun = detail ? detailRoleRun(session.roleRun) : compactRoleRun(session.roleRun);
   }
   if (detail) summary.messages = session.messages.map(strip);
   return summary;
@@ -3115,14 +3358,36 @@ function capEndedInSummary<T extends { status: string; endedAt?: string }>(items
     item.status === "running" || item.status === "failed" || recent.has(item));
 }
 
-/** 列表帧用的 roleRun：把较长的单元文本裁到 200 字，避免 SSE 体积随运行增长。 */
+/** 详情帧用的 roleRun：issues / 自述保留全文，但不下发单元的大字段。 */
+function detailRoleRun(roleRun: RoleRunState): RoleRunState {
+  return {
+    ...roleRun,
+    units: roleRun.units.map((item) => ({
+      index: item.index,
+      title: item.title,
+      phase: item.phase,
+      round: item.round,
+      ...(item.verdict !== undefined ? { verdict: item.verdict } : {}),
+      ...(item.issues !== undefined ? { issues: item.issues } : {}),
+      ...(item.executorSummary !== undefined ? { executorSummary: item.executorSummary } : {}),
+    })),
+  };
+}
+
+/** 列表帧用的 roleRun：单元只保留展示字段，长文本裁到 200 字。 */
 function compactRoleRun(roleRun: RoleRunState): RoleRunState {
   return {
     ...roleRun,
     units: roleRun.units.map((item) => ({
-      ...item,
+      index: item.index,
+      title: item.title,
+      phase: item.phase,
+      round: item.round,
+      ...(item.verdict !== undefined ? { verdict: item.verdict } : {}),
       ...(item.issues !== undefined ? { issues: clip(item.issues, 200) } : {}),
-      ...(item.executorSummary !== undefined ? { executorSummary: clip(item.executorSummary, 200) } : {}),
+      ...(item.executorSummary !== undefined
+        ? { executorSummary: clip(item.executorSummary, 200) }
+        : {}),
     })),
   };
 }

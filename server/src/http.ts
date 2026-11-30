@@ -2394,31 +2394,39 @@ export function createAppServer(options: {
       requireWritableSession(store, id);
       requireNotBusy(id);
       const body = asRecord(await readJson(req));
+      // 读请求体是异步的，期间归档/删除可能已经拿走会话锁；写入/启动前再同步检查一次。
+      requireNotBusy(id);
       const participants = readDiscussionParticipants(body.participants, ctx.settings.current);
-      const session = store.require(id);
-      if (runtime.isDiscussing(id)) throw new HttpError(409, "讨论已经在进行中");
-      if (
-        session.phase === "running"
-        || session.phase === "needs_input"
-        || session.turnActive
-      ) {
-        throw new HttpError(409, "对话正在运行，等这一轮结束再开始讨论");
-      }
-      // 讨论可以随时开始：普通会话也允许直接发起，主题取最后一条用户消息
-      // （或进入讨论模式时记下的第一条消息）。发送区选的模式决定是否并行。
-      const requested = readWorkflow(body.workflow);
-      const strategy = requested === "dis-prl"
-        || (!requested && (session.workflow?.skill === "dis-prl" || session.discussion?.strategy === "parallel"))
-        ? "parallel"
-        : "flat";
-      // 轮数校验失败是 400，不能被下面的「无法开始讨论」统一改成 409。
-      const maxRounds = readDiscussionRounds(body.maxRounds);
+      // 整个异步 startDiscussion（含释放空闲进程）期间占位会话锁，避免启动到一半被归档/删除。
+      if (!tryLockSession(id)) throw new HttpError(409, "对话正在归档或清理，请稍后再试");
       try {
-        await runtime.startDiscussion(id, participants, strategy, maxRounds);
-      } catch (error) {
-        throw new HttpError(409, error instanceof Error ? error.message : "无法开始讨论");
+        const session = store.require(id);
+        if (runtime.isDiscussing(id)) throw new HttpError(409, "讨论已经在进行中");
+        if (
+          session.phase === "running"
+          || session.phase === "needs_input"
+          || session.turnActive
+        ) {
+          throw new HttpError(409, "对话正在运行，等这一轮结束再开始讨论");
+        }
+        // 讨论可以随时开始：普通会话也允许直接发起，主题取最后一条用户消息
+        // （或进入讨论模式时记下的第一条消息）。发送区选的模式决定是否并行。
+        const requested = readWorkflow(body.workflow);
+        const strategy = requested === "dis-prl"
+          || (!requested && (session.workflow?.skill === "dis-prl" || session.discussion?.strategy === "parallel"))
+          ? "parallel"
+          : "flat";
+        // 轮数校验失败是 400，不能被下面的「无法开始讨论」统一改成 409。
+        const maxRounds = readDiscussionRounds(body.maxRounds);
+        try {
+          await runtime.startDiscussion(id, participants, strategy, maxRounds);
+        } catch (error) {
+          throw new HttpError(409, error instanceof Error ? error.message : "无法开始讨论");
+        }
+        sendJson(res, 200, { session: withQueue(store.summary(id, true)) });
+      } finally {
+        unlockSession(id);
       }
-      sendJson(res, 200, { session: withQueue(store.summary(id, true)) });
       return;
     }
     if (/^\/api\/sessions\/[^/]+\/discussion(?:\/|$)/.test(url.pathname)) {
@@ -2574,8 +2582,18 @@ export function createAppServer(options: {
         const skill = input.workflow ?? detectWorkflowSkill(input.text) ?? undefined;
         if (skill === "discuss" || skill === "dis-prl") {
           const current = store.require(id);
-          if (current.phase === "running" || current.phase === "needs_input" || current.turnActive) {
-            throw new HttpError(409, "讨论进行中，等这一轮结束再发消息");
+          // 讨论进行中、还有排队消息或运行中的后台任务时不能改写主题进入配置：
+          // 否则会和正在跑的讨论/任务打架，或者点「开始」时被后台任务挡住。
+          if (
+            runtime.isDiscussing(id)
+            || current.phase === "running"
+            || current.phase === "needs_input"
+            || current.phase === "queued"
+            || current.turnActive
+            || current.queued
+            || current.backgroundTasks?.some((item) => item.status === "running")
+          ) {
+            throw new HttpError(409, "讨论进行中、有排队消息或后台任务仍在运行，等结束后再发消息");
           }
           const images = saveImages(config.dataDir, id, input.images);
           // 讨论的触发消息不经过 SDK 队列：直接补回滚截断点，气泡才能重发。
