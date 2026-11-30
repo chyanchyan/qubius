@@ -692,8 +692,9 @@ function validateApiRequest(
   // 无法用正确令牌登录来解锁。
   if (skipToken) return;
   // 锁定期间直接 429，连令牌比较都不做；回环来源在限速器内部被豁免。
+  // webhook 用 URL 里的高熵 token 鉴权、不校验访问令牌，也不受这层限速影响。
   const throttleKey = authThrottleKey(req);
-  const gate = throttle?.check(throttleKey);
+  const gate = isWebhookPath ? undefined : throttle?.check(throttleKey);
   if (gate && !gate.allowed) {
     throw new HttpError(429, "认证失败次数过多，请稍后重试", {
       "Retry-After": String(gate.retryAfter),

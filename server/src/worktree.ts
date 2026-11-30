@@ -455,12 +455,12 @@ const BASE_COMMIT_RE = /^[0-9a-f]{7,64}$/i;
 export async function headCommit(cwd: string, git: boolean): Promise<string | undefined> {
   if (!git) return undefined;
   try {
-    const { stdout } = await exec("git", ["-C", cwd, "rev-parse", "HEAD"], {
+    const { stdout } = await exec("git", ["-C", cwd, ...READ_ONLY_GIT_CONFIG, "rev-parse", "HEAD"], {
       windowsHide: true,
       timeout: PROBE_TIMEOUT_MS,
       maxBuffer: PROBE_MAX_BUFFER,
-      // 只读查询不要刷新 index / 和 agent 的 git 操作抢锁。
-      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+      // 只读查询不要刷新 index / 和 agent 的 git 操作抢锁，也不传服务凭据。
+      env: { ...childEnv(process.env), GIT_OPTIONAL_LOCKS: "0" },
     });
     const sha = stdout.trim();
     return sha || undefined;
@@ -481,12 +481,12 @@ async function resolveBaseCommit(cwd: string, baseCommit?: string): Promise<stri
   try {
     await exec(
       "git",
-      ["-C", cwd, "rev-parse", "--verify", "--quiet", `${sha}^{commit}`],
+      ["-C", cwd, ...READ_ONLY_GIT_CONFIG, "rev-parse", "--verify", "--quiet", `${sha}^{commit}`],
       {
         windowsHide: true,
         timeout: PROBE_TIMEOUT_MS,
         maxBuffer: PROBE_MAX_BUFFER,
-        env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+        env: { ...childEnv(process.env), GIT_OPTIONAL_LOCKS: "0" },
       },
     );
     return sha;
@@ -1057,17 +1057,7 @@ export async function changedPaths(
 async function statusChangedPaths(cwd: string): Promise<string[]> {
   let stdout: string;
   try {
-    ({ stdout } = await exec(
-      "git",
-      ["-C", cwd, ...READ_ONLY_GIT_CONFIG, "status", "--porcelain=v1", "-z", "--untracked-files=all"],
-      {
-        windowsHide: true,
-        timeout: DIFF_TIMEOUT_MS,
-        maxBuffer: DIFF_MAX_BUFFER,
-        // 只读查询不抢 index 锁。
-        env: { ...childEnv(process.env), GIT_OPTIONAL_LOCKS: "0" },
-      },
-    ));
+    stdout = await gitNameOnly(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
   } catch (error) {
     // 超大未跟踪目录下 --untracked-files=all 可能超时或超过 maxBuffer；这时
     // 只能降级返回空数组，prl 的「清单外改动」提示会缺失。记录一条告警让
