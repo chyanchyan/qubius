@@ -210,6 +210,15 @@ export interface BackgroundTask {
   summary?: string;
 }
 
+/** 后台任务汇总计数；看板帧只带这个，不带完整任务数组。 */
+export interface BackgroundTaskCounts {
+  running: number;
+  completed: number;
+  failed: number;
+  stopped: number;
+  total: number;
+}
+
 /** 后台任务输出的尾部（服务端最多返回最后 8 KiB）。 */
 export interface TaskOutput {
   output: string;
@@ -425,7 +434,9 @@ export interface Session {
   subagentDone: number;
   subagentTotal: number;
   subagents: Subagent[];
-  /** SDK 后台 shell 任务；旧服务端或没有任务时省略。 */
+  /** 看板帧的后台任务计数；详情帧才下发完整 backgroundTasks。 */
+  backgroundTaskCounts?: BackgroundTaskCounts;
+  /** SDK 后台 shell 任务；只有详情帧/详情请求会带完整数组。 */
   backgroundTasks?: BackgroundTask[];
   /** 主 agent 是否正在运行（等待确认、只有后台子 agent 在跑时为空闲）；旧版服务端没有该字段。 */
   mainAgentRunning?: boolean;

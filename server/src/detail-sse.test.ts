@@ -101,11 +101,15 @@ interface SseFrame {
 interface SseStream {
   next: (timeout?: number) => Promise<SseFrame>;
   close: () => void;
+  headers: Headers;
 }
 
-async function openSse(url: string): Promise<SseStream> {
+async function openSse(url: string, acceptEncoding?: string): Promise<SseStream> {
   const controller = new AbortController();
-  const response = await fetch(url, { signal: controller.signal });
+  const response = await fetch(url, {
+    signal: controller.signal,
+    headers: acceptEncoding ? { "accept-encoding": acceptEncoding } : undefined,
+  });
   assert.equal(response.status, 200);
   assert.match(response.headers.get("content-type") || "", /^text\/event-stream/);
   const reader = response.body!.getReader();
@@ -165,6 +169,7 @@ async function openSse(url: string): Promise<SseStream> {
       controller.abort();
       void reader.cancel().catch(() => undefined);
     },
+    headers: response.headers,
   };
 }
 
@@ -543,21 +548,98 @@ test("GET /api/sessions/:id/messages：非法参数 400、会话不存在 404，
   }
 });
 
-test("Board 连接只发 summary，不带 messages 和 messageCount", async () => {
+test("Board 连接只发 summary，不带 messages、messageCount 和完整后台任务", async () => {
   const harness = await startHarness();
   try {
     const id = createSession(harness, ["看板"]);
     const stream = await openSse(`${harness.url}/api/events`);
     try {
-      harness.store.addUserMessage(id, "触发广播");
+      harness.store.apply(id, {
+        type: "system",
+        subtype: "task_started",
+        uuid: "bg-board",
+        task_id: "shell-1",
+        task_type: "local_bash",
+        description: "下载模型",
+      });
       const frame = await stream.next();
       assert.equal(frame.event, "session");
       assert.equal(frame.data.id, id);
       assert.equal(frame.data.messages, undefined);
       assert.equal(frame.data.messagesFrom, undefined);
       assert.equal(frame.data.messageCount, undefined);
+      // 看板帧只带计数，不带每条任务的完整命令（长会话会累计几百条）。
+      assert.equal(frame.data.backgroundTasks, undefined);
+      assert.deepEqual(frame.data.backgroundTaskCounts, {
+        running: 1,
+        completed: 0,
+        failed: 0,
+        stopped: 0,
+        total: 1,
+      });
     } finally {
       stream.close();
+    }
+  } finally {
+    await harness.close();
+  }
+});
+
+test("详情帧继续下发完整 backgroundTasks，供 TaskRail 展示", async () => {
+  const harness = await startHarness();
+  try {
+    const id = createSession(harness, ["详情"]);
+    const stream = await openSse(`${harness.url}/api/events?session=${id}`);
+    try {
+      const initial = await stream.next();
+      assert.deepEqual(initial.data.backgroundTasks, []);
+
+      harness.store.apply(id, {
+        type: "system",
+        subtype: "task_started",
+        uuid: "bg-detail",
+        task_id: "shell-1",
+        task_type: "local_bash",
+        description: "下载模型权重",
+      });
+      const frame = await stream.next();
+      const tasks = frame.data.backgroundTasks as Array<Record<string, unknown>>;
+      assert.equal(tasks?.length, 1);
+      assert.equal(tasks?.[0]?.taskId, "shell-1");
+      assert.equal(tasks?.[0]?.description, "下载模型权重");
+      assert.equal(tasks?.[0]?.status, "running");
+    } finally {
+      stream.close();
+    }
+  } finally {
+    await harness.close();
+  }
+});
+
+test("SSE 在客户端接受 gzip 时压缩事件流，帧仍可正常解析", async () => {
+  const harness = await startHarness();
+  try {
+    const id = createSession(harness, ["压缩"]);
+    const compressed = await openSse(`${harness.url}/api/events?session=${id}`, "gzip");
+    try {
+      assert.equal(compressed.headers.get("content-encoding"), "gzip");
+      assert.match(compressed.headers.get("vary") || "", /accept-encoding/i);
+      const initial = await compressed.next();
+      assert.equal(initial.event, "session");
+      assert.equal(initial.data.id, id);
+      assert.equal(initial.data.messages?.[0]?.text, "压缩");
+    } finally {
+      compressed.close();
+    }
+
+    // 明确拒绝时保持明文，避免客户端不支持时收到无法解析的正文。
+    const plain = await openSse(`${harness.url}/api/events?session=${id}`, "gzip;q=0");
+    try {
+      assert.equal(plain.headers.get("content-encoding"), null);
+      const initial = await plain.next();
+      assert.equal(initial.data.id, id);
+    } finally {
+      plain.close();
     }
   } finally {
     await harness.close();

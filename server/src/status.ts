@@ -1,6 +1,7 @@
 import { ROOT_FORK_POINT } from "./session-rewind.js";
 import type {
   BackgroundTask,
+  BackgroundTaskCounts,
   Phase,
   SessionCore,
   Subagent,
@@ -537,6 +538,30 @@ function hasBackgroundTask(
 ): boolean {
   if (!taskId) return false;
   return (state.backgroundTasks ?? []).some((item) => item.taskId === taskId);
+}
+
+/**
+ * 后台任务按状态计数，供看板帧使用。
+ * 看板帧不携带完整任务数组，只靠这几个数字展示汇总。
+ */
+export function countBackgroundTasks(
+  tasks: ReadonlyArray<Pick<BackgroundTask, "status">> | undefined,
+): BackgroundTaskCounts {
+  const counts: BackgroundTaskCounts = {
+    running: 0,
+    completed: 0,
+    failed: 0,
+    stopped: 0,
+    total: 0,
+  };
+  for (const task of tasks ?? []) {
+    // 磁盘上的旧数据可能带未知状态；只统计四种已知值，不让脏值变成 NaN。
+    if (task.status === "running" || task.status === "completed" || task.status === "failed" || task.status === "stopped") {
+      counts[task.status] += 1;
+    }
+    counts.total += 1;
+  }
+  return counts;
 }
 
 function backgroundTaskIndex(state: SessionCore, taskId: string): number {

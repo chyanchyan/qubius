@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { constants as zlibConstants, createGzip } from "node:zlib";
 import { readAccessEntries } from "./access-entries.js";
 import { ArchiveError, type ArchiveStore } from "./archive.js";
 import { tokenFromRequest, tokenMatches } from "./auth.js";
@@ -3123,6 +3124,19 @@ function parsePageIndex(value: string, name: string): number {
 }
 
 /**
+ * 是否接受 gzip。SSE 的重复 JSON（每帧都带完整 summary）压缩比很高；
+ * 不支持时保持明文。`gzip;q=0` 视为明确拒绝。
+ */
+function acceptsGzip(value: string | string[] | undefined): boolean {
+  const text = Array.isArray(value) ? value.join(",") : value ?? "";
+  return text.split(",").some((part) => {
+    const [coding = "", ...params] = part.trim().toLowerCase().split(";");
+    if (coding !== "gzip" && coding !== "*") return false;
+    return !params.some((param) => /^\s*q\s*=\s*0(?:\.0*)?\s*$/.test(param));
+  });
+}
+
+/**
  * `sessionId` 为 null 时是全量订阅（BoardPage）：直接发 store 广播的 summary，
  * 不带 messages。removed 占位事件原样转发。
  *
@@ -3136,6 +3150,10 @@ function parsePageIndex(value: string, name: string): number {
  * 最新快照。否则流式输出时会把每一帧完整 detail 都叠进 Node 的写缓冲，
  * 一个长会话就能把堆撑爆（qubius 主实例 502 的 OOM 事故）。SseQueue 的构建器
  * 是惰性的，所以游标只在构建器真正执行时更新。
+ *
+ * 客户端支持 gzip 时整个事件流走 gzip：看板帧每秒重发高度重复的 JSON，
+ * 实测可压 10~20 倍，常驻标签页的流量随之大幅下降。每帧写完后主动
+ * Z_SYNC_FLUSH，避免 zlib 攒块导致页面更新“卡住”。
  */
 function streamEvents(
   req: IncomingMessage,
@@ -3145,31 +3163,53 @@ function streamEvents(
   enrich: (summary: SessionEvent) => SessionEvent,
   historyPage: number,
 ): void {
+  const gzip = acceptsGzip(req.headers["accept-encoding"]) ? createGzip() : null;
   res.writeHead(200, {
     ...securityHeaders(),
     "Content-Type": "text/event-stream; charset=utf-8",
     "Cache-Control": "no-cache, no-transform",
     Connection: "keep-alive",
     "X-Accel-Buffering": "no",
+    ...(gzip ? { "Content-Encoding": "gzip", Vary: "Accept-Encoding" } : {}),
   });
   // 立刻把响应头发出去：Board 连接在首个事件之前没有正文，浏览器/代理需要先看到 200。
   res.flushHeaders();
+  if (gzip) {
+    // 客户端提前断开时 gzip 的管道可能报错；由 close/error 回调统一收尾。
+    gzip.on("error", () => res.destroy());
+    gzip.pipe(res);
+  }
+  // 直接写 res 或写 gzip 管道；返回值都表示写缓冲是否已满。
+  const writeChunk = (text: string): boolean => {
+    if (!gzip) return res.write(text);
+    const writable = gzip.write(text);
+    // SSE 每帧都要立刻可读，不能等 zlib 攒满一块。
+    gzip.flush(zlibConstants.Z_SYNC_FLUSH);
+    return writable;
+  };
   // 写缓冲满时停止写、只保留最新状态，等 drain 再补发，避免慢连接把堆撑爆。
-  const queue = new SseQueue((payload) => res.write(`event: session\ndata: ${JSON.stringify(payload)}\n\n`));
+  const queue = new SseQueue((payload) => writeChunk(`event: session\ndata: ${JSON.stringify(payload)}\n\n`));
+  // gzip 时背压发生在压缩流的可写侧；res 的 drain 由 pipe 自己消费。
+  if (gzip) gzip.on("drain", () => queue.drain());
+  else res.on("drain", () => queue.drain());
+  const stopGzip = (): void => {
+    gzip?.destroy();
+  };
 
   // Board：store.emit 只广播 summary（不带 messages），直接转发，同一会话只留最新一条。
   if (sessionId === null) {
     const unsubscribe = store.subscribe((event) => queue.enqueue(event.id, () => enrich(event)));
-    res.on("drain", () => queue.drain());
     // 连接卡在背压上时不再往缓冲里塞心跳；恢复后下一次事件/drain 会继续。
     const ping = setInterval(() => {
-      if (!queue.isBlocked) res.write(": ping\n\n");
+      if (!queue.isBlocked) writeChunk(": ping\n\n");
     }, 20_000);
     const stop = () => {
       clearInterval(ping);
       unsubscribe();
+      stopGzip();
     };
     res.on("error", stop);
+    res.on("close", stop);
     req.on("close", stop);
     return;
   }
@@ -3232,15 +3272,16 @@ function streamEvents(
     }
     queue.enqueue(event.id, () => buildDetail(false));
   });
-  res.on("drain", () => queue.drain());
   const ping = setInterval(() => {
-    if (!queue.isBlocked) res.write(": ping\n\n");
+    if (!queue.isBlocked) writeChunk(": ping\n\n");
   }, 20_000);
   const stop = () => {
     clearInterval(ping);
     unsubscribe();
+    stopGzip();
   };
   res.on("error", stop);
+  res.on("close", stop);
   req.on("close", stop);
 }
 

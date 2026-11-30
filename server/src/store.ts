@@ -8,6 +8,7 @@ import {
   assistantOutputText,
   capMessageText,
   clip,
+  countBackgroundTasks,
   detectWorkflowSkill,
   derivePhase,
   isActivePhase,
@@ -408,13 +409,22 @@ export class Store {
   }
 
   /**
-   * 详情连接用的元数据摘要：消息体由调用方另行分页，但 roleRun 保留全文，
-   * 避免客户端用裁剪后的帧整体覆盖已有进度。
+   * 详情连接用的元数据摘要：消息体由调用方另行分页，roleRun 和后台任务
+   * 保留全文，避免客户端用裁剪后的帧整体覆盖已有进度/任务列表。
    */
   detailSummary(id: string): SessionSummary {
-    const session = this.require(id);
+    return this.detailSummaryOf(this.require(id));
+  }
+
+  /**
+   * 详情帧的摘要：在普通摘要上恢复完整 roleRun 和 backgroundTasks。
+   * 看板帧用计数代替任务数组，这里必须换回数组（TaskRail 需要逐条展示）。
+   */
+  private detailSummaryOf(session: SessionCore): SessionSummary {
     const summary = this.summaryOf(session, false);
     if (session.roleRun) summary.roleRun = session.roleRun;
+    summary.backgroundTasks = session.backgroundTasks ?? [];
+    delete summary.backgroundTaskCounts;
     return summary;
   }
 
@@ -443,9 +453,7 @@ export class Store {
     const stop = end === undefined
       ? size
       : Math.max(start, Math.min(Number.isFinite(end) ? Math.trunc(end) : size, size));
-    const summary = this.summaryOf(session, false);
-    // 详情连接需要完整的 roleRun 文本，列表/board 才做裁剪。
-    if (session.roleRun) summary.roleRun = session.roleRun;
+    const summary = this.detailSummaryOf(session);
     return {
       summary,
       messages: session.messages.slice(start, stop).map(strip),
@@ -2314,7 +2322,7 @@ export class Store {
       subagentDone: 0,
       subagentTotal: 0,
       subagents: [],
-      backgroundTasks: [],
+      backgroundTaskCounts: { running: 0, completed: 0, failed: 0, stopped: 0, total: 0 },
       mainAgentRunning: false,
       pending: null,
       createdAt: "",
@@ -2888,8 +2896,10 @@ export function toSummary(session: SessionCore, detail: boolean): SessionSummary
     subagentDone: counts.done,
     subagentTotal: counts.total,
     subagents: session.subagents,
-    // 稳定暴露：没有后台任务时也给 []（而不是省略字段），前端不用做 undefined 分支。
-    backgroundTasks: session.backgroundTasks ?? [],
+    // 看板广播只带计数：长会话的后台任务可能累计几百条，完整数组仅在详情帧下发。
+    ...(detail
+      ? { backgroundTasks: session.backgroundTasks ?? [] }
+      : { backgroundTaskCounts: countBackgroundTasks(session.backgroundTasks) }),
     mainAgentRunning: mainAgentRunning(session),
     pending: session.pending,
     pinned: session.pinned === true,

@@ -1392,14 +1392,22 @@ test("旧 JSON 缺少 pinned 或为非法值时，summary 统一为 false 并落
   }
 });
 
-test("summary 稳定暴露 backgroundTasks，运行中的后台任务不影响 phase", async () => {
+test("看板摘要只带 backgroundTasks 计数，详情摘要带完整数组，运行中的后台任务不影响 phase", async () => {
   const dataDir = tempDir();
   const store = new Store(dataDir);
   try {
     store.create(createInput("s1", "下载模型"));
-    // 没有后台任务时也给 []，而不是省略字段。
-    assert.deepEqual(store.summary("s1", false).backgroundTasks, []);
-    assert.deepEqual(store.list()[0]?.backgroundTasks, []);
+    // 看板帧不携带完整数组，始终给零计数而不是省略字段。
+    assert.equal(store.summary("s1", false).backgroundTasks, undefined);
+    assert.deepEqual(store.summary("s1", false).backgroundTaskCounts, {
+      running: 0,
+      completed: 0,
+      failed: 0,
+      stopped: 0,
+      total: 0,
+    });
+    assert.equal(store.list()[0]?.backgroundTasks, undefined);
+    assert.equal(store.list()[0]?.backgroundTaskCounts?.total, 0);
 
     store.beginTurn("s1");
     store.apply("s1", {
@@ -1411,16 +1419,22 @@ test("summary 稳定暴露 backgroundTasks，运行中的后台任务不影响 p
       description: "下载模型权重",
     });
     const running = store.summary("s1", false);
-    assert.equal(running.backgroundTasks?.length, 1);
-    assert.equal(running.backgroundTasks?.[0]?.status, "running");
-    assert.equal(running.backgroundTasks?.[0]?.taskType, "local_bash");
+    assert.equal(running.backgroundTasks, undefined);
+    assert.equal(running.backgroundTaskCounts?.running, 1);
+    assert.equal(running.backgroundTaskCounts?.total, 1);
+    const runningDetail = store.summary("s1", true);
+    assert.equal(runningDetail.backgroundTasks?.length, 1);
+    assert.equal(runningDetail.backgroundTasks?.[0]?.status, "running");
+    assert.equal(runningDetail.backgroundTasks?.[0]?.taskType, "local_bash");
+    assert.equal(runningDetail.backgroundTaskCounts, undefined);
 
     // 主轮结束、后台下载还在跑：会话应显示已完成，而不是一直“进行中”。
     store.apply("s1", { type: "result", subtype: "success", uuid: "result-1" });
     const settled = store.summary("s1", false);
     assert.equal(settled.phase, "completed");
     assert.equal(settled.mainAgentRunning, false);
-    assert.equal(settled.backgroundTasks?.[0]?.status, "running");
+    assert.equal(settled.backgroundTaskCounts?.running, 1);
+    assert.equal(store.summary("s1", true).backgroundTasks?.[0]?.status, "running");
   } finally {
     await store.flush().catch(() => undefined);
     fs.rmSync(dataDir, { recursive: true, force: true });
@@ -1461,14 +1475,14 @@ test("启动恢复把 running 的后台任务收敛成 stopped，缺字段归一
     writeSessionFile(dataDir, oldTask);
 
     store = new Store(dataDir);
-    const tasks = store.summary("bg", false).backgroundTasks;
+    const tasks = store.summary("bg", true).backgroundTasks;
     assert.equal(tasks?.length, 1);
     assert.equal(tasks?.[0]?.status, "stopped");
     assert.equal(tasks?.[0]?.summary, "服务已重启");
     // 恢复时也要补结束时间，否则任务栏会把用时一直累加。
     assert.equal(tasks?.[0]?.endedAt, settled.updatedAt);
-    assert.deepEqual(store.summary("old", false).backgroundTasks, []);
-    const normalized = store.summary("old-task", false).backgroundTasks?.[0];
+    assert.deepEqual(store.summary("old", true).backgroundTasks, []);
+    const normalized = store.summary("old-task", true).backgroundTasks?.[0];
     assert.equal(normalized?.taskType, "local_bash");
     // 缺失说明归一化为空字符串，不用占位文本。
     assert.equal(normalized?.description, "");
@@ -1488,7 +1502,7 @@ test("启动恢复把 running 的后台任务收敛成 stopped，缺字段归一
   }
 });
 
-test("remove 的 tombstone 带 backgroundTasks: []", async () => {
+test("remove 的 tombstone 只看板计数、不带完整任务数组", async () => {
   const dataDir = tempDir();
   const store = new Store(dataDir);
   try {
@@ -1501,7 +1515,14 @@ test("remove 的 tombstone 带 backgroundTasks: []", async () => {
     // remove 同步广播 tombstone；前端据此清理列表和后台任务区域。
     const tombstone = events.find((event) => event.removed === true);
     assert.ok(tombstone);
-    assert.deepEqual(tombstone?.backgroundTasks, []);
+    assert.equal(tombstone?.backgroundTasks, undefined);
+    assert.deepEqual(tombstone?.backgroundTaskCounts, {
+      running: 0,
+      completed: 0,
+      failed: 0,
+      stopped: 0,
+      total: 0,
+    });
   } finally {
     await store.flush().catch(() => undefined);
     fs.rmSync(dataDir, { recursive: true, force: true });

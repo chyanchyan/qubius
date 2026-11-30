@@ -54,6 +54,21 @@ export interface BackgroundTask {
   summary?: string;
 }
 
+/**
+ * 看板帧里的后台任务计数。
+ *
+ * 后台任务可能在一个长会话里累计到几百条，完整数组只在下方的详情帧
+ * （TaskRail）使用；看板广播每次状态变化都会重发摘要，必须只带计数，
+ * 否则常驻的后台标签页会被历史任务把流量撑爆。
+ */
+export interface BackgroundTaskCounts {
+  running: number;
+  completed: number;
+  failed: number;
+  stopped: number;
+  total: number;
+}
+
 export type TranscriptRole = "user" | "assistant" | "tool";
 
 /** 工具结果状态：结果返回后才有值。 */
@@ -596,7 +611,12 @@ export interface SessionSummary {
   subagentDone: number;
   subagentTotal: number;
   subagents: Subagent[];
-  /** SDK 后台 shell 任务；服务端始终下发数组（没有任务时为 []）。 */
+  /**
+   * 看板帧的后台任务计数。与 backgroundTasks 二选一：列表/board 只发这个，
+   * 详情帧才发完整数组，避免累计任务让每帧体积无限增长。
+   */
+  backgroundTaskCounts?: BackgroundTaskCounts;
+  /** SDK 后台 shell 任务；只有详情帧下发完整数组。 */
   backgroundTasks?: BackgroundTask[];
   /**
    * 主 agent 是否正在运行。等待确认、排队时不计数；只有后台子 agent 在跑、
