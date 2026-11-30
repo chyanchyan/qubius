@@ -866,6 +866,8 @@ export const API_TOKEN_KEY = "qubius.apiToken";
 export const API_TOKEN_COOKIE = "qubius_token";
 /** 任一请求收到 401 时在 window 上广播，App 据此弹出令牌输入框。 */
 export const UNAUTHORIZED_EVENT = "qubius:unauthorized";
+/** 浏览器端保存了新令牌：已打开的令牌输入框据此关闭，避免和新令牌提示互相遮挡。 */
+export const API_TOKEN_CHANGED_EVENT = "qubius:api-token-changed";
 
 /* 没有 localStorage（node 测试、隐私模式写入失败）时退回内存，
    同一页面内的后续请求仍然能带上令牌。 */
@@ -908,6 +910,11 @@ export function writeApiToken(token: string): void {
   } catch {
     // 令牌含孤立代理项时 encodeURIComponent 会抛 URIError；cookie 种不上，
     // 但请求头仍可用，内存/localStorage 已在上方更新，下次启动还会再试。
+  }
+  if (value && typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+    /* 新令牌已经可用：让仍开着的「需要访问令牌」弹窗自行关闭，避免遮住
+       部署完成页的一次性凭据或让用户重复输入。 */
+    window.dispatchEvent(new Event(API_TOKEN_CHANGED_EVENT));
   }
 }
 

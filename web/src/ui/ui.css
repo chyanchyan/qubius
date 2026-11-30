@@ -139,6 +139,12 @@ textarea::placeholder {
   font-size: var(--fs-11);
 }
 .dialog-error { margin: 0; font-size: var(--fs-12); }
+/* Dialog 内容自带 form（例如令牌输入框）时，保持与直接子元素相同的纵向间距。 */
+.dialog > form {
+  display: flex;
+  flex-direction: column;
+  gap: calc(10px * var(--control-scale));
+}
 .dialog-actions {
   display: flex;
   justify-content: flex-end;

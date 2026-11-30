@@ -48,6 +48,8 @@ export interface DialogProps {
   wide?: boolean;
   /** 是否显示底部的确认/取消按钮；内容自带操作时关掉。 */
   showActions?: boolean;
+  /** 自定义 children 且 showActions=false 时，初始焦点放在匹配的元素上。 */
+  initialFocus?: string;
   input?: DialogInput;
   checkbox?: DialogCheckbox;
   /** 输入框为空时是否仍然允许确认；默认允许（由 validate 决定）。 */
@@ -75,6 +77,7 @@ export function Dialog({
   busy = false,
   wide = false,
   showActions = true,
+  initialFocus,
   input,
   checkbox,
   onConfirm,
@@ -100,11 +103,16 @@ export function Dialog({
     restoreRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     window.requestAnimationFrame(() => {
       if (inputRef.current) inputRef.current.focus();
-      else if (!showActions) rootRef.current?.focus();
+      else if (!showActions) {
+        const target = initialFocus
+          ? rootRef.current?.querySelector<HTMLElement>(initialFocus)
+          : null;
+        (target ?? rootRef.current)?.focus();
+      }
       else if (danger) cancelRef.current?.focus();
       else confirmRef.current?.focus();
     });
-  }, [open, input?.initialValue, checkbox?.checked, danger, showActions]);
+  }, [open, input?.initialValue, checkbox?.checked, danger, showActions, initialFocus]);
 
   useEffect(() => {
     if (!open) return;

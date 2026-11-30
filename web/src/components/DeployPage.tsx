@@ -611,6 +611,9 @@ export function DeployPage() {
     oneTimeRef.current = null;
     setOneTime(null);
   }
+  /* 一次性令牌不能在收到响应时立刻写入：部署任务接受 ≠ 新实例已启动，
+     旧实例仍会拒绝新令牌，把安装/构建期间的状态轮询打成 401。等状态接口
+     真的返回 401（说明已换成新实例）再写令牌。 */
 
   /** 部署页直接显示当前令牌；登录框之外不用再去数据目录翻 auth-token。 */
   const [revealedToken, setRevealedToken] = useState("");
