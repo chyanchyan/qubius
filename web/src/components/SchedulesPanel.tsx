@@ -18,6 +18,7 @@ import {
   type ScheduleEffort,
   type ScheduleSettings,
   type CreateScheduleInput,
+  type SchedulePatch,
 } from "../api-schedules";
 import {
   effortLabel,
@@ -28,6 +29,7 @@ import {
 } from "../format";
 import { Notice, useDialogs } from "../ui";
 import { useNow } from "../useNow";
+import { writeClipboard } from "../clipboard";
 import "./SchedulesPanel.css";
 
 const MIN_INTERVAL = 5;
@@ -78,6 +80,11 @@ interface FormState {
 function errorText(reason: unknown, fallback: string): string {
   if (reason instanceof Error && reason.message.trim()) return reason.message;
   return fallback;
+}
+
+/** webhook URL 固定在当前页面 origin 下；token 只在开启后返回。 */
+function webhookUrl(token: string): string {
+  return `${window.location.origin}/api/hooks/schedules/${token}`;
 }
 
 // BoardPage 每次 SSE 推送都会重渲染；props 在两次推送之间不变，用 memo 跳过多余的重新渲染。
@@ -361,6 +368,76 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
     }
   }
 
+  /** webhook 相关写操作共用一套在途标记与错误处理。 */
+  async function applySchedulePatch(
+    schedule: Schedule,
+    patch: SchedulePatch,
+    action: string,
+    failure: string,
+  ): Promise<boolean> {
+    if (busyAnywhere) return false;
+    // 让所有在途 GET 失效，避免它们稍后覆盖这次写操作的结果。
+    seqRef.current += 1;
+    const key = `${schedule.id}:${action}`;
+    markBusy(key);
+    setError("");
+    try {
+      const data = await updateSchedule(projectId, schedule.id, patch);
+      setSchedules((current) => current?.map((item) => (item.id === schedule.id ? data.schedule : item)) ?? null);
+      return true;
+    } catch (reason) {
+      setError(errorText(reason, failure));
+      return false;
+    } finally {
+      clearBusy(key);
+    }
+  }
+
+  async function onToggleWebhook(schedule: Schedule): Promise<void> {
+    await applySchedulePatch(
+      schedule,
+      { webhookEnabled: schedule.webhookEnabled !== true },
+      "webhook",
+      "更新 webhook 失败",
+    );
+  }
+
+  async function onToggleIncludePayload(schedule: Schedule): Promise<void> {
+    await applySchedulePatch(
+      schedule,
+      { webhookIncludePayload: schedule.webhookIncludePayload !== true },
+      "webhook-payload",
+      "更新 webhook 设置失败",
+    );
+  }
+
+  async function onCopyWebhook(schedule: Schedule): Promise<void> {
+    const token = schedule.webhookToken;
+    if (!token) return;
+    const ok = await writeClipboard(webhookUrl(token));
+    if (!mounted.current) return;
+    if (ok) setNote("已复制 webhook URL");
+    else setError("复制失败，请手动选中复制");
+  }
+
+  async function onRotateWebhook(schedule: Schedule): Promise<void> {
+    if (busyAnywhere) return;
+    const confirmed = await dialogs.confirm({
+      title: "轮换 webhook URL",
+      message: "轮换后旧 URL 立即失效，外部调用方需要改用新地址。",
+      confirmLabel: "轮换",
+      danger: true,
+    });
+    if (!confirmed || !mounted.current || busyRef.current) return;
+    const ok = await applySchedulePatch(
+      schedule,
+      { rotateWebhookToken: true },
+      "webhook-rotate",
+      "轮换 webhook 失败",
+    );
+    if (ok) setNote("已轮换 webhook URL，旧地址已失效");
+  }
+
   return (
     <section className="schedules" aria-label="定时任务">
       <div className="sched-head">
@@ -466,6 +543,56 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
                     </ul>
                   </div>
                 )}
+                <div className="sched-webhook">
+                  <label className="sched-toggle">
+                    <input
+                      type="checkbox"
+                      checked={schedule.webhookEnabled === true}
+                      disabled={busyAnywhere}
+                      onChange={() => void onToggleWebhook(schedule)}
+                    />
+                    Webhook 触发
+                  </label>
+                  {schedule.webhookEnabled === true && schedule.webhookToken && (
+                    <>
+                      <div className="sched-webhook-url">
+                        <code title={webhookUrl(schedule.webhookToken)}>
+                          {webhookUrl(schedule.webhookToken)}
+                        </code>
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={busyAnywhere}
+                          onClick={() => void onCopyWebhook(schedule)}
+                        >
+                          复制
+                        </button>
+                        <button
+                          type="button"
+                          className="text-btn"
+                          disabled={busyAnywhere}
+                          onClick={() => void onRotateWebhook(schedule)}
+                        >
+                          轮换
+                        </button>
+                      </div>
+                      <label className="sched-toggle">
+                        <input
+                          type="checkbox"
+                          checked={schedule.webhookIncludePayload === true}
+                          disabled={busyAnywhere}
+                          onChange={() => void onToggleIncludePayload(schedule)}
+                        />
+                        把请求体附在 prompt 后面（外部事件内容会标注为不可信输入）
+                      </label>
+                    </>
+                  )}
+                  <p className="sched-meta">
+                    {schedule.webhookEnabled === true
+                      ? "外部 POST 到这个 URL 会触发一次运行；关闭后 URL 不再可用。"
+                      : "开启后生成一个只属于这条任务的 webhook URL。"}
+                  </p>
+                </div>
                 <div className="actions">
                   <button
                     type="button"

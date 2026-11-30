@@ -38,6 +38,12 @@ export interface Schedule {
   consecutiveFailures?: number;
   autoPauseAfter?: number;
   pausedReason?: string;
+  /** 开启后可用 /api/hooks/schedules/<webhookToken> 触发一次运行。 */
+  webhookEnabled?: boolean;
+  /** 32 字节随机 hex；关闭 webhook 后保留。 */
+  webhookToken?: string;
+  /** 触发时是否把请求体附在 prompt 后面。 */
+  webhookIncludePayload?: boolean;
 }
 
 export interface ScheduleProvider {
@@ -73,6 +79,10 @@ export interface SchedulePatch {
   cronTimezone?: string;
   skipIfRunning?: boolean;
   autoPauseAfter?: number;
+  webhookEnabled?: boolean;
+  webhookIncludePayload?: boolean;
+  /** 传 true 生成新的 webhook token，旧 URL 立即失效。 */
+  rotateWebhookToken?: boolean;
 }
 
 const ACTION_TIMEOUT_MS = 180_000;

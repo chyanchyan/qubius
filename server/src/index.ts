@@ -27,6 +27,7 @@ import { AgentStore, createAgentPromptContext } from "./agents.js";
 import { InboxStore } from "./inbox.js";
 import { createPromptContext, ProjectContextStore } from "./project-context.js";
 import { ScheduleRunner, ScheduleStore } from "./schedules.js";
+import { ScheduleWebhookService } from "./webhooks.js";
 import { defaultSdkConfigDir } from "./sdk-files.js";
 import {
   collectSessionMemory,
@@ -429,6 +430,14 @@ const scheduleRunner = scheduleStore
     },
   })
   : undefined;
+// 定时任务 webhook：投递记录写在 dataDir，幂等记录在重启后仍有效；限流计数只在内存。
+const webhookService = scheduleStore && scheduleRunner
+  ? new ScheduleWebhookService({
+    store: scheduleStore,
+    runner: scheduleRunner,
+    dataDir: config.dataDir,
+  })
+  : undefined;
 // 批量会话监听与自动整合：等待阶段订阅 Store 事件不消耗模型 token，全部完成后自动启动指定模型的审核会话。
 let batchWatchManager: BatchWatchManager | undefined;
 try {
@@ -484,6 +493,7 @@ const server = createAppServer({
   push,
   schedules: scheduleStore,
   scheduleRunner,
+  ...(webhookService ? { webhookService } : {}),
   agyLogin,
   cursorLogin,
   batchWatches: batchWatchManager,

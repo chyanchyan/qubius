@@ -188,3 +188,43 @@
 .sched-skip input {
   flex: none;
 }
+
+/* webhook：开关、完整 URL、复制/轮换按钮和附带请求体选项。 */
+.sched-webhook {
+  display: flex;
+  flex-direction: column;
+  gap: calc(6px * var(--control-scale));
+  padding-top: calc(6px * var(--control-scale));
+  border-top: 1px solid var(--line);
+}
+
+.sched-webhook .sched-toggle {
+  white-space: normal;
+  line-height: 1.4;
+}
+
+.sched-webhook .sched-toggle input {
+  flex: none;
+}
+
+.sched-webhook-url {
+  display: flex;
+  align-items: center;
+  gap: calc(6px * var(--control-scale));
+  min-width: 0;
+}
+
+.sched-webhook-url code {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--fs-12);
+}
+
+.sched-webhook-url .btn,
+.sched-webhook-url .text-btn {
+  flex: none;
+}

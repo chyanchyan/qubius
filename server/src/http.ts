@@ -82,6 +82,8 @@ import { MAX_DISCUSSION_PARTICIPANTS, MAX_DISCUSSION_ROUNDS } from "./discussion
 import { MAX_ROLE_ROUNDS } from "./prl-role.js";
 import type { InboxStore } from "./inbox.js";
 import type { ScheduleRunner, ScheduleStore } from "./schedules.js";
+import { ScheduleWebhookService } from "./webhooks.js";
+import { handleScheduleWebhookHttp } from "./webhooks-http.js";
 import { resolveTimeZone } from "./cron.js";
 import { AgyLoginManager } from "./agy-login.js";
 import { CursorLoginManager } from "./cursor-login.js";
@@ -419,21 +421,30 @@ function validateApiRequest(
   }
   // /api/health 供部署脚本探活，不要求令牌；其余 API 在启用令牌后必须匹配。
   // 刚重置令牌时旧令牌有 60 秒宽限，避免在途请求/页面自动刷新立刻 401。
+  //
+  // /api/hooks/ 用 URL 里的高熵 token 鉴权，外部服务拿不到页面访问令牌，所以豁免
+  // 访问令牌校验；Host 白名单和跨站检查仍然保留，避免任意网页借用浏览器跨站投递。
+  // 豁免只在这个前缀下，不影响其它 /api 路径。
   const provided = tokenFromRequest(req);
   const current = tokenState.current;
   const previous = tokenState.previousUntil && Date.now() < tokenState.previousUntil
     ? tokenState.previous
     : undefined;
   const grace = previous !== undefined && tokenGraceAllowed(method, pathname) ? previous : undefined;
+  const isWebhookPath = pathname === "/api/hooks" || pathname.startsWith("/api/hooks/");
   if (
     current
     && pathname !== "/api/health"
+    && !isWebhookPath
     && !tokenMatches(current, provided)
     && !(grace && tokenMatches(grace, provided))
   ) {
     throw new HttpError(401, "需要访问令牌");
   }
-  if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+  // webhook 路径不强制 content-type：空 body 允许且不带 JSON 头也应成功；错误方法
+  // 要由路由返回 405，不能被 415 抢先。非空 body 仍由适配层强制 JSON 解析，非 JSON
+  // 依然返回 400，语义不变。其它 /api 路径保持原来的 content-type 校验。
+  if (!isWebhookPath && method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
     const contentType = headerValue(req.headers["content-type"]).trim().toLowerCase();
     if (!contentType.startsWith("application/json")) {
       throw new HttpError(415, "请求必须使用 application/json");
@@ -491,6 +502,8 @@ export function createAppServer(options: {
   push?: PushService;
   schedules?: ScheduleStore;
   scheduleRunner?: ScheduleRunner;
+  /** 定时任务 webhook；未注入时按 schedules + scheduleRunner 自动构造。 */
+  webhookService?: ScheduleWebhookService;
   /** agy 登录编排；未注入时登录接口返回 503。 */
   agyLogin?: AgyLoginManager;
   /** cursor 登录编排；未注入时登录接口返回 503。 */
@@ -558,6 +571,15 @@ export function createAppServer(options: {
     ...(options.settings.current.limits ?? {}),
   });
   const readJson = (req: IncomingMessage): Promise<unknown> => readJsonBody(req, currentLimits().requestBodyBytes);
+  // webhook 投递记录与限流和定时任务共用数据目录；测试也可以注入独立实例。
+  const webhookService = options.webhookService
+    ?? (options.schedules && options.scheduleRunner
+      ? new ScheduleWebhookService({
+        store: options.schedules,
+        runner: options.scheduleRunner,
+        dataDir: config.dataDir,
+      })
+      : undefined);
   /**
    * web/dist 构建产物就绪后不再回退，所以只缓存 true；false 继续重探，
    * 避免服务先启动、之后再构建前端时 /api/health 一直报 false。
@@ -620,6 +642,19 @@ export function createAppServer(options: {
         tokenState,
         url.pathname,
       );
+    }
+    const scheduleHook = url.pathname.match(/^\/api\/hooks\/schedules\/([^/]+)\/?$/);
+    if (scheduleHook) {
+      if (!webhookService) throw new HttpError(404, "找不到 webhook");
+      // 方法、请求体大小/JSON 校验和状态码都在适配层完成；这里只负责发出响应。
+      const result = await handleScheduleWebhookHttp(
+        webhookService,
+        scheduleHook[1] || "",
+        req,
+        method,
+      );
+      sendJson(res, result.status, result.body);
+      return;
     }
     if (url.pathname === "/api/health" && method === "GET") {
       sendJson(res, 200, {
@@ -1583,6 +1618,9 @@ export function createAppServer(options: {
           cronTimezone?: string;
           skipIfRunning?: boolean;
           autoPauseAfter?: number;
+          webhookEnabled?: boolean;
+          webhookIncludePayload?: boolean;
+          rotateWebhookToken?: boolean;
         } = {};
         if (body.enabled !== undefined) patch.enabled = body.enabled as boolean;
         if (body.intervalMinutes !== undefined) patch.intervalMinutes = body.intervalMinutes as number;
@@ -1596,6 +1634,13 @@ export function createAppServer(options: {
         if (body.cronTimezone !== undefined) patch.cronTimezone = body.cronTimezone as string;
         if (body.skipIfRunning !== undefined) patch.skipIfRunning = body.skipIfRunning as boolean;
         if (body.autoPauseAfter !== undefined) patch.autoPauseAfter = body.autoPauseAfter as number;
+        if (body.webhookEnabled !== undefined) patch.webhookEnabled = body.webhookEnabled as boolean;
+        if (body.webhookIncludePayload !== undefined) {
+          patch.webhookIncludePayload = body.webhookIncludePayload as boolean;
+        }
+        if (body.rotateWebhookToken !== undefined) {
+          patch.rotateWebhookToken = body.rotateWebhookToken as boolean;
+        }
         try {
           sendJson(res, 200, { schedule: schedules.update(id, patch) });
         } catch (error) {

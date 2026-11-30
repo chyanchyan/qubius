@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { assertValidTimeZone, nextCronTime, parseCron } from "./cron.js";
@@ -59,6 +59,12 @@ export interface Schedule {
   autoPauseAfter?: number;
   /** 自动暂停的原因。 */
   pausedReason?: string;
+  /** 开启后可以用 /api/hooks/schedules/<webhookToken> 触发一次运行。 */
+  webhookEnabled?: boolean;
+  /** 32 字节随机 hex；关闭 webhook 后保留，重新开启沿用同一个 URL。 */
+  webhookToken?: string;
+  /** 触发时把请求体附在 prompt 后面（默认不附带）。 */
+  webhookIncludePayload?: boolean;
 }
 
 export interface CreateScheduleInput {
@@ -84,6 +90,14 @@ export interface SchedulePatch {
   cronTimezone?: string;
   skipIfRunning?: boolean;
   autoPauseAfter?: number;
+  webhookEnabled?: boolean;
+  webhookIncludePayload?: boolean;
+  /**
+   * 轮换契约：传 true 生成新的 webhook token，旧 URL 立即失效；
+   * 不影响 webhookEnabled 本身。关闭 webhook 后再开启会沿用旧 token，
+   * 想换 URL 必须显式轮换。
+   */
+  rotateWebhookToken?: boolean;
 }
 
 export interface MarkRunResult {
@@ -146,6 +160,16 @@ function normalizeCronTimezone(value: unknown): string {
   const timeZone = value.trim();
   assertValidTimeZone(timeZone);
   return timeZone;
+}
+
+/** webhook 用高熵 URL token，避免被猜到；32 字节 hex 足够。 */
+function generateWebhookToken(): string {
+  return randomBytes(32).toString("hex");
+}
+
+function normalizeWebhookToken(value: unknown): string {
+  if (typeof value !== "string" || !value.trim()) throw new Error("webhookToken 无效");
+  return value.trim();
 }
 
 function readRun(value: unknown): ScheduleRun {
@@ -233,6 +257,15 @@ function readStored(value: unknown): Schedule {
   if (record.pausedReason !== undefined && typeof record.pausedReason !== "string") {
     throw new Error("pausedReason 无效");
   }
+  if (record.webhookEnabled !== undefined && typeof record.webhookEnabled !== "boolean") {
+    throw new Error("webhookEnabled 无效");
+  }
+  if (record.webhookIncludePayload !== undefined && typeof record.webhookIncludePayload !== "boolean") {
+    throw new Error("webhookIncludePayload 无效");
+  }
+  const webhookToken = record.webhookToken === undefined
+    ? undefined
+    : normalizeWebhookToken(record.webhookToken);
   const history = readHistory(record.history);
 
   return {
@@ -257,6 +290,9 @@ function readStored(value: unknown): Schedule {
     ...(record.consecutiveFailures === undefined ? {} : { consecutiveFailures: record.consecutiveFailures }),
     ...(autoPauseAfter === undefined ? {} : { autoPauseAfter }),
     ...(record.pausedReason === undefined ? {} : { pausedReason: record.pausedReason }),
+    ...(record.webhookEnabled === undefined ? {} : { webhookEnabled: record.webhookEnabled }),
+    ...(webhookToken === undefined ? {} : { webhookToken }),
+    ...(record.webhookIncludePayload === undefined ? {} : { webhookIncludePayload: record.webhookIncludePayload }),
   };
 }
 
@@ -560,6 +596,24 @@ export class ScheduleStore {
     let autoPauseAfter = schedule.autoPauseAfter;
     if (patch.autoPauseAfter !== undefined) autoPauseAfter = normalizeAutoPauseAfter(patch.autoPauseAfter);
 
+    if (patch.webhookEnabled !== undefined && typeof patch.webhookEnabled !== "boolean") {
+      throw new Error("webhookEnabled 必须是布尔值");
+    }
+    if (patch.webhookIncludePayload !== undefined && typeof patch.webhookIncludePayload !== "boolean") {
+      throw new Error("webhookIncludePayload 必须是布尔值");
+    }
+    if (patch.rotateWebhookToken !== undefined && typeof patch.rotateWebhookToken !== "boolean") {
+      throw new Error("rotateWebhookToken 必须是布尔值");
+    }
+    const webhookEnabled = patch.webhookEnabled ?? schedule.webhookEnabled ?? false;
+    const webhookIncludePayload = patch.webhookIncludePayload ?? schedule.webhookIncludePayload ?? false;
+    // 开启时没有 token 才生成；关闭后 token 保留，重新开启沿用同一个 URL。
+    // 轮换显式传 rotateWebhookToken: true，只换 token，不改变启用状态。
+    let webhookToken = schedule.webhookToken;
+    if (patch.rotateWebhookToken === true || (webhookEnabled && !webhookToken)) {
+      webhookToken = generateWebhookToken();
+    }
+
     const enabled = patch.enabled ?? schedule.enabled;
     const enabling = enabled && !schedule.enabled;
     const at = this.now();
@@ -600,6 +654,12 @@ export class ScheduleStore {
     else next.consecutiveFailures = consecutiveFailures;
     if (pausedReason === undefined) delete next.pausedReason;
     else next.pausedReason = pausedReason;
+    if (webhookEnabled) next.webhookEnabled = true;
+    else delete next.webhookEnabled;
+    if (webhookToken === undefined) delete next.webhookToken;
+    else next.webhookToken = webhookToken;
+    if (webhookIncludePayload) next.webhookIncludePayload = true;
+    else delete next.webhookIncludePayload;
 
     this.commit(
       () => {
@@ -855,7 +915,11 @@ export class ScheduleRunner {
    * markRun 之前：命中后直接写一条 skipped 历史并推进 nextRunAt。
    * 手动「立即运行」不受 skip 限制。
    */
-  private async runOne(id: string, mode: "due" | "now"): Promise<ScheduleRunResult | null> {
+  private async runOne(
+    id: string,
+    mode: "due" | "now",
+    options: { promptOverride?: string } = {},
+  ): Promise<ScheduleRunResult | null> {
     this.inFlight.add(id);
     try {
       const schedule = this.findSchedule(id);
@@ -885,7 +949,11 @@ export class ScheduleRunner {
         }
       }
 
-      const result = await this.createSession(schedule);
+      // 只覆盖传给 createSession 的 prompt，不写回日程本身；webhook 附带请求体时用。
+      const sessionSchedule = options.promptOverride === undefined
+        ? schedule
+        : { ...schedule, prompt: options.promptOverride };
+      const result = await this.createSession(sessionSchedule);
       const latest = this.findSchedule(id);
       if (!latest) return { scheduleId: id, ok: false, error: "定时任务已被删除" };
       const sessionId = result?.id;
@@ -955,14 +1023,17 @@ export class ScheduleRunner {
   }
 
   /** 「立即运行」：不等到点，直接跑一次并重新计时；不受 skipIfRunning 限制。 */
-  async runNow(id: string): Promise<{ ok: boolean; sessionId?: string; error?: string }> {
+  async runNow(
+    id: string,
+    options: { promptOverride?: string } = {},
+  ): Promise<{ ok: boolean; sessionId?: string; error?: string }> {
     if (this.inFlight.has(id)) return { ok: false, error: "定时任务正在运行" };
     const schedule = this.findSchedule(id);
     if (!schedule) return { ok: false, error: "找不到定时任务" };
     if (!schedule.enabled) return { ok: false, error: "定时任务已停用" };
     let result: ScheduleRunResult | null;
     try {
-      result = await this.runOne(id, "now");
+      result = await this.runOne(id, "now", options);
     } catch (error) {
       return {
         ok: false,
