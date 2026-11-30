@@ -184,6 +184,9 @@ export function planningLabel(
       if ((planning.round ?? 1) > 1) label += ` · 第 ${planning.round} 轮`;
       break;
     }
+    case "review":
+      label = "主模型评审中";
+      break;
     default:
       label = "主模型规划中";
       break;
@@ -195,7 +198,9 @@ export function planningLabel(
 export function planningTitle(planning: NonNullable<Session["planning"]>): string {
   const action = planning.stage === "decompose"
     ? "拆解"
-    : planning.stage === "review_unit" || planning.stage === "review_integration"
+    : planning.stage === "review_unit"
+      || planning.stage === "review_integration"
+      || planning.stage === "review"
       ? "评审"
       : "规划";
   return `主模型 ${planning.providerName} / ${planning.model} 正在${action}，完成后交给执行模型`;

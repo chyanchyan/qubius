@@ -169,6 +169,7 @@ export function roleRunStatusText(state: RoleRunState): string {
     let text = parts.join(" · ");
     if (!text) text = "运行中";
     if (state.activeTool) text += ` · ${state.activeTool}`;
+    else if (state.activeMessage) text += ` · ${state.activeMessage}`;
     return text;
   }
   if (state.phase === "completed") {

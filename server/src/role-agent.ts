@@ -295,7 +295,10 @@ export function createAgyRoleAgent(deps: AgyTextDeps = {}): RoleAgent {
 }
 
 /** 用本机 Cursor CLI 完成一次只读角色调用；执行角色同样不接。 */
-export function createCursorRoleAgent(deps: CursorTextDeps = {}): RoleAgent {
+export function createCursorRoleAgent(
+  deps: CursorTextDeps = {},
+  options: { apiKey?: string } = {},
+): RoleAgent {
   return async (request) => {
     request.onProgress?.({ message: "调用 cursor-agent 中" });
     const result = await callCursorText(deps, {
@@ -304,6 +307,7 @@ export function createCursorRoleAgent(deps: CursorTextDeps = {}): RoleAgent {
       prompt: request.prompt,
       timeoutMs: request.timeoutMs ?? ROLE_AGENT_TIMEOUT_MS,
       signal: request.signal,
+      ...(options.apiKey !== undefined ? { apiKey: options.apiKey } : {}),
     });
     return {
       text: result.text,
@@ -317,6 +321,8 @@ export interface RoleAgentDispatcherDeps {
   /** 按 providerId 查接口配置；返回 undefined 表示接口已被删除。 */
   providerById: (id: string) => { kind?: ProviderKind } | undefined;
   credential: RoleAgentDeps["credential"];
+  /** Cursor 接口在设置页配置的 API key；缺省继承服务环境的 CURSOR_API_KEY。 */
+  apiKeyFor?: (providerId: string) => string | undefined;
   /** 便于测试注入假 runner/findAgy；缺省用真实 agy CLI。 */
   agy?: AgyTextDeps;
   /** 便于测试注入假 runner/findCursor；缺省用真实 Cursor CLI。 */
@@ -337,7 +343,10 @@ export function createRoleAgentDispatcher(deps: RoleAgentDispatcherDeps): RoleAg
     }
     if ((provider.kind ?? "anthropic") === "cursor") {
       if (request.role === "executor") throw new Error("执行角色暂不支持 cursor 接口");
-      return createCursorRoleAgent(deps.cursor ?? {})(request);
+      const apiKey = deps.apiKeyFor?.(request.binding.providerId);
+      return createCursorRoleAgent(deps.cursor ?? {}, {
+        ...(apiKey !== undefined ? { apiKey } : {}),
+      })(request);
     }
     return createSdkRoleAgent({ credential: deps.credential })(request);
   };

@@ -216,6 +216,29 @@ test("roleRunStatusText：setup、运行中、完成、失败、停止", () => {
     roleRunStatusText({ ...base, phase: "running", integrating: true, round: 1, activeRole: "integration-reviewer" }),
     "集成审核 · 第 1 轮",
   );
+  // 纯文本角色没有工具名时展示进行中说明。
+  assert.equal(
+    roleRunStatusText({
+      ...base,
+      phase: "running",
+      round: 1,
+      activeRole: "sub-reviewer",
+      activeMessage: "调用 agy 中",
+    }),
+    "第 1 轮 · 子审核中 · 调用 agy 中",
+  );
+  // 有工具名时优先展示工具，不再重复进度说明。
+  assert.equal(
+    roleRunStatusText({
+      ...base,
+      phase: "running",
+      round: 1,
+      activeRole: "executor",
+      activeTool: "Edit",
+      activeMessage: "调用执行中",
+    }),
+    "第 1 轮 · 执行中 · Edit",
+  );
   assert.equal(roleRunStatusText({ ...base, phase: "running" }), "运行中");
 
   assert.equal(roleRunStatusText({ ...base, phase: "completed" }), "运行完成");

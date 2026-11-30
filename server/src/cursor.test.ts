@@ -6,6 +6,7 @@ import test from "node:test";
 import {
   CURSOR_TEXT_ONLY_CONFIG,
   callCursorText,
+  clipPromptFor,
   defaultFindCursor,
   mapCursorUsage,
   parseCursorStream,
@@ -50,6 +51,21 @@ function runner(
 
 function stdoutOf(events: Array<unknown>): string {
   return events.map((event) => JSON.stringify(event)).join("\n") + "\n";
+}
+
+/** 是否含有未配对的 UTF-16 代理（孤立高/低代理）。 */
+function hasLoneSurrogate(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
 }
 
 test("defaultFindCursor：CURSOR_BIN 优先于 PATH 和 home", () => {
@@ -140,6 +156,77 @@ test("callCursorText：超长提示词会截断到安全长度", async () => {
   const prompt = captured?.argv.at(-1) ?? "";
   assert.ok(prompt.length < long.length);
   assert.match(prompt, /内容过长，中间部分已省略/);
+});
+
+test("clipPromptFor：未超长时原样返回", () => {
+  const text = "短提示😀abc";
+  assert.equal(clipPromptFor(text, Buffer.byteLength(text, "utf8"), "bytes"), text);
+  assert.equal(clipPromptFor(text, text.length, "units"), text);
+  assert.equal(clipPromptFor(text, 10_000, "bytes"), text);
+  assert.equal(clipPromptFor(text, 10_000, "units"), text);
+});
+
+test("clipPromptFor：bytes 模式中文切点回退到字符起始，不产生 U+FFFD", () => {
+  const text = "汉".repeat(10); // 30 字节；max=12 时头尾切点都落在续字节上
+  const clipped = clipPromptFor(text, 12, "bytes");
+  assert.ok(!clipped.includes(String.fromCharCode(0xfffd)));
+  assert.match(clipped, /内容过长，中间部分已省略/);
+  assert.ok(clipped.startsWith("汉汉"));
+  assert.ok(clipped.endsWith("汉"));
+});
+
+test("clipPromptFor：bytes 模式 4 字节 emoji 跨边界不被切成 U+FFFD", () => {
+  // 20 个 emoji 共 80 字节；max=13 时头段切点落在第 2 个 emoji 的续字节上。
+  const clipped = clipPromptFor("😀".repeat(20), 13, "bytes");
+  assert.ok(!clipped.includes(String.fromCharCode(0xfffd)));
+  assert.ok(clipped.startsWith("😀"));
+  assert.ok(clipped.endsWith("😀"));
+
+  // ASCII 前缀 + emoji，max=31 时尾段起点落在 emoji 的续字节上。
+  const withPrefix = clipPromptFor(`abcdefgh${"😀".repeat(20)}`, 31, "bytes");
+  assert.ok(!withPrefix.includes(String.fromCharCode(0xfffd)));
+  assert.ok(withPrefix.startsWith("abcdefgh😀😀"));
+  assert.ok(withPrefix.endsWith("😀😀"));
+});
+
+test("clipPromptFor：bytes 模式任意切点都不产生替换字符", () => {
+  const samples = ["汉".repeat(30), "😀".repeat(30), `前缀${"汉字😀".repeat(20)}后缀`];
+  for (const text of samples) {
+    for (let max = 1; max <= 80; max += 1) {
+      const clipped = clipPromptFor(text, max, "bytes");
+      assert.ok(!clipped.includes(String.fromCharCode(0xfffd)), `max=${max}`);
+      assert.ok(!hasLoneSurrogate(clipped), `max=${max}`);
+    }
+  }
+});
+
+test("clipPromptFor：bytes 模式输出仍受预算约束", () => {
+  const text = "汉".repeat(100_000); // 300,000 字节
+  const clipped = clipPromptFor(text, 100_000, "bytes");
+  assert.ok(!clipped.includes(String.fromCharCode(0xfffd)));
+  assert.ok(clipped.startsWith("汉"));
+  assert.ok(clipped.endsWith("汉"));
+  // 头尾只按预算内取舍，加上省略标记后也不应明显超出。
+  assert.ok(Buffer.byteLength(clipped, "utf8") <= 100_000 + 64);
+});
+
+test("clipPromptFor：units 模式 emoji 不被切成孤立代理", () => {
+  // 每个 emoji 占 2 个 UTF-16 code unit；max=15 时头段末尾落在高代理、
+  // 尾段起点落在低代理，正好需要回退/前进各 1。
+  const clipped = clipPromptFor("😀".repeat(20), 15, "units");
+  assert.ok(!hasLoneSurrogate(clipped));
+  assert.ok(!clipped.includes(String.fromCharCode(0xfffd)));
+  assert.ok(clipped.startsWith("😀".repeat(4)));
+  assert.ok(clipped.endsWith("😀".repeat(2)));
+});
+
+test("clipPromptFor：units 模式任意切点都不产生孤立代理", () => {
+  const text = `abc${"😀汉".repeat(20)}xyz`;
+  for (let max = 1; max <= 80; max += 1) {
+    const clipped = clipPromptFor(text, max, "units");
+    assert.ok(!hasLoneSurrogate(clipped), `max=${max}`);
+    assert.ok(!clipped.includes(String.fromCharCode(0xfffd)), `max=${max}`);
+  }
 });
 
 test("parseCursorStream：兼容 assistant / stream_event / result", () => {

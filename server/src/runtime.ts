@@ -22,6 +22,8 @@ import {
   discussionSystemPrompt,
   DEFAULT_DISCUSSION_ROUNDS,
   finalPrompt,
+  discussantText,
+  discussantUsage,
   integrationTopic,
   MAX_DISCUSSION_ROUNDS,
   parseAgreement,
@@ -52,9 +54,10 @@ import {
 import { claudeConnection, claudeEnv } from "./endpoint.js";
 import { decideTool, denyMessage, type PermissionLevel } from "./permissions.js";
 import {
+  affectedRoleUnits,
   formatRoleDiff,
   MAX_ROLE_ROUNDS,
-  MAX_ROLE_UNITS,
+  parseRoleUnits,
   parseRoleVerdict,
   roleBindingFor,
   roleDecomposePrompt,
@@ -65,8 +68,10 @@ import {
   roleReviewPrompt,
   roleSpeaker,
   roleSystemPrompt,
+  type RoleUnitSpec,
+  type RoleVerdict,
 } from "./prl-role.js";
-import type { RoleAgent, RoleAgentPermission } from "./role-agent.js";
+import type { RoleAgent, RoleAgentPermission, RoleAgentProgress } from "./role-agent.js";
 import {
   cleanGeneratedTitle,
   titleInput,
@@ -74,7 +79,10 @@ import {
 } from "./session-title.js";
 import {
   createPrimaryConsultServer,
+  MAX_PRL_REVIEW_ROUNDS,
+  parsePrlVerdict,
   PRIMARY_CONSULT_SERVER_NAME,
+  prlConsultGateError,
   prlPrimaryCollabInstruction,
   REQUEST_MAX,
   type PrlConsultKind,
@@ -84,7 +92,7 @@ import {
 import { SESSION_MEMORY_SERVER_NAME } from "./session-memory.js";
 import { entriesFromSdkMessages, recoverForkPoints } from "./session-rewind.js";
 import { capMessageText, clip, detectWorkflowSkill, isActivePhase, isAgentActive, type SdkMessage } from "./status.js";
-import type { Store } from "./store.js";
+import { MAX_PRL_UNITS, type Store } from "./store.js";
 import {
   isTextOnlyProviderKind,
   type DiscussionKind,
@@ -95,17 +103,21 @@ import {
   type ImageRef,
   type PendingQuestion,
   type PendingRequest,
+  type PlannerState,
+  type PrlWorkflowState,
   type ProviderKind,
   type QueueEntry,
   type RoleBinding,
   type RoleTeam,
   type SessionCore,
+  type TokenUsage,
   type TranscriptItem,
   type WorkflowSkill,
 } from "./types.js";
 import {
   changedPaths,
   diffSummary,
+  headCommit,
   normalizeReviewPaths,
   untrackedText,
 } from "./worktree.js";
@@ -126,9 +138,17 @@ const APPEND_PROMPT = [
  */
 const PRL_REQUEST_EXTRA_MAX = 1_200;
 
+/** review_unit 清单外改动的暂存条目：按工作流 startedAt 分组，consumed 即删。 */
+interface PrlUncoveredEntry {
+  files: string[];
+  paths: string[];
+}
+
 /** 普通规划与 consult 各用独立 owner，结束等待时只清理自己写入的状态。 */
 const PROMPT_PLANNING_OWNER = "prompt";
 const CONSULT_PLANNING_OWNER = "consult";
+/** 动作执行后主模型评审的 owner 前缀；每次评审再拼自增序号，并发时互不清除。 */
+const REVIEW_PLANNING_OWNER = "review";
 
 /** 启用会话记忆时追加到系统提示的用法说明。 */
 const SESSION_MEMORY_PROMPT_HINT = [
@@ -205,24 +225,29 @@ interface SubtaskResult {
   failed?: string;
 }
 
+/** 全 0 的 usage 只是占位，不写入讨论记录（与规划、prl 路径一致）。 */
+function nonZeroUsage(usage: TokenUsage | undefined): TokenUsage | undefined {
+  return usage && Object.values(usage).some((value) => value > 0) ? usage : undefined;
+}
+
 /**
  * 假运行模式下的讨论发言：不调用模型，按轮次产出可识别的文本，审阅一律
  * 表示一致。测试也可以注入自己的 Discussant 覆盖它。
  */
 const fakeDiscussant: Discussant = async (request) => {
   if (request.kind === "decompose") {
-    return `["子任务一","子任务二"]`;
+    return { text: `["子任务一","子任务二"]` };
   }
   if (request.kind === "review") {
-    return `审阅意见：当前方案可以执行，没有发现阻塞性问题。\n\n裁定：一致`;
+    return { text: `审阅意见：当前方案可以执行，没有发现阻塞性问题。\n\n裁定：一致` };
   }
   if (request.kind === "final") {
-    return `最终结论：${request.participant.name} 整合讨论结果后给出最终答复。`;
+    return { text: `最终结论：${request.participant.name} 整合讨论结果后给出最终答复。` };
   }
   if (request.kind === "rebuttal") {
-    return `${request.participant.name} 采纳了审阅意见并修订了方案。`;
+    return { text: `${request.participant.name} 采纳了审阅意见并修订了方案。` };
   }
-  return `${request.participant.name} 的回答：针对讨论主题给出方案。`;
+  return { text: `${request.participant.name} 的回答：针对讨论主题给出方案。` };
 };
 
 /** 角色团队的主题取会话里最后一条用户消息；只发图片时给一个占位说明。 */
@@ -466,11 +491,23 @@ function latestUserRequest(messages: ReadonlyArray<TranscriptItem>): string | un
   return undefined;
 }
 
-/** 最近一条主模型计划，供动作评审参考。 */
-function latestPlan(messages: ReadonlyArray<TranscriptItem>): string | undefined {
+/** 主模型规划失败时写入的占位文本；不能当成计划使用。 */
+const PLAN_FAILURE_PREFIX = "（主模型未能给出计划：";
+
+/**
+ * 本轮主模型计划，供动作评审参考。
+ *
+ * 只扫描最后一条用户消息之后的内容：上一轮的计划即使还在 transcript 里，
+ * 也不能当成本轮计划。规划失败时写入的占位文本也不是计划，直接跳过。
+ */
+export function latestPlan(messages: ReadonlyArray<TranscriptItem>): string | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const item = messages[index]!;
-    if (item.kind === "plan" && item.text.trim()) return item.text;
+    if (item.role === "user") break;
+    if (item.kind !== "plan") continue;
+    const text = item.text.trim();
+    if (!text || text.startsWith(PLAN_FAILURE_PREFIX)) continue;
+    return item.text;
   }
   return undefined;
 }
@@ -487,6 +524,82 @@ function diffPathCovered(path: string, files: ReadonlyArray<string>): boolean {
   });
 }
 
+/** 两份评审文件清单是否等价（归一化后按集合比较，忽略顺序和重复）。 */
+function sameReviewPaths(left: ReadonlyArray<string>, right: ReadonlyArray<string>): boolean {
+  const a = [...new Set(normalizeReviewPaths(left))].sort();
+  const b = [...new Set(normalizeReviewPaths(right))].sort();
+  return a.length === b.length && a.every((file, index) => file === b[index]);
+}
+
+/**
+ * diffSummary 的结果是否等于「没有可用改动」。非 git 工作区、git 读取失败
+ * 和确实没有 diff 都算：这时审核只能看到执行者自述，提示词里必须明确
+ * 降低评审标准是禁止的。
+ */
+function roleDiffEmpty(diff: { stat: string; patch: string }): boolean {
+  // gitText 读取失败时会把「git diff 失败：…」当作输出返回，不能当成真实改动。
+  if (diff.stat.includes("git diff 失败") || diff.patch.includes("git diff 失败")) return true;
+  if (diff.patch.trim()) return false;
+  const stat = diff.stat.trim();
+  return !stat || stat === "没有改动" || stat.startsWith("这个目录不是 git 仓库");
+}
+
+/**
+ * 把「清单外改动」追加到 consult 的返回文本里。
+ *
+ * 跳过围栏/分隔线的口径必须与 parsePrlVerdict 完全一致（trimmed 与剥壳后的
+ * unwrapped 都要判断），否则 `**---**` / `` `---` `` 收尾会让插入位置算错。
+ * 追加后还用 parsePrlVerdict 校验前后判定不变；不一致就换位置，仍不行则放弃
+ * 提示，绝不能把 PASS/CHANGES_REQUESTED 翻成 UNKNOWN。
+ */
+function appendUncoveredNote(text: string, paths: ReadonlyArray<string>): string {
+  if (paths.length === 0) return text;
+  const note = [
+    "【未列入本单元但有改动的文件（仅路径）】",
+    capMessageText(paths.join("\n"), 2_000),
+  ].join("\n");
+  const before = parsePrlVerdict(text);
+  const lines = text.split(/\r?\n/);
+  const fenceOrRule = /^(?:`{3,}|~{3,}|-{3,}|\*{3,}|_{3,})$/;
+  const conclusionPattern =
+    /^结论\s*[：:]\s*(PASS|CHANGES_REQUESTED|CHANGES|通过|需要修改|需要改动)$/i;
+  const unwrap = (line: string) =>
+    line.trim().replace(/^[*_`\s]+/, "").replace(/[*_`\s]+$/, "");
+  const insertNote = (index: number): string => {
+    const copy = [...lines];
+    copy.splice(index, 0, note, "");
+    return copy.join("\n");
+  };
+  const unchanged = (value: string): boolean => {
+    const after = parsePrlVerdict(value);
+    return after.pass === before.pass && after.unknown === before.unknown;
+  };
+
+  // 找最后一条有效行，跳过条件与 parsePrlVerdict 保持一致。
+  let lastIndex = -1;
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const trimmed = lines[index]!.trim();
+    if (!trimmed) continue;
+    const unwrapped = unwrap(trimmed);
+    if (fenceOrRule.test(trimmed) || fenceOrRule.test(unwrapped)) continue;
+    lastIndex = index;
+    break;
+  }
+  let candidate = lastIndex >= 0 && conclusionPattern.test(unwrap(lines[lastIndex]!))
+    ? insertNote(lastIndex)
+    : [...lines, "", note].join("\n");
+  if (unchanged(candidate)) return candidate;
+
+  // 兜底：无视围栏过滤，找最后一条明确的结论行，插到它前面。
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    if (!conclusionPattern.test(unwrap(lines[index]!))) continue;
+    candidate = insertNote(index);
+    if (unchanged(candidate)) return candidate;
+    break;
+  }
+  return text;
+}
+
 /** consult 等待令牌 -> store.beginPlanning 需要的阶段字段。 */
 function consultWaitStage(wait: PrimaryConsultWait): {
   stage: PrlConsultKind;
@@ -500,6 +613,18 @@ function consultWaitStage(wait: PrimaryConsultWait): {
     ...(wait.unitTitle !== undefined ? { unitTitle: wait.unitTitle } : {}),
     ...(wait.round !== undefined ? { round: wait.round } : {}),
   };
+}
+
+/** 把 consult 等待栈转成下发给前端的 planning 列表，保持栈顺序。 */
+function consultPlannerStates(
+  waits: ReadonlyArray<PrimaryConsultWait>,
+  planner: { providerId: string; providerName: string; model: string },
+): PlannerState[] {
+  return waits.map((wait) => ({
+    startedAt: wait.startedAt,
+    ...planner,
+    ...consultWaitStage(wait),
+  }));
 }
 
 /** 最近的执行过程摘要：执行模型正文和工具调用/结果；跳过当前这次动作。 */
@@ -778,11 +903,29 @@ export class Runtime {
    * 一个调用结束就恢复上一个调用的 startedAt，界面上的已等待时长不会重置。
    */
   private consultPlanning = new Map<string, PrimaryConsultWait[]>();
-  /** 本轮 prl 拆解出的单元文件归属；按 workflow.startedAt 区分，供单元评审过滤 diff。 */
-  private prlUnitFiles = new Map<
+  /** 动作评审的自增序号，用来生成并发安全且唯一的 planning owner。 */
+  private reviewSeq = 0;
+  /**
+   * review_unit 读取 diff 时算出的「清单外改动」暂存：consult 返回时回传给
+   * 执行模型，让它下一轮补进 files。按工作流 startedAt 分组，避免跨轮混用。
+   */
+  private prlUncovered = new Map<
     string,
-    { startedAt: string; units: Map<number, string[]> }
+    { startedAt: string; entries: PrlUncoveredEntry[] }
   >();
+  /**
+   * decompose 令牌 → 发起时的工作流会话和 startedAt。与 review 令牌一样用
+   * per-call 唯一令牌，rememberUnits / recordPlan 按令牌校验并消费；重叠的
+   * 两次 decompose 不会互相覆盖标记，晚到或已切走的结果整条丢弃。
+   */
+  private prlPlanTokens = new Map<string, { sessionId: string; startedAt: string }>();
+  /**
+   * 评审令牌 → 发起评审时的工作流会话和 startedAt。nextReviewRound 生成唯一
+   * 令牌并透传给 recordReview / recordFailure；晚到的旧评审按令牌校验，不写
+   * 状态也不追加消息。用唯一令牌而不是 kind/unit 键，避免同 key 的新评审
+   * 覆盖旧评审导致串轮。
+   */
+  private prlReviewTokens = new Map<string, { sessionId: string; startedAt: string }>();
   /** 当前生效的并发对话上限；设置页保存后由 setMaxConcurrent 即时更新。 */
   private maxConcurrent: number;
 
@@ -835,17 +978,15 @@ export class Runtime {
         signal: AbortSignal;
       }) => Promise<string | PlannerConsultResult>;
       /**
-       * 主模型动作评审；配置了执行模型和评审级别时，关键动作执行前后调用。
+       * 主模型动作评审；配置了执行模型和评审级别时，关键动作执行后调用。
        * 缺省按会话主模型做纯文本调用。
        */
       reviewer?: (input: {
         session: SessionCore;
-        phase: "before" | "after";
         toolName: string;
         toolInput: unknown;
         toolResult?: unknown;
         error?: string;
-        subagent?: boolean;
         signal: AbortSignal;
       }) => Promise<string | PlannerConsultResult>;
       /** prl 主模型节点协作的底层调用；缺省按会话主模型走纯文本调用。 */
@@ -1038,6 +1179,9 @@ export class Runtime {
    * 整个异步准备过程由 startingRoleRuns 串行守卫，防止同会话并发双跑。
    */
   async startRoleRun(id: string, team: RoleTeam, maxRounds = MAX_ROLE_ROUNDS): Promise<void> {
+    // maxRounds 是「每个阶段（单元开发/审核、集成审核）」的轮次上限，不是单元
+    // 总数上限；入口统一夹到至少 1 轮，避免 0 或负数导致流程一个阶段都不跑。
+    const rounds = Number.isInteger(maxRounds) ? Math.max(1, maxRounds) : MAX_ROLE_ROUNDS;
     if (this.shuttingDown) throw new Error("服务正在退出");
     if (this.zombies.has(id)) throw new Error("对话进程卡住，正在清理");
     if (this.stopping.has(id)) throw new Error("对话正在停止");
@@ -1098,11 +1242,20 @@ export class Runtime {
       if (dirProblem) throw new Error(dirProblem);
       const topic = discussionTopic(starting);
       if (!topic) throw new Error("还没有可以运行的用户消息");
-      this.store.beginRoleRun(id, team, maxRounds);
+      // 运行起点的 HEAD 必须在任何写操作之前记录：评审 diff 以它为基线，
+      // 执行者中途 git commit 后审核仍能看到改动。
+      const baseCommit = await headCommit(starting.cwd, starting.git);
+      recheckAfterAwait();
+      // headCommit 是异步的：等待期间 schedule() 或另一个 role-run 可能占满
+      // 并发槽，容量检查与 active.add 之间不能再留 await。
+      if (this.active.size >= this.maxConcurrent) {
+        throw new Error("并发已满，请稍后再开始角色团队");
+      }
+      this.store.beginRoleRun(id, team, rounds, baseCommit);
       const abort = new AbortController();
       this.aborters.set(id, abort);
       this.active.add(id);
-      const run = this.runRoleRun(id, topic, team, maxRounds, abort.signal).finally(() => {
+      const run = this.runRoleRun(id, topic, team, rounds, abort.signal).finally(() => {
         this.roleRuns.delete(id);
         this.active.delete(id);
         if (this.aborters.get(id) === abort) this.aborters.delete(id);
@@ -1153,9 +1306,189 @@ export class Runtime {
     return pending > 0;
   }
 
+  /** 角色调用的进度回调：工具名写 activeTool，纯文本实现的说明写 activeMessage。 */
+  private roleProgress(id: string): (progress: RoleAgentProgress) => void {
+    return (progress) => {
+      this.store.setRoleRunProgress(id, {
+        ...(progress.toolName ? { activeTool: progress.toolName } : {}),
+        ...(progress.message ? { activeMessage: progress.message } : {}),
+      });
+    };
+  }
+
+  /**
+   * 一个单元的一轮「执行者开发 → 子审核」。
+   *
+   * 首轮单元循环和集成审核退回修复共用，保证两条路径的进度、提示词、消息归属
+   * 和结算口径一致。返回本轮是否通过、审核裁定和执行者自述摘要；是否达到轮次
+   * 上限由这里按 maxRounds 结算为 needs_attention。
+   */
+  private async runRoleUnitRound(
+    id: string,
+    input: {
+      agent: RoleAgent;
+      session: SessionCore;
+      topic: string;
+      team: RoleTeam;
+      conversation?: string;
+      brief?: string;
+      baseCommit?: string;
+      projectConfigRoot?: string;
+      signal: AbortSignal;
+      unit: RoleUnitSpec & { index: number };
+      round: number;
+      maxRounds: number;
+      issues?: string;
+      previousSummary?: string;
+    },
+  ): Promise<{ passed: boolean; verdict: RoleVerdict; summary: string }> {
+    const { agent, session, topic, team, signal, unit, round, maxRounds } = input;
+    // 新一轮开始时清掉上一轮残留的 activeTool（以及上一个单元的进度）。
+    this.store.setRoleRunProgress(id, {
+      clearActive: true,
+      activeUnit: unit.index,
+      round,
+      integrating: false,
+      activeRole: "executor",
+    });
+
+    // 执行者：完整工具，走现有授权流程。
+    const executorBinding = roleBindingFor(team, "executor");
+    const permission = this.deps.permission(session.projectId);
+    const developed = await agent({
+      role: "executor",
+      binding: executorBinding,
+      cwd: session.cwd,
+      projectConfigRoot: input.projectConfigRoot,
+      prompt: roleDevelopPrompt({
+        topic,
+        unit,
+        round,
+        issues: input.issues,
+        previousSummary: input.previousSummary,
+        ...(input.conversation ? { context: input.conversation } : {}),
+        ...(input.brief ? { brief: input.brief } : {}),
+      }),
+      systemPrompt: roleSystemPrompt("executor"),
+      preset: true,
+      maxTurns: 40,
+      permissionMode: permission,
+      ...(permission === "bypassPermissions" ? { allowDangerouslySkipPermissions: true } : {}),
+      canUseTool: (toolName, toolInput, options) => this.allowTool(id, toolName, toolInput, options),
+      onProgress: this.roleProgress(id),
+      signal,
+    });
+    if (signal.aborted) throw new Error("已停止");
+    const developedText = developed.text.trim();
+    if (!developedText) throw new Error("执行模型没有返回内容");
+    this.store.appendRoleMessage(id, {
+      speaker: roleSpeaker(team, "executor"),
+      text: developedText,
+      role: "executor",
+      round,
+      // 消息只记录单元的定位信息，完整规格（files/contract/acceptance/avoid）
+      // 只用于提示词，避免把整份规格持久化进每条消息。
+      unit: { index: unit.index, title: unit.title },
+      usage: developed.usage,
+      providerId: executorBinding.providerId,
+      providerName: executorBinding.providerName,
+      model: executorBinding.model,
+    });
+    const summary = clip(developedText, 2_000);
+    this.store.settleRoleUnit(id, unit.index, {
+      phase: "running",
+      round,
+      executorSummary: summary,
+    });
+
+    // 子审核：只读工具，审核当前单元的改动。单元有文件清单时只读这些
+    // 文件，避免把前面单元或其它并行改动的 diff 混进来误审。
+    const subReviewerBinding = roleBindingFor(team, "sub-reviewer");
+    const subReviewerTextOnly = isTextOnlyProviderKind(
+      this.deps.providerKindOf?.(subReviewerBinding.providerId),
+    );
+    const unitPaths = unit.files && unit.files.length > 0 ? unit.files : undefined;
+    const unitDiff = await diffSummary(session.cwd, session.git, unitPaths, input.baseCommit);
+    const baseDiff = formatRoleDiff(unitDiff);
+    // textOnly 没有 Read：把未跟踪文件内容也拼进 diff，否则新建文件不可见。
+    const diff = subReviewerTextOnly
+      ? [baseDiff, await untrackedText(session.cwd, session.git, undefined, unitPaths)]
+        .filter(Boolean)
+        .join("\n\n")
+      : baseDiff;
+    // 非 git 工作区或完全没有 diff 时，审核只能看执行者自述；
+    // 提示词里会明确注明自述仅供参考，不能降低评审标准。
+    const executorSummary = !session.git || roleDiffEmpty(unitDiff) ? summary : undefined;
+    this.store.setRoleRunProgress(id, {
+      clearActive: true,
+      activeRole: "sub-reviewer",
+      activeUnit: unit.index,
+      round,
+    });
+    const reviewed = await agent({
+      role: "sub-reviewer",
+      binding: subReviewerBinding,
+      cwd: session.cwd,
+      projectConfigRoot: input.projectConfigRoot,
+      prompt: roleReviewPrompt({
+        topic,
+        unit,
+        round,
+        diff,
+        issues: input.issues,
+        ...(executorSummary ? { executorSummary } : {}),
+        ...(input.conversation ? { context: input.conversation } : {}),
+        ...(input.brief ? { brief: input.brief } : {}),
+        textOnly: subReviewerTextOnly,
+      }),
+      systemPrompt: roleSystemPrompt("sub-reviewer"),
+      preset: false,
+      tools: ["Read", "Grep", "Glob", "LS"],
+      maxTurns: 8,
+      permissionMode: "default",
+      canUseTool: readOnlyPermission(session.cwd),
+      onProgress: this.roleProgress(id),
+      signal,
+    });
+    if (signal.aborted) throw new Error("已停止");
+    const reviewedText = reviewed.text.trim();
+    if (!reviewedText) throw new Error("子审核模型没有返回内容");
+    this.store.appendRoleMessage(id, {
+      speaker: roleSpeaker(team, "sub-reviewer"),
+      text: reviewedText,
+      role: "sub-reviewer",
+      round,
+      unit: { index: unit.index, title: unit.title },
+      usage: reviewed.usage,
+      providerId: subReviewerBinding.providerId,
+      providerName: subReviewerBinding.providerName,
+      model: subReviewerBinding.model,
+    });
+    const verdict = parseRoleVerdict(reviewedText);
+    if (verdict.pass) {
+      this.store.settleRoleUnit(id, unit.index, {
+        phase: "passed",
+        round,
+        verdict: "pass",
+        issues: verdict.issues,
+      });
+      return { passed: true, verdict, summary };
+    }
+    const reachedLimit = round >= maxRounds;
+    this.store.settleRoleUnit(id, unit.index, {
+      phase: reachedLimit ? "needs_attention" : "running",
+      round,
+      verdict: verdict.unknown ? "unknown" : "changes",
+      issues: verdict.issues,
+    });
+    return { passed: false, verdict, summary };
+  }
+
   /**
    * prl-role 状态机：编排拆分 → 每个单元串行「执行开发 → 子审核」若干轮 →
-   * 全部单元结束后做一次集成审核。任何一个阶段抛错都会把整场运行落定。
+   * 集成审核；集成 CHANGES 时把意见里能定位到的受影响单元派回修复并重新
+   * 子审核，再进入下一轮集成审核，最多 maxRounds 轮。任何一个阶段抛错都会
+   * 把整场运行落定。
    */
   private async runRoleRun(
     id: string,
@@ -1166,6 +1499,8 @@ export class Runtime {
   ): Promise<void> {
     const agent = this.deps.roleAgent ?? fakeRoleAgent;
     const session = this.store.require(id);
+    // 评审 diff 以本轮起点的 HEAD 为基线，执行者中途 commit 也能被审核看到。
+    const baseCommit = session.workflow?.baseCommit;
     const projectConfigRoot = session.projectPath !== session.cwd ? session.projectPath : undefined;
     try {
       // 0. 编排模型是独立的一次调用，看不到工作区和对话记录；先让执行模型只读
@@ -1198,9 +1533,7 @@ export class Runtime {
           maxTurns: 8,
           permissionMode: "default",
           canUseTool: readOnlyPermission(session.cwd),
-          onProgress: (progress) => {
-            this.store.setRoleRunProgress(id, { activeTool: progress.toolName });
-          },
+          onProgress: this.roleProgress(id),
           signal,
         });
         if (signal.aborted) throw new Error("已停止");
@@ -1219,8 +1552,20 @@ export class Runtime {
           });
         }
       } catch (error) {
-        // 探索失败不阻断整场运行：编排模型仍可依据对话上下文拆分。
+        // 探索失败不阻断整场运行：编排模型仍可依据对话上下文拆分；
+        // 但要写一条可见的说明，用户才知道这次拆分没有代码简报兜底。
         if (signal.aborted) throw error;
+        const detail = clip(redact(errorText(error), this.deps.secrets()), 300) || "未知原因";
+        this.store.appendRoleMessage(id, {
+          speaker: roleSpeaker(team, "executor"),
+          text: `只读探索失败：${detail}\n已继续编排，编排模型将只依据对话上下文拆分工作单元。`,
+          role: "executor",
+          round: 1,
+          exploring: true,
+          providerId: executorBinding.providerId,
+          providerName: executorBinding.providerName,
+          model: executorBinding.model,
+        });
       }
 
       // 1. 编排：一次不带工具的调用，结合对话上下文和探索简报拆分工作单元。
@@ -1247,6 +1592,7 @@ export class Runtime {
         tools: [],
         maxTurns: 1,
         permissionMode: "default",
+        onProgress: this.roleProgress(id),
         signal,
       });
       if (signal.aborted) throw new Error("已停止");
@@ -1262,210 +1608,180 @@ export class Runtime {
         providerName: orchestratorBinding.providerName,
         model: orchestratorBinding.model,
       });
-      let titles = parseSubtasks(decomposedText)
-        .map((title) => title.trim())
-        .filter(Boolean)
-        .slice(0, MAX_ROLE_UNITS);
-      if (titles.length === 0) titles = [clip(topic, 200)];
-      this.store.setRoleUnits(id, titles);
+      // 编排结果可能是旧格式字符串数组，也可能是带 files/契约/验收的结构化对象。
+      const parsedUnits = parseRoleUnits(decomposedText);
+      const unitSpecs: RoleUnitSpec[] = parsedUnits.length > 0
+        ? parsedUnits
+        : [{ title: clip(topic, 200) }];
+      this.store.setRoleUnits(id, unitSpecs);
 
       // 2. 逐单元串行执行：每一轮都是「执行者开发 → 子审核只读审查」。
-      let lastRound = 1;
-      for (let position = 0; position < titles.length; position += 1) {
-        const unit = { index: position + 1, title: titles[position]! };
+      for (let position = 0; position < unitSpecs.length; position += 1) {
+        const spec = unitSpecs[position]!;
+        const unit = {
+          index: position + 1,
+          title: spec.title,
+          ...(spec.files ? { files: spec.files } : {}),
+          ...(spec.contract ? { contract: spec.contract } : {}),
+          ...(spec.acceptance ? { acceptance: spec.acceptance } : {}),
+          ...(spec.avoid ? { avoid: spec.avoid } : {}),
+        };
         let issues: string | undefined;
         let previousSummary: string | undefined;
         for (let round = 1; round <= maxRounds; round += 1) {
           if (signal.aborted) throw new Error("已停止");
-          // 新一轮开始时清掉上一轮残留的 activeTool（以及上一个单元的进度）。
-          this.store.setRoleRunProgress(id, {
-            clearActive: true,
-            activeUnit: unit.index,
-            round,
-            integrating: false,
-            activeRole: "executor",
-          });
-          lastRound = round;
-
-          // 执行者：完整工具，走现有授权流程。
-          const permission = this.deps.permission(session.projectId);
-          const developed = await agent({
-            role: "executor",
-            binding: executorBinding,
-            cwd: session.cwd,
+          const result = await this.runRoleUnitRound(id, {
+            agent,
+            session,
+            topic,
+            team,
+            conversation,
+            brief,
+            baseCommit,
             projectConfigRoot,
-            prompt: roleDevelopPrompt({
-              topic,
-              unit,
-              round,
-              issues,
-              previousSummary,
-            }),
-            systemPrompt: roleSystemPrompt("executor"),
-            preset: true,
-            maxTurns: 40,
-            permissionMode: permission,
-            ...(permission === "bypassPermissions" ? { allowDangerouslySkipPermissions: true } : {}),
-            canUseTool: (toolName, input, options) => this.allowTool(id, toolName, input, options),
-            onProgress: (progress) => {
-              this.store.setRoleRunProgress(id, { activeTool: progress.toolName });
-            },
             signal,
-          });
-          if (signal.aborted) throw new Error("已停止");
-          const developedText = developed.text.trim();
-          if (!developedText) throw new Error("执行模型没有返回内容");
-          this.store.appendRoleMessage(id, {
-            speaker: roleSpeaker(team, "executor"),
-            text: developedText,
-            role: "executor",
-            round,
             unit,
-            usage: developed.usage,
-            providerId: executorBinding.providerId,
-            providerName: executorBinding.providerName,
-            model: executorBinding.model,
-          });
-          this.store.settleRoleUnit(id, unit.index, {
-            phase: "running",
             round,
-            executorSummary: clip(developedText, 2_000),
+            maxRounds,
+            issues,
+            previousSummary,
           });
-          previousSummary = clip(developedText, 2_000);
-
-          // 子审核：只读工具，审核当前工作区的改动。
-          const subReviewerBinding = roleBindingFor(team, "sub-reviewer");
-          const subReviewerTextOnly = isTextOnlyProviderKind(
-            this.deps.providerKindOf?.(subReviewerBinding.providerId),
-          );
-          const baseDiff = formatRoleDiff(await diffSummary(session.cwd, session.git));
-          // textOnly 没有 Read：把未跟踪文件内容也拼进 diff，否则新建文件不可见。
-          const diff = subReviewerTextOnly
-            ? [baseDiff, await untrackedText(session.cwd, session.git)].filter(Boolean).join("\n\n")
-            : baseDiff;
-          this.store.setRoleRunProgress(id, {
-            clearActive: true,
-            activeRole: "sub-reviewer",
-            activeUnit: unit.index,
-            round,
-          });
-          const reviewed = await agent({
-            role: "sub-reviewer",
-            binding: subReviewerBinding,
-            cwd: session.cwd,
-            projectConfigRoot,
-            prompt: roleReviewPrompt({
-              topic,
-              unit,
-              round,
-              diff,
-              issues,
-              textOnly: subReviewerTextOnly,
-            }),
-            systemPrompt: roleSystemPrompt("sub-reviewer"),
-            preset: false,
-            tools: ["Read", "Grep", "Glob", "LS"],
-            maxTurns: 8,
-            permissionMode: "default",
-            canUseTool: readOnlyPermission(session.cwd),
-            signal,
-          });
-          if (signal.aborted) throw new Error("已停止");
-          const reviewedText = reviewed.text.trim();
-          if (!reviewedText) throw new Error("子审核模型没有返回内容");
-          this.store.appendRoleMessage(id, {
-            speaker: roleSpeaker(team, "sub-reviewer"),
-            text: reviewedText,
-            role: "sub-reviewer",
-            round,
-            unit,
-            usage: reviewed.usage,
-            providerId: subReviewerBinding.providerId,
-            providerName: subReviewerBinding.providerName,
-            model: subReviewerBinding.model,
-          });
-          const verdict = parseRoleVerdict(reviewedText);
-          if (verdict.pass) {
-            this.store.settleRoleUnit(id, unit.index, {
-              phase: "passed",
-              round,
-              verdict: "pass",
-              issues: verdict.issues,
-            });
-            break;
-          }
-          const reachedLimit = round >= maxRounds;
-          this.store.settleRoleUnit(id, unit.index, {
-            phase: reachedLimit ? "needs_attention" : "running",
-            round,
-            verdict: verdict.unknown ? "unknown" : "changes",
-            issues: verdict.issues,
-          });
-          issues = verdict.issues;
-          if (reachedLimit) break;
+          previousSummary = result.summary;
+          if (result.passed) break;
+          issues = result.verdict.issues;
+          if (round >= maxRounds) break;
         }
       }
 
-      // 3. 集成审核：审查全部单元合并后的整体改动。
-      // 清掉上一个单元的 activeUnit/activeTool，轮次保留最后一个单元的实际轮次，
-      // 面板不会显示成「集成审核 · 第 N 单元 · 第 M 轮」。
-      if (signal.aborted) throw new Error("已停止");
-      this.store.setRoleRunProgress(id, {
-        clearActive: true,
-        integrating: true,
-        activeRole: "integration-reviewer",
-        round: lastRound,
-      });
-      const finalSession = this.store.require(id);
-      const units = (finalSession.roleRun?.units ?? []).map((item) => ({
-        index: item.index,
-        title: item.title,
-        phase: item.phase,
-        verdict: item.verdict,
-      }));
+      // 3. 集成审核：审查全部单元合并后的整体改动。CHANGES 时把意见里能定位
+      // 到的受影响单元派回修复并重新子审核，然后进入下一轮集成审核；最多
+      // maxRounds 轮，达到上限仍未通过就记为未达成一致。
+      let agreed = false;
+      let integrationIssues: string | undefined;
+      const integrationRounds = Math.max(1, maxRounds);
       const integrationBinding = roleBindingFor(team, "integration-reviewer");
       const integrationTextOnly = isTextOnlyProviderKind(
         this.deps.providerKindOf?.(integrationBinding.providerId),
       );
-      const baseIntegrationDiff = formatRoleDiff(await diffSummary(session.cwd, session.git));
-      const integrationDiff = integrationTextOnly
-        ? [baseIntegrationDiff, await untrackedText(session.cwd, session.git)].filter(Boolean).join("\n\n")
-        : baseIntegrationDiff;
-      const integrated = await agent({
-        role: "integration-reviewer",
-        binding: integrationBinding,
-        cwd: session.cwd,
-        projectConfigRoot,
-        prompt: roleIntegrationPrompt({
-          topic,
-          units,
-          diff: integrationDiff,
-          textOnly: integrationTextOnly,
-        }),
-        systemPrompt: roleSystemPrompt("integration-reviewer"),
-        preset: false,
-        tools: ["Read", "Grep", "Glob", "LS"],
-        maxTurns: 8,
-        permissionMode: "default",
-        canUseTool: readOnlyPermission(session.cwd),
-        signal,
-      });
-      if (signal.aborted) throw new Error("已停止");
-      const integratedText = integrated.text.trim();
-      if (!integratedText) throw new Error("集成审核模型没有返回内容");
-      this.store.appendRoleMessage(id, {
-        speaker: roleSpeaker(team, "integration-reviewer"),
-        text: integratedText,
-        role: "integration-reviewer",
-        round: 1,
-        integrating: true,
-        usage: integrated.usage,
-        providerId: integrationBinding.providerId,
-        providerName: integrationBinding.providerName,
-        model: integrationBinding.model,
-      });
-      const verdict = parseRoleVerdict(integratedText);
-      this.store.settleRoleRun(id, { result: "success", agreed: verdict.pass });
+      for (
+        let integrationRound = 1;
+        integrationRound <= integrationRounds;
+        integrationRound += 1
+      ) {
+        if (signal.aborted) throw new Error("已停止");
+        // 清掉上一个单元的 activeUnit/activeTool，面板显示为集成阶段。
+        this.store.setRoleRunProgress(id, {
+          clearActive: true,
+          integrating: true,
+          activeRole: "integration-reviewer",
+          round: integrationRound,
+        });
+        const integrationSession = this.store.require(id);
+        const units = (integrationSession.roleRun?.units ?? []).map((item) => ({
+          index: item.index,
+          title: item.title,
+          phase: item.phase,
+          verdict: item.verdict,
+        }));
+        const baseIntegrationDiff = formatRoleDiff(
+          // 集成审核看全部单元合并后的完整 diff，不按单文件清单过滤。
+          await diffSummary(session.cwd, session.git, undefined, baseCommit),
+        );
+        const integrationDiff = integrationTextOnly
+          ? [baseIntegrationDiff, await untrackedText(session.cwd, session.git)].filter(Boolean).join("\n\n")
+          : baseIntegrationDiff;
+        const integrated = await agent({
+          role: "integration-reviewer",
+          binding: integrationBinding,
+          cwd: session.cwd,
+          projectConfigRoot,
+          prompt: roleIntegrationPrompt({
+            topic,
+            units,
+            diff: integrationDiff,
+            round: integrationRound,
+            issues: integrationIssues,
+            ...(conversation ? { context: conversation } : {}),
+            ...(brief ? { brief } : {}),
+            textOnly: integrationTextOnly,
+          }),
+          systemPrompt: roleSystemPrompt("integration-reviewer"),
+          preset: false,
+          tools: ["Read", "Grep", "Glob", "LS"],
+          maxTurns: 8,
+          permissionMode: "default",
+          canUseTool: readOnlyPermission(session.cwd),
+          onProgress: this.roleProgress(id),
+          signal,
+        });
+        if (signal.aborted) throw new Error("已停止");
+        const integratedText = integrated.text.trim();
+        if (!integratedText) throw new Error("集成审核模型没有返回内容");
+        this.store.appendRoleMessage(id, {
+          speaker: roleSpeaker(team, "integration-reviewer"),
+          text: integratedText,
+          role: "integration-reviewer",
+          round: integrationRound,
+          integrating: true,
+          usage: integrated.usage,
+          providerId: integrationBinding.providerId,
+          providerName: integrationBinding.providerName,
+          model: integrationBinding.model,
+        });
+        const verdict = parseRoleVerdict(integratedText);
+        if (verdict.pass) {
+          agreed = true;
+          break;
+        }
+        integrationIssues = verdict.issues;
+        if (integrationRound >= integrationRounds) break;
+
+        // 按意见里的文件路径定位受影响单元，逐个派回修复：沿用单元当前轮次 +1，
+        // 提示词带上集成审核意见和该单元上一次自述。
+        const affected = affectedRoleUnits(
+          verdict.issues,
+          this.store.require(id).roleRun?.units ?? [],
+        );
+        for (const unitIndex of affected) {
+          if (signal.aborted) throw new Error("已停止");
+          const latest = this.store.require(id);
+          const stateUnit = latest.roleRun?.units.find((item) => item.index === unitIndex);
+          if (!stateUnit) continue;
+          const unit = {
+            index: stateUnit.index,
+            title: stateUnit.title,
+            ...(stateUnit.files ? { files: stateUnit.files } : {}),
+            ...(stateUnit.contract ? { contract: stateUnit.contract } : {}),
+            ...(stateUnit.acceptance ? { acceptance: stateUnit.acceptance } : {}),
+            ...(stateUnit.avoid ? { avoid: stateUnit.avoid } : {}),
+          };
+          await this.runRoleUnitRound(id, {
+            agent,
+            session,
+            topic,
+            team,
+            conversation,
+            brief,
+            baseCommit,
+            projectConfigRoot,
+            signal,
+            unit,
+            round: stateUnit.round + 1,
+            maxRounds,
+            issues: verdict.issues,
+            previousSummary: stateUnit.executorSummary,
+          });
+        }
+      }
+      // 集成回修轮的子审核给出 CHANGES 且还没到单元轮次上限时，单元会停在
+      // running；如果后续集成直接 PASS，最终 settleRoleRun 会把它静默改成
+      // stopped。这里先按最后一次子审核结论落成 needs_attention，保留真实状态。
+      const stillRunning = this.store.require(id).roleRun?.units
+        .filter((item) => item.phase === "running") ?? [];
+      for (const unit of stillRunning) {
+        this.store.settleRoleUnit(id, unit.index, { phase: "needs_attention" });
+      }
+      this.store.settleRoleRun(id, { result: "success", agreed });
       this.maybeSummarizeTitle(id);
     } catch (error) {
       if (signal.aborted) {
@@ -1515,8 +1831,74 @@ export class Runtime {
   }
 
   /**
-   * 一次讨论发言：更新进度、调用模型、把发言写进对话记录。
+   * 一次讨论模型调用：更新进度、调用 discussant、取出文本/用量并校验非空。
+   * 只负责「问模型」，不写对话记录，方便并行审阅先全部拿到结果再按顺序落盘。
    * scope 标记这条发言属于哪个子任务，或者是不是集成阶段。
+   */
+  private async invokeDiscussion(
+    id: string,
+    participant: DiscussionParticipant,
+    index: number,
+    kind: DiscussionKind,
+    round: number,
+    prompt: string,
+    context: string | undefined,
+    signal: AbortSignal,
+    scope: DiscussionScope,
+  ): Promise<{ text: string; usage?: TokenUsage }> {
+    if (signal.aborted) throw new DiscussionStopped();
+    this.store.setDiscussionProgress(id, {
+      round,
+      activeIndex: index,
+      activeKind: kind,
+      ...(scope.subtask ? { subtask: scope.subtask.index } : {}),
+      ...(scope.integrating ? { integrating: true } : {}),
+    });
+    const discussant = this.deps.discussant ?? fakeDiscussant;
+    const cwd = this.store.get(id)?.cwd ?? process.cwd();
+    const result = await discussant({
+      participant,
+      kind,
+      round,
+      systemPrompt: discussionSystemPrompt(participant, context),
+      prompt,
+      cwd,
+      signal,
+    });
+    const text = discussantText(result).trim();
+    const usage = nonZeroUsage(discussantUsage(result));
+    if (signal.aborted) throw new DiscussionStopped();
+    if (!text) throw new Error(`${participant.name} 没有返回内容`);
+    return usage ? { text, usage } : { text };
+  }
+
+  /** 把一次讨论发言写进对话记录。scope 的语义同 invokeDiscussion。 */
+  private appendDiscussionEntry(
+    id: string,
+    participant: DiscussionParticipant,
+    kind: DiscussionKind,
+    round: number,
+    text: string,
+    usage: TokenUsage | undefined,
+    scope: DiscussionScope,
+  ): void {
+    this.store.appendDiscussionMessage(id, {
+      speaker: participant.name,
+      text,
+      round,
+      kind,
+      providerId: participant.providerId,
+      providerName: participant.providerName,
+      model: participant.model,
+      ...(usage ? { usage } : {}),
+      ...(scope.subtask ? { subtask: scope.subtask } : {}),
+      ...(scope.integrating ? { integration: true } : {}),
+    });
+  }
+
+  /**
+   * 一次讨论发言：调用模型后同步把发言写进对话记录。
+   * 回答/答辩/最终结论等串行发言都走这里。
    */
   private async speak(
     id: string,
@@ -1529,39 +1911,18 @@ export class Runtime {
     signal: AbortSignal,
     scope: DiscussionScope,
   ): Promise<string> {
-    if (signal.aborted) throw new DiscussionStopped();
-    this.store.setDiscussionProgress(id, {
-      round,
-      activeIndex: index,
-      activeKind: kind,
-      ...(scope.subtask ? { subtask: scope.subtask.index } : {}),
-      ...(scope.integrating ? { integrating: true } : {}),
-    });
-    const discussant = this.deps.discussant ?? fakeDiscussant;
-    const cwd = this.store.get(id)?.cwd ?? process.cwd();
-    const raw = await discussant({
+    const { text, usage } = await this.invokeDiscussion(
+      id,
       participant,
+      index,
       kind,
       round,
-      systemPrompt: discussionSystemPrompt(participant, context),
       prompt,
-      cwd,
+      context,
       signal,
-    });
-    const text = raw.trim();
-    if (signal.aborted) throw new DiscussionStopped();
-    if (!text) throw new Error(`${participant.name} 没有返回内容`);
-    this.store.appendDiscussionMessage(id, {
-      speaker: participant.name,
-      text,
-      round,
-      kind,
-      providerId: participant.providerId,
-      providerName: participant.providerName,
-      model: participant.model,
-      ...(scope.subtask ? { subtask: scope.subtask } : {}),
-      ...(scope.integrating ? { integration: true } : {}),
-    });
+      scope,
+    );
+    this.appendDiscussionEntry(id, participant, kind, round, text, usage, scope);
     return text;
   }
 
@@ -1588,11 +1949,11 @@ export class Runtime {
     };
     let round = 1;
     await say(0, "answer", round, answerPrompt(topic));
-    let agreed = await this.reviewRound(participants, topic, entries, round, say);
+    let agreed = await this.reviewRound(id, participants, topic, entries, round, context, signal, scope);
     while (!agreed && round < maxRounds) {
       round += 1;
       await say(0, "rebuttal", round, rebuttalPrompt(topic, entries));
-      agreed = await this.reviewRound(participants, topic, entries, round, say);
+      agreed = await this.reviewRound(id, participants, topic, entries, round, context, signal, scope);
     }
     await say(0, "final", round, finalPrompt(topic, entries, agreed));
     return { agreed, conclusion: entries[entries.length - 1]?.text ?? "" };
@@ -1679,17 +2040,56 @@ export class Runtime {
     this.store.settleDiscussion(id, { result: "success", agreed });
   }
 
-  /** 让第 2..N 个参与者依次审阅；只有所有审阅都明确「一致」才算达成一致。 */
+  /**
+   * 让第 2..N 个参与者并行审阅。所有审阅者共享同一份本轮开始前的记录快照，
+   * 互相看不到本轮其它审阅意见，避免后发言者被前一位锚定，也把线性叠加的
+   * 延迟压成一次调用。等全部落定后才按参与者下标顺序写入记录；任一失败则
+   * 整轮视为失败，不写入任何部分审阅结果。只有所有审阅都明确「一致」才算
+   * 达成一致。
+   */
   private async reviewRound(
+    id: string,
     participants: DiscussionParticipant[],
     topic: string,
     entries: DiscussionEntry[],
     round: number,
-    say: (index: number, kind: DiscussionKind, round: number, prompt: string) => Promise<string>,
+    context: string | undefined,
+    signal: AbortSignal,
+    scope: DiscussionScope,
   ): Promise<boolean> {
+    // 快照和提示词都只算一次：本轮记录在调用期间保持不变。
+    const prompt = reviewPrompt(topic, entries.slice());
+    const reviewers = participants.slice(1);
+    const settled = await Promise.allSettled(
+      reviewers.map((participant, offset) =>
+        this.invokeDiscussion(
+          id,
+          participant,
+          offset + 1,
+          "review",
+          round,
+          prompt,
+          context,
+          signal,
+          scope,
+        ),
+      ),
+    );
+    // 先等全部落定，再统一取结果；有 rejected 就抛出第一个失败原因，
+    // 此时还没有写入任何审阅记录，不会留下部分结果。settled 与 reviewers
+    // 同序，因此「第一个」固定按参与者下标顺序取。
+    const reviews = settled.map((item) => {
+      if (item.status === "rejected") throw item.reason;
+      return item.value;
+    });
     let agreed = true;
-    for (let index = 1; index < participants.length; index += 1) {
-      const text = await say(index, "review", round, reviewPrompt(topic, entries));
+    for (let offset = 0; offset < reviewers.length; offset += 1) {
+      const participant = reviewers[offset]!;
+      const { text, usage } = reviews[offset]!;
+      // 即使完成顺序相反，也固定按参与者下标顺序落记录，后续答辩/复审
+      // 看到的讨论记录顺序稳定。
+      this.appendDiscussionEntry(id, participant, "review", round, text, usage, scope);
+      entries.push({ participant, kind: "review", round, text });
       if (!parseAgreement(text)) agreed = false;
     }
     return agreed;
@@ -2167,11 +2567,17 @@ export class Runtime {
     if (session && isActivePhase(session.phase)) this.store.stop(id, "已停止");
   }
 
-  /** 删除会话时清掉它记住的放行、prl 原始请求快照、单元文件归属、咨询等待栈和补回滚标记缓存。 */
+  /** 删除会话时清掉它记住的放行、prl 原始请求快照、清单外改动、咨询等待栈和补回滚标记缓存。 */
   forgetApprovals(id: string): void {
     clearRemembered(this.remembered, id);
     this.prlRequests.delete(id);
-    this.prlUnitFiles.delete(id);
+    this.prlUncovered.delete(id);
+    for (const [token, entry] of this.prlPlanTokens) {
+      if (entry.sessionId === id) this.prlPlanTokens.delete(token);
+    }
+    for (const [token, entry] of this.prlReviewTokens) {
+      if (entry.sessionId === id) this.prlReviewTokens.delete(token);
+    }
     this.consultPlanning.delete(id);
     // 会话已经删除：补回滚标记的失败指纹不能留在运行时里。
     this.repairAttempts.delete(id);
@@ -2435,8 +2841,9 @@ export class Runtime {
       const existing = this.prlRequests.get(id);
       if (!existing || existing.startedAt !== startedAt) {
         this.prlRequests.set(id, { startedAt, text: item.text, extra: [] });
-        // 新一轮 prl 重新拆解，清掉上一轮记住的单元文件归属。
-        this.prlUnitFiles.delete(id);
+        // 单元文件清单和轮次存在 workflow.prl 里，已随新 startedAt 的工作流重置；
+        // 这里只清掉上一轮还没消费的清单外改动暂存。
+        this.prlUncovered.delete(id);
       } else if (
         item.text.trim() &&
         !existing.extra.some((entry) => entry.id === item.id) &&
@@ -2508,18 +2915,17 @@ export class Runtime {
 
   /**
    * 主模型动作评审：按会话的 reviewLevel 决定是否评审这个工具；评审结果写一条
-   * 「主模型评审」并返回给执行模型的建议。只给建议，不阻止工具执行。
+   * 「主模型评审」并返回给执行模型的建议。只在动作执行后评审一次，只给建议，
+   * 不阻止工具执行。子 agent 的工具调用由 hook 直接跳过，不进入这里。
    */
   private async runReview(
     id: string,
     info: {
-      phase: "before" | "after";
       toolName: string;
       toolInput: unknown;
       toolUseId?: string;
       toolResult?: unknown;
       error?: string;
-      subagent?: boolean;
     },
     signal: AbortSignal,
   ): Promise<string | undefined> {
@@ -2538,16 +2944,21 @@ export class Runtime {
     const context = recentProcess(session.messages, info.toolUseId);
     const failed = info.error !== undefined;
     const startedAt = Date.now();
+    // 动作评审只在执行后做一次；owner 带自增序号，并发评审先结束者不会清掉
+    // 后开始者仍在进行的等待状态。
+    const phase = "after" as const;
+    const owner = `${REVIEW_PLANNING_OWNER}:${this.reviewSeq += 1}`;
+    // 评审是一次非流式调用，期间 transcript 没有变化：先写运行时状态让界面
+    // 显示「主模型评审中 · 已等待」，结束时在 finally 里清掉。
+    this.store.beginPlanning(id, planner, { stage: "review" }, undefined, owner);
     try {
       const raw = this.deps.reviewer
         ? await this.deps.reviewer({
           session,
-          phase: info.phase,
           toolName: info.toolName,
           toolInput: info.toolInput,
           ...(info.toolResult !== undefined ? { toolResult: info.toolResult } : {}),
           ...(info.error !== undefined ? { error: info.error } : {}),
-          ...(info.subagent ? { subagent: true } : {}),
           signal,
         })
         : await createPlannerConsult({
@@ -2562,7 +2973,6 @@ export class Runtime {
         })({
           systemPrompt: REVIEW_SYSTEM_PROMPT,
           prompt: actionReviewPrompt({
-            phase: info.phase,
             toolName: info.toolName,
             toolInput: info.toolInput,
             ...(info.toolResult !== undefined ? { toolResult: info.toolResult } : {}),
@@ -2570,7 +2980,6 @@ export class Runtime {
             ...(request ? { userRequest: request } : {}),
             ...(plan ? { plan } : {}),
             ...(context ? { context } : {}),
-            ...(info.subagent ? { subagent: true } : {}),
           }),
           signal,
         });
@@ -2585,28 +2994,129 @@ export class Runtime {
           : undefined;
         this.store.appendReviewMessage(id, {
           text,
-          phase: info.phase,
+          phase,
           toolName: info.toolName,
           ...(failed ? { failed: true } : {}),
           ...planner,
           ...(usage ? { usage } : {}),
         });
       }
-      return `【主模型评审·${info.phase === "before" ? "执行前" : "执行后"}·${info.toolName}】\n${capMessageText(text, 4_000)}`;
+      return `【主模型评审·执行后·${info.toolName}】\n${capMessageText(text, 4_000)}`;
     } catch (error) {
       if (signal.aborted) return undefined;
       const detail = reviewFailureText(error, (text) => redact(text, this.deps.secrets()));
       if (this.store.get(id)) {
         this.store.appendReviewMessage(id, {
           text: detail,
-          phase: info.phase,
+          phase,
           toolName: info.toolName,
           ...(failed ? { failed: true } : {}),
           ...planner,
         });
       }
       return undefined;
+    } finally {
+      this.store.endPlanning(id, owner);
     }
+  }
+
+  /**
+   * prl 主模型协作进入 decompose（流程起点）时记录当前 HEAD 作为评审基线。
+   *
+   * 只在工作流还没有 baseCommit 时写入，并且写回前再次确认 startedAt 没变，
+   * 避免等待 git 期间工作流被切换后把基线写到新一轮上。
+   */
+  private async ensurePrlBaseCommit(id: string, kind: PrlConsultKind): Promise<void> {
+    if (kind !== "decompose") return;
+    const current = this.store.get(id);
+    if (!current?.workflow || current.workflow.baseCommit) return;
+    const baseCommit = await headCommit(current.cwd, current.git);
+    if (!baseCommit) return;
+    const latest = this.store.get(id);
+    if (!latest?.workflow || latest.workflow.baseCommit) return;
+    if (latest.workflow.startedAt !== current.workflow.startedAt) return;
+    this.store.patchWorkflow(id, { baseCommit });
+  }
+
+  /**
+   * 校验 decompose 结果的 plan 令牌。
+   *
+   * 返回 valid=false 表示令牌无效（已被释放、属于其它会话或其它工作流）；
+   * 没有令牌（旧调用方/单测）时 valid=true 且 startedAt 缺省，调用方只做
+   * 工作流状态校验。consume=true 会删除令牌，用于 recordPlan 消费；rememberUnits
+   * 只校验不删除，同一次 decompose 的后续 recordPlan 仍能拿到快照。
+   */
+  private checkPrlPlanToken(
+    id: string,
+    token: string | undefined,
+    consume: boolean,
+  ): { valid: boolean; startedAt?: string } {
+    if (token === undefined) return { valid: true };
+    const snapshot = this.prlPlanTokens.get(token);
+    if (consume) this.prlPlanTokens.delete(token);
+    if (!snapshot || snapshot.sessionId !== id) return { valid: false };
+    return { valid: true, startedAt: snapshot.startedAt };
+  }
+
+  /** 暂存 review_unit 的清单外改动路径，等待对应的 consult 返回时消费。 */
+  private trackPrlUncovered(
+    id: string,
+    startedAt: string,
+    files: ReadonlyArray<string>,
+    paths: string[],
+  ): void {
+    const current = this.prlUncovered.get(id);
+    const bucket = current && current.startedAt === startedAt
+      ? current
+      : { startedAt, entries: [] as PrlUncoveredEntry[] };
+    bucket.entries.push({ files: normalizeReviewPaths(files), paths });
+    // 并行 consult 有上限；极端情况下只保留最近的条目，避免内存无限增长。
+    if (bucket.entries.length > 16) bucket.entries.splice(0, bucket.entries.length - 16);
+    this.prlUncovered.set(id, bucket);
+  }
+
+  /**
+   * 取出本次 review_unit 对应的清单外改动。
+   *
+   * 优先按拆解阶段记录的单元文件清单匹配（并行子 agent 的 diff 可能乱序），
+   * 匹配不到时退回最近暂存的一条；暂存按工作流 startedAt 隔离。
+   */
+  private takePrlUncovered(id: string, unitIndex: number): string[] {
+    const current = this.store.get(id);
+    const startedAt = current?.workflow?.startedAt ?? "";
+    const bucket = this.prlUncovered.get(id);
+    if (!bucket || bucket.startedAt !== startedAt || bucket.entries.length === 0) return [];
+    const expected = current?.workflow?.prl?.units?.[String(unitIndex)] ?? [];
+    // 从最近一条开始找：失败的旧调用可能留下未消费的暂存，不能盖过本次 diff。
+    let position = bucket.entries.length - 1;
+    if (expected.length > 0) {
+      for (let index = bucket.entries.length - 1; index >= 0; index -= 1) {
+        const entry = bucket.entries[index]!;
+        if (sameReviewPaths(entry.files, expected)) {
+          position = index;
+          break;
+        }
+      }
+    }
+    const [entry] = bucket.entries.splice(position, 1);
+    if (bucket.entries.length === 0) this.prlUncovered.delete(id);
+    return entry?.paths ?? [];
+  }
+
+  /**
+   * 只更新仍属于同一轮 prl 工作流的合作状态。评审结果可能晚到（用户已 stop
+   * 或切到新一轮），此时 startedAt 已不同，不能把结论写进新工作流。
+   */
+  private patchPrlState(
+    id: string,
+    startedAt: string | undefined,
+    prl: PrlWorkflowState,
+  ): void {
+    if (!startedAt) return;
+    const current = this.store.get(id);
+    const workflow = current?.workflow;
+    if (!workflow || workflow.skill !== "prl" || workflow.startedAt !== startedAt) return;
+    this.store.patchWorkflow(id, { prl });
   }
 
   /**
@@ -2614,10 +3124,16 @@ export class Runtime {
    * prl-consult.ts，这里只负责把会话、工作区 diff 和记录写入接到运行时。
    */
   private primaryConsultDeps(id: string, signal: AbortSignal): PrimaryConsultDeps {
-    return {
+    const deps: PrimaryConsultDeps = {
       active: () => {
         const current = this.store.get(id);
         return current?.workflow?.skill === "prl" && !current.workflow.endedAt;
+      },
+      gate: (input) => {
+        const current = this.store.get(id);
+        const state =
+          current?.workflow?.skill === "prl" ? current.workflow.prl : undefined;
+        return prlConsultGateError(state, input);
       },
       request: () => {
         const current = this.store.get(id);
@@ -2638,6 +3154,20 @@ export class Runtime {
         }
         return latestUserRequest(current.messages);
       },
+      beginPlan: () => {
+        const current = this.store.get(id);
+        const workflow = current?.workflow;
+        // 只在进行中的 prl 工作流里发令牌；停止或切走时不生成。
+        if (!workflow || workflow.skill !== "prl" || workflow.endedAt !== undefined) {
+          return undefined;
+        }
+        const token = randomUUID();
+        this.prlPlanTokens.set(token, { sessionId: id, startedAt: workflow.startedAt });
+        return token;
+      },
+      releasePlanToken: (token) => {
+        this.prlPlanTokens.delete(token);
+      },
       diff: async (files) => {
         const current = this.store.get(id);
         if (!current) return "";
@@ -2647,15 +3177,22 @@ export class Runtime {
             "请执行模型在下一次 review_unit 的 context 里提供本单元改动摘要（改了哪些文件、关键逻辑、自测结果），并在最终报告里说明该限制。",
           ].join("\n");
         }
-        const base = formatRoleDiff(await diffSummary(current.cwd, current.git, files));
+        // 工作流起点的 HEAD 作为基线：执行者中途 commit 也仍算改动。
+        const base = formatRoleDiff(
+          await diffSummary(current.cwd, current.git, files, current.workflow?.baseCommit),
+        );
         // 未跟踪文件的内容预算比已跟踪 patch 小，单独限制，避免整段被裁掉。
         const untracked = await untrackedText(current.cwd, current.git, 30_000, files);
         // 分别限预算：base 单独裁剪，避免它吃满上限后把新增文件内容整段截掉。
         const body = [capMessageText(base, 45_000), untracked].filter(Boolean).join("\n\n");
         if (!files || files.length === 0) return body;
         // 带文件过滤时，额外列出清单外的改动路径，帮助发现开发新建/修改了别的文件。
-        const changed = await changedPaths(current.cwd, current.git);
+        // 以工作流起点的 HEAD 为基线：执行者中途 commit 后，这些文件在工作区
+        // 可能已经干净，只看 git status 会把清单外改动漏掉。
+        const changed = await changedPaths(current.cwd, current.git, current.workflow?.baseCommit);
         const uncovered = changed.filter((file) => !diffPathCovered(file, files));
+        // 暂存同一份清单，consult 返回时再回传给执行模型（见下方 consult）。
+        this.trackPrlUncovered(id, current.workflow?.startedAt ?? "", files, uncovered);
         if (uncovered.length === 0) return body;
         const hint = [
           "【未列入本单元但有改动的文件（仅路径，可能是其它并行单元）】",
@@ -2663,25 +3200,89 @@ export class Runtime {
         ].join("\n");
         return body ? `${body}\n\n${hint}` : hint;
       },
-      rememberUnits: (units) => {
+      rememberUnits: (units, token) => {
         const current = this.store.get(id);
-        if (!current) return;
-        const unitFiles = new Map<number, string[]>();
-        for (const unit of units) {
-          if (unit.files.length > 0) unitFiles.set(unit.index, unit.files);
+        // 这次清单来自哪次 decompose：用 per-call 令牌绑定发起时的 startedAt，
+        // 重叠的两次 decompose 不会互相覆盖，晚到的旧拆解整体丢弃。令牌留给
+        // 同一次 decompose 的 recordPlan 消费（它还要校验是否仍在追加计划）。
+        const plan = this.checkPrlPlanToken(id, token, false);
+        if (!plan.valid) return;
+        if (!current?.workflow) return;
+        // 工作流已结束（用户 stop）或已切成其它 skill 时，晚到的拆解不写状态。
+        if (current.workflow.skill !== "prl" || current.workflow.endedAt !== undefined) return;
+        if (plan.startedAt !== undefined && plan.startedAt !== current.workflow.startedAt) return;
+        // 单元文件清单持久化到 workflow.prl.units：进程重启/会话重载后仍能取到。
+        // 编号与 parsePrlUnitFiles 一致，按数组位置 1..n 归一，忽略模型自报 index。
+        const unitsByIndex: Record<string, string[]> = {};
+        // 只保留门禁认可的单元数量，避免模型一次输出几千项时把无用清单一并落盘。
+        units.slice(0, MAX_PRL_UNITS).forEach((unit, position) => {
+          const files = normalizeReviewPaths(unit.files);
+          if (files.length > 0) unitsByIndex[String(position + 1)] = files;
+        });
+        // 与恢复校验保持一致：模型返回的列表兜底也不能写进超大 unitCount。
+        const unitCount = Math.min(units.length, MAX_PRL_UNITS);
+        // 重新拆解视为一份新计划：作废同一工作流里在途的评审令牌。令牌只绑定
+        // sessionId + startedAt，而 decompose 不会更换 startedAt；不作废的话，
+        // 旧计划晚到的结论会写进新计划的 verdicts/stale。
+        for (const [reviewToken, snapshot] of this.prlReviewTokens) {
+          if (snapshot.sessionId === id && snapshot.startedAt === current.workflow.startedAt) {
+            this.prlReviewTokens.delete(reviewToken);
+          }
         }
-        this.prlUnitFiles.set(id, {
-          startedAt: current.workflow?.startedAt ?? "",
-          units: unitFiles,
+        // 清空上一轮的结论、待复审单元和评审轮次。
+        this.store.patchWorkflow(id, {
+          prl: {
+            units: unitsByIndex,
+            decomposed: true,
+            unitCount,
+            verdicts: {},
+            stale: [],
+            rounds: {},
+          },
         });
       },
       filesForUnit: (index) => {
         const current = this.store.get(id);
-        const stored = this.prlUnitFiles.get(id);
-        if (!stored || stored.startedAt !== (current?.workflow?.startedAt ?? "")) {
-          return undefined;
+        const files = current?.workflow?.prl?.units?.[String(index)];
+        // 空清单不返回，避免用空路径过滤出「没有改动」。
+        return files && files.length > 0 ? [...files] : undefined;
+      },
+      nextReviewRound: (input) => {
+        const current = this.store.get(id);
+        if (!current?.workflow) return 1;
+        // review_unit 缺单元序号是无效调用：不写恢复侧不认的 review_unit:0，
+        // 直接返回第 1 轮交给 prl-consult 之前的参数校验处理。
+        if (
+          input.kind === "review_unit"
+          && (input.unitIndex === undefined
+            || !Number.isInteger(input.unitIndex)
+            || input.unitIndex < 1)
+        ) {
+          return 1;
         }
-        return stored.units.get(index);
+        // 按（当前工作流、评审类型、单元）递增；主模型自报的 round 不参与。
+        const key = input.kind === "review_unit"
+          ? `review_unit:${input.unitIndex}`
+          : "review_integration";
+        const rounds = { ...(current.workflow.prl?.rounds ?? {}) };
+        const next = (rounds[key] ?? 0) + 1;
+        rounds[key] = next;
+        this.store.patchWorkflow(id, {
+          prl: { ...(current.workflow.prl ?? {}), rounds },
+        });
+        // 超过上限的调用会被 prl-consult 拒绝，不会有记录回调；不生成令牌，
+        // 避免反复越界调用让令牌表无限增长。
+        if (next > MAX_PRL_REVIEW_ROUNDS) return { round: next };
+        // 每次评审生成唯一令牌：旧评审晚到时按令牌比对 startedAt，不写进新一轮。
+        const token = randomUUID();
+        this.prlReviewTokens.set(token, {
+          sessionId: id,
+          startedAt: current.workflow.startedAt,
+        });
+        return { round: next, token };
+      },
+      releaseToken: (token) => {
+        this.prlReviewTokens.delete(token);
       },
       beginWait: (input) => {
         const wait: PrimaryConsultWait = {
@@ -2698,82 +3299,103 @@ export class Runtime {
           providerName: current.providerName || current.providerId,
           model: current.model,
         };
-        // 并行 consult 用栈保存等待状态：只有栈顶生效，结束时恢复上一个调用的
-        // 原始 startedAt，界面上的已等待时长不会被重置。
+        // 并行 consult 用栈保存等待状态，并把整段栈下发给前端：每个活跃调用
+        // 各占一条 planning，前端据此同时显示多个单元「评审中」。栈顶同时写进
+        // planning（最近一次等待），兼容只认单项的旧前端。
         const stack = this.consultPlanning.get(id) ?? [];
         stack.push(wait);
         this.consultPlanning.set(id, stack);
-        this.store.beginPlanning(
+        this.store.setPlannings(
           id,
-          planner,
-          consultWaitStage(wait),
-          wait.startedAt,
+          consultPlannerStates(stack, planner),
           CONSULT_PLANNING_OWNER,
         );
         return wait;
       },
       endWait: (wait) => {
         const entries = this.consultPlanning.get(id);
-        if (entries) {
-          const position = entries.lastIndexOf(wait);
-          if (position >= 0) entries.splice(position, 1);
-          if (entries.length === 0) {
-            this.consultPlanning.delete(id);
-          } else {
-            const top = entries[entries.length - 1]!;
-            const current = this.store.get(id);
-            if (current) {
-              const planner = {
-                providerId: current.providerId,
-                providerName: current.providerName || current.providerId,
-                model: current.model,
-              };
-              this.store.beginPlanning(
-                id,
-                planner,
-                consultWaitStage(top),
-                top.startedAt,
-                CONSULT_PLANNING_OWNER,
-              );
-            }
-          }
+        if (!entries) return;
+        const position = entries.lastIndexOf(wait);
+        if (position >= 0) entries.splice(position, 1);
+        if (entries.length === 0) {
+          this.consultPlanning.delete(id);
+          this.store.setPlannings(id, [], CONSULT_PLANNING_OWNER);
+          return;
         }
-        if (!this.consultPlanning.has(id)) {
-          this.store.endPlanning(id, CONSULT_PLANNING_OWNER);
-        }
-      },
-      consult: async (input) => {
         const current = this.store.get(id);
-        if (!current) throw new Error("会话已结束");
-        if (this.deps.consultant) {
-          const result = await this.deps.consultant({
-            session: current,
-            kind: input.kind,
-            systemPrompt: input.systemPrompt,
-            prompt: input.prompt,
-            signal: input.signal,
-          });
-          return typeof result === "string" ? { text: result } : result;
-        }
+        if (!current) return;
         const planner = {
           providerId: current.providerId,
           providerName: current.providerName || current.providerId,
           model: current.model,
         };
-        return createPlannerConsult({
-          providerId: planner.providerId,
-          providerName: planner.providerName,
-          model: planner.model,
-          effort: current.effort,
-          cwd: current.cwd,
-          providerKindOf: this.deps.providerKindOf,
-          credential: this.deps.credential,
-          apiKey: this.deps.providerApiKey?.(planner.providerId),
-        })({ systemPrompt: input.systemPrompt, prompt: input.prompt, signal: input.signal });
+        // 出栈后在列表里恢复剩余调用，每个条目都保留自己的原始 startedAt，
+        // 界面上的已等待时长不会被重置。
+        this.store.setPlannings(
+          id,
+          consultPlannerStates(entries, planner),
+          CONSULT_PLANNING_OWNER,
+        );
       },
-      recordPlan: ({ text, usage }) => {
+      consult: async (input) => {
         const current = this.store.get(id);
-        if (!current) return;
+        if (!current) throw new Error("会话已结束");
+        // 进入 decompose（prl 主模型协作的流程起点）时记录运行基线；这里在
+        // 任何开发写操作之前，重复调用不会覆盖已经记下的 HEAD。
+        await this.ensurePrlBaseCommit(id, input.kind);
+        let result: { text: string; usage?: TokenUsage };
+        try {
+          if (this.deps.consultant) {
+            const raw = await this.deps.consultant({
+              session: current,
+              kind: input.kind,
+              systemPrompt: input.systemPrompt,
+              prompt: input.prompt,
+              signal: input.signal,
+            });
+            result = typeof raw === "string" ? { text: raw } : raw;
+          } else {
+            const planner = {
+              providerId: current.providerId,
+              providerName: current.providerName || current.providerId,
+              model: current.model,
+            };
+            result = await createPlannerConsult({
+              providerId: planner.providerId,
+              providerName: planner.providerName,
+              model: planner.model,
+              effort: current.effort,
+              cwd: current.cwd,
+              providerKindOf: this.deps.providerKindOf,
+              credential: this.deps.credential,
+              apiKey: this.deps.providerApiKey?.(planner.providerId),
+            })({ systemPrompt: input.systemPrompt, prompt: input.prompt, signal: input.signal });
+          }
+        } catch (error) {
+          // decompose 令牌由 runPrimaryConsult 在 finally 统一释放，这里无需清理。
+          throw error;
+        }
+        // 单元评审读 diff 时暂存的「清单外改动」：附加到工具结果里，让执行
+        // 模型能在下一轮把这些路径补进 files。结论行保持末行，判定不受影响。
+        if (input.kind === "review_unit" && result.text.trim()) {
+          const uncovered = this.takePrlUncovered(id, input.unitIndex ?? 0);
+          if (uncovered.length > 0) {
+            result = { ...result, text: appendUncoveredNote(result.text, uncovered) };
+          }
+        }
+        return result;
+      },
+      recordPlan: ({ text, usage, token }) => {
+        // 先消费令牌：即使这次结果已失效，也要把它从表里清掉。
+        const plan = this.checkPrlPlanToken(id, token, true);
+        if (!plan.valid) return;
+        const current = this.store.get(id);
+        if (!current?.workflow) return;
+        const workflow = current.workflow;
+        // 晚到的 decompose 可能已经跨过 stop / 新一轮：只有仍属于当前 prl
+        // 工作流（未结束、startedAt 一致）时才追加计划，否则整条丢弃。
+        if (workflow.skill !== "prl" || workflow.endedAt !== undefined) return;
+        if (plan.startedAt !== undefined && plan.startedAt !== workflow.startedAt) return;
         this.store.appendPlanMessage(id, {
           text,
           providerId: current.providerId,
@@ -2782,9 +3404,29 @@ export class Runtime {
           ...(usage ? { usage } : {}),
         });
       },
-      recordReview: ({ text, toolName, unit, integration, round, verdict, usage }) => {
+      recordReview: ({ text, toolName, unit, integration, round, verdict, token, usage }) => {
         const current = this.store.get(id);
         if (!current) return;
+        const isPrlReview = Boolean(unit || integration);
+        // 带令牌的评审必须仍属于发起时的工作流；晚到结果整条丢弃，不写状态、
+        // 不追加消息。没有令牌的旧调用方（单测/内部调用）保持原行为。
+        let startedAt: string | undefined;
+        if (token !== undefined) {
+          const snapshot = this.prlReviewTokens.get(token);
+          this.prlReviewTokens.delete(token);
+          if (!snapshot || snapshot.sessionId !== id) return;
+          if (
+            !current.workflow
+            || current.workflow.skill !== "prl"
+            || current.workflow.endedAt !== undefined
+            || current.workflow.startedAt !== snapshot.startedAt
+          ) {
+            return;
+          }
+          startedAt = snapshot.startedAt;
+        } else if (isPrlReview) {
+          startedAt = current.workflow?.startedAt;
+        }
         this.store.appendReviewMessage(id, {
           text,
           phase: "after",
@@ -2798,10 +3440,55 @@ export class Runtime {
           model: current.model,
           ...(usage ? { usage } : {}),
         });
+        // 同步服务端门禁状态：单元结论、集成退回后的待复审单元。
+        const prl = current.workflow?.prl ?? {};
+        if (unit) {
+          const verdicts = { ...(prl.verdicts ?? {}) };
+          verdicts[String(unit.index)] = verdict;
+          // 复审通过后把该单元从待复审清单移除；changes/unknown 保留原状态。
+          const stale =
+            verdict === "pass"
+              ? (prl.stale ?? []).filter((value) => value !== String(unit.index))
+              : (prl.stale ?? []);
+          this.patchPrlState(id, startedAt, { ...prl, verdicts, stale });
+        } else if (integration) {
+          if (verdict === "pass") {
+            this.patchPrlState(id, startedAt, { ...prl, stale: [] });
+          } else {
+            // 集成退回：按阻塞项里的文件路径定位需要重新复审的单元。
+            const unitCount = prl.unitCount ?? 0;
+            const units: Array<{ index: number; title: string; files: string[] }> = [];
+            for (let index = 1; index <= unitCount; index += 1) {
+              units.push({
+                index,
+                title: "",
+                files: prl.units?.[String(index)] ?? [],
+              });
+            }
+            const affected = affectedRoleUnits(text, units).map(String);
+            this.patchPrlState(id, startedAt, { ...prl, stale: affected });
+          }
+        }
       },
-      recordFailure: ({ kind, text, unit, round }) => {
+      recordFailure: ({ kind, text, unit, round, token }) => {
         const current = this.store.get(id);
         if (!current) return;
+        // 评审失败的记录同样按令牌校验：旧工作流的失败不能写进新一轮。
+        if (kind !== "decompose" && token !== undefined) {
+          const snapshot = this.prlReviewTokens.get(token);
+          this.prlReviewTokens.delete(token);
+          if (!snapshot || snapshot.sessionId !== id) return;
+          if (
+            !current.workflow
+            || current.workflow.skill !== "prl"
+            || current.workflow.endedAt !== undefined
+            || current.workflow.startedAt !== snapshot.startedAt
+          ) {
+            return;
+          }
+        } else if (token !== undefined) {
+          this.prlReviewTokens.delete(token);
+        }
         const planner = {
           providerId: current.providerId,
           providerName: current.providerName || current.providerId,
@@ -2833,6 +3520,52 @@ export class Runtime {
       },
       signal,
       redact: (text) => redact(text, this.deps.secrets()),
+    };
+    return deps;
+  }
+
+  /**
+   * 动作评审 hook：只在动作执行后评审一次（PostToolUse / PostToolUseFailure）。
+   * 不再注册 PreToolUse；子 agent 内部的工具调用直接跳过，避免主模型调用成本
+   * 随子 agent 的工具数量放大。主 agent 的工具仍按 reviewLevel 决定是否评审。
+   */
+  private reviewHooks(id: string): NonNullable<Options["hooks"]> {
+    const reviewHookTimeout = Math.ceil(REVIEW_TIMEOUT_MS / 1000) + 30;
+    return {
+      PostToolUse: [{
+        timeout: reviewHookTimeout,
+        onFailure: "continue",
+        hooks: [async (input, _toolUseID, hookOptions) => {
+          if (input.hook_event_name !== "PostToolUse") return {};
+          if (input.agent_id) return {};
+          const advice = await this.runReview(id, {
+            toolName: input.tool_name,
+            toolInput: input.tool_input,
+            toolUseId: input.tool_use_id,
+            toolResult: input.tool_response,
+          }, hookOptions.signal);
+          return advice
+            ? { hookSpecificOutput: { hookEventName: "PostToolUse" as const, additionalContext: advice } }
+            : {};
+        }],
+      }],
+      PostToolUseFailure: [{
+        timeout: reviewHookTimeout,
+        onFailure: "continue",
+        hooks: [async (input, _toolUseID, hookOptions) => {
+          if (input.hook_event_name !== "PostToolUseFailure") return {};
+          if (input.agent_id) return {};
+          const advice = await this.runReview(id, {
+            toolName: input.tool_name,
+            toolInput: input.tool_input,
+            toolUseId: input.tool_use_id,
+            error: input.error,
+          }, hookOptions.signal);
+          return advice
+            ? { hookSpecificOutput: { hookEventName: "PostToolUseFailure" as const, additionalContext: advice } }
+            : {};
+        }],
+      }],
     };
   }
 
@@ -2868,62 +3601,7 @@ export class Runtime {
     }
     // 评审 hook 始终注册；是否真的调用主模型由当前 reviewLevel 和一个可用的
     // 执行模型决定，所以切换级别能立即对之后的动作生效，不需要重启 query。
-    const reviewHookTimeout = Math.ceil(REVIEW_TIMEOUT_MS / 1000) + 30;
-    const reviewHooks: NonNullable<Options["hooks"]> = {
-      PreToolUse: [{
-        timeout: reviewHookTimeout,
-        onFailure: "continue",
-        hooks: [async (input, _toolUseID, hookOptions) => {
-          if (input.hook_event_name !== "PreToolUse") return {};
-          const advice = await this.runReview(id, {
-            phase: "before",
-            toolName: input.tool_name,
-            toolInput: input.tool_input,
-            toolUseId: input.tool_use_id,
-            ...(input.agent_id ? { subagent: true } : {}),
-          }, hookOptions.signal);
-          return advice
-            ? { hookSpecificOutput: { hookEventName: "PreToolUse" as const, additionalContext: advice } }
-            : {};
-        }],
-      }],
-      PostToolUse: [{
-        timeout: reviewHookTimeout,
-        onFailure: "continue",
-        hooks: [async (input, _toolUseID, hookOptions) => {
-          if (input.hook_event_name !== "PostToolUse") return {};
-          const advice = await this.runReview(id, {
-            phase: "after",
-            toolName: input.tool_name,
-            toolInput: input.tool_input,
-            toolUseId: input.tool_use_id,
-            toolResult: input.tool_response,
-            ...(input.agent_id ? { subagent: true } : {}),
-          }, hookOptions.signal);
-          return advice
-            ? { hookSpecificOutput: { hookEventName: "PostToolUse" as const, additionalContext: advice } }
-            : {};
-        }],
-      }],
-      PostToolUseFailure: [{
-        timeout: reviewHookTimeout,
-        onFailure: "continue",
-        hooks: [async (input, _toolUseID, hookOptions) => {
-          if (input.hook_event_name !== "PostToolUseFailure") return {};
-          const advice = await this.runReview(id, {
-            phase: "after",
-            toolName: input.tool_name,
-            toolInput: input.tool_input,
-            toolUseId: input.tool_use_id,
-            error: input.error,
-            ...(input.agent_id ? { subagent: true } : {}),
-          }, hookOptions.signal);
-          return advice
-            ? { hookSpecificOutput: { hookEventName: "PostToolUseFailure" as const, additionalContext: advice } }
-            : {};
-        }],
-      }],
-    };
+    const reviewHooks = this.reviewHooks(id);
     const { apiKey, baseUrl } = this.deps.credential(execution.providerId);
     const connection = claudeConnection(baseUrl, execution.model);
     const onAbort = () => abortController.abort();

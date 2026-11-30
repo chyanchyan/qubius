@@ -1,7 +1,7 @@
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { callAgyText, type AgyTextDeps } from "./agy.js";
 import { callCursorText, type CursorTextDeps } from "./cursor.js";
-import { createSdkDiscussant } from "./discussion.js";
+import { createSdkDiscussant, discussantText, discussantUsage } from "./discussion.js";
 import type { Effort, ProviderKind, TokenUsage } from "./types.js";
 
 /**
@@ -102,7 +102,7 @@ export function createPlannerConsult(options: PlannerConsultOptions): PlannerCon
     timeoutMs: PLANNER_TIMEOUT_MS,
   });
   return async (input) => {
-    const text = await discussant({
+    const result = await discussant({
       participant: {
         name: options.providerName,
         providerId: options.providerId,
@@ -117,7 +117,9 @@ export function createPlannerConsult(options: PlannerConsultOptions): PlannerCon
       cwd: options.cwd,
       signal: input.signal,
     });
-    return { text };
+    // 普通 SDK 接口的规划同样要把用量带回给运行时记账。
+    const usage = discussantUsage(result);
+    return { text: discussantText(result), ...(usage ? { usage } : {}) };
   };
 }
 

@@ -81,13 +81,69 @@ function entry(text: string, name = "甲", round = 1): DiscussionEntry {
   return { participant: participant(name, "m1"), kind: "answer", round, text };
 }
 
-test("parseAgreement：取最后一次裁定，缺失按不一致处理", () => {
+test("parseAgreement：只认最后一条非空行的裁定，缺失按不一致处理", () => {
   assert.equal(parseAgreement("……\n裁定：一致"), true);
   assert.equal(parseAgreement("……\n裁定: 一致。"), true);
   assert.equal(parseAgreement("裁定：不一致"), false);
   assert.equal(parseAgreement("先写裁定：一致，但后来又改成\n裁定：不一致"), false);
   assert.equal(parseAgreement("我觉得还行"), false);
   assert.equal(parseAgreement(""), false);
+  // 行首尾空白不影响判定；结论行后补闭合围栏仍能回溯到裁定。
+  assert.equal(parseAgreement("  \n  裁定：一致  \n  "), true);
+  assert.equal(parseAgreement("裁定：不一致\n```"), false);
+  // Markdown 包裹与句末标点任意组合都应识别。
+  assert.equal(parseAgreement("**裁定：一致**。"), true);
+  assert.equal(parseAgreement("裁定：**一致**"), true);
+  assert.equal(parseAgreement("**裁定：不一致**。"), false);
+});
+
+test("parseAgreement：正文引用旧裁定但末行没有裁定时不误判", () => {
+  // 正文里引用了「裁定：一致」，末行只是普通说明 → false。
+  assert.equal(parseAgreement("上一轮提到：\n裁定：一致\n本轮仍有遗漏，需要继续修改"), false);
+  // 行内引用也不匹配。
+  assert.equal(parseAgreement("审核员引用了「裁定：一致」，但本轮没有给出裁定。"), false);
+  // 末行写了裁定才按末行判断，不受前面引用的旧裁定影响。
+  assert.equal(parseAgreement("正文引用旧裁定：不一致\n裁定：一致"), true);
+  assert.equal(parseAgreement("正文引用旧裁定：一致\n裁定：不一致"), false);
+});
+
+test("讨论记录：单条超长发言保留换行、代码块和标题", () => {
+  const text = [
+    "结论摘要",
+    "",
+    "```ts",
+    `const value = ${"x".repeat(7_000)};`,
+    "```",
+    "",
+    "补充说明：以上是完整方案。",
+  ].join("\n");
+  const prompt = reviewPrompt("主题", [entry(text)]);
+  // 标题结构保留，且换行没有被压平。
+  assert.match(prompt, /【甲 · 回答】\n/);
+  assert.match(prompt, /\n```ts\n/);
+  assert.match(prompt, /结论摘要/);
+});
+
+test("讨论记录：整体超长时保留最近的发言并裁掉更早内容", () => {
+  const entries: DiscussionEntry[] = [
+    { participant: participant("甲", "m1"), kind: "answer", round: 1, text: `旧回答开头${"旧".repeat(8_000)}` },
+    { participant: participant("乙", "m2"), kind: "review", round: 1, text: `第一轮审阅${"审".repeat(8_000)}` },
+    { participant: participant("甲", "m1"), kind: "rebuttal", round: 2, text: `答辩正文${"辩".repeat(8_000)}` },
+    { participant: participant("乙", "m2"), kind: "review", round: 2, text: `第二轮审阅${"阅".repeat(8_000)}` },
+    {
+      participant: participant("甲", "m1"),
+      kind: "answer",
+      round: 3,
+      text: "最新答辩\n```ts\nconst done = true;\n```",
+    },
+  ];
+  const prompt = rebuttalPrompt("主题", entries);
+  // 最近一条发言及其原始排版完整保留。
+  assert.match(prompt, /【甲 · 回答 · 第 3 轮】\n最新答辩\n```ts\nconst done = true;\n```/);
+  // 最早的发言被整体截断。
+  assert.doesNotMatch(prompt, /旧回答开头/);
+  // 截断说明使用“省略更早内容”的尾部保留文案。
+  assert.match(prompt, /省略了|截断更早/);
 });
 
 test("讨论提示词包含主题、发言身份和裁定格式", () => {

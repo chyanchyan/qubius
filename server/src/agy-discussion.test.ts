@@ -4,6 +4,7 @@ import type { AgyRunInput, AgyRunResult, AgyRunner } from "./agy.js";
 import {
   createAgyDiscussant,
   createDiscussantDispatcher,
+  discussantText,
   DISCUSSION_KIND_LABEL,
   type DiscussantRequest,
 } from "./discussion.js";
@@ -78,7 +79,7 @@ test("分派器：agy 参与者走 CLI，非 agy 参与者走 SDK", async () => 
       captured = value;
     }),
   });
-  assert.equal(await agy(request()), "好");
+  assert.equal(discussantText(await agy(request())), "好");
   assert.ok(captured);
   assert.ok(captured.argv.includes("antigravity-pro"));
 
@@ -106,7 +107,7 @@ test("createAgyDiscussant：拆分、回答、审阅、答辩、最终结论都�
       findAgy: () => "/opt/agy",
       runner: runner({ stdout: resultLine(`结论（${DISCUSSION_KIND_LABEL[kind]}）`) }),
     });
-    const text = await discussant(request({ kind }));
+    const text = discussantText(await discussant(request({ kind })));
     assert.equal(text, `结论（${DISCUSSION_KIND_LABEL[kind]}）`, kind);
   }
 });

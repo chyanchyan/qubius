@@ -195,18 +195,31 @@ export function parsePrlVerdict(text: string): { pass: boolean; unknown: boolean
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     const trimmed = lines[index]!.trim();
     if (!trimmed) continue;
-    // 模型偶尔会用 **结论：PASS** 这类 Markdown 包裹；剥掉常见包裹符号再匹配。
-    const unwrapped = trimmed.replace(/^[*_`\s]+/, "").replace(/[*_`\s]+$/, "");
+    // 模型偶尔会用 **结论：PASS**。 这类 Markdown 包裹和句末标点；迭代剥离。
+    const unwrapped = stripVerdictWrappers(trimmed);
     if (fenceOrRule.test(trimmed) || fenceOrRule.test(unwrapped)) continue;
     lastLine = unwrapped;
     break;
   }
-  const match = /^结论\s*[：:]\s*(PASS|CHANGES_REQUESTED|CHANGES|通过|需要修改|需要改动)$/i.exec(
+  const match = /^结论\s*[：:]\s*[*_`\s]*(PASS|CHANGES_REQUESTED|CHANGES|通过|需要修改|需要改动)[*_`\s]*$/i.exec(
     lastLine,
   );
   if (!match) return { pass: false, unknown: true };
   const value = match[1]!.toLowerCase();
   return { pass: value === "pass" || value === "通过", unknown: false };
+}
+
+/** 去掉结论行的 Markdown 包裹与句末标点，反复到稳定。 */
+function stripVerdictWrappers(line: string): string {
+  let text = line.trim();
+  for (;;) {
+    const before = text;
+    text = text
+      .replace(/^[\s*_`~]+/, "")
+      .replace(/[\s*_`~]+$/, "")
+      .replace(/[。．.!！?？,，;；:：)）\]】」』"'”’]+$/, "");
+    if (text === before) return text;
+  }
 }
 
 /** 把 parsePrlVerdict 的结果收敛成写入记录的结论。 */
@@ -229,22 +242,166 @@ function decompositionValue(value: unknown): string | undefined {
   return undefined;
 }
 
-function parseDecompositionUnits(text: string): unknown[] | undefined {
-  const trimmed = text.trim();
-  const fenced = trimmed.match(/^```(?:json)?\s*\n?([\s\S]*?)\n?```$/i);
-  const body = fenced ? fenced[1]!.trim() : trimmed;
-  let parsed: unknown;
+function isPlainUnit(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** 只接受「每个元素都是普通对象」的非空数组；空数组不视为解析成功。 */
+function objectUnitArray(value: unknown): Record<string, unknown>[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  if (!value.every(isPlainUnit)) return undefined;
+  return value;
+}
+
+function parseUnitJson(body: string): Record<string, unknown>[] | undefined {
+  const trimmed = body.trim();
+  if (!trimmed) return undefined;
   try {
-    parsed = JSON.parse(body);
+    return objectUnitArray(JSON.parse(trimmed));
   } catch {
     return undefined;
   }
-  if (!Array.isArray(parsed)) return undefined;
-  // 结构不符（元素不是普通对象）时按无法解析处理。
-  if (!parsed.every((item) => item !== null && typeof item === "object" && !Array.isArray(item))) {
-    return undefined;
+}
+
+/**
+ * 任意位置的 ```json 围栏（没有语言标记也接受）；按出现顺序返回第一个能解析出
+ * 对象数组的块。支持语言标记与 body 同行，也容忍围栏前后各加一句说明。
+ */
+function parseFencedUnits(text: string): Record<string, unknown>[] | undefined {
+  // 语言标记只取围栏后第一个词（可带前导空格）；同一行剩下的内容算 body。
+  const pattern = /```[ \t]*([A-Za-z0-9_-]*)[ \t]*([\s\S]*?)```/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    const info = match[1]!.trim().toLowerCase();
+    if (info && info !== "json") continue;
+    const units = parseUnitJson(match[2]!);
+    if (units) return units;
   }
-  return parsed;
+  return undefined;
+}
+
+/**
+ * 单遍括号配对扫描：遇到 `[` 入栈，遇到 `]` 弹出配对的 `[`，只在候选以 `{`
+ * 开头时才尝试解析（字符串字面量里的括号跳过）。这样不会被末尾另一处方括号
+ * 说明带偏，也不会对每个起止组合重复切片：普通文本是线性开销，嵌套解析量另有
+ * 硬上限兜底。
+ */
+function parseBracketedUnits(text: string): Record<string, unknown>[] | undefined {
+  const stack: number[] = [];
+  let attempts = 0;
+  let parseChars = 0;
+  let inString = false;
+  let escaped = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const ch = text[index]!;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    // 只在括号候选内部跟踪字符串：正文里不成对的引号不能吞掉后面的真实数组。
+    if (ch === '"' && stack.length > 0) {
+      inString = true;
+      continue;
+    }
+    if (ch === "[") {
+      stack.push(index);
+      continue;
+    }
+    if (ch !== "]") continue;
+    const start = stack.pop();
+    if (start === undefined) continue;
+    // 对象数组至少要以 `{` 开头；跳过 `[a]`、`[[...]]`、`["x"]` 等噪声。
+    if (!looksLikeObjectArrayStart(text, start)) continue;
+    if (attempts >= MAX_BRACKET_CANDIDATES) break;
+    const span = index - start + 1;
+    if (parseChars + span > MAX_BRACKET_PARSE_CHARS) break;
+    attempts += 1;
+    parseChars += span;
+    const units = parseUnitJson(text.slice(start, index + 1));
+    if (units) return units;
+  }
+  return undefined;
+}
+
+/** 不可信模型输出里最多尝试多少次括号解析、总共最多切片多少字符。 */
+const MAX_BRACKET_CANDIDATES = 500;
+const MAX_BRACKET_PARSE_CHARS = 1_000_000;
+
+/** 跳过空白后判断 `[` 后面是否直接是对象，避免为空数组/普通列表做无谓解析。 */
+function looksLikeObjectArrayStart(text: string, start: number): boolean {
+  for (let index = start + 1; index < text.length; index += 1) {
+    const ch = text[index]!;
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") continue;
+    return ch === "{";
+  }
+  return false;
+}
+
+const LIST_ITEM_LINE = /^\s*(?:[-*+]|\d+[.、)])\s+(.+)$/;
+/** 列表兜底里的类文件路径：至少带一个扩展名，允许目录前缀。 */
+const FILE_PATH_TOKEN = /(?:[A-Za-z0-9_.@\-]+\/)*[A-Za-z0-9_.@\-]+\.[A-Za-z0-9]+/g;
+/**
+ * 列表项没有文件路径时，至少要出现明确的「工作单元」关键词。中文按子串匹配
+ * （「子任务」也命中「任务」）；英文要求词边界，避免 unit 命中 unittest。
+ */
+const UNIT_KEYWORD = /单元|任务|模块|\b(?:unit|task|module)\b/i;
+
+function filesFromListLine(line: string): string[] {
+  const files: string[] = [];
+  const seen = new Set<string>();
+  for (const match of line.matchAll(FILE_PATH_TOKEN)) {
+    const file = match[0].trim();
+    if (!file || seen.has(file)) continue;
+    seen.add(file);
+    files.push(file);
+    if (files.length >= FILES_MAX) break;
+  }
+  return files;
+}
+
+/** 拒绝/信息不足说明的判定；列表项本身只是原因时不能当成工作单元。 */
+const UNIT_LIST_REJECTION =
+  /(?:无法|不能|没法|难以)(?:拆分|完成|确定|判断)|信息不足|需求(?:矛盾|冲突|不明确)|请求(?:矛盾|冲突|不明确)|原因如下|请补充|需要更多信息/;
+
+/** 最后兜底：把 `- ...` / `1. ...` 列表项当作工作单元，并从行内提取文件路径。 */
+function parseUnitListLines(text: string): Record<string, unknown>[] | undefined {
+  // 第一个列表项之前就是拒绝说明（「抱歉，无法拆解：」）时，后面的列表只是
+  // 原因；含文件路径的条目也不该被当成工作单元。
+  for (const line of text.split(/\r?\n/)) {
+    if (LIST_ITEM_LINE.test(line)) break;
+    if (line.trim() && UNIT_LIST_REJECTION.test(line)) return undefined;
+  }
+  const units: Record<string, unknown>[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const item = LIST_ITEM_LINE.exec(line)?.[1]?.trim();
+    if (!item) continue;
+    // 条目本身就是「无法读取 src/config.ts」这类原因：跳过，而不是当成单元。
+    if (/^(?:无法|不能|没法|难以|信息不足|请补充|需要更多)/.test(item)) continue;
+    const files = filesFromListLine(item);
+    // 失败说明里也常有列表（如「抱歉，无法拆解：- 信息不足」）；没有文件路径
+    // 也没有单元关键词的条目不能当成工作单元，避免伪造单元覆盖说明原文。
+    if (files.length === 0 && !UNIT_KEYWORD.test(item)) continue;
+    units.push({
+      index: units.length + 1,
+      title: item,
+      files,
+    });
+  }
+  return units.length > 0 ? units : undefined;
+}
+
+/**
+ * 从主模型回复里提取拆解单元。模型输出格式不稳定，按可靠性从高到低尝试：
+ * ```json 围栏 → 括号配对扫描出的对象数组 → `- ` / `1. ` 列表兜底。
+ * 空数组不算成功，会继续尝试后续方式；只有确实提取不出非空对象数组时才返回
+ * undefined。
+ */
+function parseDecompositionUnits(text: string): unknown[] | undefined {
+  return (
+    parseFencedUnits(text) ?? parseBracketedUnits(text) ?? parseUnitListLines(text)
+  );
 }
 
 function unitFileList(value: unknown): string[] {
@@ -259,6 +416,10 @@ function unitFileList(value: unknown): string[] {
 /**
  * 从拆解 JSON 里取每个单元的文件归属。运行时在 decompose 成功后记住这份清单，
  * review_unit 没显式传 files 时用它按路径过滤 diff，避免并行单元互相污染。
+ *
+ * 单元编号一律按数组位置重新归一为 1..n，忽略模型自报的 index：模型可能给 0 起、
+ * 跳号、重复或小数编号，直接采用会让门禁的 1..unitCount 范围失效。这样执行模型
+ * 看到的格式化结果和服务端存储、门禁使用同一套编号。
  */
 export function parsePrlUnitFiles(
   text: string,
@@ -267,12 +428,8 @@ export function parsePrlUnitFiles(
   if (!units) return undefined;
   return units.map((raw, position) => {
     const unit = raw as Record<string, unknown>;
-    const index =
-      typeof unit.index === "number" && Number.isFinite(unit.index)
-        ? unit.index
-        : position + 1;
     return {
-      index,
+      index: position + 1,
       title: decompositionValue(unit.title) ?? "",
       files: unitFileList(unit.files),
     };
@@ -281,11 +438,10 @@ export function parsePrlUnitFiles(
 
 function normalizeUnitFiles(files: string[] | undefined): string[] | undefined {
   if (!Array.isArray(files)) return undefined;
-  const normalized = files
-    .filter((file): file is string => typeof file === "string")
-    .map((file) => file.trim())
-    .filter(Boolean)
-    .slice(0, FILES_MAX);
+  // 与 diff 过滤共用 normalizeReviewPaths：拒绝绝对路径、`..` 段和 pathspec
+  // magic，统一 `./`/反斜杠并去重。净化后为空视为没传，让调用方回退到
+  // decompose 记住的清单（或按无清单处理）。
+  const normalized = normalizeReviewPaths(files).slice(0, FILES_MAX);
   return normalized.length > 0 ? normalized : undefined;
 }
 
@@ -297,10 +453,8 @@ export function formatPrlDecomposition(text: string): string {
   return units
     .map((raw, position) => {
       const unit = raw as Record<string, unknown>;
-      const index =
-        typeof unit.index === "number" && Number.isFinite(unit.index)
-          ? unit.index
-          : position + 1;
+      // 与服务端存储/门禁一致：按数组位置编号，忽略模型自报的 index。
+      const index = position + 1;
       const title = decompositionValue(unit.title) ?? "（未命名单元）";
       const lines = [`工作单元 ${index}：${title}`];
       const fields: Array<[string, unknown]> = [
@@ -331,6 +485,11 @@ export interface PrimaryConsultWait {
 export interface PrimaryConsultDeps {
   /** 只有 prl 工作流正在运行时才允许调用。 */
   active: () => boolean;
+  /**
+   * 服务端流程门禁：在既有参数校验之后、轮次计数/读 diff/调主模型之前调用。
+   * 返回非空文本即拒绝本次调用，不消耗轮次、不读 diff、不调用主模型。
+   */
+  gate?: (args: PrimaryConsultArgs) => string | undefined;
   /** 当前 prl 轮次的触发消息（插话不覆盖）；没有快照时回退最近一条用户请求。 */
   request: () => string | undefined;
   /** 当前工作区 diff（stat+patch，含未跟踪文件内容）；review_unit 按文件清单过滤。 */
@@ -347,9 +506,29 @@ export interface PrimaryConsultDeps {
   }) => PrimaryConsultWait;
   endWait?: (wait: PrimaryConsultWait) => void;
   /** decompose 成功后记住每个单元的文件归属，供后续 review_unit 过滤 diff。 */
-  rememberUnits?: (units: Array<{ index: number; title: string; files: string[] }>) => void;
+  rememberUnits?: (
+    units: Array<{ index: number; title: string; files: string[] }>,
+    token?: string,
+  ) => void;
   /** review_unit 没显式传 files 时，取拆解阶段记住的该单元文件清单。 */
   filesForUnit?: (index: number) => string[] | undefined;
+  /**
+   * 服务端记录本次评审的真实轮次（从 1 开始，每次调用递增）。
+   * 模型自报的 round 只做粗筛，真实上限以这里为准；记录和回复头部也用它。
+   * 可以返回轮次，或 `{ round, token }`：token 是本次评审的发起凭证，会原样
+   * 透传给 recordReview / recordFailure，供运行时校验结果是否仍属于同一轮
+   * 工作流（晚到的旧评审直接丢弃）。
+   * 没有注入时回退到 args.round ?? 1，保持单测和旧调用方可用。
+   */
+  nextReviewRound?: (input: {
+    kind: "review_unit" | "review_integration";
+    unitIndex?: number;
+  }) => number | { round: number; token?: string };
+  /**
+   * 释放 nextReviewRound 发出的令牌。用户中止时不会走 recordReview /
+   * recordFailure，运行时需要借此清掉令牌表，避免泄漏。
+   */
+  releaseToken?: (token: string) => void;
   /** 调用主模型（纯文本）；返回值可能带真实 usage。 */
   consult: (input: {
     kind: PrlConsultKind;
@@ -362,7 +541,15 @@ export interface PrimaryConsultDeps {
     /** 审核轮次，从 1 开始。 */
     round?: number;
   }) => Promise<{ text: string; usage?: TokenUsage }>;
-  recordPlan: (input: { text: string; usage?: TokenUsage }) => void;
+  /**
+   * decompose 调用开始时取一个 plan 令牌。它与 review 令牌一样绑定发起时的
+   * 工作流 startedAt，会原样透传给 rememberUnits / recordPlan，供运行时丢弃
+   * 晚到或与其它 decompose 重叠的结果。没有注入时保持旧行为。
+   */
+  beginPlan?: () => string | undefined;
+  /** 释放 beginPlan 发出的令牌；失败/空返回/中止时由 runPrimaryConsult 在 finally 清理。 */
+  releasePlanToken?: (token: string) => void;
+  recordPlan: (input: { text: string; usage?: TokenUsage; token?: string }) => void;
   recordReview: (input: {
     text: string;
     toolName: string;
@@ -374,6 +561,8 @@ export interface PrimaryConsultDeps {
     round?: number;
     /** 审核结论；只有审核类调用会记录。 */
     verdict: PrlVerdict;
+    /** nextReviewRound 返回的评审令牌；运行时据此丢弃晚到结果。生产路径必须带；仅同轮内部调用/测试可以不带。 */
+    token?: string;
     usage?: TokenUsage;
   }) => void;
   recordFailure: (input: {
@@ -383,6 +572,8 @@ export interface PrimaryConsultDeps {
     unit?: { index: number; title: string };
     /** 审核轮次，从 1 开始。 */
     round?: number;
+    /** nextReviewRound 返回的评审令牌；运行时据此丢弃晚到结果。 */
+    token?: string;
   }) => void;
   /** 非流式输出按耗时计入速度计。 */
   noteOutput: (text: string, startedAt: number) => void;
@@ -401,6 +592,74 @@ export interface PrimaryConsultArgs {
   files?: string[];
   round?: number;
   issues?: string;
+}
+
+/**
+ * 流程门禁需要的最小 prl 状态；与 types.ts 的 PrlWorkflowState 结构兼容，
+ * 这里单独声明避免 prl-consult 依赖 SessionCore / store。
+ */
+export interface PrlGateState {
+  decomposed?: boolean;
+  unitCount?: number;
+  verdicts?: Record<string, PrlVerdict>;
+  stale?: string[];
+}
+
+/** 把单元下标列表渲染成「单元 1、单元 2」；去重并保持升序。 */
+function prlGateUnitList(values: number[]): string {
+  const unique = [...new Set(values)].sort((a, b) => a - b);
+  return unique.map((value) => `单元 ${value}`).join("、");
+}
+
+/**
+ * prl 主模型协作的服务端流程门禁：按状态判断这次 consult 是否允许。
+ *
+ * - decompose 永远放行（重新拆解会重置后续状态，由运行时负责）。
+ * - review_unit 要求先 decompose，且 unitIndex 在拆解范围内。
+ * - review_integration 要求先 decompose、所有单元最近一次结论都是 pass，
+ *   并且没有集成退回后待复审的单元。
+ *
+ * 返回非空文本表示拒绝，文本要能直接指导执行模型下一步怎么做。
+ */
+export function prlConsultGateError(
+  state: PrlGateState | undefined,
+  args: PrimaryConsultArgs,
+): string | undefined {
+  if (args.kind === "decompose") return undefined;
+  const prl = state ?? {};
+  const unitCount = prl.unitCount;
+  const hasUnitCount =
+    typeof unitCount === "number" && Number.isInteger(unitCount) && unitCount >= 1;
+  // 拆解状态不完整（缺 unitCount）视同未拆解：此时无法判断单元范围，
+  // 放行任意 review_unit 会让非法单元逃出门禁。
+  if (!prl.decomposed || !hasUnitCount) {
+    return '请先调用 consult_primary（kind="decompose"）完成需求拆解，再进行评审。';
+  }
+  if (args.kind === "review_unit") {
+    const index = args.unitIndex;
+    if (typeof index !== "number" || !Number.isInteger(index) || index < 1) {
+      return "review_unit 必须提供从 1 开始的工作单元序号（unitIndex）。";
+    }
+    if (index > unitCount) {
+      return `单元序号 ${index} 超出拆解范围（共 ${unitCount} 个单元）；请按拆解结果评审 1 到 ${unitCount} 号单元。`;
+    }
+    return undefined;
+  }
+
+  const pending: number[] = [];
+  for (let index = 1; index <= unitCount; index += 1) {
+    if (prl.verdicts?.[String(index)] !== "pass") pending.push(index);
+  }
+  if (pending.length > 0) {
+    return `以下工作单元尚未通过评审：${prlGateUnitList(pending)}。请先对它们调用 consult_primary（kind="review_unit"）并通过，再做集成评审。`;
+  }
+  const stale = (prl.stale ?? [])
+    .map((value) => Number(value))
+    .filter((value) => Number.isInteger(value) && value >= 1);
+  if (stale.length > 0) {
+    return `集成评审退回后需要先复审这些单元：${prlGateUnitList(stale)}。请对它们重新调用 consult_primary（kind="review_unit"，round+1）并通过后，再做集成评审。`;
+  }
+  return undefined;
 }
 
 function failureDetail(error: unknown): string {
@@ -430,7 +689,13 @@ export async function runPrimaryConsult(
     args.unitTitle?.trim()
       ? { index: args.unitIndex, title: args.unitTitle.trim() }
       : undefined;
-  const failureRound = args.kind === "decompose" ? undefined : (args.round ?? 1);
+  // 服务端轮次算出来之前先用模型自报的 round 占位；拿到真实轮次后会更新。
+  let failureRound =
+    args.kind === "decompose" ? undefined : (args.round ?? 1);
+  // 本次评审的发起令牌；服务端用它校验记录是否仍属于同一轮工作流。
+  let reviewToken: string | undefined;
+  // decompose 的发起令牌；rememberUnits / recordPlan 用它丢弃重叠或晚到的拆解。
+  let planToken: string | undefined;
   // 等待状态覆盖 diff 读取 + 主模型调用整段时间；结束（成功/失败/中止）统一清理。
   let wait: PrimaryConsultWait | undefined;
 
@@ -449,6 +714,8 @@ export async function runPrimaryConsult(
           isError: true,
         };
       }
+      // 在真正进入 decompose 时取令牌；参数校验失败不占用令牌。
+      planToken = deps.beginPlan?.();
     } else if (args.kind === "review_unit") {
       if (
         typeof args.unitIndex !== "number" ||
@@ -478,6 +745,35 @@ export async function runPrimaryConsult(
       };
     }
 
+    // 服务端流程门禁：在参数校验之后、轮次计数/读 diff/调模型之前拦住越序调用。
+    // 这里直接返回，不消耗评审轮次，也不写失败记录。
+    const gateError = deps.gate?.(args);
+    if (gateError) return { text: gateError, isError: true };
+
+    // 真实轮次由服务端记录：模型可能漏传 round 或每轮都传 1，不能拿自报值做上限。
+    // decompose 不消耗评审轮次；没有注入该 deps 时回退到 args.round ?? 1。
+    const roundInfo =
+      args.kind === "decompose"
+        ? undefined
+        : deps.nextReviewRound?.({
+            kind: args.kind,
+            ...(args.unitIndex !== undefined ? { unitIndex: args.unitIndex } : {}),
+          });
+    const serverRound =
+      typeof roundInfo === "number" ? roundInfo : roundInfo?.round;
+    // 令牌原样透传给记录回调；旧调用方返回 number 时不带令牌。
+    reviewToken = typeof roundInfo === "object" ? roundInfo?.token : undefined;
+    if (serverRound !== undefined && serverRound > MAX_PRL_REVIEW_ROUNDS) {
+      return {
+        text: `consult_primary 参数错误：评审最多 ${MAX_PRL_REVIEW_ROUNDS} 轮，服务端已记录本次是第 ${serverRound} 轮。请停止复审，在最终报告里说明仍未解决的问题。`,
+        isError: true,
+      };
+    }
+
+    const round =
+      args.kind === "decompose" ? args.round : (serverRound ?? args.round ?? 1);
+    failureRound = args.kind === "decompose" ? undefined : round;
+
     wait = deps.beginWait?.({
       kind: args.kind,
       ...(args.kind === "review_unit" && failureUnit
@@ -488,8 +784,6 @@ export async function runPrimaryConsult(
 
     const request = deps.request()?.trim() || "（没有读到用户请求）";
     const readDiff = args.kind !== "decompose";
-    const round =
-      args.kind === "decompose" ? args.round : (args.round ?? 1);
     const unitTitle = args.unitTitle?.trim();
     // 显式传的文件清单优先；否则用 decompose 阶段服务端记住的单元归属。
     const files =
@@ -536,6 +830,8 @@ export async function runPrimaryConsult(
     const text = result.text;
     if (!text.trim()) {
       if (deps.signal.aborted) {
+        // 中止不走记录回调，令牌必须在这里释放。
+        if (reviewToken !== undefined) deps.releaseToken?.(reviewToken);
         return { text: ABORTED_TEXT, isError: true };
       }
       const detail = "主模型返回了空内容";
@@ -544,6 +840,7 @@ export async function runPrimaryConsult(
         text: detail,
         ...(failureUnit ? { unit: failureUnit } : {}),
         ...(failureRound !== undefined ? { round: failureRound } : {}),
+        ...(reviewToken !== undefined ? { token: reviewToken } : {}),
       });
       return { text: `${failurePrefix}：${detail}`, isError: true };
     }
@@ -553,13 +850,25 @@ export async function runPrimaryConsult(
     const usage = hasNonZeroUsage(result.usage) ? result.usage : undefined;
     // 审核结论只解析一次：记录和返回给执行模型的判定必须一致。
     const verdict = args.kind === "decompose" ? undefined : prlVerdict(text);
+    // decompose 的展示/工具结果都使用按位置归一编号后的计划，确保执行模型
+    // 后续 review_unit 看到的单元序号与服务端存储、门禁完全一致。
+    const planText = args.kind === "decompose" ? formatPrlDecomposition(text) : text;
     if (args.kind === "decompose") {
       // 记住每个单元的文件归属，后续单元评审据此过滤 diff。
       const unitFiles = parsePrlUnitFiles(text);
-      if (unitFiles) deps.rememberUnits?.(unitFiles);
+      // 解析不出非空单元时不能把原文当成成功计划：门禁只认 rememberUnits
+      // 置位的 decomposed，记录计划却不记住单元会让后续 review 永久被拒。
+      if (!unitFiles || unitFiles.length === 0) {
+        const detail =
+          "拆解结果里没有可识别的工作单元（需要 JSON 对象数组，包含 title 和 files），请重新 decompose";
+        deps.recordFailure({ kind: "decompose", text: detail });
+        return { text: `${failurePrefix}：${detail}`, isError: true };
+      }
+      deps.rememberUnits?.(unitFiles, planToken);
       deps.recordPlan({
-        text: formatPrlDecomposition(text),
+        text: planText,
         ...(usage ? { usage } : {}),
+        ...(planToken !== undefined ? { token: planToken } : {}),
       });
     } else {
       const toolName =
@@ -577,10 +886,11 @@ export async function runPrimaryConsult(
           : { integration: true, round: input.round ?? 1 }),
         verdict: verdict!,
         ...(usage ? { usage } : {}),
+        ...(reviewToken !== undefined ? { token: reviewToken } : {}),
       });
     }
 
-    let reply = `${prlConsultHeader(input)}\n${text}`;
+    let reply = `${prlConsultHeader(input)}\n${planText}`;
     if (args.kind !== "decompose") {
       const verdictLine =
         verdict === "unknown"
@@ -593,6 +903,7 @@ export async function runPrimaryConsult(
     return { text: reply };
   } catch (error) {
     if (deps.signal.aborted) {
+      if (reviewToken !== undefined) deps.releaseToken?.(reviewToken);
       return { text: ABORTED_TEXT, isError: true };
     }
     const detail = redact(failureDetail(error));
@@ -601,10 +912,14 @@ export async function runPrimaryConsult(
       text: detail,
       ...(failureUnit ? { unit: failureUnit } : {}),
       ...(failureRound !== undefined ? { round: failureRound } : {}),
+      ...(reviewToken !== undefined ? { token: reviewToken } : {}),
     });
     return { text: `${failurePrefix}：${detail}`, isError: true };
   } finally {
     if (wait) deps.endWait?.(wait);
+    // 成功路径的 recordPlan 已消费令牌；失败、空返回、中止或工作流已切走时
+    // 在这里兜底释放，避免 plan 令牌残留到下一次 decompose。
+    if (planToken !== undefined) deps.releasePlanToken?.(planToken);
   }
 }
 
@@ -685,7 +1000,7 @@ export function prlPrimaryCollabInstruction(planner: {
     "1. 先只读探索代码，整理「代码现状简报」：目录结构、关键文件/符号、已有测试、约束。",
     '2. 拆分改为调用 consult_primary（kind="decompose"，context=探索简报）；以返回结果作为唯一拆分，不要自己另拆。',
     "3. 按拆分并行启动 dev 子 agent，仍使用 [wf:prl:i/n:dev] 进度标记；多个单元都开发完时，可以在同一条消息里并行调用 consult_primary（review_unit），不必串行等待。",
-    '4. 每个单元开发后调用 consult_primary（kind="review_unit"，传 unitIndex / unitTitle / contract / files / round / issues；files 从拆解结果里该单元的文件列表原样复制）；服务端会按这些文件读取真实 git diff，不要另开 review 子 agent。diff 只覆盖 files 里的文件；执行模型必须自己用 git status --short 核对是否新增/修改了清单外文件，有的话下一轮把这些路径补进 files（服务端列出的清单外路径只给主模型参考，不会出现在工具结果里）。非 git 工作区读不到 diff，此时必须在 context 里提供改动摘要。',
+    '4. 每个单元开发后调用 consult_primary（kind="review_unit"，传 unitIndex / unitTitle / contract / files / round / issues；files 从拆解结果里该单元的文件列表原样复制）；服务端会按这些文件读取真实 git diff，不要另开 review 子 agent。diff 只覆盖 files 里的文件；执行模型必须自己用 git status --short 核对是否新增/修改了清单外文件；服务端列出的清单外路径会附在工具结果里，执行模型应据此在下一轮把这些路径补进 files。非 git 工作区读不到 diff，此时必须在 context 里提供改动摘要。',
     "5. 结论为 CHANGES_REQUESTED 时，用 SendMessage 让同一个 dev agent 修复，然后 round+1、issues=本次阻塞项，再复审；每个单元最多 5 轮，仍未 PASS 就停止并在最终报告里说明。",
     '6. 所有单元 PASS 后，跑完整测试/类型检查/构建，再调用 consult_primary（kind="review_integration"，context=验证结果）。集成评审返回 CHANGES_REQUESTED 时，把阻塞项发回对应单元修复；受影响单元修好后，必须先对它们重新调用 consult_primary（kind="review_unit"，round+1）复审通过，再重跑完整测试/类型检查/构建，最后对集成评审 round+1 复审（同样最多 5 轮）。最终报告里要写明这个顺序。',
     "7. 拆解或评审失败时退回 prl skill 原流程，并在最终报告里说明。",

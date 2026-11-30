@@ -59,6 +59,15 @@ test("planningLabel：review_integration 显示集成评审和轮次", () => {
   );
 });
 
+test("planningLabel：普通对话的动作评审显示主模型评审中", () => {
+  assert.equal(planningLabel(planning({ stage: "review" })), "主模型评审中");
+  assert.equal(planningLabel(planning({ stage: "review" }), "7s"), "主模型评审中 · 7s");
+  assert.equal(
+    planningTitle(planning({ stage: "review" })),
+    "主模型 主模型接口 / main-model 正在评审，完成后交给执行模型",
+  );
+});
+
 test("planningTitle：动作与可见文案一致，并带上主模型信息", () => {
   const base = "主模型 主模型接口 / main-model 正在";
   assert.equal(planningTitle(planning()), `${base}规划，完成后交给执行模型`);

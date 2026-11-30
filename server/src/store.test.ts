@@ -1745,19 +1745,114 @@ test("规划状态进入摘要，落盘后重启加载会清除", async () => {
     store = new Store(dataDir);
     store.create(createInput("s1", "做点事"));
     store.beginPlanning("s1", { providerId: "p1", providerName: "主模型", model: "m1" });
+    const planner = { providerId: "p1", providerName: "主模型", model: "m1" };
+    store.setPlannings("s1", [
+      { startedAt: "2026-01-01T00:00:00.000Z", ...planner, stage: "review_unit", unitIndex: 1 },
+      { startedAt: "2026-01-01T00:00:05.000Z", ...planner, stage: "review_unit", unitIndex: 2 },
+    ], "consult");
     const summary = store.summary("s1");
     assert.equal(summary.planning?.providerName, "主模型");
     assert.equal(summary.planning?.model, "m1");
+    assert.equal(summary.plannings?.length, 2);
     await store.flush();
 
     // 进程重启后那次规划调用已经不存在：加载时清掉运行时状态并落盘。
     const reopened = new Store(dataDir);
     assert.equal(reopened.summary("s1").planning, undefined);
+    assert.equal(reopened.summary("s1").plannings, undefined);
     await reopened.flush();
     const saved = readSession(dataDir, "s1") as SessionCore;
     assert.equal(saved.planning, undefined);
+    assert.equal(saved.plannings, undefined);
   } finally {
     await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("setPlannings：写入整段等待栈、planning 取最后一项，清空时按 owner 隔离", () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    store.create(createInput("s1", "做点事"));
+    const planner = { providerId: "p1", providerName: "主模型", model: "m1" };
+    const first = {
+      startedAt: "2026-01-01T00:00:00.000Z",
+      ...planner,
+      stage: "review_unit" as const,
+      unitIndex: 1,
+    };
+    const second = {
+      startedAt: "2026-01-01T00:00:05.000Z",
+      ...planner,
+      stage: "review_unit" as const,
+      unitIndex: 2,
+    };
+
+    // 写入：plannings 是整个列表，planning 是最后一项。
+    store.setPlannings("s1", [first, second], "consult");
+    let summary = store.summary("s1");
+    assert.deepEqual(summary.plannings, [first, second]);
+    assert.deepEqual(summary.planning, second);
+
+    // 更新：列表变短后 planning 跟着变。
+    store.setPlannings("s1", [first], "consult");
+    summary = store.summary("s1");
+    assert.deepEqual(summary.plannings, [first]);
+    assert.deepEqual(summary.planning, first);
+
+    // 清空且 owner 不匹配：只删 plannings，保留别的流程仍在用的 planning。
+    store.beginPlanning("s1", planner, undefined, undefined, "prompt");
+    store.setPlannings("s1", [], "consult");
+    summary = store.summary("s1");
+    assert.equal(summary.plannings, undefined);
+    assert.equal(summary.planning?.providerId, "p1");
+    assert.equal(summary.planning?.stage, undefined);
+
+    // owner 相符：planning 和 owner 一并清掉。
+    store.setPlannings("s1", [], "prompt");
+    summary = store.summary("s1");
+    assert.equal(summary.plannings, undefined);
+    assert.equal(summary.planning, undefined);
+
+    // 不传 owner 保持旧行为：无条件清掉。
+    store.setPlannings("s1", [first], "prompt");
+    store.setPlannings("s1", []);
+    summary = store.summary("s1");
+    assert.equal(summary.plannings, undefined);
+    assert.equal(summary.planning, undefined);
+
+    // ① consult 非空 → 动作评审覆盖 planning → consult 清空只删自己的
+    // 列表，保留仍在进行的动作评审 planning。
+    store.setPlannings("s1", [first], "consult");
+    store.beginPlanning("s1", planner, { stage: "review" }, undefined, "review:1");
+    store.setPlannings("s1", [], "consult");
+    summary = store.summary("s1");
+    assert.equal(summary.plannings, undefined);
+    assert.equal(summary.planning?.stage, "review");
+    store.endPlanning("s1", "review:1");
+    assert.equal(store.summary("s1").planning, undefined);
+
+    // ② 动作评审先起 → consult 非空覆盖 planning → consult 清空后
+    // 不留孤立 plannings（planning 已被 consult 接管，一并清掉）。
+    store.beginPlanning("s1", planner, { stage: "review" }, undefined, "review:2");
+    store.setPlannings("s1", [first, second], "consult");
+    summary = store.summary("s1");
+    assert.deepEqual(summary.plannings, [first, second]);
+    assert.equal(summary.planning?.stage, "review_unit");
+    store.setPlannings("s1", [], "consult");
+    summary = store.summary("s1");
+    assert.equal(summary.plannings, undefined);
+    assert.equal(summary.planning, undefined);
+
+    // 非空且未传 owner：重置旧 owner，之后用别的 owner 清空不会误删这份
+    // planning（说明公共方法没有留下过期写入方）。
+    store.setPlannings("s1", [first]);
+    store.setPlannings("s1", [], "consult");
+    summary = store.summary("s1");
+    assert.equal(summary.plannings, undefined);
+    assert.deepEqual(summary.planning, first);
+  } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
@@ -2331,12 +2426,14 @@ test("prl-role：单元进度、发言和落定写入 summary/transcript", async
       activeUnit: 1,
       activeRole: "executor",
       activeTool: "Edit",
+      activeMessage: "调用执行中",
       integrating: false,
     });
     const progress = store.get("role")?.roleRun;
     assert.equal(progress?.activeRole, "executor");
     assert.equal(progress?.activeUnit, 1);
     assert.equal(progress?.activeTool, "Edit");
+    assert.equal(progress?.activeMessage, "调用执行中");
     assert.equal(progress?.round, 1);
 
     store.appendRoleMessage("role", {
@@ -2368,12 +2465,13 @@ test("prl-role：单元进度、发言和落定写入 summary/transcript", async
     assert.equal(unit?.phase, "passed");
     assert.equal(unit?.verdict, "pass");
 
-    // clearActive 清掉正在调用的角色/单元/工具。
+    // clearActive 清掉正在调用的角色/单元/工具/进度说明。
     store.setRoleRunProgress("role", { clearActive: true });
     const cleared = store.get("role")?.roleRun;
     assert.equal(cleared?.activeRole, undefined);
     assert.equal(cleared?.activeUnit, undefined);
     assert.equal(cleared?.activeTool, undefined);
+    assert.equal(cleared?.activeMessage, undefined);
 
     const summary = store.summary("role", true);
     assert.equal(summary.roleRun?.phase, "running");
@@ -2402,6 +2500,121 @@ test("prl-role：单元进度、发言和落定写入 summary/transcript", async
     assert.equal(reloaded.get("role")?.roleRun?.phase, "completed");
     assert.equal(reloaded.get("role")?.workflow?.skill, "prl-role");
     await reloaded.flush();
+  } finally {
+    await store.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("prl-role：setRoleUnits 接受结构化单元并保留旧字符串格式", async () => {
+  const dataDir = tempDir();
+  const store = new Store(dataDir);
+  try {
+    store.create(createInput("role", "实现角色团队"));
+    store.beginRoleRun("role", roleTeam, 1);
+    store.setRoleUnits("role", [
+      "旧格式单元",
+      {
+        title: "结构化单元",
+        files: ["src/a.ts", "src/b.ts"],
+        contract: "空值返回 400",
+        acceptance: "空值用例通过",
+        avoid: "不要改 src/c.ts",
+      },
+      { title: "  " },
+    ]);
+    const units = store.get("role")?.roleRun?.units;
+    assert.equal(units?.length, 2);
+    assert.deepEqual(units?.[0], {
+      index: 1,
+      title: "旧格式单元",
+      phase: "pending",
+      round: 0,
+    });
+    assert.deepEqual(units?.[1], {
+      index: 2,
+      title: "结构化单元",
+      phase: "pending",
+      round: 0,
+      files: ["src/a.ts", "src/b.ts"],
+      contract: "空值返回 400",
+      acceptance: "空值用例通过",
+      avoid: "不要改 src/c.ts",
+    });
+  } finally {
+    await store.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("prl-role：落盘重新加载保留单元 files/contract/acceptance/avoid", async () => {
+  const dataDir = tempDir();
+  const store = new Store(dataDir);
+  try {
+    store.create(createInput("role", "实现角色团队"));
+    store.beginRoleRun("role", roleTeam, 1);
+    store.setRoleUnits("role", [{
+      title: "结构化单元",
+      files: ["src/a.ts", "src/b.ts"],
+      contract: "空值返回 400",
+      acceptance: "空值用例通过",
+      avoid: "不要改 src/c.ts",
+    }]);
+    store.setRoleRunProgress("role", {
+      activeRole: "executor",
+      activeTool: "Edit",
+      activeMessage: "调用执行中",
+    });
+    await store.flush();
+
+    const reloaded = new Store(dataDir);
+    try {
+      assert.deepEqual(reloaded.get("role")?.roleRun?.units[0], {
+        index: 1,
+        title: "结构化单元",
+        phase: "pending",
+        round: 0,
+        files: ["src/a.ts", "src/b.ts"],
+        contract: "空值返回 400",
+        acceptance: "空值用例通过",
+        avoid: "不要改 src/c.ts",
+      });
+      // 服务重启时 running 收成 stopped，正在调用的工具和进度说明一起清掉。
+      assert.equal(reloaded.get("role")?.roleRun?.activeTool, undefined);
+      assert.equal(reloaded.get("role")?.roleRun?.activeMessage, undefined);
+    } finally {
+      await reloaded.flush().catch(() => undefined);
+    }
+  } finally {
+    await store.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("prl-role：settleRoleRun 和 stop 清理 activeMessage", async () => {
+  const dataDir = tempDir();
+  const store = new Store(dataDir);
+  try {
+    store.create(createInput("role", "实现角色团队"));
+    store.beginRoleRun("role", roleTeam, 1);
+    store.setRoleRunProgress("role", {
+      activeRole: "executor",
+      activeTool: "Edit",
+      activeMessage: "调用执行中",
+    });
+    store.settleRoleRun("role", { result: "success" });
+    assert.equal(store.get("role")?.roleRun?.activeTool, undefined);
+    assert.equal(store.get("role")?.roleRun?.activeMessage, undefined);
+
+    store.beginRoleRun("role", roleTeam, 1);
+    store.setRoleRunProgress("role", {
+      activeRole: "executor",
+      activeTool: "Edit",
+      activeMessage: "调用执行中",
+    });
+    store.stop("role", "已停止");
+    assert.equal(store.get("role")?.roleRun?.activeTool, undefined);
+    assert.equal(store.get("role")?.roleRun?.activeMessage, undefined);
   } finally {
     await store.flush().catch(() => undefined);
     fs.rmSync(dataDir, { recursive: true, force: true });
@@ -2494,13 +2707,19 @@ test("prl-role：启动恢复把 running 收成 stopped，并校验团队/单元
   }
 });
 
-test("prl-role：列表帧裁剪单元长文本，detail 帧保留全文", async () => {
+test("prl-role：列表帧裁剪单元长文本和大字段，detail 帧保留全文", async () => {
   const dataDir = tempDir();
   const store = new Store(dataDir);
   try {
     store.create(createInput("role", "实现角色团队"));
     store.beginRoleRun("role", roleTeam, 3);
-    store.setRoleUnits("role", ["单元一"]);
+    store.setRoleUnits("role", [{
+      title: "单元一",
+      files: ["src/a.ts"],
+      contract: "接口契约".repeat(200),
+      acceptance: "验收标准".repeat(200),
+      avoid: "不要改 src/b.ts",
+    }]);
     const issues = "审核原文".repeat(1_500);
     const executorSummary = "执行自述".repeat(700);
     store.settleRoleUnit("role", 1, {
@@ -2514,17 +2733,30 @@ test("prl-role：列表帧裁剪单元长文本，detail 帧保留全文", async
     const listUnit = store.summary("role", false).roleRun?.units[0];
     assert.ok((listUnit?.issues?.length ?? 0) <= 200);
     assert.ok((listUnit?.executorSummary?.length ?? 0) <= 200);
+    // 列表帧不再携带 files/contract/acceptance/avoid 这些大字段。
+    assert.equal(listUnit?.files, undefined);
+    assert.equal(listUnit?.contract, undefined);
+    assert.equal(listUnit?.acceptance, undefined);
+    assert.equal(listUnit?.avoid, undefined);
     // 裁剪不能改写 Store 里的真实状态。
     assert.equal(store.get("role")?.roleRun?.units[0]?.issues, issues);
 
     const detailUnit = store.summary("role", true).roleRun?.units[0];
     assert.equal(detailUnit?.issues, issues);
     assert.equal(detailUnit?.executorSummary, executorSummary);
+    // 详情帧保留全文但不放大字段：files/contract/acceptance/avoid 同样剥离。
+    assert.equal(detailUnit?.files, undefined);
+    assert.equal(detailUnit?.contract, undefined);
+    assert.equal(detailUnit?.acceptance, undefined);
+    assert.equal(detailUnit?.avoid, undefined);
 
-    // 详情切片的 summary 和仅元数据帧的 detailSummary 也保留全文。
+    // 详情切片的 summary 和仅元数据帧的 detailSummary 也保留全文、剥离大字段。
     const sliceUnit = store.detailSlice("role", 0)?.summary.roleRun?.units[0];
     assert.equal(sliceUnit?.issues, issues);
-    assert.equal(store.detailSummary("role").roleRun?.units[0]?.issues, issues);
+    assert.equal(sliceUnit?.files, undefined);
+    const metaUnit = store.detailSummary("role").roleRun?.units[0];
+    assert.equal(metaUnit?.issues, issues);
+    assert.equal(metaUnit?.files, undefined);
     assert.ok((store.summary("role", false).roleRun?.units[0]?.issues?.length ?? 0) <= 200);
   } finally {
     await store.flush().catch(() => undefined);
@@ -2944,6 +3176,210 @@ test("删除会话会清掉挂起的退避重试", async () => {
   } finally {
     (fs.promises as unknown as { rename: typeof fs.promises.rename }).rename = originalRename;
     console.error = originalError;
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("patchWorkflow：合并 prl 状态，保留 skill/startedAt 并持久化", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "prl"));
+    store.setWorkflow("s1", "prl");
+    const before = store.require("s1");
+    const startedAt = before.workflow!.startedAt;
+    // 让 updatedAt 至少前进 1 毫秒，避免同一毫秒内看不出变更。
+    await new Promise((resolve) => setTimeout(resolve, 2));
+
+    const patched = store.patchWorkflow("s1", {
+      baseCommit: "abcdef1234567890",
+      prl: {
+        units: { "1": ["src/login.ts", "src/login.test.ts"] },
+        rounds: { "review_unit:1": 2, review_integration: 1 },
+      },
+    });
+
+    assert.equal(patched?.workflow?.skill, "prl");
+    assert.equal(patched?.workflow?.startedAt, startedAt);
+    assert.equal(patched?.workflow?.baseCommit, "abcdef1234567890");
+    assert.deepEqual(patched?.workflow?.prl, {
+      units: { "1": ["src/login.ts", "src/login.test.ts"] },
+      rounds: { "review_unit:1": 2, review_integration: 1 },
+    });
+    assert.notEqual(patched?.updatedAt, before.updatedAt);
+
+    await store.flush();
+    const reloaded = new Store(dataDir);
+    const persisted = reloaded.require("s1");
+    assert.equal(persisted.workflow?.startedAt, startedAt);
+    assert.equal(persisted.workflow?.baseCommit, "abcdef1234567890");
+    assert.deepEqual(persisted.workflow?.prl?.units, {
+      "1": ["src/login.ts", "src/login.test.ts"],
+    });
+    assert.deepEqual(persisted.workflow?.prl?.rounds, {
+      "review_unit:1": 2,
+      review_integration: 1,
+    });
+    await reloaded.flush();
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("prl 协作状态：新字段 round-trip，坏数据丢弃", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "prl"));
+    store.setWorkflow("s1", "prl");
+    store.patchWorkflow("s1", {
+      prl: {
+        units: { "1": ["src/a.ts"], "2": ["src/b.ts"] },
+        rounds: { "review_unit:1": 2, review_integration: 1 },
+        decomposed: true,
+        unitCount: 2,
+        verdicts: { "1": "pass", "2": "changes" },
+        stale: ["2"],
+      },
+    });
+    await store.flush();
+
+    const reloaded = new Store(dataDir);
+    const prl = reloaded.require("s1").workflow?.prl;
+    assert.deepEqual(prl, {
+      units: { "1": ["src/a.ts"], "2": ["src/b.ts"] },
+      rounds: { "review_unit:1": 2, review_integration: 1 },
+      verdicts: { "1": "pass", "2": "changes" },
+      stale: ["2"],
+      unitCount: 2,
+      decomposed: true,
+    });
+    await reloaded.flush();
+
+    // 直接改磁盘数据，覆盖新字段的非法值：只保留合法的部分。
+    const raw = readSession(dataDir, "s1");
+    (raw.workflow!.prl as unknown as Record<string, unknown>) = {
+      units: { "1": ["src/a.ts"] },
+      decomposed: "yes",
+      unitCount: 0,
+      verdicts: { "1": "pass", "2": "bogus", x: "pass" },
+      stale: ["1", "1", "0", "x", 2],
+    };
+    fs.writeFileSync(sessionFile(dataDir, "s1"), JSON.stringify(raw));
+    const repaired = new Store(dataDir).require("s1").workflow?.prl;
+    assert.deepEqual(repaired, {
+      units: { "1": ["src/a.ts"] },
+      verdicts: { "1": "pass" },
+      stale: ["1"],
+    });
+
+    // 越界的 units/verdicts/stale 按 unitCount 交叉校验丢弃，保持状态自洽。
+    const raw2 = readSession(dataDir, "s1");
+    (raw2.workflow!.prl as unknown as Record<string, unknown>) = {
+      units: { "1": ["src/a.ts"], "2": ["src/b.ts"], "99": ["src/z.ts"] },
+      decomposed: true,
+      unitCount: 1,
+      verdicts: { "1": "pass", "2": "pass", "99": "pass" },
+      stale: ["1", "2", "99"],
+    };
+    fs.writeFileSync(sessionFile(dataDir, "s1"), JSON.stringify(raw2));
+    const bounded = new Store(dataDir).require("s1").workflow?.prl;
+    assert.deepEqual(bounded, {
+      units: { "1": ["src/a.ts"] },
+      verdicts: { "1": "pass" },
+      stale: ["1"],
+      unitCount: 1,
+      decomposed: true,
+    });
+
+    // 损坏的极大 unitCount 直接丢弃，避免门禁按 1..unitCount 逐项检查阻塞事件循环。
+    const raw3 = readSession(dataDir, "s1");
+    (raw3.workflow!.prl as unknown as Record<string, unknown>) = {
+      units: { "1": ["src/a.ts"] },
+      decomposed: true,
+      unitCount: 1_000_000,
+      verdicts: { "1": "pass" },
+    };
+    fs.writeFileSync(sessionFile(dataDir, "s1"), JSON.stringify(raw3));
+    const capped = new Store(dataDir).require("s1").workflow?.prl;
+    assert.deepEqual(capped, {
+      units: { "1": ["src/a.ts"] },
+      verdicts: { "1": "pass" },
+      decomposed: true,
+    });
+
+    // summary 不下发 prl 内部状态和 baseCommit，只保留展示用的生命周期字段。
+    store.patchWorkflow("s1", {
+      baseCommit: "abcdef1234567890",
+      prl: { units: { "1": ["src/a.ts"] }, unitCount: 1, decomposed: true },
+    });
+    const summary = store.summary("s1", true);
+    assert.equal(summary.workflow?.skill, "prl");
+    assert.ok(summary.workflow?.startedAt);
+    assert.equal(summary.workflow?.prl, undefined);
+    assert.equal(summary.workflow?.baseCommit, undefined);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("patchWorkflow：没有 workflow 时不动普通对话", () => {
+  const dataDir = tempDir();
+  const store = new Store(dataDir);
+  try {
+    store.create(createInput("s1", "普通对话"));
+    const before = store.require("s1");
+    const result = store.patchWorkflow("s1", { baseCommit: "abcdef1" });
+    assert.equal(result?.workflow, undefined);
+    assert.equal(store.require("s1").updatedAt, before.updatedAt);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("新的 prl 工作流丢掉上一轮的 prl 状态", () => {
+  const dataDir = tempDir();
+  const store = new Store(dataDir);
+  try {
+    store.create(createInput("s1", "prl"));
+    store.setWorkflow("s1", "prl");
+    store.patchWorkflow("s1", {
+      prl: { units: { "1": ["src/a.ts"] }, rounds: { "review_unit:1": 3 } },
+    });
+    assert.ok(store.require("s1").workflow?.prl);
+
+    // 本轮结束时工作流带上 endedAt；再开始一轮 prl 会新建 workflow，不能继承旧状态。
+    store.stop("s1", "测试结束");
+    store.setWorkflow("s1", "prl");
+    const next = store.require("s1").workflow;
+    assert.equal(next?.skill, "prl");
+    assert.equal(next?.prl, undefined);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("beginRoleRun：记录运行起点的 baseCommit 并持久化", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("role", "角色团队"));
+    store.prepareRoleRun("role", roleTeam);
+    const begun = store.beginRoleRun("role", roleTeam, 2, "abcdef1234567890");
+    assert.equal(begun.workflow?.skill, "prl-role");
+    assert.equal(begun.workflow?.baseCommit, "abcdef1234567890");
+
+    await store.flush();
+    const reloaded = new Store(dataDir);
+    assert.equal(reloaded.require("role").workflow?.baseCommit, "abcdef1234567890");
+    await reloaded.flush();
+  } finally {
+    await store?.flush().catch(() => undefined);
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });

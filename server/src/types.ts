@@ -123,7 +123,10 @@ export function isReviewLevel(value: unknown): value is ReviewLevel {
   return typeof value === "string" && (REVIEW_LEVELS as readonly string[]).includes(value);
 }
 
-/** 主模型评审的时机：动作执行前 / 执行后（含失败）。 */
+/**
+ * 主模型评审的时机。历史记录可能为 before（旧版本执行前也评审）；
+ * 新评审恒为 after。
+ */
 export type ReviewPhase = "before" | "after";
 
 export interface ReviewMeta {
@@ -330,6 +333,14 @@ export interface RoleUnitState {
   issues?: string;
   /** 执行者最近一轮的自述摘要（截断）。 */
   executorSummary?: string;
+  /** 本单元负责的文件；子审核按它过滤 diff。旧数据没有。 */
+  files?: string[];
+  /** 接口契约或关键行为约束。旧数据没有。 */
+  contract?: string;
+  /** 验收标准。旧数据没有。 */
+  acceptance?: string;
+  /** 本单元不要碰的文件或不要引入的改动。旧数据没有。 */
+  avoid?: string;
 }
 
 /** 当前会话的 prl-role 运行状态；普通对话没有这个字段。 */
@@ -347,6 +358,8 @@ export interface RoleRunState {
   activeUnit?: number;
   /** 正在执行的角色最近调用的工具名。 */
   activeTool?: string;
+  /** 纯文本角色（agy / cursor）的进行中说明，例如「调用 agy 中」；没有工具名时展示。 */
+  activeMessage?: string;
   /** 编排前正在由执行模型只读探索代码。 */
   exploring?: boolean;
   /** 所有单元结束后正在做集成审核。 */
@@ -372,12 +385,39 @@ export interface RoleMessageMeta {
   model?: string;
 }
 
+/**
+ * prl 主模型协作跨重启保留的状态。正常工作流结束时只写 endedAt，这些字段
+ * 会保留到同一会话下一次新建 workflow；切换工作流或开启新一轮时整体替换。
+ * 旧会话没有这个字段。
+ */
+export interface PrlWorkflowState {
+  /** 拆解得到的单元文件清单：unitIndex（从 1 开始）→ 文件路径。 */
+  units?: Record<string, string[]>;
+  /** 服务端记录的真实评审调用次数：`review_unit:<unitIndex>` / `review_integration`。 */
+  rounds?: Record<string, number>;
+  /** 是否已完成需求拆解；未拆解时服务端拒绝单元/集成评审。 */
+  decomposed?: boolean;
+  /** 拆解出的工作单元数量；集成评审要求 1..unitCount 全部通过。 */
+  unitCount?: number;
+  /** 每个单元最近一次审核结论，键为单元下标的字符串形式。 */
+  verdicts?: Record<string, "pass" | "changes" | "unknown">;
+  /** 集成评审退回后需要重新 review_unit 的单元下标（字符串化）。 */
+  stale?: string[];
+}
+
 /** 一轮 prl/ser/plan/discuss 工作流；由发送区选择或消息末尾 token 触发。 */
 export interface WorkflowRun {
   skill: WorkflowSkill;
   startedAt: string;
   /** 本轮落定（成功/失败/停止）的时间；仍在跑时缺省。 */
   endedAt?: string;
+  /**
+   * 本轮工作流起点的 HEAD。prl / prl-role 的评审 diff 以它为基线，
+   * 避免执行者在流程中途 git commit 后评审看不到改动。旧会话没有。
+   */
+  baseCommit?: string;
+  /** prl 主模型协作的跨重启状态；其它工作流没有。 */
+  prl?: PrlWorkflowState;
 }
 
 export interface Subagent {
@@ -471,8 +511,11 @@ export interface PlannerState {
   round?: number;
 }
 
-/** prl 主模型协作里正在进行的节点。 */
-export type PlannerStage = "decompose" | "review_unit" | "review_integration";
+/**
+ * 主模型正在进行的节点：prl 的拆解 / 单元评审 / 集成评审，以及普通对话里
+ * 动作执行后的主模型评审。
+ */
+export type PlannerStage = "decompose" | "review_unit" | "review_integration" | "review";
 
 export interface SessionCore {
   id: string;
@@ -495,6 +538,11 @@ export interface SessionCore {
   executor?: Executor;
   /** 主模型正在规划当前消息；规划结束后清除。 */
   planning?: PlannerState;
+  /**
+   * 并行 consult 时全部活跃等待，按进入顺序排列；planning 是其中最后一项
+   * （最近开始的等待）。纯运行时状态，不跨重启保留。
+   */
+  plannings?: PlannerState[];
   /** 主模型评审动作的级别；缺省关闭，只有配置了执行模型时生效。 */
   reviewLevel?: ReviewLevel;
   cwd: string;
@@ -598,6 +646,11 @@ export interface SessionSummary {
   executor?: Executor;
   /** 主模型正在规划当前消息；运行中才可能出现。 */
   planning?: PlannerState;
+  /**
+   * 并行 consult 时全部活跃等待；旧版前端忽略这个字段，只看 planning
+   * （最近一次等待）。运行中才可能出现。
+   */
+  plannings?: PlannerState[];
   /** 主模型评审动作的级别；缺省视为 off。旧会话没有这个字段。 */
   reviewLevel?: ReviewLevel;
   phase: Phase;
