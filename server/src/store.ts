@@ -75,6 +75,9 @@ export interface CreateSessionInput {
   executor?: Executor;
   /** 主模型评审动作的级别；缺省关闭。 */
   reviewLevel?: ReviewLevel;
+  /** 新建会话时选择的 agent 档案。 */
+  agentId?: string;
+  agentName?: string;
   cwd: string;
   branch?: string;
   git: boolean;
@@ -102,6 +105,9 @@ export interface CreateBranchInput {
   executor?: Executor;
   /** 分叉时继承父会话的主模型评审级别。 */
   reviewLevel?: ReviewLevel;
+  /** 分叉时继承父会话的 agent 档案。 */
+  agentId?: string;
+  agentName?: string;
   cwd: string;
   branch?: string;
   git: boolean;
@@ -696,6 +702,8 @@ export class Store {
       effort: input.effort,
       ...(input.executor ? { executor: input.executor } : {}),
       ...(input.reviewLevel ? { reviewLevel: input.reviewLevel } : {}),
+      ...(input.agentId ? { agentId: input.agentId } : {}),
+      ...(input.agentId && input.agentName ? { agentName: input.agentName } : {}),
       cwd: input.cwd,
       branch: input.branch,
       git: input.git,
@@ -992,6 +1000,8 @@ export class Store {
       effort: input.effort,
       ...(input.executor ? { executor: input.executor } : {}),
       ...(input.reviewLevel ? { reviewLevel: input.reviewLevel } : {}),
+      ...(input.agentId ? { agentId: input.agentId } : {}),
+      ...(input.agentId && input.agentName ? { agentName: input.agentName } : {}),
       cwd: input.cwd,
       branch: input.branch,
       git: input.git,
@@ -2508,6 +2518,13 @@ function recover(session: SessionCore): SessionCore {
   // 评审级别来自磁盘，可能是旧版本或损坏数据；不合法就退回关闭。
   if (isReviewLevel(session.reviewLevel)) normalized.reviewLevel = session.reviewLevel;
   else delete normalized.reviewLevel;
+  // agent 字段来自磁盘：类型不对就丢弃，避免坏数据进入提示注入和列表标签。
+  if (typeof session.agentId !== "string" || !session.agentId) {
+    delete normalized.agentId;
+    delete normalized.agentName;
+  } else if (typeof session.agentName !== "string" || !session.agentName) {
+    delete normalized.agentName;
+  }
   delete (normalized as { advisor?: unknown }).advisor;
   delete (normalized as { agyAdvisor?: unknown }).agyAdvisor;
   // 回滚/分叉字段可能来自旧版本或手改损坏数据：逐项归一化，避免 sessionSdkIds
@@ -2989,6 +3006,8 @@ export function toSummary(session: SessionCore, detail: boolean): SessionSummary
     ...(session.executor ? { executor: session.executor } : {}),
     ...(session.planning ? { planning: session.planning } : {}),
     ...(session.reviewLevel ? { reviewLevel: session.reviewLevel } : {}),
+    ...(session.agentId ? { agentId: session.agentId } : {}),
+    ...(session.agentId && session.agentName ? { agentName: session.agentName } : {}),
     phase: session.phase,
     summary: session.summary,
     lastError: session.lastError,

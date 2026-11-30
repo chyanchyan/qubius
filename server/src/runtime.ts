@@ -367,6 +367,8 @@ export interface RunConfig {
   effort: Effort;
   /** 技能开关的版本；变化后下一轮要重启 query 才能应用新的过滤列表。 */
   skillsVersion?: number;
+  /** 提示上下文（agent 档案）的版本；变化后下一轮要重启 query 才能读到新指令。 */
+  contextVersion?: number;
   /** 本轮 query 启动时是否挂载了会话记忆；开关变化后同样需要重启。 */
   sessionMemoryEnabled?: boolean;
   /** 本轮 query 启动时绑定的执行模型（接口 id + 模型）；变化后需要重启。 */
@@ -856,6 +858,14 @@ export class Runtime {
         server: (session: SessionCore) => McpSdkServerConfigWithInstance;
       };
       /**
+       * 附加到系统提示的会话级上下文（agent 档案指令）。text 在每次启动 query 时读取；
+       * version 在内容来源变化时递增，用于让进行中的会话在下一轮重启 query。
+       */
+      promptContext?: {
+        text: (session: SessionCore) => string | undefined;
+        version: () => number;
+      };
+      /**
        * 会话标题总结器：首个成功轮次结束后异步调用一次，把占位标题换成
        * agent 总结出的文案。缺省（假运行/测试）时不生成。
        */
@@ -948,10 +958,13 @@ export class Runtime {
   private runConfigOutdated(config: RunConfig, session: SessionCore): boolean {
     const skillsChanged = this.deps.skills !== undefined
       && config.skillsVersion !== this.deps.skills.version();
+    const contextChanged = this.deps.promptContext !== undefined
+      && config.contextVersion !== this.deps.promptContext.version();
     const memoryEnabled = this.deps.sessionMemory?.enabled(session) === true;
     const executorReady = this.executorUsable(session.executor?.providerId);
     return runConfigChanged(config, session)
       || skillsChanged
+      || contextChanged
       || memoryEnabled !== (config.sessionMemoryEnabled === true)
       || executorReady !== (config.executorActive === true);
   }
@@ -2361,6 +2374,7 @@ export class Runtime {
       model: starting.model,
       effort: starting.effort,
       ...(this.deps.skills ? { skillsVersion: this.deps.skills.version() } : {}),
+      ...(this.deps.promptContext ? { contextVersion: this.deps.promptContext.version() } : {}),
       sessionMemoryEnabled: this.deps.sessionMemory?.enabled(starting) === true,
       executorKey: executorKey(starting.executor),
       executorActive: this.executorUsable(starting.executor?.providerId),
@@ -3103,10 +3117,14 @@ export class Runtime {
     // 每次启动 query 都带上索引：系统提示不会写进对话记录，query 空闲回收后
     // 重新启动时也能恢复；内容不变时仍能命中 prompt cache。
     const memoryIndex = sessionMemory ? sessionMemory.index(session) : undefined;
+    // agent 档案同样每次启动 query 都重新读取：系统提示不进对话记录，空闲回收或
+    // 档案被改后重启，才能拿到最新（或已被删除）的指令。
+    const agentContext = this.deps.promptContext?.text(session);
     const systemPromptAppend = [
       APPEND_PROMPT,
       sessionMemory ? SESSION_MEMORY_PROMPT_HINT : undefined,
       executorActive ? EXECUTOR_PROMPT_HINT : undefined,
+      agentContext,
       memoryIndex,
     ].filter(Boolean).join("\n\n");
     const mcpServers: Record<string, McpSdkServerConfigWithInstance> = {};

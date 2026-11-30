@@ -425,6 +425,9 @@ export interface Session {
   planning?: PlannerState;
   /** 主模型评审动作的级别；缺省视为 off。 */
   reviewLevel?: ReviewLevel;
+  /** 创建会话时选用的 agent 档案；普通会话没有这两个字段。 */
+  agentId?: string;
+  agentName?: string;
   phase: Phase;
   summary: string;
   lastError?: string;
@@ -1242,6 +1245,8 @@ export function createSession(projectId: string, body: {
   executor?: { providerId: string; model: string };
   /** 首轮的主模型评审级别；缺省关闭。 */
   reviewLevel?: ReviewLevel;
+  /** 选用的 agent 档案；服务端把它的指令注入系统提示，并在请求没给时用它的默认配置。 */
+  agentId?: string;
 }, signal?: AbortSignal): Promise<{ session: Session }> {
   return request(`/api/projects/${projectId}/sessions`, { method: "POST", body: JSON.stringify(body) }, signal, UPLOAD_TIMEOUT_MS);
 }

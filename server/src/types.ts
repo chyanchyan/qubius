@@ -508,6 +508,10 @@ export interface SessionCore {
   planning?: PlannerState;
   /** 主模型评审动作的级别；缺省关闭，只有配置了执行模型时生效。 */
   reviewLevel?: ReviewLevel;
+  /** 创建会话时选用的 agent 档案；档案之后被删除时只是不再注入指令，字段保留。 */
+  agentId?: string;
+  /** 创建时 agent 的名称快照，档案被删除或改名后列表仍有可读标签。 */
+  agentName?: string;
   cwd: string;
   branch?: string;
   git: boolean;
@@ -611,6 +615,9 @@ export interface SessionSummary {
   planning?: PlannerState;
   /** 主模型评审动作的级别；缺省视为 off。旧会话没有这个字段。 */
   reviewLevel?: ReviewLevel;
+  /** 选用的 agent 档案 id 与名称；普通会话没有这两个字段。 */
+  agentId?: string;
+  agentName?: string;
   phase: Phase;
   summary: string;
   lastError?: string;

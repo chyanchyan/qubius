@@ -1,0 +1,125 @@
+/* Agent 档案页：列表 + 内联编辑表单。颜色走全局变量，与技能页保持一致。 */
+
+.agents-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: calc(8px * var(--control-scale));
+  margin-bottom: calc(12px * var(--control-scale));
+}
+
+.agents-summary {
+  flex: 1;
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--fs-12);
+}
+
+.agent-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: calc(8px * var(--control-scale));
+}
+
+.agent-item {
+  display: flex;
+  flex-direction: column;
+  gap: calc(6px * var(--control-scale));
+  padding: calc(10px * var(--control-scale));
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--elev);
+}
+
+.agent-head {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: calc(8px * var(--control-scale));
+}
+
+.agent-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.agent-title h2 {
+  margin: 0;
+  font-size: var(--fs-13);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.agent-desc {
+  margin: calc(2px * var(--control-scale)) 0 0;
+  color: var(--muted);
+  font-size: var(--fs-12);
+  overflow-wrap: anywhere;
+}
+
+.agent-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: calc(6px * var(--control-scale));
+  color: var(--muted);
+  font-size: var(--fs-11);
+}
+
+.agent-preview {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--fs-12);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: calc(4.5em);
+  overflow: hidden;
+}
+
+.agent-form {
+  display: flex;
+  flex-direction: column;
+  gap: calc(10px * var(--control-scale));
+  padding: calc(10px * var(--control-scale));
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--elev);
+  margin-bottom: calc(12px * var(--control-scale));
+}
+
+.agent-form-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: calc(10px * var(--control-scale));
+}
+
+.agent-form-row .field {
+  flex: 1 1 calc(160px * var(--control-scale));
+  min-width: 0;
+}
+
+.agent-instructions {
+  width: 100%;
+  resize: vertical;
+  font-family: inherit;
+}
+
+.agent-counter {
+  align-self: flex-end;
+  color: var(--muted);
+  font-size: var(--fs-11);
+}
+
+.agent-counter[data-over="true"] {
+  color: var(--danger, #c0392b);
+}
+
+.agents-empty {
+  padding: calc(16px * var(--control-scale));
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  color: var(--muted);
+  text-align: center;
+}

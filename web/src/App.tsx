@@ -43,6 +43,7 @@ import {
 import { Approval } from "./components/Approval";
 import { BatchWatchPanel } from "./components/BatchWatchPanel";
 import { BranchBadge } from "./components/BranchBadge";
+import { getAgents, type AgentProfile } from "./api-agents";
 import { ChipSelect, type ChipSelectOption } from "./components/ChipSelect";
 import { ComposerConfig } from "./components/ComposerConfig";
 import { Composer } from "./components/Composer";
@@ -181,6 +182,9 @@ const SettingsPage = lazy(() =>
 );
 const OverviewPage = lazy(() =>
   import("./components/OverviewPage").then((module) => ({ default: module.OverviewPage })),
+);
+const AgentsPage = lazy(() =>
+  import("./components/AgentsPage").then((module) => ({ default: module.AgentsPage })),
 );
 const SkillsPage = lazy(() =>
   import("./components/SkillsPage").then((module) => ({ default: module.SkillsPage })),
@@ -744,6 +748,7 @@ export function App() {
     else if (path === "/deploy") setBaseTitle(`部署 · ${brand}`, 0, force);
     else if (path === "/settings") setBaseTitle(`设置 · ${brand}`, 0, force);
     else if (path === "/skills") setBaseTitle(`技能 · ${brand}`, 0, force);
+    else if (path === "/agents") setBaseTitle(`Agent · ${brand}`, 0, force);
     else if (project) setBaseTitle(`${project[1]} · ${brand}`, 0, force);
     else if (session) setBaseTitle(`对话 · ${brand}`, 0, force);
     else setBaseTitle(brand, 0, force);
@@ -762,6 +767,7 @@ export function App() {
   } else if (path === "/deploy") page = <DeployPage />;
   else if (path === "/settings") page = <SettingsPage />;
   else if (path === "/skills") page = <SkillsPage />;
+  else if (path === "/agents") page = <AgentsPage />;
   else if (path === "/terminal") {
     /* 明确关闭时不加载 TerminalPage（它一挂载就会请求 /api/terminal 并 404）；
        实例信息未知时仍渲染，兼容没有 terminal 字段的旧服务端。 */
@@ -775,12 +781,13 @@ export function App() {
   /* 只有低频页面是异步 chunk；error boundary 也只包它们。key 随 path 变化，
      切到别的路由时不会把旧的失败状态带过去；真正恢复仍靠刷新重新拿 index.html。 */
   const lazyRoute = path === "/overview" || path === "/deploy" || path === "/settings"
-    || path === "/skills" || path === "/terminal";
+    || path === "/skills" || path === "/agents" || path === "/terminal";
 
   /* 窄屏或字号放大时，次要导航入口收进这个菜单；字号按钮常驻顶栏，不在这里。 */
   const moreItems = [
     { id: "overview", label: "总览", onSelect: () => go("/overview") },
     ...(terminalEnabled === true ? [{ id: "terminal", label: "命令行", onSelect: openTerminal }] : []),
+    { id: "agents", label: "Agent", onSelect: () => go("/agents") },
     { id: "skills", label: "技能", onSelect: () => go("/skills") },
     { id: "deploy", label: "部署", onSelect: () => go("/deploy") },
     { id: "settings", label: "设置", onSelect: () => go("/settings") },
@@ -845,6 +852,7 @@ export function App() {
             {terminalEnabled === true && (
               <button className="nav-btn bar-secondary" data-on={path === "/terminal"} aria-current={path === "/terminal" ? "page" : undefined} onClick={openTerminal}>命令行</button>
             )}
+            <button className="nav-btn bar-secondary" data-on={path === "/agents"} aria-current={path === "/agents" ? "page" : undefined} onClick={() => go("/agents")}>Agent</button>
             <button className="nav-btn bar-secondary" data-on={path === "/skills"} aria-current={path === "/skills" ? "page" : undefined} onClick={() => go("/skills")}>技能</button>
             <button className="nav-btn bar-secondary" data-on={path === "/deploy"} aria-current={path === "/deploy" ? "page" : undefined} onClick={() => go("/deploy")}>部署</button>
             <button className="nav-btn bar-secondary" data-on={path === "/settings"} aria-current={path === "/settings" ? "page" : undefined} onClick={() => go("/settings")}>设置</button>
@@ -1404,6 +1412,9 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   const draft = useDraftPersistence(projectDraftKey(projectId), attachments.texts, attachments.restoreTexts);
   const prompt = draft.prompt;
   const setPrompt = draft.setPrompt;
+  /* 新建会话可选的 agent 档案；空串表示普通会话。加载失败只是没有这个选项，不影响新建。 */
+  const [agents, setAgents] = useState<AgentProfile[]>([]);
+  const [agentId, setAgentId] = useState("");
   const [providerId, setProviderId] = useState("");
   const [model, setModel] = useState("");
   const [effort, setEffort] = useState<Effort>("high");
@@ -1611,6 +1622,23 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         setError(reason.message);
         setErrorRetry(true);
       });
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    getAgents()
+      .then((data) => {
+        if (!active) return;
+        setAgents(data.agents);
+        // 已选的 agent 若在别处被删，退回普通会话，避免发送时被服务端 400 拒绝。
+        setAgentId((current) => (data.agents.some((item) => item.id === current) ? current : ""));
+      })
+      .catch(() => {
+        if (active) setAgents([]);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   async function onRestoreArchived(item: ArchivedSession) {
@@ -2189,6 +2217,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         workflow,
         ...(executor ? { executor } : {}),
         reviewLevel,
+        ...(agentId ? { agentId } : {}),
       });
       setPendingSessions((current) => current.filter((item) => item.id !== createdPending.id));
       /* 本地刚创建的会话与 GET 期间新增的会话同理：记录时间戳，避免在途的旧列表快照把它丢掉。 */
@@ -2211,7 +2240,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     } finally {
       setBusy(false);
     }
-  }, [executorModel, executorProviderId, settings, reviewLevel, attachments, draft.clearDraft, effort, go, model, projectId, prompt, providerId, reportActionError, setPrompt, workflowMode]);
+  }, [agentId, executorModel, executorProviderId, settings, reviewLevel, attachments, draft.clearDraft, effort, go, model, projectId, prompt, providerId, reportActionError, setPrompt, workflowMode]);
 
   /* 多模型对比：同一个 prompt/附件，按用户选的模型各建一个独立会话。
      这里只负责“建一个”，选择、逐个调用和汇总由 MultiModelRun 负责。 */
@@ -2295,6 +2324,25 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     if (executorModel && !executorModels.includes(executorModel)) {
       executorModelOptions.push({ value: executorModel, label: `${executorModel}（不可用）` });
     }
+    // 选 agent 只是用它的默认配置预填，之后仍可在下面的 chip 里再改；
+    // agent 的接口已被删除或是纯文本接口时保持当前配置，不报错。
+    const agentOptions: Array<{ value: string; label: string }> = [
+      { value: "", label: "不使用" },
+      ...agents.map((item) => ({ value: item.id, label: item.name })),
+    ];
+    const changeAgent = (nextId: string) => {
+      setAgentId(nextId);
+      const picked = agents.find((item) => item.id === nextId);
+      if (!picked) return;
+      const nextProvider = picked.providerId
+        ? settings?.providers.find((item) => item.id === picked.providerId && !isTextOnlyProviderKind(item.kind))
+        : undefined;
+      if (nextProvider) {
+        setProviderId(nextProvider.id);
+        setModel(picked.model && nextProvider.models.includes(picked.model) ? picked.model : nextProvider.models[0] ?? "");
+      }
+      if (picked.effort) setEffort(picked.effort);
+    };
     const changeExecutorProvider = (providerId: string) => {
       if (!providerId) {
         setExecutorProviderId("");
@@ -2326,6 +2374,15 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
           options={WORKFLOW_OPTIONS}
           onChange={(next) => setWorkflowMode(next as WorkflowSkill | "")}
         />
+        {agents.length > 0 && (
+          <ChipSelect
+            ariaLabel="Agent"
+            title="选用 agent 档案：它的指令会注入系统提示，默认接口、模型和思考强度会预填到这里"
+            value={agentId}
+            options={agentOptions}
+            onChange={changeAgent}
+          />
+        )}
         <div className="composer-config-inline">
           <ChipSelect
             ariaLabel="接口"
@@ -2393,6 +2450,9 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         <div className="composer-config-drawer">
           <ComposerConfig
             groups={[
+              ...(agents.length > 0
+                ? [{ label: "Agent", value: agentId, options: agentOptions, onChange: changeAgent }]
+                : []),
               {
                 label: "接口",
                 value: providerId,
@@ -2442,7 +2502,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         </div>
       </>
     );
-  }, [executorModel, executorProviderId, executorReady, providerOptions, modelOptions, providerId, model, effort, mainNeedsExecutor, project, projectId, prompt, reportActionError, settings, reviewLevel, workflowMode]);
+  }, [agents, agentId, executorModel, executorProviderId, executorReady, providerOptions, modelOptions, providerId, model, effort, mainNeedsExecutor, project, projectId, prompt, reportActionError, settings, reviewLevel, workflowMode]);
 
   /* 窄屏顶栏只留返回图标，其余入口收进「更多」，避免文字按钮把标题挤没。
      宽屏仍用原来的文字按钮，行为不变。 */

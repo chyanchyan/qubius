@@ -46,6 +46,7 @@ import {
 import type { EdgeActionDeps } from "./edge/actions.js";
 import { handleEdgeRequest } from "./edge/http.js";
 import { envFlag } from "./env.js";
+import type { AgentStore } from "./agents.js";
 import { handleFeatureRoutes } from "./feature-routes.js";
 import { GitActionBusyError, withGitAction } from "./git-lock.js";
 import { fetchGithubVersion } from "./github-version.js";
@@ -492,6 +493,8 @@ export function createAppServer(options: {
   /** cursor 登录编排；未注入时登录接口返回 503。 */
   cursorLogin?: CursorLoginManager;
   batchWatches?: BatchWatchManager;
+  /** agent 档案存储；未注入时 /api/agents 返回 503，新建会话也不能选 agent。 */
+  agents?: AgentStore;
   /** 配置文件不存在（冷启动）时为 true，部署页据此引导填写。 */
   setupRequired?: boolean;
   /** 公网入口依赖注入（测试）；生产使用默认实现。 */
@@ -2183,6 +2186,7 @@ export function createAppServer(options: {
       runtime,
       settings: ctx.settings,
       batchWatches: ctx.batchWatches,
+      agents: ctx.agents,
       readJson,
       sendJson,
     });
@@ -2201,19 +2205,37 @@ export function createAppServer(options: {
 export async function createSession(
   project: ProjectConfig,
   body: unknown,
-  ctx: { config: AppConfig; store: Store; runtime: Runtime; settings: { current: StoredSettings } },
+  ctx: {
+    config: AppConfig;
+    store: Store;
+    runtime: Runtime;
+    settings: { current: StoredSettings };
+    agents?: AgentStore;
+  },
 ) {
   const info = await describeProject(project);
   if (!info.available) throw new HttpError(400, "项目目录不存在");
   const input = readPrompt(body);
   const prompt = input.text;
   const record = asRecord(body);
-  const effort = record.effort === undefined ? ctx.settings.current.effort : record.effort;
+  // agent 档案：先校验存在，再把它的默认配置当作「请求没给时」的回退值。
+  if (record.agentId !== undefined && record.agentId !== null && typeof record.agentId !== "string") {
+    throw new HttpError(400, "agentId 必须是字符串");
+  }
+  const agentId = typeof record.agentId === "string" ? record.agentId.trim() : "";
+  const agent = agentId ? ctx.agents?.get(agentId) : undefined;
+  if (agentId && !agent) throw new HttpError(400, "找不到所选的 agent");
+  const requestedProviderId = typeof record.providerId === "string" ? record.providerId.trim() : "";
+  const requestedModel = typeof record.model === "string" ? record.model.trim() : "";
+  const effort = record.effort === undefined
+    ? (agent?.effort ?? ctx.settings.current.effort)
+    : record.effort;
   if (!isEffort(effort)) throw new HttpError(400, "effort 必须是 low、medium、high、xhigh 或 max");
-  const providerId = typeof record.providerId === "string" ? record.providerId.trim() : "";
+  const providerId = requestedProviderId || agent?.providerId || "";
   const provider = findProvider(ctx.settings.current, providerId);
   if (!provider) throw new HttpError(400, "先选择一套接口配置");
-  const model = typeof record.model === "string" ? record.model.trim() : "";
+  // agent 的默认模型只对它自己的接口有意义；请求换了接口就不能套用。
+  const model = requestedModel || (providerId === agent?.providerId ? agent?.model ?? "" : "");
   if (!provider.models.includes(model)) throw new HttpError(400, "模型不在这套配置里");
   // 主模型可以是纯文本问答接口；此时必须再选一个能调用工具的执行模型。
   const executor = readExecutor(
@@ -2335,6 +2357,7 @@ export async function createSession(
     effort,
     ...(executor ? { executor } : {}),
     ...(reviewLevel ? { reviewLevel } : {}),
+    ...(agent ? { agentId: agent.id, agentName: agent.name } : {}),
     cwd,
     branch,
     git: info.git,
@@ -2949,6 +2972,8 @@ async function forkSession(
         effort: latest.effort,
         ...(latest.executor ? { executor: latest.executor } : {}),
         ...(latest.reviewLevel ? { reviewLevel: latest.reviewLevel } : {}),
+        ...(latest.agentId ? { agentId: latest.agentId } : {}),
+        ...(latest.agentId && latest.agentName ? { agentName: latest.agentName } : {}),
         cwd,
         branch,
         git: info.git,

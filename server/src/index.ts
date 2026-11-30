@@ -23,6 +23,7 @@ import { mergeProjectLists, readProjectsFile } from "./project-source.js";
 import type { AuthTokenState } from "./credential-reset.js";
 import { ArchiveSweeper } from "./retention.js";
 import { Runtime } from "./runtime.js";
+import { AgentStore, createAgentPromptContext } from "./agents.js";
 import { ScheduleRunner, ScheduleStore } from "./schedules.js";
 import { defaultSdkConfigDir } from "./sdk-files.js";
 import {
@@ -252,6 +253,13 @@ const fake = envFlag("QUBIUS_FAKE_AGENT");
 if (fake) {
   console.warn("QUBIUS_FAKE_AGENT=1（或 REMOTE_CODER_FAKE_AGENT=1），对话不会调用模型");
 }
+// agent 档案文件损坏时不能拖垮整个服务：记录错误并禁用 agent 功能。
+let agentStore: AgentStore | undefined;
+try {
+  agentStore = new AgentStore(config.dataDir);
+} catch (error) {
+  console.error("[agents] 初始化 agent 档案失败，agent 功能不可用:", error);
+}
 // 技能开关与来源域发现共用同一个 store；HTTP 改开关，运行时在下一轮 query 里读过滤列表。
 const skillStore = new SkillSettings(config.dataDir);
 const claudeConfigDir = defaultSdkConfigDir();
@@ -325,6 +333,8 @@ const runtime = new Runtime(store, {
     }),
     version: () => skillStore.version,
   },
+  // agent 档案指令：只有会话选过 agent 且档案仍存在时才注入。
+  ...(agentStore ? { promptContext: createAgentPromptContext(agentStore) } : {}),
   // 「普通对话」可以回忆其他未归档会话；默认关闭，设置页开启后下一轮生效。
   sessionMemory: {
     enabled: (session) => settings.current.sessionMemory === true
@@ -447,6 +457,7 @@ const server = createAppServer({
   agyLogin,
   cursorLogin,
   batchWatches: batchWatchManager,
+  ...(agentStore ? { agents: agentStore } : {}),
   setupRequired,
   configFile,
   ...(authTokenSource ? { authTokenSource } : {}),

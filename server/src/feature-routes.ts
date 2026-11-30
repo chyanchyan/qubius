@@ -1,4 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { handleAgentRoutes } from "./agents-http.js";
+import type { AgentStore } from "./agents.js";
 import { handleBatchWatchRoutes, type BatchWatchManager } from "./batch-watch.js";
 import type { AppConfig } from "./config.js";
 import { handleDiffCommentRoutes } from "./diff-comments.js";
@@ -26,6 +28,7 @@ export interface FeatureContext {
   runtime: Runtime;
   settings: { current: StoredSettings };
   batchWatches?: BatchWatchManager;
+  agents?: AgentStore;
   readJson: (req: IncomingMessage) => Promise<unknown>;
   sendJson: (res: ServerResponse, status: number, body: unknown) => void;
 }
@@ -42,6 +45,7 @@ const HANDLERS: FeatureHandler[] = [
   handlePullRequestRoutes,
   handleMultiModelGroupRoutes,
   handleBatchWatchRoutes,
+  handleAgentRoutes,
 ];
 
 export async function handleFeatureRoutes(ctx: FeatureContext): Promise<FeatureResult | null> {
