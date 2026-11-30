@@ -264,6 +264,7 @@ export class Store {
           || recovered.messages.length !== (parsed.messages?.length ?? 0)
           || recovered.pinned !== parsed.pinned
           || recovered.runEndedAt !== parsed.runEndedAt
+          || Boolean(parsed.planning)
           || recovered.lastSdkUuid !== parsed.lastSdkUuid
           || recovered.newSdkSession !== parsed.newSdkSession
           || forkedSdkIdsNeedPersist(parsed.forkedSdkIds, recovered.forkedSdkIds)
@@ -1109,7 +1110,14 @@ export class Store {
    */
   appendPlanMessage(
     id: string,
-    input: { text: string; providerId: string; providerName: string; model: string },
+    input: {
+      text: string;
+      providerId: string;
+      providerName: string;
+      model: string;
+      /** 这次规划调用的真实用量；纯文本 CLI 不返回时为 undefined。 */
+      usage?: TokenUsage;
+    },
   ): SessionCore {
     const current = this.require(id);
     const now = new Date().toISOString();
@@ -1123,12 +1131,49 @@ export class Store {
       model: input.model,
       providerId: input.providerId,
       providerName: input.providerName,
+      ...(input.usage ? { usage: input.usage } : {}),
     };
     return this.commit({
       ...current,
       messages: limitTranscript([...current.messages, item]),
       updatedAt: now,
     });
+  }
+
+  /**
+   * 主模型开始规划：写入一个运行时状态，前端据此显示「规划中 · 已等待」。
+   * 规划通常是一次非流式调用，期间没有 transcript 变化，没有这个状态界面
+   * 会像卡住一样完全没有反馈。
+   */
+  beginPlanning(
+    id: string,
+    planner: { providerId: string; providerName: string; model: string },
+  ): SessionCore {
+    const current = this.require(id);
+    const now = new Date().toISOString();
+    return this.commit({
+      ...current,
+      planning: { startedAt: now, ...planner },
+      updatedAt: now,
+    });
+  }
+
+  /** 规划结束（成功、失败或停止）：清除运行时状态。 */
+  endPlanning(id: string): void {
+    const current = this.get(id);
+    if (!current?.planning) return;
+    const next = { ...current };
+    delete next.planning;
+    this.commit(next);
+  }
+
+  /**
+   * 主模型的规划是整块返回的，没有流式增量：按规划起止时间把输出 token
+   * 均摊进速度计，顶栏得到的是这段规划的平均速度，而不是到达瞬间的尖峰。
+   */
+  notePlanOutput(id: string, text: string, startedAt: number, endedAt = Date.now()): void {
+    if (!text) return;
+    this.meter(id).noteSpan(text, startedAt, endedAt);
   }
 
   /**
@@ -2220,6 +2265,9 @@ function recover(session: SessionCore): SessionCore {
   const executor = validExecutor(session.executor);
   if (executor) normalized.executor = executor;
   else delete normalized.executor;
+  // 规划状态只属于上一个进程的那次调用：重启后调用已经不存在，必须清掉，
+  // 否则界面会一直显示「规划中」。
+  delete normalized.planning;
   delete (normalized as { advisor?: unknown }).advisor;
   delete (normalized as { agyAdvisor?: unknown }).agyAdvisor;
   // 回滚/分叉字段可能来自旧版本或手改损坏数据：逐项归一化，避免 sessionSdkIds
@@ -2697,6 +2745,7 @@ export function toSummary(session: SessionCore, detail: boolean): SessionSummary
     model: session.model,
     effort: session.effort,
     ...(session.executor ? { executor: session.executor } : {}),
+    ...(session.planning ? { planning: session.planning } : {}),
     phase: session.phase,
     summary: session.summary,
     lastError: session.lastError,

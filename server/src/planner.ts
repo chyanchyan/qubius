@@ -2,7 +2,7 @@ import { query } from "@anthropic-ai/claude-agent-sdk";
 import { callAgyText, type AgyTextDeps } from "./agy.js";
 import { callCursorText, type CursorTextDeps } from "./cursor.js";
 import { createSdkDiscussant } from "./discussion.js";
-import type { Effort, ProviderKind } from "./types.js";
+import type { Effort, ProviderKind, TokenUsage } from "./types.js";
 
 /**
  * 普通对话里的「主模型规划」。
@@ -39,7 +39,13 @@ export interface PlannerConsultInput {
   signal: AbortSignal;
 }
 
-export type PlannerConsult = (input: PlannerConsultInput) => Promise<string>;
+/** 规划结果；纯文本 CLI 可能带回真实 usage（agy / cursor），没有时省略。 */
+export interface PlannerConsultResult {
+  text: string;
+  usage?: TokenUsage;
+}
+
+export type PlannerConsult = (input: PlannerConsultInput) => Promise<PlannerConsultResult>;
 
 export interface PlannerConsultOptions {
   providerId: string;
@@ -73,7 +79,7 @@ export function createPlannerConsult(options: PlannerConsultOptions): PlannerCon
         timeoutMs: PLANNER_TIMEOUT_MS,
         signal: input.signal,
       });
-      return result.text;
+      return { text: result.text, ...(result.usage ? { usage: result.usage } : {}) };
     };
   }
   if (options.providerKindOf?.(options.providerId) === "cursor") {
@@ -86,7 +92,7 @@ export function createPlannerConsult(options: PlannerConsultOptions): PlannerCon
         signal: input.signal,
         ...(options.apiKey !== undefined ? { apiKey: options.apiKey } : {}),
       });
-      return result.text;
+      return { text: result.text, ...(result.usage ? { usage: result.usage } : {}) };
     };
   }
   const discussant = createSdkDiscussant({
@@ -94,21 +100,24 @@ export function createPlannerConsult(options: PlannerConsultOptions): PlannerCon
     ...(options.queryFn ? { queryFn: options.queryFn } : {}),
     timeoutMs: PLANNER_TIMEOUT_MS,
   });
-  return (input) => discussant({
-    participant: {
-      name: options.providerName,
-      providerId: options.providerId,
-      providerName: options.providerName,
-      model: options.model,
-      effort: options.effort,
-    },
-    kind: "answer",
-    round: 1,
-    systemPrompt: input.systemPrompt,
-    prompt: input.prompt,
-    cwd: options.cwd,
-    signal: input.signal,
-  });
+  return async (input) => {
+    const text = await discussant({
+      participant: {
+        name: options.providerName,
+        providerId: options.providerId,
+        providerName: options.providerName,
+        model: options.model,
+        effort: options.effort,
+      },
+      kind: "answer",
+      round: 1,
+      systemPrompt: input.systemPrompt,
+      prompt: input.prompt,
+      cwd: options.cwd,
+      signal: input.signal,
+    });
+    return { text };
+  };
 }
 
 /** 把对话上下文和当前请求拼成主模型的输入。 */

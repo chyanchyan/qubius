@@ -352,7 +352,7 @@ export function TaskRail({ session }: { session: Session }) {
         aria-controls={open ? bodyId : undefined}
         onClick={() => setRail({ sessionId: session.id, open: !open, showAll })}
       >
-        <span className="task-rail-title">后台任务 {tasks.length}</span>
+        <span className="task-rail-title" title="本会话累计的后台任务">后台任务 {tasks.length}</span>
         <span className="task-rail-running" data-active={runningCount > 0 ? "true" : undefined}>
           {runningCount} 个运行中
         </span>

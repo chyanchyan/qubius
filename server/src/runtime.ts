@@ -38,6 +38,7 @@ import {
   plannerErrorMessage,
   PLANNER_SYSTEM_PROMPT,
   plannerPrompt,
+  type PlannerConsultResult,
 } from "./planner.js";
 import { claudeConnection, claudeEnv } from "./endpoint.js";
 import { decideTool, denyMessage, type PermissionLevel } from "./permissions.js";
@@ -649,7 +650,7 @@ export class Runtime {
         prompt: string;
         context?: string;
         signal: AbortSignal;
-      }) => Promise<string>;
+      }) => Promise<string | PlannerConsultResult>;
       /** 按 providerId 查接口类型；agy / cursor 绑定的只读角色审核 prompt 不承诺工具。 */
       providerKindOf?: (providerId: string) => ProviderKind;
       /** 接口配置是否仍然存在；执行模型接口被删除后下一轮要重启 query。 */
@@ -2130,6 +2131,10 @@ export class Runtime {
       item.text.trim(),
       item.images.length > 0 ? `（用户随消息附带了 ${item.images.length} 张图片；你只能看到文字说明。）` : undefined,
     ].filter(Boolean).join("\n\n");
+    // 规划是一次非流式调用：先写运行时状态，让界面显示「规划中 · 已等待」，
+    // 结束时（无论成功、失败还是停止）在 finally 里清掉。
+    const startedAt = Date.now();
+    this.store.beginPlanning(id, planner);
     try {
       const raw = this.deps.planner
         ? await this.deps.planner({ session, prompt: request, context, signal })
@@ -2147,10 +2152,22 @@ export class Runtime {
           prompt: plannerPrompt(request, context),
           signal,
         });
-      const plan = raw.trim();
+      const result = typeof raw === "string" ? { text: raw } : raw;
+      const plan = result.text.trim();
       if (!plan) throw new Error("主模型没有返回计划内容");
       if (!this.store.get(id)) return undefined;
-      this.store.appendPlanMessage(id, { text: plan, ...planner });
+      // 非流式输出：按这次规划的实际耗时均摊进速度计，顶栏能看到平均速度；
+      // usage 写进计划条目，本轮用量和按接口统计都能算进规划调用。
+      this.store.notePlanOutput(id, plan, startedAt);
+      // 有些接口会回一个全 0 的 usage 占位；不要把它当成一次真实用量写进记录。
+      const usage = result.usage && Object.values(result.usage).some((value) => value > 0)
+        ? result.usage
+        : undefined;
+      this.store.appendPlanMessage(id, {
+        text: plan,
+        ...planner,
+        ...(usage ? { usage } : {}),
+      });
       return executorPlanInstruction(plan, planner);
     } catch (error) {
       // 用户停止时直接让 generator 收尾，不再把消息交给执行模型。
@@ -2163,6 +2180,8 @@ export class Runtime {
         });
       }
       return executorPlanFailureInstruction(detail);
+    } finally {
+      this.store.endPlanning(id);
     }
   }
 

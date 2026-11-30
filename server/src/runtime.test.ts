@@ -459,6 +459,57 @@ test("preparePrompt：有执行模型时先写主模型计划，并把它交给�
   }
 });
 
+test("preparePrompt：规划期间暴露 planning 状态，结束后清除并记录规划用量", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: (providerId) => providerId === "exec1",
+      planner: async () => {
+        await gate;
+        return {
+          text: "先读 a.ts，再改 b.ts。",
+          usage: { input: 1200, output: 340, cacheRead: 0, cacheWrite: 0 },
+        };
+      },
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    const pending = preparePromptOf(runtime)("s1", {
+      id: "p1",
+      createdAt: new Date().toISOString(),
+      text: "改一下登录",
+      images: [],
+    }, undefined, new AbortController().signal);
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const during = store.summary("s1");
+    assert.equal(during.planning?.model, "model-x");
+    assert.equal(during.planning?.providerName, "服务商");
+    assert.ok(Date.parse(during.planning?.startedAt ?? "") > 0);
+
+    release();
+    await pending;
+    assert.equal(store.summary("s1").planning, undefined);
+    const plan = store.require("s1").messages.find((item) => item.kind === "plan");
+    assert.ok(plan);
+    assert.deepEqual(plan.usage, { input: 1200, output: 340, cacheRead: 0, cacheWrite: 0 });
+    // 规划输出按耗时均摊进速度计，顶栏能显示这次规划的平均速度。
+    assert.ok((store.summary("s1").tokensPerSecond ?? 0) > 0);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("preparePrompt：规划失败时仍交给执行模型，并在记录里写明原因", async () => {
   const dataDir = tempDir();
   try {

@@ -1691,6 +1691,30 @@ test("流式增量计入实时输出速度：子 agent 增量同样计入，重�
   }
 });
 
+test("规划状态进入摘要，落盘后重启加载会清除", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "做点事"));
+    store.beginPlanning("s1", { providerId: "p1", providerName: "主模型", model: "m1" });
+    const summary = store.summary("s1");
+    assert.equal(summary.planning?.providerName, "主模型");
+    assert.equal(summary.planning?.model, "m1");
+    await store.flush();
+
+    // 进程重启后那次规划调用已经不存在：加载时清掉运行时状态并落盘。
+    const reopened = new Store(dataDir);
+    assert.equal(reopened.summary("s1").planning, undefined);
+    await reopened.flush();
+    const saved = readSession(dataDir, "s1") as SessionCore;
+    assert.equal(saved.planning, undefined);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("子 agent 的完整输出按生成区间计入速度，主线程完整消息不重复计数", async () => {
   const dataDir = tempDir();
   let store: Store | undefined;

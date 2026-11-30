@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { activeDiscussionModel, currentTurnModel, currentTurnUsage, formatTurnUsageLabel } from "./turn-usage";
+import {
+  activeDiscussionModel,
+  currentTurnModel,
+  currentTurnUsage,
+  formatPlanningElapsed,
+  formatTurnUsageLabel,
+} from "./turn-usage";
 import type { DiscussionParticipant, TokenUsage, Transcript } from "./api";
 
 function user(text: string): Transcript {
@@ -108,6 +114,31 @@ test("currentTurnModel：不拿上一轮的模型", () => {
 test("currentTurnModel：没有带 model 的条目时返回 undefined", () => {
   assert.equal(currentTurnModel([]), undefined);
   assert.equal(currentTurnModel([user("继续"), thinking("先想想")]), undefined);
+});
+
+test("currentTurnModel：跳过主模型计划，返回实际执行模型的条目", () => {
+  const messages = [
+    user("改一下"),
+    { id: "p1", role: "assistant", kind: "plan", text: "计划", model: "gemini-4-neon" } as Transcript,
+    { id: "a1", role: "assistant", text: "开始执行", model: "deepseek-flash" } as Transcript,
+  ];
+  assert.equal(currentTurnModel(messages), "deepseek-flash");
+  // 只有计划、执行模型还没输出时，不要误报主模型。
+  const planningOnly = [
+    user("改一下"),
+    { id: "p1", role: "assistant", kind: "plan", text: "计划", model: "gemini-4-neon" } as Transcript,
+  ];
+  assert.equal(currentTurnModel(planningOnly), undefined);
+});
+
+test("formatPlanningElapsed：60 秒内显示秒，之后显示分秒，非法时间返回 undefined", () => {
+  const start = "2026-01-02T12:00:00.000Z";
+  const at = (ms: number) => Date.parse(start) + ms;
+  assert.equal(formatPlanningElapsed(start, at(0)), "0s");
+  assert.equal(formatPlanningElapsed(start, at(12_000)), "12s");
+  assert.equal(formatPlanningElapsed(start, at(60_000)), "1m 00s");
+  assert.equal(formatPlanningElapsed(start, at(126_000)), "2m 06s");
+  assert.equal(formatPlanningElapsed("garbage", at(0)), undefined);
 });
 
 test("activeDiscussionModel：讨论运行中显示当前发言者的模型", () => {

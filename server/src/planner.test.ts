@@ -89,7 +89,7 @@ test("createPlannerConsult：agy 接口走严格纯文本 CLI", async () => {
     },
   });
 
-  const text = await consult({
+  const { text } = await consult({
     systemPrompt: PLANNER_SYSTEM_PROMPT,
     prompt: "这个方案有什么风险？",
     signal: signal(),
@@ -100,6 +100,40 @@ test("createPlannerConsult：agy 接口走严格纯文本 CLI", async () => {
   assert.deepEqual(captured.argv.slice(-2), ["--model", "gemini-4-neon-high"]);
   const payload = JSON.parse(captured.stdin) as { message: { content: string } };
   assert.equal(payload.message.content, `${PLANNER_SYSTEM_PROMPT}\n\n这个方案有什么风险？`);
+});
+
+test("createPlannerConsult：agy 返回的用量随结果带回", async () => {
+  const consult = createPlannerConsult({
+    providerId: "agy1",
+    providerName: "Antigravity",
+    model: "gemini-4-neon-high",
+    effort: "high",
+    cwd: "/tmp/session",
+    providerKindOf: () => "agy",
+    credential: () => ({ apiKey: "", baseUrl: "" }),
+    agy: {
+      findAgy: () => "/opt/agy",
+      runner: runner({
+        stdout: stdoutOf([{
+          event: "result",
+          result: {
+            status: "SUCCESS",
+            response: "先补测试再改实现",
+            usage: { input_tokens: 1200, output_tokens: 340, cache_read_tokens: 50 },
+          },
+        }]),
+      }),
+    },
+  });
+
+  const result = await consult({
+    systemPrompt: PLANNER_SYSTEM_PROMPT,
+    prompt: "这个方案有什么风险？",
+    signal: signal(),
+  });
+
+  assert.equal(result.text, "先补测试再改实现");
+  assert.deepEqual(result.usage, { input: 1200, output: 340, cacheRead: 50, cacheWrite: 0 });
 });
 
 test("createPlannerConsult：cursor 接口走 cursor-agent 纯文本调用", async () => {
@@ -131,7 +165,7 @@ test("createPlannerConsult：cursor 接口走 cursor-agent 纯文本调用", asy
     },
   });
 
-  const text = await consult({
+  const { text } = await consult({
     systemPrompt: PLANNER_SYSTEM_PROMPT,
     prompt: "这个方案有什么风险？",
     signal: signal(),
@@ -163,7 +197,7 @@ test("createPlannerConsult：普通接口走一次无工具的 SDK 调用", asyn
     }),
   });
 
-  const text = await consult({
+  const { text } = await consult({
     systemPrompt: PLANNER_SYSTEM_PROMPT,
     prompt: "这个方案有什么风险？",
     signal: signal(),

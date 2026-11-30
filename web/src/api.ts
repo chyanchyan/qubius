@@ -360,6 +360,15 @@ export interface Executor {
   model: string;
 }
 
+/** 主模型正在规划当前消息；服务端只在本轮运行期间下发。 */
+export interface PlannerState {
+  /** 规划开始时间，ISO 8601。 */
+  startedAt: string;
+  providerId: string;
+  providerName: string;
+  model: string;
+}
+
 export interface Session {
   id: string;
   projectId: string;
@@ -370,6 +379,8 @@ export interface Session {
   effort: Effort;
   /** 可选的执行模型；主模型是纯文本接口时必填。 */
   executor?: Executor;
+  /** 主模型正在规划当前消息；规划结束后省略。 */
+  planning?: PlannerState;
   phase: Phase;
   summary: string;
   lastError?: string;

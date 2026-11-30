@@ -7,8 +7,8 @@ import {
   countRunningAgents,
   mergeAttentionSessions,
   needsAttention,
+  SPEED_HOLD_MS,
   sumTokenSpeed,
-  TOKEN_RATE_WINDOW_MS,
 } from "./global-attention";
 
 const NOW = Date.parse("2026-01-02T12:00:00.000Z");
@@ -135,7 +135,7 @@ test("归档恢复：清掉删除墓碑后同 id 可以重新合并进来", () =
   assert.equal(merged.get("restored")?.id, "restored");
 });
 
-test("sumTokenSpeed 汇总各会话速度，并按窗口线性衰减到 0", () => {
+test("sumTokenSpeed 汇总各会话速度，并在保持期内线性衰减到 0", () => {
   const speed = (tokensPerSecond: number | undefined, ageMs: number) => ({
     updatedAt: new Date(NOW - ageMs).toISOString(),
     tokensPerSecond,
@@ -144,10 +144,10 @@ test("sumTokenSpeed 汇总各会话速度，并按窗口线性衰减到 0", () =
   assert.equal(sumTokenSpeed([], NOW), 0);
   // 刚更新过的两个会话直接相加。
   assert.equal(sumTokenSpeed([speed(30, 0), speed(12, 0)], NOW), 42);
-  // 半个窗口前：线性衰减到一半。
-  assert.equal(sumTokenSpeed([speed(40, TOKEN_RATE_WINDOW_MS / 2)], NOW), 20);
-  // 超过窗口视为停止输出。
-  assert.equal(sumTokenSpeed([speed(40, TOKEN_RATE_WINDOW_MS)], NOW), 0);
+  // 半个保持期前：线性衰减到一半。
+  assert.equal(sumTokenSpeed([speed(40, SPEED_HOLD_MS / 2)], NOW), 20);
+  // 超过保持期视为停止输出。
+  assert.equal(sumTokenSpeed([speed(40, SPEED_HOLD_MS)], NOW), 0);
   // 没有速度、非法值或无效时间都不计入。
   assert.equal(sumTokenSpeed([
     speed(undefined, 0),

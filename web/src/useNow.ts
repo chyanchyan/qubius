@@ -8,6 +8,9 @@ export function useNow(intervalMs = 30_000): number {
     const tick = () => {
       if (document.visibilityState === "visible") setNow(Date.now());
     };
+    // 间隔变化（例如进入规划时切到每秒）要立刻对齐一次，否则会沿用切换前
+    // 可能已经过时几十秒的值。
+    tick();
     const timer = window.setInterval(tick, intervalMs);
     document.addEventListener("visibilitychange", tick);
     return () => {

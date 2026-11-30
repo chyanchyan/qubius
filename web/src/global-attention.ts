@@ -82,8 +82,15 @@ export function mergeAttentionSessions(
   return merged;
 }
 
-/** 服务端的实时速度按 2 秒滑动窗口计算；客户端用同一窗口把最后值衰减到 0。 */
+/** 服务端的实时速度按 2 秒滑动窗口计算。 */
 export const TOKEN_RATE_WINDOW_MS = 2_000;
+
+/**
+ * 客户端保留最后一次速度的时长。服务端输出一停就不再补发 0，2 秒窗口会让
+ * 顶栏在工具执行、换段思考的空隙里频繁闪断；这里把最后速度再保持 5 秒并
+ * 线性衰减，观感上稳定得多，同时停止输出后仍会自然归零。
+ */
+export const SPEED_HOLD_MS = 5_000;
 
 type SpeedSession = Pick<Session, "updatedAt" | "tokensPerSecond">;
 
@@ -102,9 +109,9 @@ export function sumTokenSpeed(sessions: Iterable<SpeedSession>, now = Date.now()
     const updatedAt = Date.parse(session.updatedAt);
     if (!Number.isFinite(updatedAt)) continue;
     const age = now - updatedAt;
-    if (age >= TOKEN_RATE_WINDOW_MS) continue;
-    // 服务端算的是窗口平均值；窗口内剩余的比例按线性衰减近似。
-    total += age <= 0 ? rate : rate * (1 - age / TOKEN_RATE_WINDOW_MS);
+    if (age >= SPEED_HOLD_MS) continue;
+    // 服务端算的是 2 秒窗口平均值；停顿后的保持期内按线性衰减近似。
+    total += age <= 0 ? rate : rate * (1 - age / SPEED_HOLD_MS);
   }
   return total;
 }
@@ -183,7 +190,7 @@ export function useGlobalAttention(): GlobalAttention {
       const rate = session.tokensPerSecond;
       if (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0) continue;
       const updatedAt = Date.parse(session.updatedAt);
-      if (Number.isFinite(updatedAt) && now - updatedAt < TOKEN_RATE_WINDOW_MS) {
+      if (Number.isFinite(updatedAt) && now - updatedAt < SPEED_HOLD_MS) {
         active = true;
         break;
       }

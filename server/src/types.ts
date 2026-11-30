@@ -399,6 +399,18 @@ export interface Executor {
   model: string;
 }
 
+/**
+ * 主模型正在为当前消息做规划。纯运行时状态，不跨重启保留：进程重启后
+ * 规划调用已经不存在，recover 会清掉它。
+ */
+export interface PlannerState {
+  /** 规划开始时间，ISO 8601；前端据此显示已等待时长。 */
+  startedAt: string;
+  providerId: string;
+  providerName: string;
+  model: string;
+}
+
 export interface SessionCore {
   id: string;
   projectId: string;
@@ -418,6 +430,8 @@ export interface SessionCore {
    * 主模型是纯文本接口（agy / cursor）时必填。
    */
   executor?: Executor;
+  /** 主模型正在规划当前消息；规划结束后清除。 */
+  planning?: PlannerState;
   cwd: string;
   branch?: string;
   git: boolean;
@@ -517,6 +531,8 @@ export interface SessionSummary {
   effort: Effort;
   /** 可选的执行模型；旧会话没有这个字段。 */
   executor?: Executor;
+  /** 主模型正在规划当前消息；运行中才可能出现。 */
+  planning?: PlannerState;
   phase: Phase;
   summary: string;
   lastError?: string;

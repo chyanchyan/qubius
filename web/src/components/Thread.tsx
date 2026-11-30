@@ -44,7 +44,13 @@ import {
 } from "../edit-diff";
 import { estimateTokens, formatThinkingDuration } from "../thinking";
 import { formatToolDuration, summarizeTool } from "../tool-summary";
-import { activeDiscussionModel, currentTurnModel, currentTurnUsage, formatTurnUsageLabel } from "../turn-usage";
+import {
+  activeDiscussionModel,
+  currentTurnModel,
+  currentTurnUsage,
+  formatPlanningElapsed,
+  formatTurnUsageLabel,
+} from "../turn-usage";
 import {
   groupTranscript,
   summarizeActivity,
@@ -220,9 +226,16 @@ export function Thread({
   const runningModel = useMemo(
     () => (session.phase === "running" ? activeDiscussionModel(session.discussion) : undefined)
       ?? (session.phase === "running" ? currentTurnModel(session.messages ?? []) : undefined)
+      // 配了执行模型时，实际执行工具的是它；主模型只负责本轮的规划。
+      ?? session.executor?.model
       ?? session.model,
-    [session.phase, session.discussion, session.messages, session.model],
+    [session.phase, session.discussion, session.messages, session.executor?.model, session.model],
   );
+
+  /* 主模型规划期间没有 transcript 变化；显示状态和已等待时长，避免看起来卡住。 */
+  const planning = session.phase === "running" ? session.planning : undefined;
+  const planningNow = useNow(planning ? 1_000 : 60_000);
+  const planningElapsed = planning ? formatPlanningElapsed(planning.startedAt, planningNow) : undefined;
 
   /* 所有消息共用一次 now，相对时间每分钟更新；避免每条消息各起一个 interval。 */
   const now = useNow(60_000);
@@ -448,8 +461,22 @@ export function Thread({
             <span className="loading-dots" aria-hidden="true"><i /><i /><i /></span>
           )}
           <span>{session.phase === "queued" ? "排队" : "进行中"}</span>
-          {runningModel && (
-            <span className="loading-model" title="本轮使用的模型">{runningModel}</span>
+          {planning ? (
+            <span
+              className="loading-model"
+              title={`主模型 ${planning.providerName} / ${planning.model} 正在规划，完成后交给执行模型`}
+            >
+              主模型规划中{planningElapsed ? ` · ${planningElapsed}` : ""}
+            </span>
+          ) : runningModel && (
+            <span
+              className="loading-model"
+              title={session.executor
+                ? `执行模型 ${runningModel}（主模型 ${session.model} 负责规划）`
+                : "本轮使用的模型"}
+            >
+              {runningModel}
+            </span>
           )}
           {turnUsage && (
             <span
@@ -2070,7 +2097,7 @@ function SubagentRail({ session }: { session: Session }) {
         aria-controls={open ? bodyId : undefined}
         onClick={toggleOpen}
       >
-        <span>子任务 {session.subagentDone}/{session.subagentTotal}</span>
+        <span title="本会话累计的并行子任务">子任务 {session.subagentDone}/{session.subagentTotal}</span>
         <svg className="rail-chevron" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
           <path
             d="M4 6l4 4 4-4"

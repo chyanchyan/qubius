@@ -63,9 +63,24 @@ export function currentTurnModel(messages: readonly Transcript[]): string | unde
   const start = turnStart(messages);
   for (let index = messages.length - 1; index >= start; index -= 1) {
     const item = messages[index];
-    if (item.role === "assistant" && item.model) return item.model;
+    // 主模型计划不是本轮实际执行的模型：有执行模型时，运行指示要显示执行
+    // 模型，不能因为刚写入的计划条目而显示主模型。
+    if (item.role === "assistant" && item.model && item.kind !== "plan") return item.model;
   }
   return undefined;
+}
+
+/**
+ * 主模型规划已等待的时长：60 秒内显示秒，更长时显示分秒。
+ * startedAt 非法（旧服务端/手改数据）时返回 undefined。
+ */
+export function formatPlanningElapsed(startedAt: string, now = Date.now()): string | undefined {
+  const start = Date.parse(startedAt);
+  if (!Number.isFinite(start)) return undefined;
+  const seconds = Math.max(0, Math.floor((now - start) / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes}m ${String(seconds % 60).padStart(2, "0")}s`;
 }
 
 /**
