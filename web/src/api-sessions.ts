@@ -1,4 +1,4 @@
-import { request, type Effort, type QueueEntry, type Session } from "./api";
+import { request, type Effort, type QueueEntry, type ReviewLevel, type Session } from "./api";
 
 /**
  * 跨项目的会话接口。单项目列表仍在 api.ts 的 getSessions 里；这里提供
@@ -13,6 +13,8 @@ export interface SessionPatch {
   effort?: Effort;
   /** 设置或清除普通对话的执行模型；null 表示关闭。providerName 由服务端按配置补全。 */
   executor?: { providerId: string; model: string } | null;
+  /** 主模型评审动作的级别。 */
+  reviewLevel?: ReviewLevel;
 }
 
 /** 全部项目的会话，服务端按 pinned 优先、createdAt 降序返回。 */

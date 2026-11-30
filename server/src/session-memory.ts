@@ -136,6 +136,7 @@ function visibleMessages(session: SessionCore): TranscriptItem[] {
     (item.role === "user" || item.role === "assistant")
     && item.kind !== "thinking"
     && item.kind !== "plan"
+    && item.kind !== "review"
     && item.partial !== true
     && item.queued !== true
     && item.text.trim() !== "");
@@ -146,6 +147,7 @@ function lastAssistantText(session: SessionCore): string {
     item.role === "assistant"
     && item.kind !== "thinking"
     && item.kind !== "plan"
+    && item.kind !== "review"
     && item.partial !== true
     && item.text.trim() !== "");
   return message ? clip(message.text, 200) : "";

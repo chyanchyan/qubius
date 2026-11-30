@@ -627,6 +627,20 @@ function renderRow(item: Transcript, ctx: RowContext): ReactElement | null {
       />
     );
   }
+  if (item.kind === "review") {
+    return item.text ? (
+      <ReviewRow
+        key={item.id}
+        text={item.text}
+        phase={item.review?.phase ?? "before"}
+        toolName={item.review?.toolName}
+        failed={item.review?.failed}
+        model={item.model}
+        scrollRef={ctx.scrollRef}
+        stickRef={ctx.stickRef}
+      />
+    ) : null;
+  }
   if (item.kind === "thinking") {
     return item.text ? (
       <ThinkingRow
@@ -1697,6 +1711,43 @@ function LoadedMarkdown({ text, scrollRef, stickRef }: {
   }, [scrollRef, stickRef]);
   return <LazyMarkdown text={text} />;
 }
+
+/* 主模型评审：折叠在动作流里，摘要标出阶段、工具和产出评审的模型。 */
+const ReviewRow = memo(function ReviewRow({
+  text,
+  phase,
+  toolName,
+  failed,
+  model,
+  scrollRef,
+  stickRef,
+}: {
+  text: string;
+  phase: "before" | "after";
+  toolName?: string;
+  failed?: boolean;
+  model?: string;
+  scrollRef: RefObject<HTMLDivElement | null>;
+  stickRef?: RefObject<boolean>;
+}) {
+  const extra = [
+    phase === "before" ? "执行前" : "执行后",
+    toolName,
+    failed ? "失败" : undefined,
+  ].filter(Boolean).join(" · ");
+  return (
+    <details className="tool review" data-kind="review" data-tone={failed ? "bad" : undefined}>
+      <summary>
+        <span className="tool-name tool-badge">主模型评审</span>
+        <span className="tool-extra">{extra}</span>
+        {model && <span className="tool-model" title="产出这条评审的模型">{model}</span>}
+      </summary>
+      <div className="thinking-body" tabIndex={0}>
+        <MarkdownBody text={text} scrollRef={scrollRef} stickRef={stickRef} />
+      </div>
+    </details>
+  );
+});
 
 /* 思考一律默认折叠在“思考”条目里，点击摘要才展开；流式过程中也保持折叠，
    完整内容到达时服务端复用同一条记录，展开状态不会被重置。

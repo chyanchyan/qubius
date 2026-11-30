@@ -106,6 +106,18 @@ git 项目每次新建对话会执行 `git worktree add`，目录固定为 `<dat
 
 切换执行模型在下一轮生效；执行模型接口被删除后自动失效，主模型不是纯文本时回退为主模型自己执行，主模型是纯文本时会提示必须重新选择执行模型。定时任务和批量监听的审核模型需要能直接调用工具，因此仍不接受纯文本接口。
 
+### 主模型评审（普通对话）
+
+会话配置里新增「主模型评审」级别，控制主模型是否在执行过程中评审执行模型的动作：
+
+- **关闭**：只在每轮开始规划（默认）。
+- **仅关键动作**：只评审写文件、执行命令、派生子 agent 等会改变工作区的动作；读文件、检索跳过。
+- **每条动作**：每次工具调用都评审，主模型调用次数最多。
+
+评审在动作执行前和执行后各做一次：执行前判断动作是否服务于目标、指出风险或更合适的做法；执行后检查结果并给出下一步建议。评审结论只作为建议，通过 SDK 的 `PreToolUse` / `PostToolUse` / `PostToolUseFailure` hook 注入给执行模型，**不会阻止工具执行**；同时作为一条折叠的「主模型评审」写进对话记录，标注阶段、工具和产出评审的主模型。评审失败不会阻断动作。该能力需要配置执行模型：没有可用执行模型时评审自动跳过。
+
+评审级别通过会话配置切换，hook 每次动作都读取当前级别，所以改完立即对之后的动作生效，不需要重启 query。
+
 ### 普通对话的会话记忆
 
 设置页的「普通对话记忆」开关默认关闭。开启后只对内置「普通对话」项目生效，下一轮对话开始挂载：
@@ -139,7 +151,7 @@ agent 用 Bash 的 `run_in_background` 启动下载、安装等耗时命令后�
 会话相关接口：
 
 - `GET /api/sessions?q=<关键词>`：全部项目的会话；搜索标题、摘要和正文。
-- `PATCH /api/sessions/<id>`：改名、置顶，或改 `providerId` / `model` / `effort`；`executor: { providerId, model }` 设置执行模型（必须是支持工具的接口，模型必须在配置里），`executor: null` 关闭。新建会话的 `POST /api/projects/<id>/sessions` 也接受同名字段；主模型是纯文本接口时必须提供 `executor`。
+- `PATCH /api/sessions/<id>`：改名、置顶，或改 `providerId` / `model` / `effort`；`executor: { providerId, model }` 设置执行模型（必须是支持工具的接口，模型必须在配置里），`executor: null` 关闭；`reviewLevel: "off" | "key" | "all"` 设置主模型评审级别。新建会话的 `POST /api/projects/<id>/sessions` 也接受同名字段；主模型是纯文本接口时必须提供 `executor`。
 - `POST /api/sessions/<id>/messages`：body `{ prompt, images?, workflow?, interject? }`。`interject: true` 是插话，立即交给正在跑的 agent；缺省是排队，当前轮结束后再执行。
 - `GET /api/sessions/<id>/queue/<promptId>`：读取未被取走的排队消息完整正文，用于编辑。
 - `PATCH /api/sessions/<id>/queue/<promptId>`：body `{ text }`，改写排队消息正文（消息还没写进对话记录）。

@@ -1043,6 +1043,32 @@ test("updateExecutor 设置/清除执行模型后 summary 与落盘都更新", a
   }
 });
 
+test("appendReviewMessage：评审阶段和工具随 detailSlice 下发", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "评审"));
+    store.appendReviewMessage("s1", {
+      text: "建议先确认文件内容",
+      phase: "before",
+      toolName: "Edit",
+      providerId: "prov1",
+      providerName: "服务商",
+      model: "model-x",
+    });
+    const slice = store.detailSlice("s1", 0);
+    const review = slice?.messages.find((item) => item.kind === "review");
+    assert.equal(review?.review?.phase, "before");
+    assert.equal(review?.review?.toolName, "Edit");
+    assert.equal(review?.model, "model-x");
+    await store.flush();
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("updateMeta 接受任意长度标题，只拒绝空标题", async () => {
   const dataDir = tempDir();
   let store: Store | undefined;

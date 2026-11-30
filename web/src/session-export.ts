@@ -36,6 +36,20 @@ function heading(label: string, at?: string): string {
 function transcriptToMarkdown(sessionId: string, item: Transcript): string[] {
   const images = imageLines(sessionId, item.images);
 
+  if (item.kind === "review") {
+    const time = formatMessageFullTime(item.at);
+    const phase = item.review?.phase === "after" ? "执行后" : "执行前";
+    const tool = item.review?.toolName ? ` · ${item.review.toolName}` : "";
+    return [
+      "<details>",
+      `<summary>主模型评审 · ${phase}${tool}${time ? ` · ${time}` : ""}</summary>`,
+      "",
+      item.text || "_（空）_",
+      "",
+      "</details>",
+    ];
+  }
+
   if (item.kind === "thinking") {
     const time = formatMessageFullTime(item.at);
     return [
@@ -83,6 +97,12 @@ export function sessionToMarkdown(session: Session): string {
   lines.push(`- 项目：\`${session.projectId}\``);
   if (session.branch) lines.push(`- 分支：\`${session.branch}\``);
   lines.push(`- 模型：${session.providerName} / ${session.model}`);
+  if (session.executor) {
+    lines.push(`- 执行模型：${session.executor.providerName} / ${session.executor.model}`);
+  }
+  if (session.reviewLevel && session.reviewLevel !== "off") {
+    lines.push(`- 主模型评审：${session.reviewLevel === "all" ? "每条动作" : "仅关键动作"}`);
+  }
   lines.push(`- 推理强度：${session.effort}`);
   lines.push(`- 状态：${PHASE_LABEL[session.phase]}`);
   lines.push(`- 创建时间：${formatMessageFullTime(session.createdAt) || session.createdAt}`);

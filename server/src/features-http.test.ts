@@ -286,6 +286,54 @@ test("会话可以设置/清除执行模型，纯文本接口不能当执行模�
   }
 });
 
+test("会话可以设置主模型评审级别，非法值被拒绝", async () => {
+  const harness = await startHarness();
+  try {
+    const created = await call<{ session: { reviewLevel?: string } }>(
+      harness,
+      "POST",
+      "/api/projects/p1/sessions",
+      {
+        prompt: "逐动作评审",
+        providerId: "prov1",
+        model: "model-x",
+        effort: "high",
+        reviewLevel: "key",
+      },
+    );
+    assert.equal(created.status, 201);
+    assert.equal(created.data.session.reviewLevel, "key");
+
+    const id = await createSession(harness, "p1", "切换评审级别");
+    const set = await call<{ session: { reviewLevel?: string } }>(
+      harness,
+      "PATCH",
+      `/api/sessions/${id}`,
+      { reviewLevel: "all" },
+    );
+    assert.equal(set.status, 200);
+    assert.equal(set.data.session.reviewLevel, "all");
+
+    const invalid = await call<{ error?: string }>(harness, "PATCH", `/api/sessions/${id}`, {
+      reviewLevel: "everything",
+    });
+    assert.equal(invalid.status, 400);
+    assert.match(invalid.data.error ?? "", /off、key 或 all/);
+
+    // 关闭评审后服务端仍显式返回 off，不会残留旧级别。
+    const off = await call<{ session: { reviewLevel?: string } }>(
+      harness,
+      "PATCH",
+      `/api/sessions/${id}`,
+      { reviewLevel: "off" },
+    );
+    assert.equal(off.status, 200);
+    assert.equal(off.data.session.reviewLevel, "off");
+  } finally {
+    await harness.close();
+  }
+});
+
 test("新建会话的初始标题取自用户首条消息原文", async () => {
   const harness = await startHarness();
   try {

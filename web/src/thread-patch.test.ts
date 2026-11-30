@@ -221,6 +221,7 @@ test("groupChangeSummary 合并同组编辑并按文件统计", () => {
     ],
     toolCount: 3,
     thinkingCount: 0,
+    reviewCount: 0,
     failed: false,
     active: false,
   };

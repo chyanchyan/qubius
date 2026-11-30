@@ -553,7 +553,7 @@ export async function collectTargetSnapshot(
   }
   const lastAssistant = [...session.messages]
     .reverse()
-    .find((item) => item.role === "assistant" && item.kind !== "thinking" && item.kind !== "plan" && item.text.trim().length > 0);
+    .find((item) => item.role === "assistant" && item.kind !== "thinking" && item.kind !== "plan" && item.kind !== "review" && item.text.trim().length > 0);
   const lastAssistantSummary = lastAssistant ? lastAssistant.text.trim().slice(0, 600) : "";
   return {
     sessionId: session.id,

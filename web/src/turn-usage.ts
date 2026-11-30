@@ -63,9 +63,11 @@ export function currentTurnModel(messages: readonly Transcript[]): string | unde
   const start = turnStart(messages);
   for (let index = messages.length - 1; index >= start; index -= 1) {
     const item = messages[index];
-    // 主模型计划不是本轮实际执行的模型：有执行模型时，运行指示要显示执行
-    // 模型，不能因为刚写入的计划条目而显示主模型。
-    if (item.role === "assistant" && item.model && item.kind !== "plan") return item.model;
+    // 计划和评审由主模型产出，不代表当前正在执行工具循环的模型：
+    // 有执行模型时，运行指示要显示执行模型。
+    if (item.role === "assistant" && item.model && item.kind !== "plan" && item.kind !== "review") {
+      return item.model;
+    }
   }
   return undefined;
 }

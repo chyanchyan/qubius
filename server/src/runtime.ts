@@ -2,6 +2,8 @@ import {
   forkSession,
   getSessionMessages,
   query,
+  type HookInput,
+  type HookJSONOutput,
   type McpSdkServerConfigWithInstance,
   type Options,
   type PermissionResult,
@@ -40,6 +42,13 @@ import {
   plannerPrompt,
   type PlannerConsultResult,
 } from "./planner.js";
+import {
+  actionReviewPrompt,
+  REVIEW_SYSTEM_PROMPT,
+  REVIEW_TIMEOUT_MS,
+  reviewFailureText,
+  shouldReviewAction,
+} from "./review.js";
 import { claudeConnection, claudeEnv } from "./endpoint.js";
 import { decideTool, denyMessage, type PermissionLevel } from "./permissions.js";
 import {
@@ -63,7 +72,7 @@ import {
 } from "./session-title.js";
 import { SESSION_MEMORY_SERVER_NAME } from "./session-memory.js";
 import { entriesFromSdkMessages, recoverForkPoints } from "./session-rewind.js";
-import { clip, detectWorkflowSkill, isActivePhase, isAgentActive, type SdkMessage } from "./status.js";
+import { capMessageText, clip, detectWorkflowSkill, isActivePhase, isAgentActive, type SdkMessage } from "./status.js";
 import type { Store } from "./store.js";
 import {
   isTextOnlyProviderKind,
@@ -372,10 +381,47 @@ function plannerContext(
     item.id !== currentId
     && (item.role === "user" || item.role === "assistant")
     && item.kind !== "thinking"
+    && item.kind !== "review"
     && item.partial !== true
     && Boolean(item.text.trim())
   ));
   return discussionContext(eligible);
+}
+
+/** 最近一条用户请求，供动作评审参考。 */
+function latestUserRequest(messages: ReadonlyArray<TranscriptItem>): string | undefined {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const item = messages[index]!;
+    if (item.role === "user" && item.text.trim()) return item.text;
+  }
+  return undefined;
+}
+
+/** 最近一条主模型计划，供动作评审参考。 */
+function latestPlan(messages: ReadonlyArray<TranscriptItem>): string | undefined {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const item = messages[index]!;
+    if (item.kind === "plan" && item.text.trim()) return item.text;
+  }
+  return undefined;
+}
+
+/** 最近的执行过程摘要：执行模型正文和工具调用/结果；跳过当前这次动作。 */
+function recentProcess(
+  messages: ReadonlyArray<TranscriptItem>,
+  currentToolUseId?: string,
+): string | undefined {
+  const lines: string[] = [];
+  for (const item of messages.slice(-12)) {
+    if (currentToolUseId && item.toolUseId === currentToolUseId) continue;
+    if (item.role === "assistant" && item.kind !== "plan" && item.kind !== "review") {
+      if (item.text.trim()) lines.push(`执行模型：${clip(item.text, 800)}`);
+    } else if (item.role === "tool") {
+      const result = item.result ? ` → ${clip(item.result, 600)}` : "";
+      lines.push(`工具 ${item.toolName ?? "工具"}：${clip(item.text, 600)}${result}`);
+    }
+  }
+  return lines.length > 0 ? lines.join("\n") : undefined;
 }
 
 /** 下一次 query 启动方式：新会话（指定 id）或续接已有会话。 */
@@ -649,6 +695,20 @@ export class Runtime {
         session: SessionCore;
         prompt: string;
         context?: string;
+        signal: AbortSignal;
+      }) => Promise<string | PlannerConsultResult>;
+      /**
+       * 主模型动作评审；配置了执行模型和评审级别时，关键动作执行前后调用。
+       * 缺省按会话主模型做纯文本调用。
+       */
+      reviewer?: (input: {
+        session: SessionCore;
+        phase: "before" | "after";
+        toolName: string;
+        toolInput: unknown;
+        toolResult?: unknown;
+        error?: string;
+        subagent?: boolean;
         signal: AbortSignal;
       }) => Promise<string | PlannerConsultResult>;
       /** 按 providerId 查接口类型；agy / cursor 绑定的只读角色审核 prompt 不承诺工具。 */
@@ -2185,6 +2245,107 @@ export class Runtime {
     }
   }
 
+  /**
+   * 主模型动作评审：按会话的 reviewLevel 决定是否评审这个工具；评审结果写一条
+   * 「主模型评审」并返回给执行模型的建议。只给建议，不阻止工具执行。
+   */
+  private async runReview(
+    id: string,
+    info: {
+      phase: "before" | "after";
+      toolName: string;
+      toolInput: unknown;
+      toolUseId?: string;
+      toolResult?: unknown;
+      error?: string;
+      subagent?: boolean;
+    },
+    signal: AbortSignal,
+  ): Promise<string | undefined> {
+    const session = this.store.get(id);
+    if (!session || !this.executorUsable(session.executor?.providerId)) return undefined;
+    if (!shouldReviewAction(session.reviewLevel ?? "off", info.toolName)) return undefined;
+    const planner = {
+      providerId: session.providerId,
+      providerName: session.providerName || session.providerId,
+      model: session.model,
+    };
+    const request = latestUserRequest(session.messages);
+    const plan = latestPlan(session.messages);
+    const context = recentProcess(session.messages, info.toolUseId);
+    const failed = info.error !== undefined;
+    const startedAt = Date.now();
+    try {
+      const raw = this.deps.reviewer
+        ? await this.deps.reviewer({
+          session,
+          phase: info.phase,
+          toolName: info.toolName,
+          toolInput: info.toolInput,
+          ...(info.toolResult !== undefined ? { toolResult: info.toolResult } : {}),
+          ...(info.error !== undefined ? { error: info.error } : {}),
+          ...(info.subagent ? { subagent: true } : {}),
+          signal,
+        })
+        : await createPlannerConsult({
+          providerId: planner.providerId,
+          providerName: planner.providerName,
+          model: planner.model,
+          effort: session.effort,
+          cwd: session.cwd,
+          providerKindOf: this.deps.providerKindOf,
+          credential: this.deps.credential,
+          apiKey: this.deps.providerApiKey?.(planner.providerId),
+        })({
+          systemPrompt: REVIEW_SYSTEM_PROMPT,
+          prompt: actionReviewPrompt({
+            phase: info.phase,
+            toolName: info.toolName,
+            toolInput: info.toolInput,
+            ...(info.toolResult !== undefined ? { toolResult: info.toolResult } : {}),
+            ...(info.error !== undefined ? { error: info.error } : {}),
+            ...(request ? { userRequest: request } : {}),
+            ...(plan ? { plan } : {}),
+            ...(context ? { context } : {}),
+            ...(info.subagent ? { subagent: true } : {}),
+          }),
+          signal,
+        });
+      const result = typeof raw === "string" ? { text: raw } : raw;
+      const text = result.text.trim();
+      if (!text) throw new Error("主模型没有返回评审意见");
+      if (this.store.get(id)) {
+        // 非流式输出：把这次评审的实际耗时和用量也计入当前轮的速度与统计。
+        this.store.notePlanOutput(id, text, startedAt);
+        const usage = result.usage && Object.values(result.usage).some((value) => value > 0)
+          ? result.usage
+          : undefined;
+        this.store.appendReviewMessage(id, {
+          text,
+          phase: info.phase,
+          toolName: info.toolName,
+          ...(failed ? { failed: true } : {}),
+          ...planner,
+          ...(usage ? { usage } : {}),
+        });
+      }
+      return `【主模型评审·${info.phase === "before" ? "执行前" : "执行后"}·${info.toolName}】\n${capMessageText(text, 4_000)}`;
+    } catch (error) {
+      if (signal.aborted) return undefined;
+      const detail = reviewFailureText(error, (text) => redact(text, this.deps.secrets()));
+      if (this.store.get(id)) {
+        this.store.appendReviewMessage(id, {
+          text: detail,
+          phase: info.phase,
+          toolName: info.toolName,
+          ...(failed ? { failed: true } : {}),
+          ...planner,
+        });
+      }
+      return undefined;
+    }
+  }
+
   private async runSdk(id: string, queue: PromptQueue, signal: AbortSignal): Promise<void> {
     const session = this.store.require(id);
     // 这一轮实际运行工具循环的模型在启动时绑定；中途改会话配置只影响下一轮。
@@ -2208,6 +2369,64 @@ export class Runtime {
     ].filter(Boolean).join("\n\n");
     const mcpServers: Record<string, McpSdkServerConfigWithInstance> = {};
     if (sessionMemory) mcpServers[SESSION_MEMORY_SERVER_NAME] = sessionMemory.server(session);
+    // 评审 hook 始终注册；是否真的调用主模型由当前 reviewLevel 和一个可用的
+    // 执行模型决定，所以切换级别能立即对之后的动作生效，不需要重启 query。
+    const reviewHookTimeout = Math.ceil(REVIEW_TIMEOUT_MS / 1000) + 30;
+    const reviewHooks: NonNullable<Options["hooks"]> = {
+      PreToolUse: [{
+        timeout: reviewHookTimeout,
+        onFailure: "continue",
+        hooks: [async (input, _toolUseID, hookOptions) => {
+          if (input.hook_event_name !== "PreToolUse") return {};
+          const advice = await this.runReview(id, {
+            phase: "before",
+            toolName: input.tool_name,
+            toolInput: input.tool_input,
+            toolUseId: input.tool_use_id,
+            ...(input.agent_id ? { subagent: true } : {}),
+          }, hookOptions.signal);
+          return advice
+            ? { hookSpecificOutput: { hookEventName: "PreToolUse" as const, additionalContext: advice } }
+            : {};
+        }],
+      }],
+      PostToolUse: [{
+        timeout: reviewHookTimeout,
+        onFailure: "continue",
+        hooks: [async (input, _toolUseID, hookOptions) => {
+          if (input.hook_event_name !== "PostToolUse") return {};
+          const advice = await this.runReview(id, {
+            phase: "after",
+            toolName: input.tool_name,
+            toolInput: input.tool_input,
+            toolUseId: input.tool_use_id,
+            toolResult: input.tool_response,
+            ...(input.agent_id ? { subagent: true } : {}),
+          }, hookOptions.signal);
+          return advice
+            ? { hookSpecificOutput: { hookEventName: "PostToolUse" as const, additionalContext: advice } }
+            : {};
+        }],
+      }],
+      PostToolUseFailure: [{
+        timeout: reviewHookTimeout,
+        onFailure: "continue",
+        hooks: [async (input, _toolUseID, hookOptions) => {
+          if (input.hook_event_name !== "PostToolUseFailure") return {};
+          const advice = await this.runReview(id, {
+            phase: "after",
+            toolName: input.tool_name,
+            toolInput: input.tool_input,
+            toolUseId: input.tool_use_id,
+            error: input.error,
+            ...(input.agent_id ? { subagent: true } : {}),
+          }, hookOptions.signal);
+          return advice
+            ? { hookSpecificOutput: { hookEventName: "PostToolUseFailure" as const, additionalContext: advice } }
+            : {};
+        }],
+      }],
+    };
     const { apiKey, baseUrl } = this.deps.credential(execution.providerId);
     const connection = claudeConnection(baseUrl, execution.model);
     const onAbort = () => abortController.abort();
@@ -2237,6 +2456,7 @@ export class Runtime {
       },
       // 只读的 in-process 工具：会话记忆，按开关挂载。
       ...(Object.keys(mcpServers).length > 0 ? { mcpServers } : {}),
+      hooks: reviewHooks,
       abortController,
       env: claudeEnv(process.env, apiKey, connection),
       stderr: (data) => {

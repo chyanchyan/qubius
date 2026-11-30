@@ -28,6 +28,17 @@ function thinking(id: string, text: string, extra: Partial<Transcript> = {}): Tr
   return item({ id, role: "assistant", kind: "thinking", text, ...extra });
 }
 
+function review(id: string, text: string, extra: Partial<Transcript> = {}): Transcript {
+  return item({
+    id,
+    role: "assistant",
+    kind: "review",
+    text,
+    review: { phase: "before", toolName: "Edit" },
+    ...extra,
+  });
+}
+
 /** 按真实分组逻辑构造活动组，顺带验证 groupTranscript 对纯活动输入的处理。 */
 function activity(items: Transcript[]): ActivityGroup {
   const groups = groupTranscript(items);
@@ -221,6 +232,20 @@ test("summarizeActivity：没有工具时标题和明细只有思考", () => {
   });
 });
 
+test("主模型评审和工具/思考一起归入活动组，并计入评审数", () => {
+  const group = activity([
+    tool("t1", "Edit"),
+    review("r1", "建议先确认文件"),
+    thinking("th1", "再检查一下"),
+  ]);
+  assert.equal(group.reviewCount, 1);
+  assert.equal(group.thinkingCount, 1);
+  assert.equal(group.toolCount, 1);
+  const summary = summarizeActivity(group);
+  assert.match(summary.meta, /评审/);
+  assert.match(summary.meta, /思考/);
+});
+
 test("summarizeActivity：空组不抛错", () => {
   const empty: ActivityGroup = {
     kind: "activity",
@@ -228,8 +253,9 @@ test("summarizeActivity：空组不抛错", () => {
     items: [],
     toolCount: 0,
     thinkingCount: 0,
+    reviewCount: 0,
     failed: false,
     active: false,
   };
-  assert.deepEqual(summarizeActivity(empty), { title: "思考 0 段", meta: "" });
+  assert.deepEqual(summarizeActivity(empty), { title: "评审 0 次", meta: "" });
 });

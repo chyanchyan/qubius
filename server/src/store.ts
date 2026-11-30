@@ -23,6 +23,7 @@ import { DEFAULT_DISCUSSION_ROUNDS, MAX_DISCUSSION_ROUNDS } from "./discussion.j
 import { MAX_ROLE_ROUNDS } from "./prl-role.js";
 import {
   isEffort,
+  isReviewLevel,
   type Executor,
   type BackgroundTask,
   type DiscussionKind,
@@ -33,6 +34,7 @@ import {
   type Effort,
   type ImageRef,
   type PendingRequest,
+  type ReviewLevel,
   type RoleKind,
   type RoleRunPhase,
   type RoleRunState,
@@ -69,6 +71,8 @@ export interface CreateSessionInput {
   effort: Effort;
   /** 可选的执行模型；主模型是纯文本接口时必填。 */
   executor?: Executor;
+  /** 主模型评审动作的级别；缺省关闭。 */
+  reviewLevel?: ReviewLevel;
   cwd: string;
   branch?: string;
   git: boolean;
@@ -94,6 +98,8 @@ export interface CreateBranchInput {
   effort: Effort;
   /** 分叉时继承父会话的执行模型配置。 */
   executor?: Executor;
+  /** 分叉时继承父会话的主模型评审级别。 */
+  reviewLevel?: ReviewLevel;
   cwd: string;
   branch?: string;
   git: boolean;
@@ -557,6 +563,64 @@ export class Store {
     return this.commit(next);
   }
 
+  /**
+   * 设置主模型评审动作的级别。评审 hook 每收到一个动作都读当前会话配置，
+   * 所以改完立即对之后的动作生效，不需要重启 query。
+   */
+  updateReviewLevel(id: string, level: ReviewLevel): SessionCore {
+    const current = this.require(id);
+    if (!isReviewLevel(level)) throw new Error("评审级别必须是 off、key 或 all");
+    return this.commit({
+      ...current,
+      reviewLevel: level,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  /**
+   * 追加一条主模型评审：主模型在动作执行前/后给出的建议，前端按
+   * review.phase/toolName 标注阶段和工具。
+   */
+  appendReviewMessage(
+    id: string,
+    input: {
+      text: string;
+      phase: "before" | "after";
+      toolName?: string;
+      failed?: boolean;
+      providerId: string;
+      providerName: string;
+      model: string;
+      /** 这次评审调用的真实用量；纯文本 CLI 不返回时为 undefined。 */
+      usage?: TokenUsage;
+    },
+  ): SessionCore {
+    const current = this.require(id);
+    const now = new Date().toISOString();
+    const item: TranscriptItem = {
+      id: randomId(),
+      role: "assistant",
+      kind: "review",
+      text: capMessageText(input.text),
+      at: now,
+      speaker: "主模型",
+      model: input.model,
+      providerId: input.providerId,
+      providerName: input.providerName,
+      ...(input.usage ? { usage: input.usage } : {}),
+      review: {
+        phase: input.phase,
+        ...(input.toolName ? { toolName: input.toolName } : {}),
+        ...(input.failed ? { failed: true } : {}),
+      },
+    };
+    return this.commit({
+      ...current,
+      messages: limitTranscript([...current.messages, item]),
+      updatedAt: now,
+    });
+  }
+
   create(input: CreateSessionInput): SessionCore {
     const now = new Date().toISOString();
     const first: TranscriptItem = {
@@ -579,6 +643,7 @@ export class Store {
       model: input.model,
       effort: input.effort,
       ...(input.executor ? { executor: input.executor } : {}),
+      ...(input.reviewLevel ? { reviewLevel: input.reviewLevel } : {}),
       cwd: input.cwd,
       branch: input.branch,
       git: input.git,
@@ -874,6 +939,7 @@ export class Store {
       model: input.model,
       effort: input.effort,
       ...(input.executor ? { executor: input.executor } : {}),
+      ...(input.reviewLevel ? { reviewLevel: input.reviewLevel } : {}),
       cwd: input.cwd,
       branch: input.branch,
       git: input.git,
@@ -1444,7 +1510,7 @@ export class Store {
       ? { ...current.workflow, endedAt: now }
       : current.workflow;
     const lastReply = [...current.messages].reverse()
-      .find((item) => item.role === "assistant" && item.kind !== "plan" && item.text.trim());
+      .find((item) => item.role === "assistant" && item.kind !== "plan" && item.kind !== "review" && item.text.trim());
     const failureSummary = input.error ?? (input.result === "stopped" ? "角色团队已停止" : "角色团队运行失败");
     const summary = input.result === "success"
       ? (lastReply ? clip(lastReply.text, 160) : (input.agreed === false ? "运行完成 · 集成审核未通过" : "角色团队运行完成"))
@@ -2268,6 +2334,9 @@ function recover(session: SessionCore): SessionCore {
   // 规划状态只属于上一个进程的那次调用：重启后调用已经不存在，必须清掉，
   // 否则界面会一直显示「规划中」。
   delete normalized.planning;
+  // 评审级别来自磁盘，可能是旧版本或损坏数据；不合法就退回关闭。
+  if (isReviewLevel(session.reviewLevel)) normalized.reviewLevel = session.reviewLevel;
+  else delete normalized.reviewLevel;
   delete (normalized as { advisor?: unknown }).advisor;
   delete (normalized as { agyAdvisor?: unknown }).agyAdvisor;
   // 回滚/分叉字段可能来自旧版本或手改损坏数据：逐项归一化，避免 sessionSdkIds
@@ -2322,7 +2391,7 @@ function recover(session: SessionCore): SessionCore {
       && Date.parse(settled.updatedAt) - Date.parse(settled.runEndedAt) > COMPLETED_STOP_GAP_MS
     ) {
       const lastReply = [...settled.messages].reverse()
-        .find((item) => item.role === "assistant" && item.kind !== "plan" && item.text.trim());
+        .find((item) => item.role === "assistant" && item.kind !== "plan" && item.kind !== "review" && item.text.trim());
       const lastAt = [...settled.messages].reverse()
         .find((item) => typeof item.at === "string" && Number.isFinite(Date.parse(item.at)))?.at;
       settled.lastResult = "success";
@@ -2746,6 +2815,7 @@ export function toSummary(session: SessionCore, detail: boolean): SessionSummary
     effort: session.effort,
     ...(session.executor ? { executor: session.executor } : {}),
     ...(session.planning ? { planning: session.planning } : {}),
+    ...(session.reviewLevel ? { reviewLevel: session.reviewLevel } : {}),
     phase: session.phase,
     summary: session.summary,
     lastError: session.lastError,
@@ -2805,6 +2875,8 @@ function strip(item: TranscriptItem): TranscriptItem {
     speaker: item.speaker,
     discussion: item.discussion,
     roleRun: item.roleRun,
+    // 主模型评审的阶段/工具需要下发给前端；否则评审行只能显示默认阶段。
+    review: item.review,
     // sdkUuid/forkPoint 是服务端内部指针，不下发；只告诉前端能否回滚/分叉。
     rewindable: Boolean(item.sdkUuid && item.forkPoint),
   };

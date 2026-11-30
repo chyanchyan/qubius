@@ -154,6 +154,7 @@ import {
   type PermissionLevel,
   type Phase,
   type Project,
+  type ReviewLevel,
   type RoleTeam,
   type Session,
   type Settings,
@@ -280,6 +281,12 @@ const PERMISSION_OPTIONS: ChipSelectOption[] = PERMISSIONS.map((permission) => (
   value: permission,
   label: PERMISSION_LABEL[permission],
 }));
+
+const REVIEW_OPTIONS: ChipSelectOption[] = [
+  { value: "off", label: "关闭", description: "主模型只在每轮开始规划" },
+  { value: "key", label: "仅关键动作", description: "写文件、执行命令等动作执行前后评审" },
+  { value: "all", label: "每条动作", description: "每次工具调用都评审，调用次数最多" },
+];
 
 /* Text size is a percentage of the normal 13px root size. The header buttons
    step it up and down by 10% at a time (holding one keeps stepping until it
@@ -1400,6 +1407,8 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   /* 首轮执行模型：先选接口，再选该接口的模型；接口为空表示不启用。 */
   const [executorProviderId, setExecutorProviderId] = useState("");
   const [executorModel, setExecutorModel] = useState("");
+  /* 主模型评审动作的级别；默认关闭。 */
+  const [reviewLevel, setReviewLevel] = useState<ReviewLevel>("off");
   /* 发送区选择的工作流；保持粘性，不因发送而重置。 */
   const [workflowMode, setWorkflowMode] = useState<WorkflowSkill | "">("");
   const [error, setError] = useState("");
@@ -2094,6 +2103,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         images: draftImages.length > 0 ? draftImages : undefined,
         workflow,
         ...(executor ? { executor } : {}),
+        reviewLevel,
       });
       setPendingSessions((current) => current.filter((item) => item.id !== createdPending.id));
       /* 本地刚创建的会话与 GET 期间新增的会话同理：记录时间戳，避免在途的旧列表快照把它丢掉。 */
@@ -2115,7 +2125,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     } finally {
       setBusy(false);
     }
-  }, [executorModel, executorProviderId, settings, attachments, draft.clearDraft, effort, go, model, projectId, prompt, providerId, reportActionError, setPrompt, workflowMode]);
+  }, [executorModel, executorProviderId, settings, reviewLevel, attachments, draft.clearDraft, effort, go, model, projectId, prompt, providerId, reportActionError, setPrompt, workflowMode]);
 
   /* 多模型对比：同一个 prompt/附件，按用户选的模型各建一个独立会话。
      这里只负责“建一个”，选择、逐个调用和汇总由 MultiModelRun 负责。 */
@@ -2267,6 +2277,13 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
               onChange={setExecutorModel}
             />
           )}
+          <ChipSelect
+            ariaLabel="主模型评审"
+            title="主模型在执行过程中评审动作；只给建议，不会阻止工具执行（需要执行模型）"
+            value={reviewLevel}
+            options={REVIEW_OPTIONS}
+            onChange={(next) => setReviewLevel(next as ReviewLevel)}
+          />
           {mainNeedsExecutor && !executorReady && (
             <span className="config-warning" role="status">主模型是纯文本问答模型，必须选择执行模型</span>
           )}
@@ -2303,6 +2320,12 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
                 onChange: setExecutorModel,
               },
               {
+                label: "主模型评审",
+                value: reviewLevel,
+                options: REVIEW_OPTIONS,
+                onChange: (next) => setReviewLevel(next as ReviewLevel),
+              },
+              {
                 label: "授权",
                 value: project?.permission ?? "",
                 options: PERMISSION_OPTIONS,
@@ -2314,7 +2337,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         </div>
       </>
     );
-  }, [executorModel, executorProviderId, executorReady, providerOptions, modelOptions, providerId, model, effort, mainNeedsExecutor, project, projectId, reportActionError, settings, workflowMode]);
+  }, [executorModel, executorProviderId, executorReady, providerOptions, modelOptions, providerId, model, effort, mainNeedsExecutor, project, projectId, reportActionError, settings, reviewLevel, workflowMode]);
 
   /* 窄屏顶栏只留返回图标，其余入口收进「更多」，避免文字按钮把标题挤没。
      宽屏仍用原来的文字按钮，行为不变。 */
@@ -3583,6 +3606,16 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
     }
   }, [sessionId]);
 
+  /* 评审级别由 hook 实时读取，改完立即对之后的动作生效。 */
+  const onReviewLevelChange = useCallback(async (reviewLevel: ReviewLevel) => {
+    try {
+      const data = await patchSession(sessionId, { reviewLevel });
+      setSession(data.session);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "无法切换主模型评审");
+    }
+  }, [sessionId]);
+
   /* 一轮结束后重新允许失败提示；运行中/完成时不显示。 */
   useEffect(() => {
     if (session?.phase !== "failed" && session?.phase !== "stopped") setFailureDismissed(false);
@@ -3718,6 +3751,13 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
               onChange={changeExecutorModel}
             />
           )}
+          <ChipSelect
+            ariaLabel="主模型评审"
+            title="主模型在执行过程中评审动作；只给建议，不会阻止工具执行（需要执行模型）"
+            value={session.reviewLevel ?? "off"}
+            options={REVIEW_OPTIONS}
+            onChange={(next) => void onReviewLevelChange(next as ReviewLevel)}
+          />
           {!executorReady && (
             <span className="config-warning" role="status">主模型是纯文本问答模型，必须选择执行模型</span>
           )}
@@ -3753,6 +3793,12 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
                 onChange: changeExecutorModel,
               },
               {
+                label: "主模型评审",
+                value: session.reviewLevel ?? "off",
+                options: REVIEW_OPTIONS,
+                onChange: (next) => void onReviewLevelChange(next as ReviewLevel),
+              },
+              {
                 label: "授权",
                 value: permission || "",
                 options: PERMISSION_OPTIONS,
@@ -3773,10 +3819,12 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
     session?.executor?.providerId,
     session?.executor?.providerName,
     session?.executor?.model,
+    session?.reviewLevel,
     settings,
     permission,
     onConfigChange,
     onExecutorChange,
+    onReviewLevelChange,
     workflowMode,
   ]);
 

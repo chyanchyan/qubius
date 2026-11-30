@@ -99,6 +99,26 @@ export interface UsageTotals {
   cacheWrite: number;
 }
 
+/** 主模型在执行过程中评审动作的级别：关闭 / 仅关键动作 / 每条动作。 */
+export const REVIEW_LEVELS = ["off", "key", "all"] as const;
+
+export type ReviewLevel = (typeof REVIEW_LEVELS)[number];
+
+export function isReviewLevel(value: unknown): value is ReviewLevel {
+  return typeof value === "string" && (REVIEW_LEVELS as readonly string[]).includes(value);
+}
+
+/** 主模型评审的时机：动作执行前 / 执行后（含失败）。 */
+export type ReviewPhase = "before" | "after";
+
+export interface ReviewMeta {
+  phase: ReviewPhase;
+  /** 被评审的工具名。 */
+  toolName?: string;
+  /** 动作失败时为 true；只用于执行后评审。 */
+  failed?: boolean;
+}
+
 export interface TranscriptItem {
   id: string;
   role: TranscriptRole;
@@ -116,7 +136,7 @@ export interface TranscriptItem {
   partial?: boolean;
   /** 服务端内部标记：由流式增量创建、尚未被完整消息接管；不发给前端。 */
   streaming?: boolean;
-  kind?: "thinking" | "plan";
+  kind?: "thinking" | "plan" | "review";
   /** 这条内容产生的时间，ISO 8601 字符串。 */
   at?: string;
   /** 产生这条 assistant 正文的那次模型调用消耗的 token。 */
@@ -133,6 +153,8 @@ export interface TranscriptItem {
    */
   providerId?: string;
   providerName?: string;
+  /** 主模型评审的阶段和工具；普通回答/计划没有。 */
+  review?: ReviewMeta;
   /** 发送这条用户消息时随 SDKUserMessage 发出的 uuid；旧消息没有。 */
   sdkUuid?: string;
   /**
@@ -432,6 +454,8 @@ export interface SessionCore {
   executor?: Executor;
   /** 主模型正在规划当前消息；规划结束后清除。 */
   planning?: PlannerState;
+  /** 主模型评审动作的级别；缺省关闭，只有配置了执行模型时生效。 */
+  reviewLevel?: ReviewLevel;
   cwd: string;
   branch?: string;
   git: boolean;
@@ -533,6 +557,8 @@ export interface SessionSummary {
   executor?: Executor;
   /** 主模型正在规划当前消息；运行中才可能出现。 */
   planning?: PlannerState;
+  /** 主模型评审动作的级别；缺省视为 off。旧会话没有这个字段。 */
+  reviewLevel?: ReviewLevel;
   phase: Phase;
   summary: string;
   lastError?: string;

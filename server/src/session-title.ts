@@ -75,7 +75,7 @@ export function titleInput(
   const request = session.messages.find((item) => item.role === "user" && item.text.trim());
   const reply = [...session.messages]
     .reverse()
-    .find((item) => item.role === "assistant" && item.kind !== "thinking" && item.kind !== "plan" && !item.partial && item.text.trim());
+    .find((item) => item.role === "assistant" && item.kind !== "thinking" && item.kind !== "plan" && item.kind !== "review" && !item.partial && item.text.trim());
   if (!request && !reply) return undefined;
   // 主模型可能是纯文本接口，不能走 SDK；有可用的执行模型时用执行模型的接口/模型
   // 生成标题，没有时沿用主模型。执行模型被删除/改成纯文本、主模型也是纯文本时

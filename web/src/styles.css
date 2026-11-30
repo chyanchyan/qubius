@@ -1527,6 +1527,7 @@ button.agent-badge:hover:not(:disabled) { border-color: var(--muted); color: var
    当前不带 data-kind，用 :not([data-kind]) 一并覆盖。 */
 .tool[data-kind="tool"] .tool-badge,
 .tool[data-kind="thinking"] .tool-badge,
+.tool[data-kind="review"] .tool-badge,
 .tool[data-kind="group"] .tool-badge,
 .tool:not([data-kind]) .tool-badge {
   font-family: Consolas, "Cascadia Mono", ui-monospace, monospace;
@@ -1551,6 +1552,14 @@ button.agent-badge:hover:not(:disabled) { border-color: var(--muted); color: var
   min-height: calc(20px * var(--control-scale));
 }
 .tool[data-kind="thinking"] .tool-extra { font-size: 0.82em; }
+
+/* 主模型评审：和执行动作区分开，徽标用紫色，正文仍按普通 Markdown 展示。 */
+.tool[data-kind="review"] .tool-badge { color: var(--violet); }
+.tool[data-kind="review"] > summary {
+  opacity: 0.85;
+  min-height: calc(20px * var(--control-scale));
+}
+.tool[data-kind="review"] .tool-extra { font-size: 0.82em; }
 
 /* 耗时靠右，等宽数字避免状态切换时左右抖动。 */
 .tool[data-kind="tool"] .tool-duration,

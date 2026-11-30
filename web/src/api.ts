@@ -325,7 +325,7 @@ export interface Transcript {
   /** 只在本端乐观渲染时出现：尚未上传的图片，直接用 data URL 预览。 */
   pendingImages?: OutgoingImage[];
   partial?: boolean;
-  kind?: "thinking" | "plan";
+  kind?: "thinking" | "plan" | "review";
   /** 多模型讨论里的发言者显示名；普通对话省略。 */
   speaker?: string;
   /** 多模型讨论发言的阶段和轮次；普通对话省略。 */
@@ -341,6 +341,8 @@ export interface Transcript {
   /** 产生这条内容的那次调用实际使用的接口；旧消息没有。 */
   providerId?: string;
   providerName?: string;
+  /** 主模型评审的阶段和工具；普通回答/计划没有。 */
+  review?: { phase: "before" | "after"; toolName?: string; failed?: boolean };
 }
 
 /** 一条已经提交、尚未被 agent 取走的排队消息。 */
@@ -369,6 +371,9 @@ export interface PlannerState {
   model: string;
 }
 
+/** 主模型在执行过程中评审动作的级别。 */
+export type ReviewLevel = "off" | "key" | "all";
+
 export interface Session {
   id: string;
   projectId: string;
@@ -381,6 +386,8 @@ export interface Session {
   executor?: Executor;
   /** 主模型正在规划当前消息；规划结束后省略。 */
   planning?: PlannerState;
+  /** 主模型评审动作的级别；缺省视为 off。 */
+  reviewLevel?: ReviewLevel;
   phase: Phase;
   summary: string;
   lastError?: string;
@@ -457,6 +464,8 @@ export function mergeSessionFrame(prev: Session | null, frame: Session): Session
   if (!frame.workflow) delete merged.workflow;
   // 关闭执行模型后服务端不再下发该字段；显式删掉，否则本地会一直显示旧执行模型。
   if (!frame.executor) delete merged.executor;
+  // 评审级别缺省表示关闭；服务端省略时不能保留本地旧级别。
+  if (!frame.reviewLevel) delete merged.reviewLevel;
   const historyStart = prev?.historyStart ?? 0;
   if (messages) {
     if (reset) {
@@ -1067,6 +1076,8 @@ export function createSession(projectId: string, body: {
   title?: string;
   /** 首轮就启用的执行模型；主模型是纯文本接口时必填。providerName 由服务端补全。 */
   executor?: { providerId: string; model: string };
+  /** 首轮的主模型评审级别；缺省关闭。 */
+  reviewLevel?: ReviewLevel;
 }, signal?: AbortSignal): Promise<{ session: Session }> {
   return request(`/api/projects/${projectId}/sessions`, { method: "POST", body: JSON.stringify(body) }, signal, UPLOAD_TIMEOUT_MS);
 }

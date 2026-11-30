@@ -27,6 +27,7 @@ import {
 import { PROVISIONAL_TITLE, type TitleSummarizer, type TitleSummaryInput } from "./session-title.js";
 import { ROOT_FORK_POINT } from "./session-rewind.js";
 import { Store, type CreateSessionInput } from "./store.js";
+import type { ReviewLevel } from "./types.js";
 
 /**
  * canSubmit 是纯同步的状态检查：用临时 Store + fake 模式覆盖空会话/正常会话，
@@ -580,7 +581,163 @@ test("preparePrompt：没有可用执行模型时不规划", async () => {
   }
 });
 
-test("runConfigChanged：任一配置字段变化都返回 true", () => {  const config: RunConfig = { providerId: "p1", model: "m1", effort: "high" };
+/** 测试里直接调用私有的动作评审步骤。 */
+function runReviewOf(runtime: Runtime): (
+  id: string,
+  info: {
+    phase: "before" | "after";
+    toolName: string;
+    toolInput: unknown;
+    toolUseId?: string;
+    toolResult?: unknown;
+    error?: string;
+    subagent?: boolean;
+  },
+  signal: AbortSignal,
+) => Promise<string | undefined> {
+  return (runtime as unknown as {
+    runReview: (
+      id: string,
+      info: {
+        phase: "before" | "after";
+        toolName: string;
+        toolInput: unknown;
+        toolUseId?: string;
+        toolResult?: unknown;
+        error?: string;
+        subagent?: boolean;
+      },
+      signal: AbortSignal,
+    ) => Promise<string | undefined>;
+  }).runReview.bind(runtime);
+}
+
+function reviewRuntime(
+  dataDir: string,
+  options: { reviewLevel?: ReviewLevel; executor?: boolean; reviewer?: ConstructorParameters<typeof Runtime>[1]["reviewer"] } = {},
+): { store: Store; runtime: Runtime } {
+  const store = new Store(dataDir);
+  const runtime = new Runtime(store, {
+    maxConcurrent: 1,
+    fake: true,
+    credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+    permission: () => "default",
+    secrets: () => ["sk-secret"],
+    providerExists: (providerId) => providerId === "exec1",
+    ...(options.reviewer ? { reviewer: options.reviewer } : {}),
+  });
+  store.create({
+    ...createInput("s1", "改一下登录"),
+    ...(options.executor === false
+      ? {}
+      : { executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" } }),
+    reviewLevel: options.reviewLevel ?? "key",
+  });
+  return { store, runtime };
+}
+
+test("runReview：关键动作按级别评审，写入记录并把建议返回给执行模型", async () => {
+  const dataDir = tempDir();
+  try {
+    const calls: Array<{ phase: string; toolName: string; toolInput: unknown }> = [];
+    const { store, runtime } = reviewRuntime(dataDir, {
+      reviewer: async (input) => {
+        calls.push({ phase: input.phase, toolName: input.toolName, toolInput: input.toolInput });
+        return "建议先确认文件内容。";
+      },
+    });
+    const advice = await runReviewOf(runtime)("s1", {
+      phase: "before",
+      toolName: "Edit",
+      toolInput: { file_path: "a.ts" },
+      toolUseId: "t1",
+    }, new AbortController().signal);
+
+    assert.match(advice ?? "", /主模型评审·执行前·Edit/);
+    assert.match(advice ?? "", /建议先确认文件内容/);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.phase, "before");
+    assert.equal(calls[0]?.toolName, "Edit");
+
+    const review = store.require("s1").messages.find((item) => item.kind === "review");
+    assert.ok(review);
+    assert.equal(review.model, "model-x");
+    assert.equal(review.review?.phase, "before");
+    assert.equal(review.review?.toolName, "Edit");
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("runReview：off、读工具、没有执行模型时都不评审", async () => {
+  for (const options of [
+    { reviewLevel: "off" as const },
+    { reviewLevel: "key" as const, toolName: "Read" },
+    { reviewLevel: "key" as const, executor: false },
+  ]) {
+    const dataDir = tempDir();
+    try {
+      let called = false;
+      const { store, runtime } = reviewRuntime(dataDir, {
+        ...options,
+        reviewer: async () => {
+          called = true;
+          return "评审";
+        },
+      });
+      const advice = await runReviewOf(runtime)("s1", {
+        phase: "before",
+        toolName: "toolName" in options ? options.toolName : "Edit",
+        toolInput: {},
+      }, new AbortController().signal);
+      assert.equal(advice, undefined);
+      assert.equal(called, false);
+      assert.equal(store.require("s1").messages.some((item) => item.kind === "review"), false);
+    } finally {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("runReview：all 级别评审读工具；失败时写失败评审但不阻断", async () => {
+  const dataDir = tempDir();
+  try {
+    let calls = 0;
+    const { store, runtime } = reviewRuntime(dataDir, {
+      reviewLevel: "all",
+      reviewer: async () => {
+        calls += 1;
+        if (calls === 1) return "可以继续";
+        throw new Error("评审服务失败 sk-secret");
+      },
+    });
+    const ok = await runReviewOf(runtime)("s1", {
+      phase: "after",
+      toolName: "Read",
+      toolInput: { file_path: "a.ts" },
+      toolResult: "文件内容",
+    }, new AbortController().signal);
+    assert.match(ok ?? "", /主模型评审·执行后·Read/);
+
+    const failed = await runReviewOf(runtime)("s1", {
+      phase: "after",
+      toolName: "Bash",
+      toolInput: { command: "false" },
+      error: "exit code 1",
+    }, new AbortController().signal);
+    assert.equal(failed, undefined);
+    const reviews = store.require("s1").messages.filter((item) => item.kind === "review");
+    assert.equal(reviews.length, 2);
+    assert.match(reviews[1]?.text ?? "", /主模型评审失败/);
+    assert.doesNotMatch(reviews[1]?.text ?? "", /sk-secret/);
+    assert.equal(reviews[1]?.review?.failed, true);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("runConfigChanged：任一配置字段变化都返回 true", () => {
+  const config: RunConfig = { providerId: "p1", model: "m1", effort: "high" };
   assert.equal(runConfigChanged(config, { ...config }), false);
   assert.equal(runConfigChanged(config, { ...config, providerId: "p2" }), true);
   assert.equal(runConfigChanged(config, { ...config, model: "m2" }), true);

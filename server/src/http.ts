@@ -126,6 +126,7 @@ import { TerminalLimitError } from "./terminal.js";
 import type { TerminalController } from "./terminal-http.js";
 import {
   isEffort,
+  isReviewLevel,
   isTextOnlyProviderKind,
   type DiscussionParticipant,
   type Effort,
@@ -133,6 +134,7 @@ import {
   type ImageMediaType,
   type ImageRef,
   type ProjectInfo,
+  type ReviewLevel,
   type SessionCore,
   type SessionSummary,
   type TranscriptItem,
@@ -1912,6 +1914,7 @@ export function createAppServer(options: {
             ctx.settings.current,
             !envFlag("QUBIUS_FAKE_AGENT"),
           );
+          const reviewLevel = readReviewLevel(body.reviewLevel);
 
           // 校验通过后再提交；store 的更新方法本身也会再校验一次。
           let updated = session;
@@ -1923,6 +1926,7 @@ export function createAppServer(options: {
           }
           if (runConfig) updated = store.updateRunConfig(id, runConfig);
           if (executor !== undefined) updated = store.updateExecutor(id, executor);
+          if (reviewLevel !== undefined) updated = store.updateReviewLevel(id, reviewLevel);
           if (updated === session) throw new HttpError(400, "没有可更新的字段");
           sendJson(res, 200, { session: withQueue(store.summary(id, true)) });
           return;
@@ -2111,6 +2115,7 @@ export async function createSession(
     ctx.settings.current,
     !envFlag("QUBIUS_FAKE_AGENT"),
   );
+  const reviewLevel = readReviewLevel(record.reviewLevel);
   if (isTextOnlyProviderKind(providerKind(provider)) && !executor) {
     throw new HttpError(400, "主模型是纯文本问答模型，请先选择一个执行模型");
   }
@@ -2210,6 +2215,7 @@ export async function createSession(
     model,
     effort,
     ...(executor ? { executor } : {}),
+    ...(reviewLevel ? { reviewLevel } : {}),
     cwd,
     branch,
     git: info.git,
@@ -2785,6 +2791,7 @@ async function forkSession(
         model: latest.model,
         effort: latest.effort,
         ...(latest.executor ? { executor: latest.executor } : {}),
+        ...(latest.reviewLevel ? { reviewLevel: latest.reviewLevel } : {}),
         cwd,
         branch,
         git: info.git,
@@ -2947,6 +2954,13 @@ function readExecutor(
     throw new HttpError(400, "执行模型不在这套配置里");
   }
   return { providerId: provider.id, providerName: provider.name, model };
+}
+
+/** 请求体里的主模型评审级别；缺省表示不改。 */
+function readReviewLevel(value: unknown): ReviewLevel | undefined {
+  if (value === undefined) return undefined;
+  if (!isReviewLevel(value)) throw new HttpError(400, "评审级别必须是 off、key 或 all");
+  return value;
 }
 
 /** 请求体里的显式工作流；只接受已知的几种。 */

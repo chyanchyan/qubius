@@ -14,6 +14,8 @@ export interface ActivityGroup {
   toolCount: number;
   /** 组内思考条数。 */
   thinkingCount: number;
+  /** 组内主模型评审条数。 */
+  reviewCount: number;
   /** 组内有失败的工具调用：汇总行标红，简要档还会自动展开失败项。 */
   failed: boolean;
   /** 组内还有流式中的条目：汇总行用运行色，简要档据此自动展开。 */
@@ -36,7 +38,7 @@ function renders(item: Transcript): boolean {
 }
 
 function isActivity(item: Transcript): boolean {
-  return item.role === "tool" || item.kind === "thinking";
+  return item.role === "tool" || item.kind === "thinking" || item.kind === "review";
 }
 
 function activityGroup(items: Transcript[]): ActivityGroup {
@@ -46,6 +48,7 @@ function activityGroup(items: Transcript[]): ActivityGroup {
     items,
     toolCount: items.filter((item) => item.role === "tool").length,
     thinkingCount: items.filter((item) => item.kind === "thinking").length,
+    reviewCount: items.filter((item) => item.kind === "review").length,
     failed: items.some((item) => item.toolStatus === "error"),
     active: items.some((item) => item.partial === true),
   };
@@ -73,8 +76,15 @@ export function summarizeActivity(group: ActivityGroup): ActivitySummary {
   if (group.thinkingCount > 0) {
     parts.push(group.thinkingCount > 1 ? `思考 ×${group.thinkingCount}` : "思考");
   }
+  if (group.reviewCount > 0) {
+    parts.push(group.reviewCount > 1 ? `评审 ×${group.reviewCount}` : "评审");
+  }
   return {
-    title: group.toolCount > 0 ? `执行 ${group.toolCount} 步` : `思考 ${group.thinkingCount} 段`,
+    title: group.toolCount > 0
+      ? `执行 ${group.toolCount} 步`
+      : group.thinkingCount > 0
+        ? `思考 ${group.thinkingCount} 段`
+        : `评审 ${group.reviewCount} 次`,
     meta: parts.join(" · "),
   };
 }
