@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { childEnv } from "./child-env.js";
 import type { FeatureContext, FeatureHandler, FeatureResult } from "./feature-routes.js";
 import { GitActionBusyError, withGitAction } from "./git-lock.js";
 import { isSessionBusy } from "./session-lock.js";
@@ -28,6 +29,9 @@ const CREATE_TIMEOUT_MS = 120_000;
 const MAX_TITLE = 200;
 const MAX_BODY = 20_000;
 const MAX_ERROR_TEXT = 600;
+
+/** 只读 git 查询禁用 fsmonitor；push 等写操作不加，保持用户正常配置。 */
+const READ_ONLY_GIT = ["-c", "core.fsmonitor=false"] as const;
 
 const GH_VIEW_ARGS = [
   "pr",
@@ -77,15 +81,30 @@ export interface CommandRunner {
   run(command: string, args: string[], options: CommandRunnerOptions): Promise<CommandOutput>;
 }
 
+/**
+ * gh / glab 自己的认证变量：无交互部署常靠它们登录 CLI。它们不属于 qubius
+ * 的服务凭据，被 childEnv 过滤后 CLI 会变成“未登录”，因此按命令重新注入。
+ */
+const CLI_AUTH_ENV: Record<string, readonly string[]> = {
+  gh: ["GH_TOKEN", "GITHUB_TOKEN", "GH_HOST"],
+  glab: ["GITLAB_TOKEN", "GITLAB_HOST", "GITLAB_API_HOST"],
+};
+
 export const defaultCommandRunner: CommandRunner = {
   async run(command, args, options) {
+    const env: NodeJS.ProcessEnv = { ...childEnv(process.env), GIT_TERMINAL_PROMPT: "0" };
+    for (const name of CLI_AUTH_ENV[command] ?? []) {
+      const value = process.env[name];
+      if (typeof value === "string" && value) env[name] = value;
+    }
     const { stdout, stderr } = await exec(command, args, {
       cwd: options.cwd,
       timeout: options.timeoutMs ?? VIEW_TIMEOUT_MS,
       windowsHide: true,
       maxBuffer: 4_000_000,
       // 交互式凭据提示会让命令一直挂着；需要用户先在本机登录 CLI。
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      // 其余服务进程的令牌/密钥不透给 gh/glab/git。
+      env,
     });
     return { stdout: String(stdout), stderr: String(stderr) };
   },
@@ -133,6 +152,35 @@ function asString(value: unknown): string | undefined {
 }
 
 /**
+ * 托管平台返回的链接只接受 http/https。gh/glab 的输出来自远端，
+ * `javascript:`、`data:`、`file:` 之类在浏览器里点开有执行风险，统一丢弃。
+ */
+export function safeWebUrl(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:" || url.protocol === "https:" ? url.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 先做协议白名单，再按既有规则去掉 URL 里的 userinfo 凭证。 */
+function normalizedWebUrl(value: string | undefined): string | undefined {
+  const safe = safeWebUrl(value);
+  return safe ? redactGitCredentials(safe) : undefined;
+}
+
+/** 多个候选字段中取第一个能通过协议白名单的链接。 */
+function firstWebUrl(...candidates: unknown[]): string | undefined {
+  for (const candidate of candidates) {
+    const url = normalizedWebUrl(asString(candidate));
+    if (url) return url;
+  }
+  return undefined;
+}
+
+/**
  * GitHub statusCheckRollup 的条目可能是 CheckRun（name/status/conclusion/
  * detailsUrl），也可能是旧的 StatusContext（context/state/targetUrl）。
  * 两者都归一化成同样的结构。
@@ -168,8 +216,7 @@ export function normalizeGithubChecks(raw: unknown): PullRequestCheck[] {
     }
     // detailsUrl/targetUrl 由托管平台返回，理论上是公开链接，但仍可能带上
     // https://user:token@ 形式的凭证，统一和 git 输出一样脱敏。
-    const rawUrl = asString(record.detailsUrl) ?? asString(record.targetUrl);
-    const url = rawUrl ? redactGitCredentials(rawUrl) : undefined;
+    const url = firstWebUrl(record.detailsUrl, record.targetUrl);
     checks.push({
       name,
       status,
@@ -235,8 +282,7 @@ export function normalizeGitlabPipeline(raw: unknown): PullRequestCheck[] {
     status = value;
     conclusion = null;
   }
-  const rawUrl = asString(record.web_url);
-  const url = rawUrl ? redactGitCredentials(rawUrl) : undefined;
+  const url = normalizedWebUrl(asString(record.web_url));
   return [{ name: "pipeline", status, conclusion, ...(url ? { url } : {}) }];
 }
 
@@ -268,8 +314,8 @@ function parseGithubView(stdout: string): ParsedView | null {
   if (!data || typeof data !== "object" || Array.isArray(data)) return null;
   const record = data as Record<string, unknown>;
   const parsed: ParsedView = { checks: normalizeGithubChecks(record.statusCheckRollup) };
-  const url = asString(record.url);
-  if (url) parsed.url = redactGitCredentials(url);
+  const url = normalizedWebUrl(asString(record.url));
+  if (url) parsed.url = url;
   if (typeof record.number === "number") parsed.number = record.number;
   const state = asString(record.state);
   if (state) parsed.state = state.toLowerCase();
@@ -291,8 +337,8 @@ function parseGitlabView(stdout: string): ParsedView | null {
   const parsed: ParsedView = {
     checks: normalizeGitlabPipeline(item.head_pipeline ?? item.pipeline),
   };
-  const url = asString(item.web_url) ?? asString(item.url);
-  if (url) parsed.url = redactGitCredentials(url);
+  const url = firstWebUrl(item.web_url, item.url);
+  if (url) parsed.url = url;
   if (typeof item.iid === "number") parsed.number = item.iid;
   const state = asString(item.state);
   if (state) parsed.state = state.toLowerCase();
@@ -383,7 +429,7 @@ async function resolveTarget(run: CommandRunner, session: SessionCore): Promise<
   }
   let remoteUrl: string;
   try {
-    const { stdout } = await run.run("git", ["remote", "get-url", "origin"], {
+    const { stdout } = await run.run("git", [...READ_ONLY_GIT, "remote", "get-url", "origin"], {
       cwd: session.cwd,
       timeoutMs: REMOTE_TIMEOUT_MS,
     });
@@ -483,13 +529,13 @@ export function createCommandArgs(provider: "github" | "gitlab", input: CreateIn
 function extractUrl(text: string): string | undefined {
   // 创建命令可能打印含凭证的 URL；先脱敏再作为响应字段返回。
   const match = /https?:\/\/[^\s"'<>)]+/.exec(redactGitCredentials(text));
-  return match?.[0];
+  return safeWebUrl(match?.[0]);
 }
 
 /** rev-parse 失败或空输出时返回 null。 */
 async function readCurrentBranch(run: CommandRunner, cwd: string): Promise<string | null> {
   try {
-    const { stdout } = await run.run("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+    const { stdout } = await run.run("git", [...READ_ONLY_GIT, "rev-parse", "--abbrev-ref", "HEAD"], {
       cwd,
       timeoutMs: BRANCH_TIMEOUT_MS,
     });

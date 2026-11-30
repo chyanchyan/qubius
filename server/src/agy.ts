@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { childEnv } from "./child-env.js";
 import type { TokenUsage } from "./types.js";
 
 /**
@@ -386,7 +387,8 @@ export async function callAgyText(deps: AgyTextDeps, input: AgyTextInput): Promi
     stdin: payload,
     timeoutMs: input.timeoutMs,
     signal: input.signal,
-    env,
+    // 子进程只需要 PATH/HOME 等基础变量，不继承服务端令牌和密钥。
+    env: childEnv(env),
   });
   if (run.timedOut) throw new Error("agy 调用超时");
   if (run.aborted) throw new Error("已停止");

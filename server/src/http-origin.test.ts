@@ -208,6 +208,49 @@ test("已有 Sec-Fetch-Site 时不再按 Origin 校验，避免误杀局域网�
   }
 });
 
+test("Sec-Fetch-Site=same-site：allowedHosts 内的 Origin 放行，其它子域 403", async () => {
+  const harness = await startHarness({
+    allowedHosts: ["127.0.0.1", "localhost", "[::1]", "app.example.com"],
+  });
+  try {
+    const allowed = await call(harness.port, {
+      "sec-fetch-site": "same-site",
+      origin: "https://app.example.com",
+    });
+    assert.equal(allowed.status, 200);
+
+    const evil = await call(harness.port, {
+      "sec-fetch-site": "same-site",
+      origin: "https://evil.example.com",
+    });
+    assert.equal(evil.status, 403);
+    assert.equal(evil.data.error, "来源不被允许");
+  } finally {
+    await harness.close();
+  }
+});
+
+test("Sec-Fetch-Site=same-origin 不拿 Origin 比 Host（lan-proxy 改写后仍放行）", async () => {
+  const harness = await startHarness();
+  try {
+    const viaLan = await call(harness.port, {
+      "sec-fetch-site": "same-origin",
+      origin: "http://192.168.1.5:8787",
+      host: `127.0.0.1:${harness.port}`,
+    });
+    assert.equal(viaLan.status, 200);
+
+    // 地址栏导航（none）不检查 Origin。
+    const navigation = await call(harness.port, {
+      "sec-fetch-site": "none",
+      origin: "https://evil.example",
+    });
+    assert.equal(navigation.status, 200);
+  } finally {
+    await harness.close();
+  }
+});
+
 test("Origin 为 null 或无法解析时 403", async () => {
   const harness = await startHarness();
   try {
@@ -310,4 +353,67 @@ test("非回环来源伪造 x-forwarded-host 不生效", () => {
     forwardedHost: "192.168.1.5:8787",
     allowedHosts,
   }), false);
+});
+
+test("Sec-Fetch-Site 白名单外的取值一律 403", async () => {
+  const harness = await startHarness();
+  try {
+    for (const value of ["cross-origin", "sameorigi", "bogus", "cross-site "]) {
+      const result = await call(harness.port, { "sec-fetch-site": value });
+      assert.equal(result.status, 403, `${value} 应被拒绝`);
+    }
+  } finally {
+    await harness.close();
+  }
+});
+
+test("Sec-Fetch-Site=same-site：写请求必须带 Origin，GET 不强制", async () => {
+  const harness = await startHarness({
+    allowedHosts: ["127.0.0.1", "localhost", "[::1]", "code.example.com"],
+  });
+  try {
+    // GET 没有 Origin 也可以（originAllowed 在无来源时放行）。
+    const get = await call(harness.port, {
+      "sec-fetch-site": "same-site",
+    });
+    assert.equal(get.status, 200);
+
+    // 写请求缺少 Origin 直接 403。
+    const noOrigin = await fetch(`http://127.0.0.1:${harness.port}/api/settings`, {
+      method: "PUT",
+      headers: {
+        "content-type": "application/json",
+        "sec-fetch-site": "same-site",
+      },
+      body: "{}",
+    });
+    assert.equal(noOrigin.status, 403);
+
+    // 带白名单 Origin 的写请求放行到业务校验。
+    const allowed = await fetch(`http://127.0.0.1:${harness.port}/api/settings`, {
+      method: "PUT",
+      headers: {
+        "content-type": "application/json",
+        "sec-fetch-site": "same-site",
+        origin: "https://code.example.com",
+      },
+      body: "{}",
+    });
+    assert.notEqual(allowed.status, 403);
+    assert.equal(allowed.status, 200);
+
+    // Origin 不在白名单时拒绝。
+    const evil = await fetch(`http://127.0.0.1:${harness.port}/api/settings`, {
+      method: "PUT",
+      headers: {
+        "content-type": "application/json",
+        "sec-fetch-site": "same-site",
+        origin: "https://evil.example.com",
+      },
+      body: "{}",
+    });
+    assert.equal(evil.status, 403);
+  } finally {
+    await harness.close();
+  }
 });

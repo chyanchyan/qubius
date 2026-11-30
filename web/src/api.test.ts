@@ -4,11 +4,11 @@ import {
   backgroundTask,
   clampMaxConcurrent,
   DEFAULT_MAX_CONCURRENT,
-  ensureApiTokenCookie,
   getTaskOutput,
   needsFullHistory,
   parseMaxConcurrentInput,
   parseSessionEvent,
+  readApiToken,
   recheckArchiveTargets,
   request,
   saveMaxConcurrent,
@@ -225,8 +225,25 @@ test("stopBackgroundTask 以 POST 调用停止接口并编码 taskId", async () 
   assert.deepEqual(data, { ok: true });
 });
 
-test("writeApiToken 在无 window/localStorage 的环境里不抛错，并让 request 带上令牌头", async () => {
-  writeApiToken("  secret-token  ");
+test("writeApiToken 更新内存令牌，并 POST /api/auth/login 让服务端写 HttpOnly Cookie", async () => {
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(input), init });
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+
+  assert.equal(await writeApiToken("  secret-token  "), true);
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.url, "/api/auth/login");
+  assert.equal(calls[0]?.init?.method, "POST");
+  assert.equal(calls[0]?.init?.credentials, "same-origin");
+  assert.deepEqual(JSON.parse(String(calls[0]?.init?.body)), { token: "secret-token" });
+
+  // 内存令牌仍然供请求头使用；刷新后由 Cookie 认证。
   let headers: Headers | undefined;
   globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
     headers = new Headers(init?.headers);
@@ -239,6 +256,59 @@ test("writeApiToken 在无 window/localStorage 的环境里不抛错，并让 re
   await request("/api/x");
 
   assert.equal(headers?.get("X-Qubius-Token"), "secret-token");
+});
+
+test("writeApiToken 在登录失败或网络不可用时静默完成", async () => {
+  globalThis.fetch = (async () => {
+    throw new TypeError("Failed to fetch");
+  }) as typeof fetch;
+
+  await assert.doesNotReject(writeApiToken("token-value"));
+  assert.equal(await writeApiToken("token-value"), false);
+  // 失败后清空内存，避免错误令牌的 X-Qubius-Token 头遮住有效 Cookie。
+  assert.equal(readApiToken(), "");
+
+  // 超时/中断路径同样清空内存。
+  globalThis.fetch = (async () => {
+    throw new DOMException("Aborted", "AbortError");
+  }) as typeof fetch;
+  assert.equal(await writeApiToken("another-token"), false);
+  assert.equal(readApiToken(), "");
+
+  // 空令牌调用登出接口，并清空内存；服务端据此下发过期 Cookie。
+  let logoutUrl = "";
+  let logoutBody = "";
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    logoutUrl = String(input);
+    logoutBody = String(init?.body ?? "");
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  assert.equal(await writeApiToken("  "), true);
+  assert.equal(logoutUrl, "/api/auth/logout");
+  assert.deepEqual(JSON.parse(logoutBody), {});
+  assert.equal(readApiToken(), "");
+});
+
+test("Cookie-only 场景：内存为空（刷新后）仍可调用登出", async () => {
+  // 先确保内存为空，模拟页面刷新后只剩 HttpOnly Cookie 的状态。
+  globalThis.fetch = (async () => new Response(null, { status: 200 })) as typeof fetch;
+  assert.equal(await writeApiToken(""), true);
+  assert.equal(readApiToken(), "");
+
+  let url = "";
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    url = String(input);
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  // 登出不需要内存令牌；清除按钮因此可以始终可用。
+  assert.equal(await writeApiToken(""), true);
+  assert.equal(url, "/api/auth/logout");
 });
 
 test("401 在抛出前保留 status，错误文案来自响应体", async () => {
@@ -283,18 +353,13 @@ test("401 在 reject 前派发 qubius:unauthorized", async () => {
   }
 });
 
-test("ensureApiTokenCookie 在无 document 的环境也能安全执行", () => {
-  // 没有 document 时只写内存；这里只要求不抛错，也不依赖真实 cookie。
-  assert.doesNotThrow(() => ensureApiTokenCookie());
-  writeApiToken("cookie-token");
-  assert.doesNotThrow(() => ensureApiTokenCookie());
-});
-
-test("writeApiToken 种 cookie：Path/SameSite、https 才加 Secure、空值带 Max-Age=0", () => {
-  const written: string[] = [];
-  const globalRecord = globalThis as unknown as { window?: unknown; document?: unknown };
+test("writeApiToken 不再写 localStorage 或 document.cookie", async () => {
+  const globalRecord = globalThis as unknown as { window?: unknown; document?: unknown; localStorage?: unknown };
   const previousWindow = globalRecord.window;
   const previousDocument = globalRecord.document;
+  const previousLocalStorage = globalRecord.localStorage;
+  const written: string[] = [];
+  const stored: string[] = [];
   globalRecord.document = {
     get cookie() {
       return "";
@@ -303,23 +368,27 @@ test("writeApiToken 种 cookie：Path/SameSite、https 才加 Secure、空值带
       written.push(value);
     },
   };
+  globalRecord.localStorage = {
+    getItem: () => null,
+    setItem: (_key: string, value: string) => stored.push(value),
+    removeItem: () => undefined,
+  };
+  globalRecord.window = { location: { protocol: "https:" } };
+  globalThis.fetch = (async () => new Response(JSON.stringify({ ok: true }), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  })) as typeof fetch;
   try {
-    globalRecord.window = { location: { protocol: "http:" } };
-    writeApiToken("tok en");
-    assert.equal(written[0], "qubius_token=tok%20en; Path=/; SameSite=Strict");
-
-    globalRecord.window = { location: { protocol: "https:" } };
-    writeApiToken("tok en");
-    assert.equal(written[1], "qubius_token=tok%20en; Path=/; SameSite=Strict; Secure");
-
-    globalRecord.window = { location: { protocol: "http:" } };
-    writeApiToken("");
-    assert.equal(written[2], "qubius_token=; Path=/; SameSite=Strict; Max-Age=0");
+    await writeApiToken("tok en");
+    assert.deepEqual(written, []);
+    assert.deepEqual(stored, []);
   } finally {
     if (previousWindow === undefined) delete globalRecord.window;
     else globalRecord.window = previousWindow;
     if (previousDocument === undefined) delete globalRecord.document;
     else globalRecord.document = previousDocument;
+    if (previousLocalStorage === undefined) delete globalRecord.localStorage;
+    else globalRecord.localStorage = previousLocalStorage;
   }
 });
 

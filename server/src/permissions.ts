@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { childEnv } from "./child-env.js";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -1012,14 +1013,16 @@ interface GitResult {
 
 function runGit(cwd: string, args: string[]): GitResult {
   try {
-    const stdout = execFileSync("git", args, {
+    // 只读探测：禁用 fsmonitor 并过滤服务凭据；仓库配置不能借探测命令
+    // 执行外部程序拿到服务进程环境里的令牌。
+    const stdout = execFileSync("git", ["-c", "core.fsmonitor=false", ...args], {
       cwd,
       encoding: "utf8",
       timeout: GIT_TIMEOUT_MS,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       // 消息固定英文，便于区分“不是 git 仓库”和其它错误。
-      env: { ...process.env, LC_ALL: "C", LANG: "C" },
+      env: { ...childEnv(process.env), LC_ALL: "C", LANG: "C" },
     });
     return { ok: true, stdout: String(stdout), stderr: "" };
   } catch (error) {

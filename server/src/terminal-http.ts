@@ -27,6 +27,20 @@ import {
 
 const DEFAULT_CREATE_TIMEOUT_MS = 30_000;
 const DEFAULT_KEEPALIVE_MS = 15_000;
+/** 与 http.ts 的 CSP 保持一致；终端本身只是纯文本流，不需要额外来源。 */
+const CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob: http: https:",
+  "font-src 'self' data:",
+  "media-src 'self' blob:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "frame-ancestors 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+].join("; ");
 /** 浏览器还没打开 SSE 时的缓冲上限；防止 shell 启动时刷屏占满内存。 */
 const MAX_PENDING_CHARS = 256 * 1024;
 /**
@@ -129,6 +143,11 @@ export class TerminalController {
       Connection: "keep-alive",
       // 让 Caddy/nginx 之类不要缓冲；Caddy 对 sse 站点本身也会关缓冲。
       "X-Accel-Buffering": "no",
+      // SSE 是纯文本流，禁止被嗅探成脚本或嵌入 iframe。
+      "X-Content-Type-Options": "nosniff",
+      "X-Frame-Options": "DENY",
+      "Referrer-Policy": "no-referrer",
+      "Content-Security-Policy": CSP,
     });
     res.flushHeaders();
     res.socket?.setNoDelay(true);

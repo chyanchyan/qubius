@@ -1,5 +1,12 @@
 import { claudeConnection } from "./endpoint.js";
 import { geminiApiBase, geminiModelId } from "./gemini.js";
+import {
+  allowPrivateUpstream,
+  assertOutboundUrlAllowed,
+  OUTBOUND_BLOCKED_MESSAGE,
+  OutboundUrlError,
+  type AddressResolver,
+} from "./outbound-url.js";
 import type { ProviderKind } from "./types.js";
 import { fetchUpstream, type UpstreamFetch } from "./upstream-fetch.js";
 
@@ -15,6 +22,14 @@ export interface ProviderTestInput {
   baseUrl: string;
   apiKey: string;
   model: string;
+}
+
+/** 测试/调用方可注入的依赖：网络、是否放行内网、DNS 解析。 */
+export interface ProviderTestDeps {
+  fetch?: UpstreamFetch;
+  /** 缺省读 QUBIUS_UPSTREAM_ALLOW_PRIVATE。 */
+  allowPrivate?: boolean;
+  resolver?: AddressResolver;
 }
 
 /** 连接测试请求超时；避免设置页在失效地址上卡住。 */
@@ -35,12 +50,14 @@ interface TimeoutSignal {
  */
 export async function testProvider(
   input: ProviderTestInput,
-  deps?: { fetch?: UpstreamFetch },
+  deps?: ProviderTestDeps,
 ): Promise<ProviderTestResult> {
   if (input.kind === "gemini") return testGeminiProvider(input, deps);
   // DeepSeek 等兼容接口需要先规范化 base 和模型名（例如加 [1m]）。
   const connection = claudeConnection(input.baseUrl, input.model);
   const url = `${connection.baseUrl}/v1/messages`;
+  const blocked = await outboundBlockedResult(url, deps);
+  if (blocked) return blocked;
   const doFetch = deps?.fetch ?? fetchUpstream;
   const timeout = timeoutSignal(TIMEOUT_MS);
 
@@ -113,14 +130,36 @@ export async function testProvider(
 }
 
 /**
+ * 发起请求前先校验最终 URL：本机/内网地址默认拒绝，避免借连接测试访问
+ * 内网服务或云元数据。被拒时不发请求，直接返回可展示的中文原因。
+ */
+async function outboundBlockedResult(
+  url: string,
+  deps?: ProviderTestDeps,
+): Promise<ProviderTestResult | undefined> {
+  const allowPrivate = deps?.allowPrivate ?? allowPrivateUpstream();
+  try {
+    await assertOutboundUrlAllowed(url, { allowPrivate, resolver: deps?.resolver });
+  } catch (error) {
+    return {
+      ok: false,
+      detail: error instanceof OutboundUrlError ? error.message : OUTBOUND_BLOCKED_MESSAGE,
+    };
+  }
+  return undefined;
+}
+
+/**
  * Gemini 原生接口的最小连通性测试：generateContent 发一个 ping。
  * Gemini 的无效 key 大多返回 400 + "API key not valid"，需要单独识别。
  */
 async function testGeminiProvider(
   input: ProviderTestInput,
-  deps?: { fetch?: UpstreamFetch },
+  deps?: ProviderTestDeps,
 ): Promise<ProviderTestResult> {
   const url = `${geminiApiBase(input.baseUrl)}/models/${encodeURIComponent(geminiModelId(input.model))}:generateContent`;
+  const blocked = await outboundBlockedResult(url, deps);
+  if (blocked) return blocked;
   const doFetch = deps?.fetch ?? fetchUpstream;
   const timeout = timeoutSignal(TIMEOUT_MS);
 

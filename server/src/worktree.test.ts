@@ -413,6 +413,74 @@ test("commitAndPush 提交并推送 qubius 会话分支", async () => {
   }
 });
 
+test("git 子进程不继承服务端凭据，PATH 保留", { skip: process.platform === "win32" ? "POSIX shell hook" : false }, async () => {
+  const { base, work } = setupRepo();
+  const envFile = path.join(base, "hook-env.txt");
+  const names = ["GITEA_TOKEN", "ANTHROPIC_API_KEY", "QUBIUS_AUTH_TOKEN"] as const;
+  const saved = names.map((name) => [name, process.env[name]] as const);
+  try {
+    // pre-commit hook 在 git commit 的子进程环境里运行，把当时的环境落到文件。
+    fs.writeFileSync(
+      path.join(work, ".git", "hooks", "pre-commit"),
+      `#!/bin/sh\nenv > ${JSON.stringify(envFile)}\n`,
+      { mode: 0o755 },
+    );
+    process.env.GITEA_TOKEN = "gitea-token-value-xyz";
+    process.env.ANTHROPIC_API_KEY = "anthropic-key-value-xyz";
+    process.env.QUBIUS_AUTH_TOKEN = "qubius-token-value-xyz";
+
+    git(work, "checkout", "-q", "-b", `qubius/${randomUUID()}`);
+    fs.writeFileSync(path.join(work, "a.txt"), "hooked\n");
+    await commitAndPush(work, { message: "hooked commit", push: false });
+
+    const hookEnv = fs.readFileSync(envFile, "utf8");
+    assert.match(hookEnv, /^PATH=/m);
+    for (const value of [
+      "gitea-token-value-xyz",
+      "anthropic-key-value-xyz",
+      "qubius-token-value-xyz",
+    ]) {
+      assert.ok(!hookEnv.includes(value), value);
+    }
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("只读探测禁用 fsmonitor，不执行仓库配置的外部监视脚本", { skip: process.platform === "win32" ? "POSIX 脚本" : false }, async (t) => {
+  const { base, work } = setupRepo();
+  const marker = path.join(base, "fsmonitor-ran.txt");
+  const script = path.join(base, "fsmonitor.sh");
+  try {
+    fs.writeFileSync(script, `#!/bin/sh\necho ran >> ${JSON.stringify(marker)}\nexit 1\n`, {
+      mode: 0o755,
+    });
+    git(work, "config", "core.fsmonitor", script);
+    fs.writeFileSync(path.join(work, "a.txt"), "changed\n");
+
+    // 对照组：未加 -c 的 status 应该调用外部 fsmonitor 脚本；调用不了就
+    // 显式 skip，避免测试在不支持/被禁用的 git 上静默空转成假绿。
+    const gitVersion = execFileSync("git", ["--version"], { encoding: "utf8" }).trim();
+    git(work, "status", "--porcelain");
+    if (!fs.existsSync(marker)) {
+      t.skip(`${gitVersion} 未调用 core.fsmonitor 脚本，无法验证只读探测的禁用效果`);
+      return;
+    }
+    fs.rmSync(marker);
+
+    await diffSummary(work, true);
+    await changedPaths(work, true);
+    await gitStatus(work);
+    assert.equal(fs.existsSync(marker), false, "只读探测不应执行 fsmonitor");
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
 test("gitStatus 列出改动文件，文件名里的 -> 原样保留", async () => {
   const { base, work } = setupRepo();
   try {

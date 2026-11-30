@@ -240,3 +240,35 @@ test("新建技能、重复名、只读插件和非法路径", async () => {
     await harness.close();
   }
 });
+
+test("符号链接技能不会通过 HTTP 读出或写入外部文件", async () => {
+  const harness = await startHarness();
+  try {
+    const secret = path.join(harness.base, "secret.txt");
+    fs.writeFileSync(secret, "TOP-SECRET\n");
+    const projectSkills = path.join(harness.base, "project", ".claude", "skills");
+    fs.mkdirSync(path.join(projectSkills, "evil"), { recursive: true });
+    fs.symlinkSync(secret, path.join(projectSkills, "evil", "SKILL.md"));
+
+    const list = await call<SkillsBody>(harness, "GET", "/api/skills");
+    assert.equal(list.data.skills.some((skill) => skill.id === "project:p1/evil"), false);
+
+    const detail = await call<{ content?: unknown; error?: unknown }>(
+      harness,
+      "GET",
+      "/api/skills/project:p1/evil",
+    );
+    assert.equal(detail.status, 404);
+    assert.equal(detail.data.content, undefined);
+    assert.doesNotMatch(JSON.stringify(detail.data), /TOP-SECRET/);
+
+    const put = await call(harness, "PUT", "/api/skills/project:p1/evil", {
+      content: "---\nname: evil\ndescription: 覆盖\n---\n",
+    });
+    assert.equal(put.status, 400);
+    // 外部文件没有被改写。
+    assert.equal(fs.readFileSync(secret, "utf8"), "TOP-SECRET\n");
+  } finally {
+    await harness.close();
+  }
+});

@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { INSTANCE_REFRESH_EVENT, PERMISSIONS, PERMISSION_LABEL, writeApiToken } from "../api";
+import {
+  INSTANCE_REFRESH_EVENT,
+  PERMISSIONS,
+  PERMISSION_LABEL,
+  writeApiToken,
+  type RequestError,
+} from "../api";
 import {
   applyDeploy,
   deployBusyKind,
@@ -614,6 +620,7 @@ export function DeployPage() {
   /* 一次性令牌不能在收到响应时立刻写入：部署任务接受 ≠ 新实例已启动，
      旧实例仍会拒绝新令牌，把安装/构建期间的状态轮询打成 401。等状态接口
      真的返回 401（说明已换成新实例）再写令牌。 */
+  const switchingToken = useRef(false);
 
   /** 部署页直接显示当前令牌；登录框之外不用再去数据目录翻 auth-token。 */
   const [revealedToken, setRevealedToken] = useState("");
@@ -723,9 +730,41 @@ export function DeployPage() {
         setPhaseSafe("running");
         schedulePoll();
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (!mounted.current || controller.signal.aborted) return;
         pollFailures.current += 1;
+        /* 新实例启用鉴权后会换用部署响应里的一次性令牌；页面此刻仍带着旧
+           Cookie，状态接口持续 401。等到这一步再登录：旧实例还没重启时登录
+           会失败，继续按重启逻辑等待；新实例起来后登录成功，立即重试轮询，
+           部署页不会在 90 秒后放弃。 */
+        const oneTimeToken = oneTimeRef.current?.authToken;
+        if (
+          (error as RequestError | undefined)?.status === 401
+          && oneTimeToken
+          && !switchingToken.current
+        ) {
+          switchingToken.current = true;
+          void writeApiToken(oneTimeToken).then((ok) => {
+            switchingToken.current = false;
+            if (!mounted.current || controller.signal.aborted) return;
+            if (ok) {
+              pollFailures.current = 0;
+              restartDeadline.current = 0;
+              schedulePoll(0);
+              return;
+            }
+            const at = Date.now();
+            if (restartDeadline.current === 0) restartDeadline.current = at + RESTART_WAIT_MS;
+            if (at >= restartDeadline.current) {
+              setPhaseSafe("unknown");
+              stopPolling();
+              return;
+            }
+            setPhaseSafe("restarting");
+            schedulePoll();
+          });
+          return;
+        }
         // 当前端口不在新配置里：重启后本页面一定连不上，无需等满 90 秒。
         if (
           !submittedPorts.current.includes(servicePort.current) &&
@@ -895,8 +934,12 @@ export function DeployPage() {
     setFormError("");
     try {
       const result = await resetAuthTokenApi();
-      // 先更新浏览器令牌，避免重置后页面自己的请求收到 401。
-      writeApiToken(result.token);
+      // 先更新浏览器令牌，避免重置后页面自己的请求收到 401；等待 Cookie 写入
+      // 完成（或失败）再继续，别让后续刷新/请求抢在登录请求之前。
+      const cookieWritten = await writeApiToken(result.token);
+      if (!cookieWritten) {
+        setFormError("令牌已重置，但浏览器登录 Cookie 写入失败，请重新粘贴令牌。");
+      }
       update({ authMode: "custom", authToken: "", authTokenSet: true });
       setResetSecret({
         title: "新的 API 访问令牌",

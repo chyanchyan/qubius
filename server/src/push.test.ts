@@ -7,6 +7,7 @@ import test from "node:test";
 import {
   PushError,
   PushService,
+  type PushAddressResolver,
   type PushSender,
   type PushSessionEvent,
   type PushSubscriptionInput,
@@ -17,6 +18,18 @@ import type { PendingRequest, Phase } from "./types.js";
 
 function tempDataDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "rc-push-"));
+}
+
+/** 测试统一解析到公网地址，避免真实 DNS；需要拒绝时单独传入解析器。 */
+function publicResolver(address = "93.184.216.34"): PushAddressResolver {
+  return () => [{ address }];
+}
+
+function newPush(
+  dir = tempDataDir(),
+  deps: { send?: PushSender; resolver?: PushAddressResolver } = {},
+): PushService {
+  return new PushService(dir, { resolver: publicResolver(), ...deps });
 }
 
 function makeKeys(): PushSubscriptionInput["keys"] {
@@ -118,7 +131,7 @@ test("VAPID subject 非法时抛错，构造 PushService 也会失败", () => {
   const previous = process.env.QUBIUS_VAPID_SUBJECT;
   process.env.QUBIUS_VAPID_SUBJECT = "not-a-subject";
   try {
-    assert.throws(() => new PushService(tempDataDir()), PushError);
+    assert.throws(() => newPush(), PushError);
   } finally {
     if (previous === undefined) delete process.env.QUBIUS_VAPID_SUBJECT;
     else process.env.QUBIUS_VAPID_SUBJECT = previous;
@@ -127,7 +140,7 @@ test("VAPID subject 非法时抛错，构造 PushService 也会失败", () => {
 
 test("VAPID 密钥只生成一次，重启后复用", () => {
   const dir = tempDataDir();
-  const first = new PushService(dir);
+  const first = newPush(dir);
   const publicKey = first.status().publicKey;
   assert.match(publicKey, /^[A-Za-z0-9_-]+$/);
 
@@ -139,15 +152,15 @@ test("VAPID 密钥只生成一次，重启后复用", () => {
   assert.equal(stored.publicKey, publicKey);
   assert.ok(stored.privateKey.length > 0);
 
-  const second = new PushService(dir);
+  const second = newPush(dir);
   assert.equal(second.status().publicKey, publicKey);
 });
 
-test("订阅校验拒绝非法输入", () => {
+test("订阅校验拒绝非法输入", async () => {
   const dir = tempDataDir();
-  const push = new PushService(dir);
+  const push = newPush(dir);
   const good = subscription();
-  push.subscribe(good);
+  await push.subscribe(good);
 
   const invalid: unknown[] = [
     null,
@@ -164,46 +177,46 @@ test("订阅校验拒绝非法输入", () => {
     { endpoint: good.endpoint },
   ];
   for (const input of invalid) {
-    assert.throws(() => push.subscribe(input), PushError);
+    await assert.rejects(push.subscribe(input), PushError);
   }
   assert.equal(push.status().count, 1);
 });
 
-test("同一 endpoint 重复订阅会替换密钥且保持幂等", () => {
+test("同一 endpoint 重复订阅会替换密钥且保持幂等", async () => {
   const dir = tempDataDir();
-  const push = new PushService(dir);
+  const push = newPush(dir);
   const first = subscription("https://push.example.com/same");
-  push.subscribe(first);
+  await push.subscribe(first);
   const replacement = { endpoint: first.endpoint, keys: makeKeys() };
-  assert.equal(push.subscribe(replacement).count, 1);
+  assert.equal((await push.subscribe(replacement)).count, 1);
 
   const stored = readJson(path.join(dir, "push", "subscriptions.json")) as PushSubscriptionInput[];
   assert.equal(stored.length, 1);
   assert.deepEqual(stored[0]?.keys, replacement.keys);
-  assert.equal(new PushService(dir).status().count, 1);
+  assert.equal(newPush(dir).status().count, 1);
 });
 
-test("最多保留 20 条订阅，满额时仍可更新已有订阅", () => {
+test("最多保留 20 条订阅，满额时仍可更新已有订阅", async () => {
   const dir = tempDataDir();
-  const push = new PushService(dir);
+  const push = newPush(dir);
   const subscriptions: PushSubscriptionInput[] = [];
   for (let index = 0; index < 20; index += 1) {
     const item = subscription(`https://push.example.com/s/${index}`);
     subscriptions.push(item);
-    push.subscribe(item);
+    await push.subscribe(item);
   }
   assert.equal(push.status().count, 20);
-  assert.throws(() => push.subscribe(subscription("https://push.example.com/s/20")), PushError);
-  assert.equal(push.subscribe({ endpoint: subscriptions[0]!.endpoint, keys: makeKeys() }).count, 20);
+  await assert.rejects(push.subscribe(subscription("https://push.example.com/s/20")), PushError);
+  assert.equal((await push.subscribe({ endpoint: subscriptions[0]!.endpoint, keys: makeKeys() })).count, 20);
 });
 
-test("取消订阅删除匹配项，不存在也成功", () => {
+test("取消订阅删除匹配项，不存在也成功", async () => {
   const dir = tempDataDir();
-  const push = new PushService(dir);
+  const push = newPush(dir);
   const first = subscription("https://push.example.com/a");
   const second = subscription("https://push.example.com/b");
-  push.subscribe(first);
-  push.subscribe(second);
+  await push.subscribe(first);
+  await push.subscribe(second);
 
   assert.equal(push.unsubscribe({ endpoint: first.endpoint }).count, 1);
   assert.equal(push.unsubscribe({ endpoint: first.endpoint }).count, 1);
@@ -211,23 +224,23 @@ test("取消订阅删除匹配项，不存在也成功", () => {
   assert.throws(() => push.unsubscribe({}), PushError);
   assert.throws(() => push.unsubscribe({ endpoint: 42 }), PushError);
   assert.throws(() => push.unsubscribe(null), PushError);
-  assert.equal(new PushService(dir).status().count, 1);
+  assert.equal(newPush(dir).status().count, 1);
 });
 
-test("status 返回按需生成的公钥和订阅数量", () => {
+test("status 返回按需生成的公钥和订阅数量", async () => {
   const dir = tempDataDir();
-  const push = new PushService(dir);
+  const push = newPush(dir);
   assert.equal(push.status().count, 0);
   assert.ok(push.status().publicKey.length > 0);
-  push.subscribe(subscription());
+  await push.subscribe(subscription());
   assert.equal(push.status().count, 1);
 });
 
 test("sendTest 向所有订阅发送测试通知", async () => {
   const { sent, send } = recorder();
-  const push = new PushService(tempDataDir(), { send });
-  push.subscribe(subscription("https://push.example.com/a"));
-  push.subscribe(subscription("https://push.example.com/b"));
+  const push = newPush(tempDataDir(), { send });
+  await push.subscribe(subscription("https://push.example.com/a"));
+  await push.subscribe(subscription("https://push.example.com/b"));
 
   const result = await push.sendTest();
   assert.deepEqual(result, { sent: 2, failed: 0 });
@@ -243,15 +256,15 @@ test("sendTest 向所有订阅发送测试通知", async () => {
 
 test("没有订阅时 sendTest 不发送任何请求", async () => {
   const { sent, send } = recorder();
-  const push = new PushService(tempDataDir(), { send });
+  const push = newPush(tempDataDir(), { send });
   assert.deepEqual(await push.sendTest(), { sent: 0, failed: 0 });
   assert.equal(sent.length, 0);
 });
 
 test("注入 sender 时不访问真实推送服务", async () => {
   const { sent, send } = recorder();
-  const push = new PushService(tempDataDir(), { send });
-  push.subscribe(subscription("https://127.0.0.1:9/never"));
+  const push = newPush(tempDataDir(), { send });
+  await push.subscribe(subscription("https://push.example.com/never"));
   const result = await push.sendTest();
   assert.deepEqual(result, { sent: 1, failed: 0 });
   assert.equal(sent.length, 1);
@@ -259,8 +272,8 @@ test("注入 sender 时不访问真实推送服务", async () => {
 
 test("本轮结束时发送完成通知", async () => {
   const { sent, send } = recorder();
-  const push = new PushService(tempDataDir(), { send });
-  push.subscribe(subscription());
+  const push = newPush(tempDataDir(), { send });
+  await push.subscribe(subscription());
 
   push.onSessionEvent(sessionEvent("running", { turnEnd: 0 }), "项目甲");
   assert.equal(sent.length, 0);
@@ -277,8 +290,8 @@ test("本轮结束时发送完成通知", async () => {
 
 test("本轮结束时后台子 agent 还在跑也立即通知，子 agent 收尾不再重复", async () => {
   const { sent, send } = recorder();
-  const push = new PushService(tempDataDir(), { send });
-  push.subscribe(subscription());
+  const push = newPush(tempDataDir(), { send });
+  await push.subscribe(subscription());
 
   push.onSessionEvent(sessionEvent("running", { turnEnd: 0 }), "项目甲");
   // result 已到但后台子 agent 还没结束，Store 此时仍按 running 上报。
@@ -294,8 +307,8 @@ test("本轮结束时后台子 agent 还在跑也立即通知，子 agent 收尾
 
 test("只有子 agent 收尾、没有本轮结束时不通知", async () => {
   const { sent, send } = recorder();
-  const push = new PushService(tempDataDir(), { send });
-  push.subscribe(subscription());
+  const push = newPush(tempDataDir(), { send });
+  await push.subscribe(subscription());
 
   push.onSessionEvent(sessionEvent("running", { turnEnd: 0 }), "项目");
   push.onSessionEvent(sessionEvent("completed", { turnEnd: 0, lastResult: "success" }), "项目");
@@ -305,8 +318,8 @@ test("只有子 agent 收尾、没有本轮结束时不通知", async () => {
 
 test("从 running 进入 needs_input 时发送一次等待确认通知，重复上报不再发", async () => {
   const { sent, send } = recorder();
-  const push = new PushService(tempDataDir(), { send });
-  push.subscribe(subscription());
+  const push = newPush(tempDataDir(), { send });
+  await push.subscribe(subscription());
 
   push.onSessionEvent(sessionEvent("running"), "项目甲");
   assert.equal(sent.length, 0);
@@ -335,8 +348,8 @@ test("从 running 进入 needs_input 时发送一次等待确认通知，重复�
 
 test("needs_input 回到 running 后再次进入会重新发送等待确认通知", async () => {
   const { sent, send } = recorder();
-  const push = new PushService(tempDataDir(), { send });
-  push.subscribe(subscription());
+  const push = newPush(tempDataDir(), { send });
+  await push.subscribe(subscription());
   const pending = {
     requestId: "r1",
     kind: "permission" as const,
@@ -360,8 +373,8 @@ test("needs_input 回到 running 后再次进入会重新发送等待确认通�
 
 test("同一 requestId 即使经历 running 也不重复通知", async () => {
   const { sent, send } = recorder();
-  const push = new PushService(tempDataDir(), { send });
-  push.subscribe(subscription());
+  const push = newPush(tempDataDir(), { send });
+  await push.subscribe(subscription());
   const pending = { requestId: "same", kind: "permission" as const, toolName: "Bash", inputPreview: "" };
 
   push.onSessionEvent(sessionEvent("running"), "项目");
@@ -376,8 +389,8 @@ test("同一 requestId 即使经历 running 也不重复通知", async () => {
 
 test("pending 为空时进入 needs_input 不发送通知", async () => {
   const { sent, send } = recorder();
-  const push = new PushService(tempDataDir(), { send });
-  push.subscribe(subscription());
+  const push = newPush(tempDataDir(), { send });
+  await push.subscribe(subscription());
 
   push.onSessionEvent(sessionEvent("running"), "项目");
   push.onSessionEvent(sessionEvent("needs_input"), "项目");
@@ -388,8 +401,8 @@ test("pending 为空时进入 needs_input 不发送通知", async () => {
 
 test("queued 直接进入 needs_input 也会发送", async () => {
   const { sent, send } = recorder();
-  const push = new PushService(tempDataDir(), { send });
-  push.subscribe(subscription());
+  const push = newPush(tempDataDir(), { send });
+  await push.subscribe(subscription());
 
   push.onSessionEvent(sessionEvent("queued"), "项目");
   push.onSessionEvent(sessionEvent("needs_input", {
@@ -401,8 +414,8 @@ test("queued 直接进入 needs_input 也会发送", async () => {
 
 test("completed 后再次进入 needs_input 也会发送", async () => {
   const { sent, send } = recorder();
-  const push = new PushService(tempDataDir(), { send });
-  push.subscribe(subscription());
+  const push = newPush(tempDataDir(), { send });
+  await push.subscribe(subscription());
 
   push.onSessionEvent(sessionEvent("running", { turnEnd: 0 }), "项目");
   push.onSessionEvent(sessionEvent("completed", { turnEnd: 1, lastResult: "success" }), "项目");
@@ -418,8 +431,8 @@ test("completed 后再次进入 needs_input 也会发送", async () => {
 
 test("needs_input 直接落到本轮结束仍发送完成通知", async () => {
   const { sent, send } = recorder();
-  const push = new PushService(tempDataDir(), { send });
-  push.subscribe(subscription());
+  const push = newPush(tempDataDir(), { send });
+  await push.subscribe(subscription());
 
   push.onSessionEvent(sessionEvent("running", { turnEnd: 0 }), "项目");
   push.onSessionEvent(sessionEvent("needs_input", {
@@ -435,8 +448,8 @@ test("needs_input 直接落到本轮结束仍发送完成通知", async () => {
 
 test("问题型确认的正文取第一个问题，没有问题时退回 header", async () => {
   const { sent, send } = recorder();
-  const push = new PushService(tempDataDir(), { send });
-  push.subscribe(subscription());
+  const push = newPush(tempDataDir(), { send });
+  await push.subscribe(subscription());
 
   push.onSessionEvent(sessionEvent("running"), "项目");
   push.onSessionEvent(sessionEvent("needs_input", {
@@ -451,8 +464,8 @@ test("问题型确认的正文取第一个问题，没有问题时退回 header"
   await waitFor(() => sent.length === 1);
   assert.equal(JSON.parse(sent[0]!.payload).body, "用哪个方案？");
 
-  const second = new PushService(tempDataDir(), { send });
-  second.subscribe(subscription());
+  const second = newPush(tempDataDir(), { send });
+  await second.subscribe(subscription());
   const before = sent.length;
   second.onSessionEvent(sessionEvent("running", { id: "s2" }), "项目");
   second.onSessionEvent(sessionEvent("needs_input", {
@@ -471,8 +484,8 @@ test("问题型确认的正文取第一个问题，没有问题时退回 header"
 
 test("等待确认正文超过 200 字符时截断", async () => {
   const { sent, send } = recorder();
-  const push = new PushService(tempDataDir(), { send });
-  push.subscribe(subscription());
+  const push = newPush(tempDataDir(), { send });
+  await push.subscribe(subscription());
 
   push.onSessionEvent(sessionEvent("running"), "项目");
   push.onSessionEvent(sessionEvent("needs_input", {
@@ -490,8 +503,8 @@ test("等待确认正文超过 200 字符时截断", async () => {
 
 test("失败通知附带 lastError 并截断到 200 字符", async () => {
   const { sent, send } = recorder();
-  const push = new PushService(tempDataDir(), { send });
-  push.subscribe(subscription());
+  const push = newPush(tempDataDir(), { send });
+  await push.subscribe(subscription());
 
   push.onSessionEvent(sessionEvent("running", { turnEnd: 0 }), "项目乙");
   push.onSessionEvent(sessionEvent("failed", {
@@ -509,8 +522,8 @@ test("失败通知附带 lastError 并截断到 200 字符", async () => {
 
 test("同一轮重复上报不会重复通知，用户停止不通知", async () => {
   const { sent, send } = recorder();
-  const push = new PushService(tempDataDir(), { send });
-  push.subscribe(subscription());
+  const push = newPush(tempDataDir(), { send });
+  await push.subscribe(subscription());
 
   push.onSessionEvent(sessionEvent("running", { turnEnd: 0 }), "项目");
   push.onSessionEvent(sessionEvent("completed", { turnEnd: 1, lastResult: "success" }), "项目");
@@ -523,8 +536,8 @@ test("同一轮重复上报不会重复通知，用户停止不通知", async ()
 
 test("每一轮结束都会通知，不限于第一轮", async () => {
   const { sent, send } = recorder();
-  const push = new PushService(tempDataDir(), { send });
-  push.subscribe(subscription());
+  const push = newPush(tempDataDir(), { send });
+  await push.subscribe(subscription());
 
   push.onSessionEvent(sessionEvent("running", { turnEnd: 0 }), "项目");
   push.onSessionEvent(sessionEvent("completed", { turnEnd: 1, lastResult: "success" }), "项目");
@@ -538,8 +551,8 @@ test("每一轮结束都会通知，不限于第一轮", async () => {
 
 test("没有轮次结束（turnEnd 未增加）时不通知", async () => {
   const { sent, send } = recorder();
-  const push = new PushService(tempDataDir(), { send });
-  push.subscribe(subscription());
+  const push = newPush(tempDataDir(), { send });
+  await push.subscribe(subscription());
 
   push.onSessionEvent(sessionEvent("completed", { lastResult: "success" }), "项目");
   push.onSessionEvent(sessionEvent("stopped", { lastResult: "stopped" }), "项目");
@@ -549,7 +562,7 @@ test("没有轮次结束（turnEnd 未增加）时不通知", async () => {
 
 test("没有订阅时不发送通知", async () => {
   const { sent, send } = recorder();
-  const push = new PushService(tempDataDir(), { send });
+  const push = newPush(tempDataDir(), { send });
 
   push.onSessionEvent(sessionEvent("running", { turnEnd: 0 }), "项目");
   push.onSessionEvent(sessionEvent("completed", { turnEnd: 1, lastResult: "success" }), "项目");
@@ -559,8 +572,8 @@ test("没有订阅时不发送通知", async () => {
 
 test("removed 事件本身不通知", async () => {
   const { sent, send } = recorder();
-  const push = new PushService(tempDataDir(), { send });
-  push.subscribe(subscription());
+  const push = newPush(tempDataDir(), { send });
+  await push.subscribe(subscription());
 
   push.onSessionEvent(sessionEvent("running", { turnEnd: 0 }), "项目");
   push.onSessionEvent(sessionEvent("stopped", {
@@ -581,30 +594,107 @@ test("404/410 的订阅会被移除，其他订阅继续发送", async () => {
     if (item.endpoint === gone404.endpoint) throw Object.assign(new Error("gone"), { statusCode: 404 });
     if (item.endpoint === gone410.endpoint) throw Object.assign(new Error("gone"), { statusCode: 410 });
   };
-  const push = new PushService(dir, { send });
-  push.subscribe(gone404);
-  push.subscribe(gone410);
-  push.subscribe(alive);
+  const push = newPush(dir, { send });
+  await push.subscribe(gone404);
+  await push.subscribe(gone410);
+  await push.subscribe(alive);
 
   const result = await push.sendTest();
   assert.deepEqual(result, { sent: 1, failed: 2 });
   assert.equal(push.status().count, 1);
   const stored = readJson(path.join(dir, "push", "subscriptions.json")) as PushSubscriptionInput[];
   assert.deepEqual(stored.map((item) => item.endpoint), [alive.endpoint]);
-  assert.equal(new PushService(dir).status().count, 1);
+  assert.equal(newPush(dir).status().count, 1);
 });
 
 test("其他发送错误不会移除订阅", async () => {
   const dir = tempDataDir();
   const item = subscription();
-  const push = new PushService(dir, {
+  const push = newPush(dir, {
     send: async () => {
       throw Object.assign(new Error("server error"), { statusCode: 500 });
     },
   });
-  push.subscribe(item);
+  await push.subscribe(item);
   assert.deepEqual(await push.sendTest(), { sent: 0, failed: 1 });
   assert.equal(push.status().count, 1);
+});
+
+test("订阅拒绝本机、链路本地和解析到内网的地址", async () => {
+  const dir = tempDataDir();
+  const push = newPush(dir, {
+    resolver: (host) => (host === "private.example.com"
+      ? [{ address: "10.0.0.5" }]
+      : [{ address: "93.184.216.34" }]),
+  });
+  for (const endpoint of [
+    "https://127.0.0.1/sub",
+    "https://[::1]/sub",
+    "https://169.254.169.254/latest/meta-data",
+    "https://localhost/sub",
+    "https://private.example.com/sub",
+  ]) {
+    await assert.rejects(push.subscribe(subscription(endpoint)), PushError, endpoint);
+  }
+  assert.equal(push.status().count, 0);
+  // 解析到公网的 https 域名允许订阅。
+  assert.equal((await push.subscribe(subscription("https://push.example.com/sub"))).count, 1);
+});
+
+test("异步解析到内网时拒绝订阅，解析到公网后正常保存", async () => {
+  const privatePush = newPush(tempDataDir(), {
+    resolver: async () => [{ address: "10.0.0.5" }],
+  });
+  await assert.rejects(
+    privatePush.subscribe(subscription("https://internal.example.com/sub")),
+    PushError,
+  );
+  assert.equal(privatePush.status().count, 0);
+
+  const { send } = recorder();
+  const publicPush = newPush(tempDataDir(), {
+    send,
+    resolver: async () => [{ address: "93.184.216.34" }],
+  });
+  assert.equal((await publicPush.subscribe(subscription("https://push.example.com/sub"))).count, 1);
+  assert.deepEqual(await publicPush.sendTest(), { sent: 1, failed: 0 });
+  assert.equal(publicPush.status().count, 1);
+});
+
+test("发送前二次校验拦截解析结果变成内网的订阅", async () => {
+  let calls = 0;
+  const resolver: PushAddressResolver = () => {
+    calls += 1;
+    // 订阅时是公网，发送时变成内网（DNS rebinding）。
+    return calls === 1 ? [{ address: "93.184.216.34" }] : [{ address: "10.0.0.5" }];
+  };
+  const { sent, send } = recorder();
+  const push = newPush(tempDataDir(), { send, resolver });
+  await push.subscribe(subscription("https://rebind.example.com/sub"));
+  assert.equal(push.status().count, 1);
+
+  assert.deepEqual(await push.sendTest(), { sent: 0, failed: 1 });
+  assert.equal(sent.length, 0);
+  // 只跳过本次发送，不删除用户的订阅。
+  assert.equal(push.status().count, 1);
+});
+
+test("发送前校验失败只影响该订阅，其它订阅照常发送", async () => {
+  let badCalls = 0;
+  const resolver: PushAddressResolver = (host) => {
+    if (host === "bad.example.com") {
+      badCalls += 1;
+      return badCalls === 1 ? [{ address: "93.184.216.34" }] : [{ address: "10.0.0.5" }];
+    }
+    return [{ address: "93.184.216.34" }];
+  };
+  const { sent, send } = recorder();
+  const push = newPush(tempDataDir(), { send, resolver });
+  await push.subscribe(subscription("https://bad.example.com/sub"));
+  await push.subscribe(subscription("https://good.example.com/sub"));
+
+  assert.deepEqual(await push.sendTest(), { sent: 1, failed: 1 });
+  assert.deepEqual(sent.map((item) => item.endpoint), ["https://good.example.com/sub"]);
 });
 
 test("订阅文件损坏时构造抛出 PushError 且不改写原文件", () => {
@@ -613,11 +703,11 @@ test("订阅文件损坏时构造抛出 PushError 且不改写原文件", () => 
   fs.mkdirSync(pushDir, { recursive: true });
   const file = path.join(pushDir, "subscriptions.json");
   fs.writeFileSync(file, "{not-json");
-  assert.throws(() => new PushService(dir), PushError);
+  assert.throws(() => newPush(dir), PushError);
   assert.equal(fs.readFileSync(file, "utf8"), "{not-json");
 
   const otherDir = tempDataDir();
   fs.mkdirSync(path.join(otherDir, "push"), { recursive: true });
   fs.writeFileSync(path.join(otherDir, "push", "subscriptions.json"), JSON.stringify({ endpoint: "x" }));
-  assert.throws(() => new PushService(otherDir), PushError);
+  assert.throws(() => newPush(otherDir), PushError);
 });

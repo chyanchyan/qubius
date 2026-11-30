@@ -30,11 +30,39 @@ function sample(): StoredSettings {
   };
 }
 
-test("对外设置包含 API key 明文，设置页可以显示原文", () => {
+test("对外设置不回发 API key 明文，只标记是否已配置", () => {
   const view = publicSettings(sample());
   assert.equal(view.providers[0]?.hasApiKey, true);
-  assert.equal(view.providers[0]?.apiKey, secret);
+  // 字段保留但为空，兼容旧前端；响应里不能出现任何密钥片段。
+  assert.equal(view.providers[0]?.apiKey, "");
+  assert.equal(JSON.stringify(view).includes(secret), false);
   assert.deepEqual(view.providers[0]?.models, ["sonnet", "opus"]);
+});
+
+test("保存过密钥后，不带 apiKey 的保存不会清空密钥", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-settings-key-keep-"));
+  try {
+    saveSettings(dir, sample());
+
+    // 模拟设置页提交：拿不到明文，providers 里不带 apiKey。
+    const next = applySettingsPatch(loadSettings(dir), {
+      providers: [{
+        id: "p1",
+        name: "官方-改名",
+        baseUrl: "https://api.anthropic.com",
+        models: ["sonnet", "opus"],
+      }],
+    });
+    saveSettings(dir, next);
+
+    const loaded = loadSettings(dir);
+    assert.equal(loaded.providers[0]?.apiKey, secret);
+    assert.equal(loaded.providers[0]?.name, "官方-改名");
+    assert.equal(publicSettings(loaded).providers[0]?.hasApiKey, true);
+    assert.equal(publicSettings(loaded).providers[0]?.apiKey, "");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("同地址留空密钥时保留原密钥，也能改名称和模型", () => {
@@ -233,7 +261,8 @@ test("保存和重新加载会保留价格，0 也保留", () => {
     cacheRead: 0.3,
     cacheWrite: 0,
   });
-  assert.equal(view.providers[0]?.apiKey, secret);
+  assert.equal(view.providers[0]?.apiKey, "");
+  assert.equal(view.providers[0]?.hasApiKey, true);
 });
 
 test("非法价格会被拒绝", () => {
@@ -584,7 +613,8 @@ test("旧的单密钥文件会变成一套接口配置", () => {
   assert.equal(again.providers[0]?.id, loaded.providers[0]?.id);
   const raw = JSON.parse(fs.readFileSync(path.join(dir, "secrets.json"), "utf8")) as Record<string, unknown>;
   assert.equal("apiKey" in raw, false);
-  assert.equal(publicSettings(again).providers[0]?.apiKey, "sk-legacy-secret");
+  assert.equal(publicSettings(again).providers[0]?.apiKey, "");
+  assert.equal(publicSettings(again).providers[0]?.hasApiKey, true);
 });
 
 test("确认超时、限制和归档保留天数随设置保存、加载并出现在对外设置里", () => {

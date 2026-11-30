@@ -280,8 +280,9 @@ export function publicSettings(stored: StoredSettings): PublicSettingsView {
         name: provider.name,
         kind: providerKind(provider),
         baseUrl: provider.baseUrl,
-        // 设置页需要显示已保存密钥的明文；服务端和页面在同一台开发机上。
-        apiKey: provider.apiKey,
+        // 不再回发明文密钥，只告诉前端是否已配置；字段保留空字符串以兼容旧前端。
+        // 设置页按「留空沿用旧密钥」保存，编辑时无需、也拿不到原文。
+        apiKey: "",
         hasApiKey: provider.apiKey.trim().length > 0,
         models: [...provider.models],
         ...(pricing ? { pricing } : {}),

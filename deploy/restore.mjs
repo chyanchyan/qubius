@@ -263,14 +263,24 @@ export async function applyRestore({
         throw new Error(`目标路径越界：${file.path}`);
       }
       fs.mkdirSync(path.dirname(destination), { recursive: true });
-      copyFile(file.source, destination, { dereference: true });
-      // 不依赖 umask：敏感文件恢复后收紧到 0600。
       if (isSensitiveSegments(file.segments)) {
+        // 敏感文件不能走 copyFile：它会按源文件 mode 覆盖目标，先宽后窄。
+        // 用 0600 打开的 fd 直接写入，并在写入前 fchmod，目标文件从出现的第一刻
+        // 就是收紧的权限（已存在的旧文件也会立即收紧）。
+        const content = fs.readFileSync(file.source);
+        const fd = fs.openSync(destination, "w", 0o600);
         try {
-          fs.chmodSync(destination, 0o600);
-        } catch {
-          // Windows 等平台可能不支持 POSIX 权限，忽略。
+          try {
+            fs.fchmodSync(fd, 0o600);
+          } catch {
+            // Windows 等平台可能不支持 POSIX 权限，忽略。
+          }
+          fs.writeFileSync(fd, content);
+        } finally {
+          fs.closeSync(fd);
         }
+      } else {
+        copyFile(file.source, destination, { dereference: true });
       }
     }
 

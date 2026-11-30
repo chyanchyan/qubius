@@ -60,6 +60,7 @@
 | `QUBIUS_LIMIT_*` / `QUBIUS_HISTORY_PAGE` | 会话/请求上限的首次启动默认值；之后在页面「设置 → 高级限制」修改 | 见 `docs/reference.md#配置` |
 | `QUBIUS_LAN_HOST` | 内网入口绑定地址（也接受 `LAN_PROXY_HOST`，后者优先）；留空时自动选择私有/链路本地/CGNAT IPv4，不会选公网或回环地址 | 空 |
 | `LAN_PROXY_SESSION_DAYS` | 局域网登录 Cookie 保留天数（浏览器登录表单与 Basic 认证共用）；修改局域网密码后旧 Cookie 立即失效 | `30` |
+| `LAN_PROXY_TLS_CERT` / `LAN_PROXY_TLS_KEY` | 局域网入口 HTTPS 的证书和私钥（PEM）路径；两个都设置时用 HTTPS 且 Cookie 带 `Secure`，都不设时用明文 HTTP。只设一个或文件不可读时启动失败 | 空 |
 | `QUBIUS_ARCHIVE_DIR` / `QUBIUS_ARCHIVE_RETENTION_DAYS` | 归档根目录和列表保留天数的首次启动默认值（到期后会话归档到冷存储并永久保留）；目录留空不归档，保留天数之后在页面「设置」修改 | 空 / `30` |
 | `QUBIUS_PROJECTS_FILE` | 额外项目白名单 YAML；内置会加入另一实例的 checkout。主页的「管理项目」添加或删除仓库时写这里，文件变化会热加载 | 空 |
 | `QUBIUS_NODE_BIN` | Node.js 22+ 可执行文件；留空依次找 PATH 和 `~/.nvm` | 空 |
@@ -71,6 +72,8 @@
 | `QUBIUS_GITEA_URL` / `QUBIUS_GITEA_OWNER` / `QUBIUS_GITEA_TOKEN` | `create-repos.sh` 的 Gitea 地址、所属用户或组织、token | `http://gitea.example.com` / `example` / 空 |
 | `QUBIUS_AUTH` / `QUBIUS_AUTH_TOKEN` | 启用 API 访问令牌；令牌至少 16 个字符，留空且 `QUBIUS_AUTH=1` 时自动生成到 `dataDir/auth-token` | 空 |
 | `QUBIUS_TERMINAL` | 浏览器命令行页，`0` 关闭；`config.yaml` 里的 `terminal` 优先 | `1` |
+| `QUBIUS_ADMIN_API` | 允许非本机直连调用运维写接口（`/api/deploy*`、`/api/edge*`、`/api/secondary/*`）；`1/true/yes` 开启，仅应在代理已终止认证时使用 | `0` |
+| `QUBIUS_PROJECT_ROOTS` | 允许新建项目/仓库的根目录，`path.delimiter` 分隔，支持 `~/` 展开；未设置或置空时默认用户主目录、配置目录、数据目录；显式设置但没有任何有效条目时拒绝所有新建（fail-closed） | 空 |
 | `QUBIUS_VAPID_SUBJECT` | Web Push 的 VAPID 联系地址，`mailto:` 或 `https://` | `mailto:admin@example.com` |
 
 `QUBIUS_EDGECTL_CONFIG` / `QUBIUS_EDGECTL_BIN` / `QUBIUS_EDGE_PROVIDER` / `QUBIUS_EDGE_PLAN_TIMEOUT_MS` 不参与 `install.sh` 渲染，只影响部署页的「公网入口」，见下文。
@@ -82,8 +85,8 @@
 - `acceptEdits` 不是沙箱：它只根据命令文本里的字面路径做启发式判断，`sh script.sh`、`npm run ...`、`make ...`、`curl -d @.env ...` 都会直接执行，下载的脚本和 Makefile 内容不会被检查。处理不可信仓库、网页或依赖时，把项目权限改成 `default`，并用专用系统用户 / 容器运行；不要在该用户下放 SSH key、云凭据和浏览器 cookie。
 - Markdown 里的外部图片默认显示为“点击加载”，不会在页面打开时自动请求；同源、`data:` 和 `blob:` 图片仍直接显示。
 - lan-proxy 的绑定地址按以下顺序确定：`LAN_PROXY_HOST`（或 `QUBIUS_LAN_HOST`）显式指定 > 自动选择私有/链路本地/CGNAT IPv4（`10/8`、`172.16/12`、`192.168/16`、`100.64/10`、`169.254/16`，优先级依次为 private > CGNAT > 链路本地）。回环、`0.0.0.0`、组播、保留段和公网地址都不会被自动选中；找不到可用地址时启动失败并提示显式设置。显式值必须是合法 IP 或主机名，公网地址会被接受但会打印告警。端口探活和子进程监听使用同一个解析结果，`LAN_PROXY_HOST` 与 `QUBIUS_LAN_HOST` 并存时以 `LAN_PROXY_HOST` 为准。部署页的一次性局域网地址和「重置局域网密码」返回的地址也使用同一套解析；进程环境里没有 `LAN_PROXY_HOST` 时会从部署 env 文件（`QUBIUS_ENV` > `<configDir>/env` > `<repo>/deploy/env`）读取，因此页面/重置/代理三方看到的是同一个地址。
-- lan-proxy 会把原始 `Host` 写入 `X-Forwarded-Host` 再改写成上游回环地址。服务端在请求缺少 `Sec-Fetch-Site` 时回退检查 `Origin`（没有则 `Referer`）：`Origin` 主机在 `allowedHosts` 里，或来源是回环且 `Origin` 主机等于 `X-Forwarded-Host`（即局域网入口改写前的 Host）时放行；`Origin` 为 `null` 或无法解析时拒绝。带有 `Sec-Fetch-Site` 的请求仍只按原有的跨站判断，不会再按 `Origin` 二次校验，避免局域网入口被误杀。
-- lan-proxy 的登录页、长期 Cookie 和 Basic 凭据都用明文 HTTP 传输，只适合可信局域网；同网段可嗅探密码。默认同一 IP 认证失败 5 次锁定 5 分钟（`LAN_PROXY_MAX_FAILURES` / `LAN_PROXY_LOCK_MS` 可调），跨不可信网络请用 TLS 或 SSH/VPN 隧道。
+- lan-proxy 会把原始 `Host` 写入 `X-Forwarded-Host`、注入 `X-Qubius-Proxied: 1`，并把真实客户端地址写入 `X-Forwarded-For`，再改写成上游回环地址。服务端对 `Sec-Fetch-Site` 采用白名单：`same-origin` / `none` 直接放行；`same-site` 必须通过 `allowedHosts` 的 `Origin` 校验（写请求还必须带 `Origin`）；其它取值一律 403。缺少 `Sec-Fetch-Site` 时回退检查 `Origin`（没有则 `Referer`）：`Origin` 主机在 `allowedHosts` 里，或来源是回环且 `Origin` 主机等于 `X-Forwarded-Host` 时放行；`Origin` 为 `null` 或无法解析时拒绝。只有回环来源且**没有**任何 `X-Qubius-Proxied` / `X-Forwarded-*` / `Forwarded` / `X-Real-IP` 头才算本机直连；代理转发来的请求不会拿到 `/api/health` 详情，也没有运维写权限。
+- lan-proxy 默认用明文 HTTP 传输登录页、长期 Cookie 和 Basic 凭据，只适合可信局域网；同网段可嗅探密码。设置 `LAN_PROXY_TLS_CERT` / `LAN_PROXY_TLS_KEY`（两个都设）后改用 HTTPS，Cookie 自动带 `Secure`；证书/私钥不可读时启动失败，不会静默退回明文。默认同一 IP 认证失败 5 次锁定 5 分钟（`LAN_PROXY_MAX_FAILURES` / `LAN_PROXY_LOCK_MS` 可调），计数不依赖客户端可控的 `Sec-Fetch-Mode`，同一 IP 的同一份错误 Basic 在 10 秒内只计一次；跨不可信网络请启用 TLS 或 SSH/VPN 隧道。
 - `QUBIUS_GITEA_TOKEN` 只放在本机 env 或调用时导出；`create-repos.sh` 只从环境读取，不打印。
 - 私有仓库的 git 凭据用 credential helper 或 SSH key，不要把 token 拼进仓库 URL。
 
@@ -293,6 +296,7 @@ macOS 上**不支持**：systemd/logrotate/crontab 安装与开机自启（需�
 - 注册表 upstream 由服务端解析到的端口派生为 `http://127.0.0.1:<port>`；desired 条目只在 `QUBIUS_START_PRIMARY` / `QUBIUS_START_SECONDARY` 为真时生成，停用角色不生成新条目，旧条目保留并 warning。
 - `QUBIUS_EDGE_PROVIDER=auto|cli|native`（默认 `auto`）：`QUBIUS_EDGECTL_BIN` 必须是绝对路径；相对路径/不存在/不可执行会让 GET 的 `available=false`，plan/apply 的 `--version` 握手失败直接报错。只有未显式设置 BIN 时，`auto` 才会在 PATH / `~/.edgectl/.venv/bin/edgectl` 找不到可用 edgectl 时回退 native；`cli` 不可用时直接报错。provider 每次 plan/apply 按当前环境解析，`auto` 可能变化；plan 显示 resolved provider，变化后需重新 plan。`edge.json` 记录 provider / `planHash` 供审计。
 - 流程：`GET /api/edge` 读状态 → `POST /api/edge/plan` 生成计划（注册表 diff、脱敏远端 diff、warnings、`planHash`）→ 页面输入公网域名确认 → `POST /api/edge/apply`（`planHash`、`confirmDomain`，必要时 `confirmExisting`）→ 后台作业，状态 `edge.json`、日志 `edge.log`（不写 `deploy.json`）。
+- 更新顺序：先应用 VPS 计划（`apply-vps`，把覆盖式 `X-Forwarded-For: {remote_host}` 和 `X-Qubius-Proxied: 1` 写入 VPS Caddy），**再**执行 `apply-local` 更新本地网关。反过来会出现「旧 VPS 模板 + 新网关」的短暂窗口：VPS 不覆盖客户端自带的 XFF，本地网关又原样透传，server 会拿客户端可控的 XFF 当限速 key。渲染块变化后旧计划会被判 `version-mismatch`，需要重新 plan。
 - 恢复：`POST /api/edge/restore`，body 为 `{backup, remoteSha, confirmDomain}`；`backup` 仅接受 `edge-backup-*.Caddyfile` / `edge-unknown-*.Caddyfile`；`lastFailure` 用于预填。native 失败时 `backupPath` 是远端 `.bak`，不能直接传给 restore。
 - 重复应用：远端已是目标状态时仍执行 validate live + reload，确保运行配置生效；reload 失败则 validate + reload 重试一次。
 - 安全：页面不执行 `apply-local`，只给命令；SSH 用 `BatchMode`；错误、diff 和日志脱敏。`ops.lock` / `ops.meta` 按 `deployConfigDir` 串行化（flock，识别 token 残留）；强制回收需输入 `RECLAIM`。
@@ -424,7 +428,7 @@ edgectl 的两个 dev 站点指向同一个网关，公网保护用现有的 Bas
   sse: true
 ```
 
-`sse: true` 必须保留，否则对话状态流会被 Caddy 缓冲。两个站点共用同一套 Basic 密码；内网入口共用 `lan-proxy.credentials`，8787→8787、8788→8788。上面的 YAML 和端口、域名都是模板/legacy 示例，实际值以 env（`QUBIUS_PRIMARY_PORT` / `QUBIUS_SECONDARY_PORT`、`QUBIUS_PUBLIC_HOST*`）和 `QUBIUS_EDGECTL_CONFIG` 指向的注册表为准，也可在部署页「公网入口」查看和修改。
+`sse: true` 必须保留，否则对话状态流会被 Caddy 缓冲。dev 站点的 Cookie 由 Caddy 在每次通过 `basic_auth` 后重发（`Max-Age=86400`，相当于滑动续期），鉴权匹配只认完整的 cookie 键值对，避免别的 cookie 值里包含同一子串时被误放行；站点块统一下发 `Strict-Transport-Security`。CLI provider 会用 `edgectl render` 读取 CLI 自己会写入远端的托管块作为期望内容，并与内置硬化模板比对；旧版 edgectl 仍生成子串 Cookie / 无 HSTS 时会阻断应用并提示升级 edgectl 或改用 `QUBIUS_EDGE_PROVIDER=native`，不会静默按旧模板部署。两个站点共用同一套 Basic 密码；内网入口共用 `lan-proxy.credentials`，8787→8787、8788→8788。上面的 YAML 和端口、域名都是模板/legacy 示例，实际值以 env（`QUBIUS_PRIMARY_PORT` / `QUBIUS_SECONDARY_PORT`、`QUBIUS_PUBLIC_HOST*`）和 `QUBIUS_EDGECTL_CONFIG` 指向的注册表为准，也可在部署页「公网入口」查看和修改。
 
 本机确认：
 

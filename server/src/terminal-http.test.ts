@@ -70,6 +70,8 @@ class FakePty implements PtyProcess {
 
 interface Harness {
   port: number;
+  /** 配置目录（重置令牌时会写入 env，测试需要把它指到临时目录）。 */
+  configDir: string;
   ptys: FakePty[];
   /** 配置里可用的项目仓库目录。 */
   projectPath: string;
@@ -145,6 +147,7 @@ async function startHarness(options: {
   const { port } = server.address() as AddressInfo;
   return {
     port,
+    configDir: base,
     ptys,
     projectPath,
     async close() {
@@ -612,5 +615,98 @@ test("命令行关闭时接口返回 404，实例信息里 terminal 为 false", 
     await runtime.shutdown().catch(() => undefined);
     await store.flush().catch(() => undefined);
     fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("终端 SSE 响应带 nosniff / 禁止嵌入 / no-referrer 安全头", async (t) => {
+  const harness = await startHarness();
+  t.after(() => harness.close());
+  const id = await createTerminal(harness.port);
+
+  const headers = await new Promise<http.IncomingHttpHeaders>((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: harness.port,
+        path: `/api/terminal/${id}/stream`,
+        method: "GET",
+      },
+      (res) => {
+        res.resume();
+        resolve(res.headers);
+        req.destroy();
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+  assert.equal(headers["x-content-type-options"], "nosniff");
+  assert.equal(headers["x-frame-options"], "DENY");
+  assert.equal(headers["referrer-policy"], "no-referrer");
+  assert.match(String(headers["content-security-policy"] ?? ""), /frame-ancestors 'none'/);
+});
+
+test("终端 input/resize/delete 的 204 响应也带安全头", async (t) => {
+  const harness = await startHarness();
+  t.after(() => harness.close());
+  const id = await createTerminal(harness.port);
+
+  const input = await fetch(`http://127.0.0.1:${harness.port}/api/terminal/${id}/input`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ data: "ls\n" }),
+  });
+  assert.equal(input.status, 204);
+  assert.equal(input.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(input.headers.get("x-frame-options"), "DENY");
+  assert.match(input.headers.get("content-security-policy") ?? "", /frame-ancestors 'none'/);
+
+  const resize = await fetch(`http://127.0.0.1:${harness.port}/api/terminal/${id}/resize`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ cols: 80, rows: 24 }),
+  });
+  assert.equal(resize.status, 204);
+  assert.equal(resize.headers.get("x-content-type-options"), "nosniff");
+
+  const remove = await fetch(`http://127.0.0.1:${harness.port}/api/terminal/${id}`, {
+    method: "DELETE",
+    headers: { "content-type": "application/json" },
+  });
+  assert.equal(remove.status, 204);
+  assert.equal(remove.headers.get("x-content-type-options"), "nosniff");
+});
+
+test("重置令牌会关闭现有终端会话", async (t) => {
+  const token = "terminal-reset-token-123456";
+  const harness = await startHarness({ authToken: token });
+  t.after(() => harness.close());
+  const id = await createTerminal(harness.port, token);
+
+  const savedConfigDir = process.env.QUBIUS_CONFIG_DIR;
+  const savedEnvFile = process.env.QUBIUS_ENV;
+  // 重置会写 env；指到临时目录，避免碰真实配置。
+  process.env.QUBIUS_CONFIG_DIR = harness.configDir;
+  delete process.env.QUBIUS_ENV;
+  try {
+    const reset = await request(harness.port, "POST", "/api/deploy/auth-token/reset", {
+      token,
+      body: {},
+    });
+    assert.equal(reset.status, 200);
+    const newToken = String(reset.json.token);
+    assert.notEqual(newToken, token);
+
+    // 旧的 PTY 已被结束：用新令牌也找不到这条终端。
+    await assert.rejects(
+      openStream(harness.port, id, newToken),
+      (error: { status?: number }) => error.status === 404,
+    );
+    assert.ok((harness.ptys[0]?.kills ?? 0) > 0, "PTY 应该被 kill");
+  } finally {
+    if (savedConfigDir === undefined) delete process.env.QUBIUS_CONFIG_DIR;
+    else process.env.QUBIUS_CONFIG_DIR = savedConfigDir;
+    if (savedEnvFile === undefined) delete process.env.QUBIUS_ENV;
+    else process.env.QUBIUS_ENV = savedEnvFile;
   }
 });

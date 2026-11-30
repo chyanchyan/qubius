@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 
 import type { CommandRunner } from "./cli.js";
+import { sha256Hex } from "./canonical.js";
 import { resolveEdgeEnv } from "./envfile.js";
 import {
   buildPlan,
@@ -16,7 +17,7 @@ import {
   type BuildPlanOptions,
   type StoredEdgePlan,
 } from "./plan.js";
-import { nativeProvider } from "./provider.js";
+import { nativeProvider, NATIVE_RENDER_VERSION, type EdgeProvider } from "./provider.js";
 import { readRegistry } from "./registry.js";
 import { renderVpsBlock } from "./render.js";
 import { loadEdgeSecrets } from "./secrets.js";
@@ -250,6 +251,10 @@ test("verifyPlan：纯内存校验 hash/provider/版本/候选内容", async () 
   const codes = (value: StoredEdgePlan, options = {}) =>
     verifyPlan(value, { recheck: false, ...options }).stale.map((item) => item.code);
 
+  // 计划记录的是当前渲染版本；旧版本（无 XFF/marker 的 "1"、"2"）必须判过期。
+  assert.equal(plan.nativeRenderVersion, NATIVE_RENDER_VERSION);
+  assert.ok(codes(plan, { nativeRenderVersion: "1" }).includes("version-mismatch"));
+  assert.ok(codes(plan, { nativeRenderVersion: "2" }).includes("version-mismatch"));
   assert.ok(codes({ ...plan, planHash: "deadbeef" }).includes("hash-mismatch"));
   assert.ok(codes(plan, { planHash: "other" }).includes("plan-mismatch"));
   assert.ok(codes(plan, { provider: "cli" }).includes("provider-mismatch"));
@@ -410,4 +415,46 @@ test("远端 diff 头部为通用标签", async () => {
   const plan = await buildFixturePlan(fixture);
   assert.ok(plan.remoteDiff.startsWith("--- 远端 Caddyfile\n+++ 候选 Caddyfile\n"));
   assert.ok(!plan.remoteDiff.includes("ubuntu@"));
+});
+
+test("buildPlan：cli-render-outdated 是硬阻断，appliable=false", async () => {
+  const fixture = makeFixture();
+  const stub: EdgeProvider = {
+    kind: "cli",
+    version: "0.1.0",
+    binPath: "/bin/edgectl",
+    async handshake() {},
+    async plan() {
+      return {
+        registryDiff: "注册表无变更\n",
+        remoteDiff: "远端无变化\n",
+        expectedRemoteContent: fixture.remote,
+        expectedRemoteSha: sha256Hex(fixture.remote),
+        remoteRawSha: sha256Hex(fixture.remote),
+        caddyVersion: null,
+        warnings: [],
+        errors: [
+          "edgectl 渲染的 dev Cookie 仍是旧模板；请升级 edgectl 或设置 QUBIUS_EDGE_PROVIDER=native。",
+        ],
+        blocking: ["cli-render-outdated"],
+        requiresConfirmExisting: false,
+      };
+    },
+  };
+  const plan = await buildPlan(
+    { role: "primary" },
+    {
+      env: fixture.env,
+      paths: fixture.paths,
+      registry: fixture.registry,
+      registryText: REGISTRY_TEXT,
+      secrets: fixture.secrets,
+      provider: stub,
+      configDir: fixture.dir,
+      persist: false,
+      remoteContent: fixture.remote,
+    },
+  );
+  assert.equal(plan.appliable, false);
+  assert.ok(plan.blocking.includes("cli-render-outdated"));
 });

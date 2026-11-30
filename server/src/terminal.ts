@@ -170,7 +170,7 @@ const SECRET_ENV_EXEMPT = new Set(["PWD", "OLDPWD"]);
  * 命名规则和 URL 内嵌凭据识别，无前缀的 GITEA_TOKEN、PGPASSWORD、
  * DATABASE_URL=postgres://user:pass@... 等也会被去掉。
  */
-function isSecretEnv(name: string, value: string): boolean {
+export function isSecretEnv(name: string, value: string): boolean {
   const upper = name.toUpperCase();
   if (SECRET_ENV_EXEMPT.has(upper)) return false;
   const prefix = SECRET_ENV_PREFIXES.find((candidate) => upper.startsWith(candidate));

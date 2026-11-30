@@ -1,3 +1,10 @@
+import {
+  allowPrivateUpstream,
+  assertOutboundUrlAllowed,
+  OUTBOUND_BLOCKED_MESSAGE,
+  OutboundUrlError,
+  type AddressResolver,
+} from "./outbound-url.js";
 import type { ProviderKind } from "./types.js";
 import { fetchUpstream, type UpstreamFetch } from "./upstream-fetch.js";
 
@@ -32,6 +39,15 @@ export interface ProviderBalanceInput {
   kind?: ProviderKind;
   baseUrl: string;
   apiKey: string;
+}
+
+/** 测试/调用方可注入的依赖：网络、覆盖端点、是否放行内网、DNS 解析。 */
+export interface ProviderBalanceDeps {
+  fetch?: UpstreamFetch;
+  endpoint?: string;
+  /** 缺省读 QUBIUS_UPSTREAM_ALLOW_PRIVATE。 */
+  allowPrivate?: boolean;
+  resolver?: AddressResolver;
 }
 
 /** 连接余额接口的超时；避免设置页在失效地址上卡住。 */
@@ -81,11 +97,24 @@ function unsupportedDetail(kind: ProviderKind): string {
  */
 export async function queryProviderBalance(
   input: ProviderBalanceInput,
-  deps?: { fetch?: UpstreamFetch; endpoint?: string },
+  deps?: ProviderBalanceDeps,
 ): Promise<ProviderBalanceResult> {
   const kind = input.kind ?? "anthropic";
   const endpoint = deps?.endpoint ?? balanceEndpoint(kind, input.baseUrl);
   if (!endpoint) return { ok: false, supported: false, detail: unsupportedDetail(kind) };
+
+  // 与连接测试同一策略：默认拒绝本机/内网，链路本地/元数据永远拒绝；
+  // 本地模型代理可通过 QUBIUS_UPSTREAM_ALLOW_PRIVATE=1 放行私网/回环。
+  const allowPrivate = deps?.allowPrivate ?? allowPrivateUpstream();
+  try {
+    await assertOutboundUrlAllowed(endpoint, { allowPrivate, resolver: deps?.resolver });
+  } catch (error) {
+    return {
+      ok: false,
+      supported: true,
+      detail: error instanceof OutboundUrlError ? error.message : OUTBOUND_BLOCKED_MESSAGE,
+    };
+  }
 
   const doFetch = deps?.fetch ?? fetchUpstream;
   const timeout = timeoutSignal(TIMEOUT_MS);

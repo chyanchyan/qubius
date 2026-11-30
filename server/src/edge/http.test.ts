@@ -278,14 +278,14 @@ async function call<T = Record<string, unknown>>(
   method: string,
   pathname: string,
   body?: unknown,
-): Promise<{ status: number; data: T }> {
+): Promise<{ status: number; data: T; headers: Headers }> {
   const response = await fetch(`${harness.url}${pathname}`, {
     method,
     headers: body === undefined ? undefined : { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const data = (await response.json()) as T;
-  return { status: response.status, data };
+  return { status: response.status, data, headers: response.headers };
 }
 
 function depsFor(
@@ -320,6 +320,31 @@ test("GET /api/edge：provider/registry(仅 basename)/desired/canPlan", async ()
     assert.deepEqual(result.data.desired[0].domains, ["code.example.com"]);
     assert.equal(result.data.canPlan, true);
     assert.equal(result.data.lastJob, null);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("Edge API 响应（成功与错误）都带安全头", async () => {
+  const fixture = setupEdge();
+  const harness = await startHarness(fixture.base, fixture.configDir, depsFor(fixture));
+  try {
+    const ok = await call(harness, "GET", "/api/edge");
+    assert.equal(ok.status, 200);
+    assert.equal(ok.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(ok.headers.get("x-frame-options"), "DENY");
+    assert.equal(ok.headers.get("referrer-policy"), "no-referrer");
+    assert.equal(
+      ok.headers.get("content-security-policy"),
+      "default-src 'none'; frame-ancestors 'none'",
+    );
+
+    // 错误分支同样走 sendJson，不能漏安全头。
+    const bad = await call(harness, "POST", "/api/edge/apply", {});
+    assert.equal(bad.status, 400);
+    assert.equal(bad.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(bad.headers.get("x-frame-options"), "DENY");
+    assert.equal(bad.headers.get("referrer-policy"), "no-referrer");
   } finally {
     await harness.close();
   }

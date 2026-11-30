@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { writeFileAtomic } from "./atomic-file.js";
+import { childEnv } from "./child-env.js";
 import type { AppConfig } from "./config.js";
 import { isJobState, jobTimestamp, type JobState } from "./job-state.js";
 
@@ -172,14 +173,15 @@ interface GitResult {
 /** 只读 git 调用；失败不抛错，交给调用方按 unknown 处理。 */
 function runGit(repo: string, args: string[], maxBuffer = 1024 * 1024): GitResult {
   try {
-    const stdout = execFileSync("git", ["-C", repo, ...args], {
+    // 只读探测：禁用仓库配置里的 fsmonitor，并过滤服务进程凭据。
+    const stdout = execFileSync("git", ["-c", "core.fsmonitor=false", "-C", repo, ...args], {
       encoding: "utf8",
       timeout: 3000,
       maxBuffer,
       // 探测性命令（cat-file -e、merge-base）失败是正常分支，不要把 git 的 stderr 写进服务日志。
       stdio: ["ignore", "pipe", "ignore"],
       windowsHide: true,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" },
+      env: { ...childEnv(process.env), GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" },
     });
     return { ok: true, stdout };
   } catch (error) {

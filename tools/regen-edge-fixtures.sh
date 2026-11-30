@@ -3,14 +3,16 @@
 # Regenerate edge render golden files with the real edgectl (Python).
 #
 # This is a manual tool: it needs the edgectl checkout/venv (or uv). Tests do
-# NOT run it; they compare the TypeScript renderer against the committed
-# golden files byte-for-byte.
+# NOT run it.
+#
+# IMPORTANT: the committed golden is the *native hardened* render (boundary
+# Cookie regexp, 1-day Max-Age, HSTS). edgectl 0.1.0 still emits the old
+# template, so regenerating from it would silently REVERT the hardening.
+# For that reason overwriting the golden now requires an explicit --force,
+# even for the fixture registry. Prefer updating native render + tests.
 #
 # Usage:
-#   tools/regen-edge-fixtures.sh [--config PATH] [--force]
-#
-# Only the fixture registry is allowed by default; --config pointing elsewhere
-# is refused unless --force is passed (the golden files are test fixtures).
+#   tools/regen-edge-fixtures.sh --force [--config PATH]
 #
 # Env:
 #   EDGECTL_PROJECT   edgectl checkout (default: $HOME/edgectl)
@@ -33,12 +35,19 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --config) CONFIG="$2"; shift 2 ;;
     --force) FORCE=1; shift ;;
-    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
     *) echo "未知参数：$1" >&2; exit 2 ;;
   esac
 done
 
 [ -f "$CONFIG" ] || { echo "找不到配置：$CONFIG" >&2; exit 1; }
+
+# 当前 golden 是 native 硬化输出；edgectl 0.1.0 会生成旧模板，直接覆盖等于回退。
+if [ "$FORCE" -ne 1 ]; then
+  echo "拒绝直接覆盖 golden：当前 golden 是 native 硬化输出（边界 Cookie、1 天 Max-Age、HSTS）。" >&2
+  echo "用 edgectl 覆盖会回退旧模板；确认要验证 parity 时加显式 --force，且不要把回退结果提交。" >&2
+  exit 1
+fi
 
 if [ "$FORCE" -eq 1 ]; then
   echo "警告：--force 已启用，将用 $CONFIG 覆盖测试 golden（非常规操作）。" >&2

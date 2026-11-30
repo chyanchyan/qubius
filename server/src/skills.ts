@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
 import type { AppConfig } from "./config.js";
+import { isInside } from "./permissions.js";
 import { defaultSdkConfigDir } from "./sdk-files.js";
 
 /**
@@ -138,9 +139,23 @@ export function skillDomains(
   }
   for (const domain of domains) {
     if (domain.kind === "plugin") continue;
-    domain.available = isDirectory(domain.path);
+    // 项目域额外要求技能目录的真实路径仍在项目根内：不可信仓库可能把
+    // `.claude/skills` 提交成指向 `~/.ssh` 之类的软链，不能让外部目录变成
+    // 合法根。项目内的软链（指向项目内真实目录）仍然可用。
+    domain.available = projectSkillsSafe(domain, config) && isDirectory(domain.path);
   }
   return domains;
+}
+
+/**
+ * 项目域的安全边界：realpath(domain.path) 必须仍在 realpath(project.path) 内。
+ * 用户域/插件域不受此限制（用户自己的 configDir 允许软链）。
+ */
+function projectSkillsSafe(domain: SkillDomain, config: Pick<AppConfig, "projects">): boolean {
+  if (domain.kind !== "project") return true;
+  const project = config.projects.find((item) => item.id === domain.projectId);
+  if (!project) return false;
+  return isInside(project.path, domain.path);
 }
 
 export function findSkillDomain(domains: SkillDomain[], id: string): SkillDomain | undefined {
@@ -154,6 +169,7 @@ export function readSkill(options: SkillOptions, domainId: string, dir: string):
   const domains = skillDomains(options.config, configDir);
   const domain = findSkillDomain(domains, domainId);
   if (!domain) throw new SkillError(404, "没有这个技能来源域");
+  if (!projectSkillsSafe(domain, options.config)) throw new SkillError(404, "没有这个技能");
   const file = skillFile(domain, dir);
   const content = fs.readFileSync(file, "utf8");
   const skill = describeSkill(domain, dir, file, content, disabled);
@@ -179,7 +195,11 @@ export function writeSkill(
   const domain = findSkillDomain(domains, domainId);
   if (!domain) throw new SkillError(404, "没有这个技能来源域");
   if (!domain.writable) throw new SkillError(403, "插件技能是只读的，请到插件里修改");
-  const file = skillFile(domain, dir);
+  if (!projectSkillsSafe(domain, options.config)) {
+    throw new SkillError(403, "项目技能目录不在项目目录内，拒绝写入");
+  }
+  // 写入同样走安全解析：软链目录/文件在这里被拒绝，不会写穿到外部目标。
+  const file = skillFile(domain, dir, "write");
   if (expectedUpdatedAt !== undefined) {
     let actual: string | undefined;
     try {
@@ -209,6 +229,10 @@ export function createSkill(
   const domain = findSkillDomain(domains, domainId);
   if (!domain) throw new SkillError(404, "没有这个技能来源域");
   if (!domain.writable) throw new SkillError(403, "插件技能是只读的，请到插件里修改");
+  // 仓库把 .claude/skills 提交成外部软链时，不能在链接目标里新建技能。
+  if (!projectSkillsSafe(domain, options.config)) {
+    throw new SkillError(403, "项目技能目录不在项目目录内，拒绝新建");
+  }
   if (domain.kind === "project" && !isDirectory(domainRoot(domain))) {
     throw new SkillError(409, "项目目录不可用，不能在这里新建技能");
   }
@@ -222,7 +246,9 @@ export function createSkill(
     throw new SkillError(400, "frontmatter 的 name 必须与技能名一致");
   }
   const dirPath = path.join(domain.path, name);
-  if (fs.existsSync(dirPath)) throw new SkillError(409, `技能 ${name} 已存在`);
+  // lstat 而不是 existsSync：悬空软链在 existsSync 下看着“不存在”，
+  // 但 mkdir/写入会穿过链接。任何已存在的条目（含软链）都按重名处理。
+  if (lstatOrNull(dirPath) !== null) throw new SkillError(409, `技能 ${name} 已存在`);
   fs.mkdirSync(dirPath, { recursive: true, mode: 0o755 });
   const file = path.join(dirPath, "SKILL.md");
   try {
@@ -304,18 +330,14 @@ export class SkillSettings {
 
 function domainSkills(domain: SkillDomain, disabled: ReadonlySet<string>): SkillSummary[] {
   if (domain.kind === "plugin") return pluginSkills(domain, disabled);
-  if (!isDirectory(domain.path)) return [];
+  // available 同时要求目录存在且（项目域）真实路径在项目根内。
+  if (!domain.available) return [];
   const out: SkillSummary[] = [];
-  for (const dir of skillDirs(domain.path)) {
+  const allowSymlinks = trustedSkillDomain(domain);
+  for (const dir of skillDirs(domain.path, allowSymlinks)) {
     const file = path.join(domain.path, dir, "SKILL.md");
-    let content: string;
-    try {
-      if (!isFile(file)) continue;
-      content = fs.readFileSync(file, "utf8");
-    } catch {
-      // 单个技能不可读时跳过，不能让整页失败。
-      continue;
-    }
+    const content = readSkillContentSafe(domain.path, file, allowSymlinks);
+    if (content === undefined) continue;
     out.push(describeSkill(domain, dir, file, content, disabled));
   }
   return out;
@@ -325,15 +347,10 @@ function domainSkills(domain: SkillDomain, disabled: ReadonlySet<string>): Skill
 function pluginSkills(domain: SkillDomain, disabled: ReadonlySet<string>): SkillSummary[] {
   const out: SkillSummary[] = [];
   for (const skillsDir of findPluginSkillDirs(domain.path)) {
-    for (const dir of skillDirs(skillsDir)) {
+    for (const dir of skillDirs(skillsDir, true)) {
       const file = path.join(skillsDir, dir, "SKILL.md");
-      let content: string;
-      try {
-        if (!isFile(file)) continue;
-        content = fs.readFileSync(file, "utf8");
-      } catch {
-        continue;
-      }
+      const content = readSkillContentSafe(skillsDir, file, true);
+      if (content === undefined) continue;
       const plugin = pluginName(skillsDir);
       out.push(describeSkill(domain, dir, file, content, disabled, plugin));
     }
@@ -368,7 +385,15 @@ function findPluginSkillDirs(root: string): string[] {
   return found;
 }
 
-function skillDirs(root: string): string[] {
+/**
+ * 用户域和插件域由本机用户/插件管理，允许用符号链接组织；项目域可能来自
+ * 不可信仓库，必须拒绝软链，防止读取被引到 ~/.ssh 或写入穿过链接。
+ */
+function trustedSkillDomain(domain: SkillDomain): boolean {
+  return domain.kind !== "project";
+}
+
+function skillDirs(root: string, allowSymlinks = false): string[] {
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(root, { withFileTypes: true });
@@ -377,7 +402,9 @@ function skillDirs(root: string): string[] {
   }
   return entries
     .filter((entry) => !entry.name.startsWith(".") && SKILL_DIR_RE.test(entry.name))
-    .filter((entry) => isDirectoryEntry(path.join(root, entry.name), entry))
+    // 项目域只接受真实目录；用户/插件域允许软链目录（dotfiles 常见做法）。
+    .filter((entry) => entry.isDirectory()
+      || (allowSymlinks && isDirectoryEntry(path.join(root, entry.name), entry)))
     .map((entry) => entry.name)
     .sort((a, b) => a.localeCompare(b));
 }
@@ -393,7 +420,8 @@ function describeSkill(
   const meta = parseFrontmatter(content);
   let stat: fs.Stats | undefined;
   try {
-    stat = fs.statSync(file);
+    // 不跟随软链；能走到这里的文件已经过安全解析。
+    stat = fs.lstatSync(file);
   } catch {
     stat = undefined;
   }
@@ -415,14 +443,73 @@ function describeSkill(
   return summary;
 }
 
-function skillFile(domain: SkillDomain, dir: string): string {
+/**
+ * 解析 `<域目录>/<dir>/SKILL.md`，并做符号链接和真实路径边界校验。
+ *
+ * 项目域的技能目录或 SKILL.md 是符号链接时一律拒绝：项目可能指向不可信
+ * 仓库，链接可以把读取引到 `~/.ssh/id_rsa` 之类的文件，或让写入穿过链接
+ * 落到外部。用户域/插件域由本机用户或插件管理，允许软链。域根目录本身可以
+ * 是软链（用户配置的项目路径），`isInside` 会先 realpath 再判断。
+ *
+ * 读取时符号链接/越界都按“不存在”返回 404，不暴露目标是否存在；
+ * 写入时返回 400，避免调用方以为写成功。
+ */
+function skillFile(domain: SkillDomain, dir: string, access: "read" | "write" = "read"): string {
   if (!SKILL_DIR_RE.test(dir)) throw new SkillError(400, "技能名不合法");
   const dirPath = path.join(domain.path, dir);
   const file = path.join(dirPath, "SKILL.md");
   // 目录名已经过正则校验；这里再确认解析后的路径确实在域根目录下。
   if (path.dirname(file) !== dirPath) throw new SkillError(400, "技能名不合法");
+  // 用户/插件域允许软链（dotfiles、插件链接目录）；项目域仍严格拒绝。
+  if (!trustedSkillDomain(domain)) {
+    if (isSymbolicLink(dirPath) || isSymbolicLink(file)) {
+      throw access === "read"
+        ? new SkillError(404, "没有这个技能")
+        : new SkillError(400, "技能路径不能是符号链接");
+    }
+    // 真实路径（含软链解析）必须仍在域根内。域根本身是软链时以 realpath 为基准。
+    if (!isInside(domain.path, file)) {
+      throw access === "read"
+        ? new SkillError(404, "没有这个技能")
+        : new SkillError(400, "技能路径越界");
+    }
+  }
   if (!isFile(file)) throw new SkillError(404, "没有这个技能");
   return file;
+}
+
+/** 列表扫描时安全读取单个 SKILL.md：符号链接、越界或不可读时返回 undefined。 */
+function readSkillContentSafe(
+  root: string,
+  file: string,
+  allowSymlinks = false,
+): string | undefined {
+  if (!allowSymlinks) {
+    // 纵深防御：项目域里技能目录本身也不能是软链（skillDirs 已过滤，这里再挡一次）。
+    if (isSymbolicLink(path.dirname(file))) return undefined;
+    if (isSymbolicLink(file)) return undefined;
+    if (!isInside(root, file)) return undefined;
+  }
+  try {
+    if (!isFile(file)) return undefined;
+    return fs.readFileSync(file, "utf8");
+  } catch {
+    // 单个技能不可读时跳过，不能让整页失败。
+    return undefined;
+  }
+}
+
+/** lstat：不跟随最后的软链；不存在或读不到时返回 null。 */
+function lstatOrNull(target: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(target);
+  } catch {
+    return null;
+  }
+}
+
+function isSymbolicLink(target: string): boolean {
+  return lstatOrNull(target)?.isSymbolicLink() === true;
 }
 
 /** 解析 frontmatter；内容不合法时返回空元数据，列表仍能显示这个技能。 */

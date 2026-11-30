@@ -673,38 +673,46 @@ test("定时任务接口的非法 JSON 仍然返回 400", async () => {
 });
 
 test("接口测试失败时不回显密钥", async () => {
-  const harness = await startHarness();
-  const fake = http.createServer((req, res) => {
-    req.resume();
-    req.on("end", () => {
-      res.writeHead(400, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: "Incorrect API key provided: sk-integration-secret" }));
-    });
-  });
-  await new Promise<void>((resolve) => fake.listen(0, "127.0.0.1", resolve));
-  const port = (fake.address() as AddressInfo).port;
+  // 这个用例故意用本机假上游验证脱敏；必须显式放行内网，不能放宽生产默认值。
+  const previousAllowPrivate = process.env.QUBIUS_UPSTREAM_ALLOW_PRIVATE;
+  process.env.QUBIUS_UPSTREAM_ALLOW_PRIVATE = "1";
   try {
-    harness.settings.current = {
-      effort: "high",
-      maxConcurrent: 4,
-      providers: [{
-        id: "prov1",
-        name: "测试接口",
-        baseUrl: `http://127.0.0.1:${port}`,
-        apiKey: "sk-integration-secret",
-        models: ["model-x"],
-      }],
-    };
-    const result = await call<{ ok: boolean; detail: string }>(harness, "POST", "/api/settings/test", {
-      providerId: "prov1",
+    const harness = await startHarness();
+    const fake = http.createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "Incorrect API key provided: sk-integration-secret" }));
+      });
     });
-    assert.equal(result.status, 200);
-    assert.equal(result.data.ok, false);
-    assert.ok(!result.data.detail.includes("sk-integration-secret"));
-    assert.ok(result.data.detail.includes("***"));
+    await new Promise<void>((resolve) => fake.listen(0, "127.0.0.1", resolve));
+    const port = (fake.address() as AddressInfo).port;
+    try {
+      harness.settings.current = {
+        effort: "high",
+        maxConcurrent: 4,
+        providers: [{
+          id: "prov1",
+          name: "测试接口",
+          baseUrl: `http://127.0.0.1:${port}`,
+          apiKey: "sk-integration-secret",
+          models: ["model-x"],
+        }],
+      };
+      const result = await call<{ ok: boolean; detail: string }>(harness, "POST", "/api/settings/test", {
+        providerId: "prov1",
+      });
+      assert.equal(result.status, 200);
+      assert.equal(result.data.ok, false);
+      assert.ok(!result.data.detail.includes("sk-integration-secret"));
+      assert.ok(result.data.detail.includes("***"));
+    } finally {
+      await new Promise<void>((resolve) => fake.close(() => resolve()));
+      await harness.close();
+    }
   } finally {
-    await new Promise<void>((resolve) => fake.close(() => resolve()));
-    await harness.close();
+    if (previousAllowPrivate === undefined) delete process.env.QUBIUS_UPSTREAM_ALLOW_PRIVATE;
+    else process.env.QUBIUS_UPSTREAM_ALLOW_PRIVATE = previousAllowPrivate;
   }
 });
 
@@ -775,6 +783,43 @@ test("PUT /api/settings 保存并发上限，非法值返回 400", async () => {
     assert.equal(tooLarge.status, 400);
     assert.match(String(tooLarge.data.error), /并发上限/);
     assert.equal(harness.settings.current.maxConcurrent, 6);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("GET/PUT /api/settings 响应体不含明文密钥，只标记是否已配置", async () => {
+  const harness = await startHarness();
+  const secret = "sk-integration-secret";
+  try {
+    const got = await call<{
+      providers: Array<{ apiKey: string; hasApiKey: boolean }>;
+    }>(harness, "GET", "/api/settings");
+    assert.equal(got.status, 200);
+    assert.equal(JSON.stringify(got.data).includes(secret), false);
+    assert.equal(got.data.providers[0]?.apiKey, "");
+    assert.equal(got.data.providers[0]?.hasApiKey, true);
+
+    // 设置页拿不到明文，提交时 providers 不带 apiKey；响应也不能回显旧密钥。
+    const provider = harness.settings.current.providers[0]!;
+    const saved = await call<{
+      providers: Array<{ apiKey: string; hasApiKey: boolean; name: string }>;
+    }>(harness, "PUT", "/api/settings", {
+      providers: [{
+        id: provider.id,
+        name: "测试接口-改名",
+        kind: "anthropic",
+        baseUrl: provider.baseUrl,
+        models: [...provider.models],
+      }],
+    });
+    assert.equal(saved.status, 200);
+    assert.equal(JSON.stringify(saved.data).includes(secret), false);
+    assert.equal(saved.data.providers[0]?.apiKey, "");
+    assert.equal(saved.data.providers[0]?.hasApiKey, true);
+    assert.equal(saved.data.providers[0]?.name, "测试接口-改名");
+    // 内部仍保留旧密钥，供真实请求使用。
+    assert.equal(harness.settings.current.providers[0]?.apiKey, secret);
   } finally {
     await harness.close();
   }

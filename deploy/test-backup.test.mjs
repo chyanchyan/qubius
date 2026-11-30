@@ -615,6 +615,58 @@ test("applyRestore 复制失败时回滚，原数据改回且无残留新目录/
   assert.ok(!exists(fixture.configDir, "config"), "不应残留部分恢复的 config/ 子目录");
 });
 
+test("applyRestore 敏感文件以 0600 写入，内容哈希一致，copyFile 注入仍对普通文件生效", async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "qubius-restore-mode-"));
+  tempDirs.add(base);
+  const backup = path.join(base, "backup");
+  const target = path.join(base, "target");
+  const secretSource = path.join(backup, "config", "env");
+  writeFile(secretSource, "QUBIUS_AUTH_TOKEN=secret\n");
+  const sessionSource = path.join(backup, "data", "sessions", "s1.json");
+  writeFile(sessionSource, "{\"id\":\"s1\"}\n");
+  const entry = (rel, source) => ({
+    path: rel,
+    segments: rel.split("/"),
+    source,
+    size: fs.statSync(source).size,
+    sha256: sha256File(source),
+  });
+  const files = [
+    entry("config/env", secretSource),
+    entry("data/sessions/s1.json", sessionSource),
+  ];
+  const copied = [];
+  const copyFile = (source, destination, options) => {
+    copied.push(destination);
+    fs.cpSync(source, destination, options);
+  };
+
+  const result = await applyRestore({
+    files,
+    targets: { config: path.join(target, "config"), data: path.join(target, "data") },
+    copyFile,
+    ts: "mode-test",
+  });
+
+  // 敏感文件走 0600 fd 写入，不经过 copyFile；普通文件仍走注入的 copyFile。
+  assert.deepEqual(copied, [path.join(target, "data", "sessions", "s1.json")]);
+  assert.equal(result.moved.length, 0);
+  assert.equal(
+    readFile(path.join(target, "config", "env")),
+    "QUBIUS_AUTH_TOKEN=secret\n",
+  );
+  // 内容和清单哈希一致。
+  assert.equal(sha256File(path.join(target, "config", "env")), files[0].sha256);
+  assert.equal(sha256File(path.join(target, "data", "sessions", "s1.json")), files[1].sha256);
+  if (process.platform !== "win32") {
+    assert.equal(
+      fs.statSync(path.join(target, "config", "env")).mode & 0o777,
+      0o600,
+      "敏感文件从创建起就应是 0600",
+    );
+  }
+});
+
 test("健康探测：无服务时直接通过；服务运行中需要 --online / --force", async () => {
   const fixture = await makeFixture();
   const { server, port } = await startHealthServer();

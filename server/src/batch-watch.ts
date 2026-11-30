@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { writeFileAtomic } from "./atomic-file.js";
+import { childEnv } from "./child-env.js";
 import type { AppConfig, ProjectConfig } from "./config.js";
 import type { FeatureContext, FeatureResult } from "./feature-routes.js";
 import { findProvider, providerKind, type StoredSettings } from "./settings.js";
@@ -536,11 +537,13 @@ const GIT_PROBE_MAX_BUFFER = 512_000;
 
 async function gitOutput(cwd: string, args: string[]): Promise<string> {
   try {
-    const { stdout } = await exec("git", ["-C", cwd, ...args], {
+    // 只读探测：禁用仓库配置里的 fsmonitor，并过滤服务进程凭据，避免被
+    // 可写仓库的 .git/config 借外部监视进程读出 QUBIUS_AUTH_TOKEN 等变量。
+    const { stdout } = await exec("git", ["-c", "core.fsmonitor=false", "-C", cwd, ...args], {
       windowsHide: true,
       timeout: GIT_PROBE_TIMEOUT_MS,
       maxBuffer: GIT_PROBE_MAX_BUFFER,
-      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
+      env: { ...childEnv(process.env), GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
     });
     return redactGitCredentials(stdout.trim());
   } catch {

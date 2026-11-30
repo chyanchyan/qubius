@@ -1,7 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { defaultFindAgy, type AgyFinder } from "./agy.js";
+import { childEnv } from "./child-env.js";
 import {
+  appendLoginOutput,
   defaultLoginSpawn,
+  LOGIN_BUSY_MESSAGE,
+  MAX_ACTIVE_LOGINS,
+  MAX_LOGIN_OUTPUT,
   type LoginProcess,
   type LoginSpawn,
 } from "./login-process.js";
@@ -73,6 +78,9 @@ export class AgyLoginManager {
 
   /** 起一次登录，返回 OAuth 授权 URL；拿到 URL 前进程退出则报错。 */
   start(): Promise<AgyLoginStartResult> {
+    if (this.activeCount() >= MAX_ACTIVE_LOGINS) {
+      return Promise.reject(new Error(LOGIN_BUSY_MESSAGE));
+    }
     const findAgy = this.deps.findAgy ?? defaultFindAgy;
     const env = this.deps.env ?? process.env;
     const agy = findAgy(env);
@@ -82,7 +90,8 @@ export class AgyLoginManager {
     const spawnFn = this.deps.spawn ?? defaultLoginSpawn;
     let proc: LoginProcess;
     try {
-      proc = spawnFn({ argv: [agy, "acp", "--login"], env });
+      // 登录进程不需要服务端令牌/密钥；只保留 PATH、HOME 等基础变量。
+      proc = spawnFn({ argv: [agy, "acp", "--login"], env: childEnv(env) });
     } catch (error) {
       return Promise.reject(error);
     }
@@ -149,16 +158,31 @@ export class AgyLoginManager {
         resolve({ id, url });
       };
 
+      // stdout/stderr 只保留尾部上限；截断时同步夹紧 baseline，避免 complete()
+      // 之后的 slice(outBaseline) 越界或丢掉关键的失败信息。
+      const appendOutput = (stream: "stdout" | "stderr", chunk: string): void => {
+        if (!chunk) return;
+        if (stream === "stdout") {
+          const dropped = Math.max(0, entry.stdout.length + chunk.length - MAX_LOGIN_OUTPUT);
+          entry.stdout = appendLoginOutput(entry.stdout, chunk);
+          if (dropped > 0) entry.outBaseline = Math.max(0, entry.outBaseline - dropped);
+        } else {
+          const dropped = Math.max(0, entry.stderr.length + chunk.length - MAX_LOGIN_OUTPUT);
+          entry.stderr = appendLoginOutput(entry.stderr, chunk);
+          if (dropped > 0) entry.errBaseline = Math.max(0, entry.errBaseline - dropped);
+        }
+      };
+
       proc.stdout.on("data", (chunk) => {
-        entry.stdout += chunk;
+        appendOutput("stdout", chunk);
         maybeResolveUrl();
       });
       proc.stderr.on("data", (chunk) => {
-        entry.stderr += chunk;
+        appendOutput("stderr", chunk);
         maybeResolveUrl();
       });
       proc.onError?.((error) => {
-        entry.stderr += `\n${error.message}`;
+        appendOutput("stderr", `\n${error.message}`);
         if (entry.status === "waiting-url") {
           failStart(`agy 登录进程启动失败：${error.message}`);
           return;
@@ -260,6 +284,15 @@ export class AgyLoginManager {
       // 进程可能已经退出。
     }
     done?.(result);
+  }
+
+  /** 进行中的登录数；done 的条目会被移除，这里再兜一层。 */
+  private activeCount(): number {
+    let count = 0;
+    for (const entry of this.active.values()) {
+      if (entry.status !== "done") count += 1;
+    }
+    return count;
   }
 
   private remove(entry: ActiveLogin): void {

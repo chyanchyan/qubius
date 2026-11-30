@@ -533,16 +533,12 @@ function TokenPrompt({ onClose }: { onClose: () => void }) {
   const [error, setError] = useState("");
   /** 自动生成的令牌在数据目录的 auth-token；健康检查只返回路径，不返回令牌。 */
   const [tokenFile, setTokenFile] = useState("");
-  /* 在途探测：关闭弹窗或卸载时 abort，避免半开连接让请求一直挂着。 */
-  const probeRef = useRef<AbortController | null>(null);
-  const probeTimer = useRef(0);
+  /* 卸载后不再 setState；登录请求自身有 10 秒超时，不需要额外 abort。 */
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      window.clearTimeout(probeTimer.current);
-      probeRef.current?.abort();
     };
   }, []);
   useEffect(() => {
@@ -561,42 +557,21 @@ function TokenPrompt({ onClose }: { onClose: () => void }) {
   }, []);
   async function onSubmit(event: FormEvent) {
     event.preventDefault();
+    // 按钮在空值时已禁用；这里再挡一次隐式提交（例如回车）。
     const token = value.trim();
     if (!token || checking) return;
     setChecking(true);
     setError("");
-    const controller = new AbortController();
-    probeRef.current = controller;
-    let timedOut = false;
-    window.clearTimeout(probeTimer.current);
-    probeTimer.current = window.setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, 15_000);
     try {
-      // /api/health 不需要令牌，无法验证；/api/settings 不在 tokenGraceAllowed
-      // 的 60 秒旧令牌宽限名单里，能真正区分新旧令牌。
-      const response = await fetch("/api/settings", {
-        headers: { "X-Qubius-Token": token, Accept: "application/json" },
-        signal: controller.signal,
-      });
-      if (response.status === 401) {
-        setError("令牌无效，请检查后重试");
+      // 先等登录请求把 HttpOnly Cookie 写好；失败时不要刷新，避免 401 循环。
+      const ok = await writeApiToken(token);
+      if (!mountedRef.current) return;
+      if (ok) {
+        window.location.reload();
         return;
       }
-      if (!response.ok) {
-        setError(`验证令牌失败：服务端返回 ${response.status}`);
-        return;
-      }
-      writeApiToken(token);
-      window.location.reload();
-    } catch {
-      // 用户关闭弹窗/组件卸载触发的 abort：不写 token、不刷新、不提示。
-      if (!timedOut && controller.signal.aborted) return;
-      setError(timedOut ? "验证超时，请检查网络后重试" : "无法连接服务端，请检查网络后重试");
+      setError("令牌不正确或服务无法连接，请检查后重试。");
     } finally {
-      window.clearTimeout(probeTimer.current);
-      if (probeRef.current === controller) probeRef.current = null;
       if (mountedRef.current) setChecking(false);
     }
   }

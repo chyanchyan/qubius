@@ -111,6 +111,7 @@ test("runDryRunCandidate：候选文件同目录、0600、argv 正确、finally 
   const config = path.join(dir, "edgectl.yaml");
   fs.writeFileSync(config, "version: 1\n");
   const candidateText = "version: 1\nsites: []\n";
+  let renderDir: string | null = null;
   const { runner, calls } = fakeRunner((spec) => {
     if (spec.args[0] === "validate") {
       const candidate = spec.args[3]!;
@@ -119,6 +120,12 @@ test("runDryRunCandidate：候选文件同目录、0600、argv 正确、finally 
       const stat = fs.statSync(candidate);
       assert.equal(stat.mode & 0o777, 0o600);
       assert.equal(fs.readFileSync(candidate, "utf8"), candidateText);
+      return {};
+    }
+    if (spec.args[0] === "render") {
+      const outIndex = spec.args.indexOf("--output");
+      renderDir = spec.args[outIndex + 1]!;
+      fs.writeFileSync(path.join(renderDir, "vps.managed.Caddyfile"), "rendered block\n");
       return {};
     }
     return { stdout: `diff contains ${HASH} and http://user:pass@example.test/x\n` };
@@ -147,6 +154,13 @@ test("runDryRunCandidate：候选文件同目录、0600、argv 正确、finally 
     expectedCandidate,
   ]);
   assert.equal(calls[1]!.input, undefined);
+  // CLI 模式下还要用 edgectl 自己的 render 读取实际会写入远端的托管块。
+  assert.equal(calls[2]!.args[0], "render");
+  assert.deepEqual(calls[2]!.args.slice(0, 3), ["render", "--config", expectedCandidate]);
+  assert.equal(calls[2]!.args[3], "--output");
+  assert.equal(result.render.ok, true);
+  assert.equal(result.renderText, "rendered block\n");
+  assert.equal(fs.existsSync(renderDir!), false);
   assert.ok(!result.dryRunStdout.includes(HASH));
   assert.ok(result.dryRunStdout.includes("<redacted>"));
   assert.ok(result.dryRunStdout.includes("***@"));
@@ -156,6 +170,39 @@ test("runDryRunCandidate：候选文件同目录、0600、argv 正确、finally 
   );
   // finally 删除候选文件
   assert.equal(fs.existsSync(expectedCandidate), false);
+});
+
+test("runDryRunCandidate：render 失败或缺少输出文件时标记失败，不抛异常", () => {
+  const dir = tempDir();
+  const config = path.join(dir, "edgectl.yaml");
+  fs.writeFileSync(config, "version: 1\n");
+
+  const failing = fakeRunner((spec) =>
+    spec.args[0] === "render" ? { status: 3, stderr: "render boom" } : {},
+  );
+  const failed = runDryRunCandidate({
+    paths: pathsFor("/bin/edgectl", config),
+    runner: failing.runner,
+    registryPath: config,
+    jobId: "job-render-fail",
+    candidateText: "version: 1\n",
+  });
+  assert.equal(failed.render.ok, false);
+  assert.equal(failed.renderText, null);
+  assert.match(failed.render.stderr, /render boom/);
+
+  // render 退出 0 但没生成 vps.managed.Caddyfile（旧版/异常输出）。
+  const empty = fakeRunner(() => ({}));
+  const missing = runDryRunCandidate({
+    paths: pathsFor("/bin/edgectl", config),
+    runner: empty.runner,
+    registryPath: config,
+    jobId: "job-render-missing",
+    candidateText: "version: 1\n",
+  });
+  assert.equal(missing.render.ok, false);
+  assert.equal(missing.renderText, null);
+  assert.match(missing.render.stderr, /读取 edgectl render 输出失败/);
 });
 
 test("runDryRunCandidate 在异常/失败时也删除候选文件", () => {

@@ -158,7 +158,7 @@ function fromSettings(data: SettingsWithPricing): EditableProvider[] {
       name: provider.name,
       kind: provider.kind ?? "anthropic",
       baseUrl: provider.baseUrl,
-      // 设置页可以查看已保存密钥的原文，眼睛按钮切换明文。
+      // 服务端不再回发明文密钥；输入框留空表示沿用已保存的密钥。
       apiKey: provider.apiKey ?? "",
       hasApiKey: provider.hasApiKey,
       models,
@@ -910,17 +910,23 @@ export function SettingsPage() {
     }
   }
 
-  /* 只写本机 localStorage/cookie，不参与 PUT /api/settings。 */
-  function onSaveToken() {
-    writeApiToken(apiToken);
+  /* 通过 /api/auth/login|logout 换取/清除 HttpOnly Cookie，不参与 PUT /api/settings。 */
+  async function onSaveToken() {
+    const saved = await writeApiToken(apiToken);
+    if (!saved) {
+      setTokenMessage("令牌校验失败或服务不可达，未保存；请确认令牌后重试。");
+      return;
+    }
     setApiToken(apiToken.trim());
     setTokenMessage("已保存，请刷新页面让实时连接使用新令牌。");
   }
 
-  function onClearToken() {
-    writeApiToken("");
+  async function onClearToken() {
+    const cleared = await writeApiToken("");
     setApiToken("");
-    setTokenMessage("已清除访问令牌，请刷新页面。");
+    setTokenMessage(cleared
+      ? "已清除访问令牌，请刷新页面。"
+      : "本地令牌已清空，但退出登录请求失败；刷新后可能仍凭浏览器 Cookie 保持登录。");
   }
 
   /* 用户主动切换分类时回到内容顶部；保存校验失败自动切换的情况走 setTab，
@@ -999,11 +1005,13 @@ export function SettingsPage() {
           aria-labelledby="settings-tab-models"
           hidden={tab !== "models"}
         >
-        <p className="muted">每套配置选择协议类型（Anthropic 兼容或 Gemini），填地址、密钥和多个模型名。密钥只保存在这台开发机上，输入框默认隐藏，点右侧眼睛可以查看明文。出站代理由机器或部署环境的 HTTP(S)_PROXY 等环境变量统一决定，这里不单独配置。</p>
+        <p className="muted">每套配置选择协议类型（Anthropic 兼容或 Gemini），填地址、密钥和多个模型名。密钥只保存在这台开发机上，服务端不会回显明文；已配置时留空表示不修改。出站代理由机器或部署环境的 HTTP(S)_PROXY 等环境变量统一决定，这里不单独配置。</p>
         {providers.map((provider, index) => {
           const result = testResults[provider.key];
           const balanceResult = balanceResults[provider.key];
           const hasKey = provider.hasApiKey || provider.apiKey.trim().length > 0;
+          // 服务端不回显已保存的明文密钥；只有用户自己刚输入了内容时才需要眼睛按钮。
+          const showReveal = provider.apiKey.length > 0;
           return (
           <details
             key={provider.key}
@@ -1088,39 +1096,43 @@ export function SettingsPage() {
                       autoComplete="off"
                       spellCheck={false}
                       value={provider.apiKey}
-                      placeholder={provider.kind === "gemini"
-                        ? "粘贴 Gemini API key"
-                        : provider.kind === "cursor"
-                          ? "粘贴 Cursor API key（可选）"
-                          : "粘贴 API key"}
+                      placeholder={provider.hasApiKey
+                        ? "已配置密钥，留空不修改"
+                        : provider.kind === "gemini"
+                          ? "粘贴 Gemini API key"
+                          : provider.kind === "cursor"
+                            ? "粘贴 Cursor API key（可选）"
+                            : "粘贴 API key"}
                       onChange={(event) => update(provider.key, { apiKey: event.target.value })}
                     />
-                    <button
-                      type="button"
-                      className="secret-toggle"
-                      aria-label={revealedKeys[provider.key] ? "隐藏 API key 明文" : "显示 API key 明文"}
-                      title={revealedKeys[provider.key] ? "隐藏 API key 明文" : "显示 API key 明文"}
-                      aria-pressed={Boolean(revealedKeys[provider.key])}
-                      onClick={() => {
-                        setRevealedKeys((current) => ({
-                          ...current,
-                          [provider.key]: !current[provider.key],
-                        }));
-                      }}
-                    >
-                      {revealedKeys[provider.key] ? (
-                        <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
-                          <path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8Z" />
-                          <circle cx="8" cy="8" r="2" />
-                          <path d="M2.5 2.5l11 11" />
-                        </svg>
-                      ) : (
-                        <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
-                          <path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8Z" />
-                          <circle cx="8" cy="8" r="2" />
-                        </svg>
-                      )}
-                    </button>
+                    {showReveal && (
+                      <button
+                        type="button"
+                        className="secret-toggle"
+                        aria-label={revealedKeys[provider.key] ? "隐藏 API key 明文" : "显示 API key 明文"}
+                        title={revealedKeys[provider.key] ? "隐藏 API key 明文" : "显示 API key 明文"}
+                        aria-pressed={Boolean(revealedKeys[provider.key])}
+                        onClick={() => {
+                          setRevealedKeys((current) => ({
+                            ...current,
+                            [provider.key]: !current[provider.key],
+                          }));
+                        }}
+                      >
+                        {revealedKeys[provider.key] ? (
+                          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8Z" />
+                            <circle cx="8" cy="8" r="2" />
+                            <path d="M2.5 2.5l11 11" />
+                          </svg>
+                        ) : (
+                          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8Z" />
+                            <circle cx="8" cy="8" r="2" />
+                          </svg>
+                        )}
+                      </button>
+                    )}
                   </span>
                 </div>
                 <p className="muted">
@@ -1638,10 +1650,10 @@ export function SettingsPage() {
           >
             保存令牌
           </button>
+          {/* 登出本身不需要令牌：刷新后内存为空但 HttpOnly Cookie 仍有效，按钮必须始终可用。 */}
           <button
             type="button"
             className="btn"
-            disabled={!apiToken && !readApiToken()}
             onClick={onClearToken}
           >
             清除令牌

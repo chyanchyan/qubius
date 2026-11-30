@@ -202,6 +202,18 @@ test("tools/call 未知工具返回 JSON-RPC error", async () => {
   assert.match(response.error.message, /qubius_nope/);
 });
 
+test("tools/call 原型链属性不会被当成工具 handler", async () => {
+  for (const name of ["constructor", "toString", "hasOwnProperty", "__proto__"]) {
+    const response = await handleRpc(
+      request("tools/call", { name, arguments: {} }),
+      fakeClient(),
+    );
+    assert.equal(response.result, undefined, `${name} 不应被执行`);
+    assert.equal(response.error.code, -32602, name);
+    assert.match(response.error.message, /未知工具/);
+  }
+});
+
 test("未知方法返回 -32601", async () => {
   const response = await handleRpc(request("nope/nope"), fakeClient());
   assert.equal(response.error.code, -32601);

@@ -28,6 +28,11 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
     "Content-Length": Buffer.byteLength(payload),
+    // 公网 Edge 入口返回的 JSON 同样不能被当 HTML/脚本执行或被框架嵌入。
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
   });
   res.end(payload);
 }

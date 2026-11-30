@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { childEnv } from "./child-env.js";
 import { defaultFindCursor, type CursorFinder } from "./cursor.js";
 import {
+  appendLoginOutput,
   defaultLoginSpawn,
+  LOGIN_BUSY_MESSAGE,
+  MAX_ACTIVE_LOGINS,
   type LoginProcess,
   type LoginSpawn,
 } from "./login-process.js";
@@ -59,6 +63,13 @@ const DEFAULT_START_TIMEOUT_MS = 30_000;
 const DEFAULT_LOGIN_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_RESULT_TTL_MS = 5 * 60_000;
 
+/**
+ * 已完成但仍保留结果（供前端轮询）的登录条数上限。单个条目最多
+ * stdout+stderr 各 64 KiB，限制 20 条把窗口内的内存占用压在 ~2.5 MiB；
+ * 超出时淘汰最旧的条目，避免高频 start→失败把结果窗口撑爆。
+ */
+export const MAX_RETAINED_LOGINS = 20;
+
 interface ActiveLogin {
   id: string;
   proc: LoginProcess;
@@ -83,6 +94,9 @@ export class CursorLoginManager {
 
   /** 起一次登录，返回需要在浏览器里打开的授权 URL；拿到 URL 前进程退出则报错。 */
   start(): Promise<CursorLoginStartResult> {
+    if (this.pendingCount() >= MAX_ACTIVE_LOGINS) {
+      return Promise.reject(new Error(LOGIN_BUSY_MESSAGE));
+    }
     const findCursor = this.deps.findCursor ?? defaultFindCursor;
     const env = this.deps.env ?? process.env;
     const cursor = findCursor(env);
@@ -154,15 +168,15 @@ export class CursorLoginManager {
       };
 
       proc.stdout.on("data", (chunk) => {
-        entry.stdout += chunk;
+        entry.stdout = appendLoginOutput(entry.stdout, chunk);
         maybeResolveUrl();
       });
       proc.stderr.on("data", (chunk) => {
-        entry.stderr += chunk;
+        entry.stderr = appendLoginOutput(entry.stderr, chunk);
         maybeResolveUrl();
       });
       proc.onError?.((error) => {
-        entry.stderr += `\n${error.message}`;
+        entry.stderr = appendLoginOutput(entry.stderr, `\n${error.message}`);
         if (!settled) {
           fail(`cursor-agent 登录进程启动失败：${error.message}`);
           return;
@@ -224,11 +238,21 @@ export class CursorLoginManager {
   }
 
   private loginEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-    const next: NodeJS.ProcessEnv = { ...env, NO_OPEN_BROWSER: "1" };
+    // 登录进程不继承服务端令牌/密钥；NO_OPEN_BROWSER 是这里显式加的行为开关。
+    const next: NodeJS.ProcessEnv = { ...childEnv(env), NO_OPEN_BROWSER: "1" };
     // 登录凭据要写到 Cursor CLI 的默认位置，普通调用才能读到；不跟随调用侧的
     // 隔离配置目录（那里只有权限设置）。
     delete next.CURSOR_CONFIG_DIR;
     return next;
+  }
+
+  /** 进行中的登录数；结果保留期的 success/error/cancelled 条目不计入。 */
+  private pendingCount(): number {
+    let count = 0;
+    for (const entry of this.active.values()) {
+      if (entry.status === "pending") count += 1;
+    }
+    return count;
   }
 
   private fail(entry: ActiveLogin, detail: string): void {
@@ -255,6 +279,25 @@ export class CursorLoginManager {
       this.remove(entry);
     }, this.deps.resultTtlMs ?? DEFAULT_RESULT_TTL_MS);
     entry.resultTimer.unref?.();
+    this.evictRetained();
+  }
+
+  /**
+   * 已完成条目按插入顺序保留最近的 MAX_RETAINED_LOGINS 条。
+   * pending 的进行中登录不计入，也不会被淘汰。
+   */
+  private evictRetained(): void {
+    const retained: ActiveLogin[] = [];
+    for (const entry of this.active.values()) {
+      if (entry.status !== "pending") retained.push(entry);
+    }
+    let excess = retained.length - MAX_RETAINED_LOGINS;
+    // Map 保持插入顺序，从最旧的开始淘汰；最新保留的一条在末尾。
+    for (const entry of retained) {
+      if (excess <= 0) break;
+      this.remove(entry);
+      excess -= 1;
+    }
   }
 
   private remove(entry: ActiveLogin): void {

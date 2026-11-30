@@ -36,7 +36,8 @@ import {
  * provider 抽象：CLI（外部 edgectl）与 native（服务端内置渲染）。
  *
  * - CLI：握手 `edgectl --version`；plan 用候选临时注册表跑
- *         `validate --strict` + `apply-vps --dry-run`；
+ *         `validate --strict` + `apply-vps --dry-run`，并用 `render` 读取 CLI
+ *         自己会写入远端的托管块，作为期望内容并与内置硬化模板比对；
  * - native：纯渲染；
  * - 两者都读取远端 Caddyfile、计算候选内容和脱敏 diff，输出同一套计划模型。
  *
@@ -51,8 +52,12 @@ import {
 
 export type ProviderKind = "cli" | "native";
 
-/** native 渲染版本；planHash 绑定它，渲染逻辑变化时递增。 */
-export const NATIVE_RENDER_VERSION = "1";
+/**
+ * native 渲染版本；planHash 绑定它，渲染逻辑变化时递增。
+ * 2：Cookie 改为 header_regexp 边界匹配、Max-Age 缩短为 86400、站点块加 HSTS。
+ * 3：所有 reverse_proxy 覆盖设置 X-Forwarded-For 与可信标记 X-Qubius-Proxied。
+ */
+export const NATIVE_RENDER_VERSION = "3";
 
 export type EdgeLogFn = (message: string, ...args: unknown[]) => void;
 
@@ -184,6 +189,14 @@ function managedInner(block: string): string {
   const end = block.lastIndexOf(MANAGED_END);
   if (start < 0 || end < 0 || end < start) return block.trim();
   return block.slice(start + MANAGED_START.length, end).trim();
+}
+
+/** 从 `edgectl render` 输出的完整 Caddyfile 里截取托管块（含 marker）。 */
+function managedBlockFromRender(text: string): string | null {
+  const start = text.indexOf(MANAGED_START);
+  const end = text.lastIndexOf(MANAGED_END);
+  if (start < 0 || end < 0 || end < start) return null;
+  return text.slice(start, end + MANAGED_END.length);
 }
 
 /**
@@ -343,7 +356,7 @@ function probeCaddyVersion(input: EdgeProviderPlanInput): string | undefined {
 
 /**
  * 共同 plan 流程：探测版本 → 读远端 → 计算期望内容 → diff / 冲突 / 非 owned 变化。
- * CLI 与 native 的唯一差异是是否附加 dry-run。
+ * CLI 额外执行 validate / dry-run / render，并用 render 结果校正期望内容。
  */
 async function computeProviderPlan(
   input: EdgeProviderPlanInput,
@@ -499,6 +512,52 @@ async function computeProviderPlan(
               (run.dryRun.stderr || run.dryRun.stdout || "无输出"),
           );
           blocking.push("dry-run-failed");
+        }
+      }
+      // CLI apply-vps 写远端用的是 CLI 自己的 render，不是 native 渲染结果。
+      // 用 CLI 渲染块重算期望内容，apply 后的 sha 校验才能与 CLI 实际写入一致；
+      // 同时与 native 硬化模板比较，旧模板绝不能静默应用。
+      if (run.validate.ok) {
+        if (!run.render.ok) {
+          errors.push(
+            `edgectl render 渲染候选配置失败（exit ${run.render.code ?? "?"}）：` +
+              (run.render.stderr || run.render.stdout || "无输出"),
+          );
+          blocking.push("cli-render-failed");
+        } else {
+          const renderedBlock = managedBlockFromRender(run.renderText ?? "");
+          // 空注册表时 edgectl render 可能只输出 "# No sites configured." 而没有
+          // marker；这等价于空托管块，不应误报 cli-render-failed。
+          const cliBlock =
+            renderedBlock ?? (candidateRegistry.sites.length === 0 ? "" : null);
+          if (cliBlock === null) {
+            errors.push(
+              "edgectl render 输出缺少托管块标记，无法确认 CLI 实际写入的内容。",
+            );
+            blocking.push("cli-render-failed");
+          } else {
+            const cliExpected = spliceManaged(remoteRaw, cliBlock);
+            plan.expectedRemoteContent = cliExpected;
+            plan.expectedRemoteSha = sha256Hex(cliExpected);
+            plan.remoteDiff = renderRemoteDiff(remoteRaw, cliExpected, input.secrets);
+
+            let nativeBlock: string | null = null;
+            try {
+              nativeBlock = renderVpsBlock(candidateRegistry, input.secrets);
+            } catch {
+              nativeBlock = null;
+            }
+            if (nativeBlock === null || cliBlock.trim() !== nativeBlock.trim()) {
+              const hasDev = candidateRegistry.sites.some((site) => site.auth === "dev");
+              blocking.push("cli-render-outdated");
+              errors.push(
+                (hasDev
+                  ? "edgectl 渲染的 dev Cookie 仍是旧模板（子串匹配、七天 Cookie），"
+                  : "edgectl 渲染的托管块缺少当前硬化内容（HSTS 等），") +
+                  "与内置硬化模板不一致；请升级 edgectl 或设置 QUBIUS_EDGE_PROVIDER=native。",
+              );
+            }
+          }
         }
       }
     } catch (error) {

@@ -5,10 +5,12 @@ import { withGitAction } from "./git-lock.js";
 import {
   createCommandArgs,
   createPullRequestHandler,
+  defaultCommandRunner,
   detectProvider,
   normalizeGithubChecks,
   normalizeGitlabPipeline,
   parseRemoteHost,
+  safeWebUrl,
   type CommandOutput,
   type CommandRunner,
   type PullRequestStatus,
@@ -107,6 +109,13 @@ function called(calls: Call[]): string[][] {
   return calls.map((call) => [call.command, ...call.args]);
 }
 
+/** 跳过只读 git 调用前置的 `-c core.fsmonitor=false`，返回子命令与参数。 */
+function gitArgs(args: string[]): string[] {
+  const rest = [...args];
+  while (rest[0] === "-c" && rest.length >= 2) rest.splice(0, 2);
+  return rest;
+}
+
 function githubRemote(): CommandOutput {
   return { stdout: "git@github.com:owner/repo.git\n", stderr: "" };
 }
@@ -191,6 +200,126 @@ test("GitHub 检查链接里的远端凭证会被脱敏", () => {
   for (const check of checks) assert.ok(!(check.url ?? "").includes("secret"));
 });
 
+test("safeWebUrl 只接受 http/https，其它协议和非法字符串被丢弃", () => {
+  assert.equal(safeWebUrl("https://github.com/o/r/pull/1"), "https://github.com/o/r/pull/1");
+  assert.equal(safeWebUrl("http://ci.example.com/1"), "http://ci.example.com/1");
+  for (const value of [
+    "javascript:alert(1)",
+    "data:text/html,<script>alert(1)</script>",
+    "file:///etc/passwd",
+    "not a url",
+    "//evil.example.com/x",
+    "",
+    undefined,
+  ]) {
+    assert.equal(safeWebUrl(value), undefined, String(value));
+  }
+});
+
+test("检查项和 pipeline 链接丢弃非 http(s) 协议", () => {
+  assert.deepEqual(
+    normalizeGithubChecks([
+      { name: "js", status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: "javascript:alert(1)" },
+      { name: "data", status: "COMPLETED", conclusion: "SUCCESS", targetUrl: "data:text/html,<b>x</b>" },
+      { name: "ok", status: "COMPLETED", conclusion: "SUCCESS", targetUrl: "https://ci/ok" },
+    ]),
+    [
+      { name: "js", status: "completed", conclusion: "success" },
+      { name: "data", status: "completed", conclusion: "success" },
+      { name: "ok", status: "completed", conclusion: "success", url: "https://ci/ok" },
+    ],
+  );
+  assert.deepEqual(
+    normalizeGitlabPipeline({ status: "success", web_url: "file:///etc/passwd" }),
+    [{ name: "pipeline", status: "completed", conclusion: "success" }],
+  );
+});
+
+test("检查项在 detailsUrl 非法时回退 targetUrl", () => {
+  const checks = normalizeGithubChecks([
+    {
+      name: "build",
+      status: "COMPLETED",
+      conclusion: "SUCCESS",
+      detailsUrl: "javascript:alert(1)",
+      targetUrl: "https://ci/ok",
+    },
+  ]);
+  assert.equal(checks[0]?.url, "https://ci/ok");
+});
+
+test("GitLab web_url 非法时回退 url", async () => {
+  const { runner } = fakeRunner((command) => {
+    if (command === "git") return { stdout: "git@gitlab.com:g/r.git", stderr: "" };
+    return {
+      stdout: JSON.stringify({
+        iid: 3,
+        web_url: "javascript:alert(1)",
+        url: "https://gitlab.com/g/r/-/merge_requests/3",
+      }),
+      stderr: "",
+    };
+  });
+  const result = await invoke(runner, makeContext({ method: "GET" }));
+  assert.equal(
+    (result.body as PullRequestStatus).url,
+    "https://gitlab.com/g/r/-/merge_requests/3",
+  );
+});
+
+test("defaultCommandRunner 不把服务端凭据透给子进程", async () => {
+  const saved = process.env.QUBIUS_AUTH_TOKEN;
+  process.env.QUBIUS_AUTH_TOKEN = "qubius-token-value-xyz";
+  try {
+    const output = await defaultCommandRunner.run(
+      process.execPath,
+      [
+        "-e",
+        "process.stdout.write(JSON.stringify({token: process.env.QUBIUS_AUTH_TOKEN ?? null, path: Boolean(process.env.PATH)}))",
+      ],
+      { cwd: process.cwd() },
+    );
+    const seen = JSON.parse(output.stdout) as { token: string | null; path: boolean };
+    assert.equal(seen.token, null);
+    assert.equal(seen.path, true);
+  } finally {
+    if (saved === undefined) delete process.env.QUBIUS_AUTH_TOKEN;
+    else process.env.QUBIUS_AUTH_TOKEN = saved;
+  }
+});
+
+test("GET 丢弃 PR/MR 的非 http(s) 链接", async () => {
+  const { runner } = fakeRunner((command, args) => {
+    if (command === "git") return githubRemote();
+    if (command === "gh" && args[0] === "pr" && args[1] === "view") {
+      return {
+        stdout: JSON.stringify({
+          number: 5,
+          url: "javascript:alert(document.cookie)",
+          state: "OPEN",
+          title: "T",
+          statusCheckRollup: [
+            {
+              name: "ci",
+              status: "COMPLETED",
+              conclusion: "SUCCESS",
+              detailsUrl: "data:text/html,<script>alert(1)</script>",
+            },
+          ],
+        }),
+        stderr: "",
+      };
+    }
+    throw new Error(`unexpected ${command} ${args.join(" ")}`);
+  });
+
+  const result = await invoke(runner, makeContext({ method: "GET" }));
+  const body = result.body as PullRequestStatus;
+  assert.equal(body.exists, true);
+  assert.equal(body.url, undefined);
+  assert.equal(body.checks[0]?.url, undefined);
+});
+
 test("GET 返回 GitHub PR、状态和检查", async () => {
   const { runner, calls } = fakeRunner((command, args) => {
     if (command === "git") return githubRemote();
@@ -230,7 +359,7 @@ test("GET 返回 GitHub PR、状态和检查", async () => {
     { name: "legacy", status: "completed", conclusion: "failure" },
   ]);
   assert.deepEqual(called(calls), [
-    ["git", "remote", "get-url", "origin"],
+    ["git", "-c", "core.fsmonitor=false", "remote", "get-url", "origin"],
     ["gh", "pr", "view", "--json", "number,url,state,title,mergeable,statusCheckRollup,headRefName,baseRefName"],
   ]);
 });
@@ -414,7 +543,7 @@ test("不支持的托管平台返回 supported=false，且不调用 gh/glab", as
   assert.equal(body.host, "bitbucket.org");
   assert.equal(body.exists, false);
   assert.match(body.error ?? "", /不支持/);
-  assert.deepEqual(called(calls), [["git", "remote", "get-url", "origin"]]);
+  assert.deepEqual(called(calls), [["git", "-c", "core.fsmonitor=false", "remote", "get-url", "origin"]]);
 });
 
 test("非 git 会话和缺失会话分别返回 supported=false / 404", async () => {
@@ -435,9 +564,9 @@ test("非 git 会话和缺失会话分别返回 supported=false / 404", async ()
 
 test("POST 先 push 再 gh pr create，并返回最新状态和 created=true", async () => {
   const { runner, calls } = fakeRunner((command, args) => {
-    if (command === "git" && args[0] === "remote") return githubRemote();
-    if (command === "git" && args[0] === "rev-parse") return branchOutput();
-    if (command === "git" && args[0] === "push") return { stdout: "", stderr: "" };
+    if (command === "git" && gitArgs(args)[0] === "remote") return githubRemote();
+    if (command === "git" && gitArgs(args)[0] === "rev-parse") return branchOutput();
+    if (command === "git" && gitArgs(args)[0] === "push") return { stdout: "", stderr: "" };
     if (command === "gh" && args[0] === "pr" && args[1] === "create") {
       return { stdout: "https://github.com/owner/repo/pull/9\n", stderr: "" };
     }
@@ -471,8 +600,8 @@ test("POST 先 push 再 gh pr create，并返回最新状态和 created=true", a
   assert.equal(body.number, 9);
   assert.equal(body.mergeable, "unknown");
   assert.deepEqual(called(calls), [
-    ["git", "remote", "get-url", "origin"],
-    ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+    ["git", "-c", "core.fsmonitor=false", "remote", "get-url", "origin"],
+    ["git", "-c", "core.fsmonitor=false", "rev-parse", "--abbrev-ref", "HEAD"],
     ["git", "push", "-u", "origin", "HEAD"],
     ["gh", "pr", "create", "--title=提交标题", "--body=说明正文", "--base=main"],
     ["gh", "pr", "view", "--json", "number,url,state,title,mergeable,statusCheckRollup,headRefName,baseRefName"],
@@ -481,11 +610,11 @@ test("POST 先 push 再 gh pr create，并返回最新状态和 created=true", a
 
 test("POST 对 GitLab 使用 glab mr create 参数", async () => {
   const { runner, calls } = fakeRunner((command, args) => {
-    if (command === "git" && args[0] === "remote") {
+    if (command === "git" && gitArgs(args)[0] === "remote") {
       return { stdout: "https://gitlab.com/group/repo.git", stderr: "" };
     }
-    if (command === "git" && args[0] === "rev-parse") return branchOutput();
-    if (command === "git" && args[0] === "push") return { stdout: "", stderr: "" };
+    if (command === "git" && gitArgs(args)[0] === "rev-parse") return branchOutput();
+    if (command === "git" && gitArgs(args)[0] === "push") return { stdout: "", stderr: "" };
     if (command === "glab" && args[0] === "mr" && args[1] === "create") {
       return { stdout: "https://gitlab.com/group/repo/-/merge_requests/3\n", stderr: "" };
     }
@@ -581,8 +710,8 @@ test("POST 在会话归档/清理中返回 409", async () => {
 
 test("POST HEAD 不是会话分支时返回 400 且不 push", async () => {
   const { runner, calls } = fakeRunner((command, args) => {
-    if (command === "git" && args[0] === "remote") return githubRemote();
-    if (command === "git" && args[0] === "rev-parse") return branchOutput("main");
+    if (command === "git" && gitArgs(args)[0] === "remote") return githubRemote();
+    if (command === "git" && gitArgs(args)[0] === "rev-parse") return branchOutput("main");
     throw new Error("不该继续执行");
   });
 
@@ -600,9 +729,9 @@ test("POST 允许 qoder/ 和 remote-coder/ 旧会话分支", async () => {
   ];
   for (const branch of branches) {
     const { runner, calls } = fakeRunner((command, args) => {
-      if (command === "git" && args[0] === "remote") return githubRemote();
-      if (command === "git" && args[0] === "rev-parse") return branchOutput(branch);
-      if (command === "git" && args[0] === "push") return { stdout: "", stderr: "" };
+      if (command === "git" && gitArgs(args)[0] === "remote") return githubRemote();
+      if (command === "git" && gitArgs(args)[0] === "rev-parse") return branchOutput(branch);
+      if (command === "git" && gitArgs(args)[0] === "push") return { stdout: "", stderr: "" };
       if (command === "gh" && args[0] === "pr" && args[1] === "create") {
         return { stdout: "https://github.com/owner/repo/pull/9\n", stderr: "" };
       }
@@ -637,7 +766,7 @@ test("POST 允许 qoder/ 和 remote-coder/ 旧会话分支", async () => {
 
 test("POST 创建时 git 锁被占用返回 409", async () => {
   const { runner, calls } = fakeRunner((command, args) => {
-    if (command === "git" && args[0] === "remote") return githubRemote();
+    if (command === "git" && gitArgs(args)[0] === "remote") return githubRemote();
     throw new Error("不该继续执行");
   });
   let release!: () => void;
@@ -649,7 +778,7 @@ test("POST 创建时 git 锁被占用返回 409", async () => {
     assert.equal(result.status, 409);
     assert.match((result.body as { error?: string }).error ?? "", /已有 git 操作/);
     // 锁在分支检查前就被占用，不会再执行 rev-parse/push。
-    assert.deepEqual(called(calls), [["git", "remote", "get-url", "origin"]]);
+    assert.deepEqual(called(calls), [["git", "-c", "core.fsmonitor=false", "remote", "get-url", "origin"]]);
   } finally {
     release();
     await hold;
@@ -658,9 +787,9 @@ test("POST 创建时 git 锁被占用返回 409", async () => {
 
 test("POST 推送失败时返回错误状态并脱敏凭证", async () => {
   const { runner, calls } = fakeRunner((command, args) => {
-    if (command === "git" && args[0] === "remote") return githubRemote();
-    if (command === "git" && args[0] === "rev-parse") return branchOutput();
-    if (command === "git" && args[0] === "push") {
+    if (command === "git" && gitArgs(args)[0] === "remote") return githubRemote();
+    if (command === "git" && gitArgs(args)[0] === "rev-parse") return branchOutput();
+    if (command === "git" && gitArgs(args)[0] === "push") {
       throw failure("remote: Permission to https://user:secret@github.com/owner/repo.git denied");
     }
     throw new Error("不该创建");
@@ -679,9 +808,9 @@ test("POST 推送失败时返回错误状态并脱敏凭证", async () => {
 
 test("POST 创建时认证失败映射为 CLI 登录提示", async () => {
   const { runner } = fakeRunner((command, args) => {
-    if (command === "git" && args[0] === "remote") return githubRemote();
-    if (command === "git" && args[0] === "rev-parse") return branchOutput();
-    if (command === "git" && args[0] === "push") return { stdout: "", stderr: "" };
+    if (command === "git" && gitArgs(args)[0] === "remote") return githubRemote();
+    if (command === "git" && gitArgs(args)[0] === "rev-parse") return branchOutput();
+    if (command === "git" && gitArgs(args)[0] === "push") return { stdout: "", stderr: "" };
     throw failure("gh: To use GitHub CLI in automation, set the GH_TOKEN environment variable.");
   });
 
@@ -720,9 +849,9 @@ test("remote 读取失败时也脱敏凭证", async () => {
 
 test("创建成功但读取状态失败时，返回的 URL 也脱敏", async () => {
   const { runner } = fakeRunner((command, args) => {
-    if (command === "git" && args[0] === "remote") return githubRemote();
-    if (command === "git" && args[0] === "rev-parse") return branchOutput();
-    if (command === "git" && args[0] === "push") return { stdout: "", stderr: "" };
+    if (command === "git" && gitArgs(args)[0] === "remote") return githubRemote();
+    if (command === "git" && gitArgs(args)[0] === "rev-parse") return branchOutput();
+    if (command === "git" && gitArgs(args)[0] === "push") return { stdout: "", stderr: "" };
     if (command === "gh" && args[0] === "pr" && args[1] === "create") {
       return { stdout: "https://user:secret@github.com/owner/repo/pull/9\n", stderr: "" };
     }

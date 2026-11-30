@@ -37,6 +37,7 @@ function session(overrides: Partial<SessionSummary> & { id: string }): SessionSu
     pending: null,
     createdAt: "2026-03-01T10:00:00.000Z",
     updatedAt: "2026-03-01T11:00:00.000Z",
+    lastUserMessageAt: "2026-03-01T10:00:00.000Z",
     ...overrides,
   };
 }

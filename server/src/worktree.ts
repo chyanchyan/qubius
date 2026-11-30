@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
+import { childEnv } from "./child-env.js";
 import { envCompat } from "./env.js";
 
 const exec = promisify(execFile);
@@ -28,6 +29,13 @@ const DIFF_MAX_BUFFER = 10_000_000;
 
 const URL_USERINFO_RE = /(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi;
 const ACCESS_TOKEN_RE = /(x-access-token:)[^\s@]+/gi;
+
+/**
+ * 只读 git 查询统一禁用 fsmonitor，避免仓库配置里的外部监视进程被
+ * 探测调用触发。写操作（add/commit/push/worktree add 等）保持原样，
+ * 不改变用户正常提交时的 hook / 自定义配置行为。
+ */
+const READ_ONLY_GIT_CONFIG = ["-c", "core.fsmonitor=false"] as const;
 
 /** 新会话的分支前缀，用产品名区分 qubius 建的分支。 */
 export const SESSION_BRANCH_PREFIX = "qubius/";
@@ -101,10 +109,14 @@ const gitRepoCache = new Map<string, { value: boolean; at: number }>();
 
 async function probeGitRepo(dir: string): Promise<boolean> {
   try {
-    const { stdout } = await exec("git", ["-C", dir, "rev-parse", "--is-inside-work-tree"], {
+    const { stdout } = await exec(
+      "git",
+      ["-C", dir, ...READ_ONLY_GIT_CONFIG, "rev-parse", "--is-inside-work-tree"],
+      {
       windowsHide: true,
       timeout: PROBE_TIMEOUT_MS,
       maxBuffer: PROBE_MAX_BUFFER,
+      env: childEnv(process.env),
     });
     return stdout.trim() === "true";
   } catch {
@@ -193,6 +205,7 @@ export async function createWorktree(options: {
         windowsHide: true,
         timeout: WORKTREE_TIMEOUT_MS,
         maxBuffer: WORKTREE_MAX_BUFFER,
+        env: childEnv(process.env),
       },
     );
   } catch (error) {
@@ -212,8 +225,13 @@ async function isSessionCommit(projectPath: string, ref: string): Promise<boolea
   try {
     await exec(
       "git",
-      ["-C", projectPath, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
-      { windowsHide: true, timeout: PROBE_TIMEOUT_MS, maxBuffer: PROBE_MAX_BUFFER },
+      ["-C", projectPath, ...READ_ONLY_GIT_CONFIG, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
+      {
+        windowsHide: true,
+        timeout: PROBE_TIMEOUT_MS,
+        maxBuffer: PROBE_MAX_BUFFER,
+        env: childEnv(process.env),
+      },
     );
     return true;
   } catch {
@@ -250,10 +268,11 @@ export async function restoreWorktree(options: {
   await fs.promises.mkdir(path.dirname(cwd), { recursive: true });
   let exists = false;
   try {
-    await exec("git", ["-C", root, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], {
+    await exec("git", ["-C", root, ...READ_ONLY_GIT_CONFIG, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], {
       windowsHide: true,
       timeout: PROBE_TIMEOUT_MS,
       maxBuffer: PROBE_MAX_BUFFER,
+      env: childEnv(process.env),
     });
     exists = true;
   } catch {
@@ -265,12 +284,14 @@ export async function restoreWorktree(options: {
         windowsHide: true,
         timeout: WORKTREE_TIMEOUT_MS,
         maxBuffer: WORKTREE_MAX_BUFFER,
+        env: childEnv(process.env),
       });
     } else {
       await exec("git", ["-C", root, "worktree", "add", "-b", branch, cwd, "HEAD"], {
         windowsHide: true,
         timeout: WORKTREE_TIMEOUT_MS,
         maxBuffer: WORKTREE_MAX_BUFFER,
+        env: childEnv(process.env),
       });
     }
   } catch (error) {
@@ -351,6 +372,7 @@ export async function removeWorktree(
         windowsHide: true,
         timeout: WORKTREE_TIMEOUT_MS,
         maxBuffer: WORKTREE_MAX_BUFFER,
+        env: childEnv(process.env),
       });
     } catch (error) {
       const failure = gitError(error, "git worktree remove 失败");
@@ -372,6 +394,7 @@ export async function removeWorktree(
     windowsHide: true,
     timeout: WORKTREE_TIMEOUT_MS,
     maxBuffer: WORKTREE_MAX_BUFFER,
+    env: childEnv(process.env),
   }).catch(() => undefined);
   // 即使目录/分支清理有异常，也尝试清理分支；失败时由调用方保留可重试状态。
   if (branch) {
@@ -379,6 +402,7 @@ export async function removeWorktree(
       windowsHide: true,
       timeout: WORKTREE_TIMEOUT_MS,
       maxBuffer: WORKTREE_MAX_BUFFER,
+      env: childEnv(process.env),
     }).catch((error) => {
       console.warn(`无法删除分支 ${branch}：${error instanceof Error ? error.message : String(error)}`);
     });
@@ -468,12 +492,15 @@ async function gitText(cwd: string, args: string[]): Promise<string> {
   try {
     // -c core.quotepath=false：diff/stat 里的中文等非 ASCII 文件名按 UTF-8 原样
     // 输出，不再变成八进制转义，和 `git status -z` 得到的真实路径一致。
-    const { stdout } = await exec("git", ["-C", cwd, "-c", "core.quotepath=false", ...args], {
+    const { stdout } = await exec(
+      "git",
+      ["-C", cwd, "-c", "core.quotepath=false", ...READ_ONLY_GIT_CONFIG, ...args],
+      {
       windowsHide: true,
       timeout: DIFF_TIMEOUT_MS,
       maxBuffer: DIFF_MAX_BUFFER,
       // 只读查询不要顺手刷新 index，避免和 agent 的 git 操作抢锁。
-      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+      env: { ...childEnv(process.env), GIT_OPTIONAL_LOCKS: "0" },
     });
     return stdout;
   } catch (error) {
@@ -578,12 +605,15 @@ const MERGE_BASE_CANDIDATES = [
 
 async function readRefs(projectPath: string, refs: readonly string[]): Promise<Set<string>> {
   try {
-    const { stdout } = await exec("git", ["-C", projectPath, "for-each-ref", "--format=%(refname)", ...refs], {
+    const { stdout } = await exec(
+      "git",
+      ["-C", projectPath, ...READ_ONLY_GIT_CONFIG, "for-each-ref", "--format=%(refname)", ...refs],
+      {
       windowsHide: true,
       timeout: PROBE_TIMEOUT_MS,
       maxBuffer: PROBE_MAX_BUFFER,
       // 只读查询不要刷新 index / 和 agent 的 git 操作抢锁。
-      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+      env: { ...childEnv(process.env), GIT_OPTIONAL_LOCKS: "0" },
     });
     return new Set(stdout.split("\n").map((line) => line.trim()).filter(Boolean));
   } catch {
@@ -604,6 +634,7 @@ async function sessionBranchTips(projectPath: string): Promise<Map<string, Sessi
       [
         "-C",
         projectPath,
+        ...READ_ONLY_GIT_CONFIG,
         "for-each-ref",
         "--format=%(refname:short)%00%(objectname)%00%(committerdate:iso-strict)",
         "refs/heads/",
@@ -612,7 +643,7 @@ async function sessionBranchTips(projectPath: string): Promise<Map<string, Sessi
         windowsHide: true,
         timeout: PROBE_TIMEOUT_MS,
         maxBuffer: PROBE_MAX_BUFFER,
-        env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+        env: { ...childEnv(process.env), GIT_OPTIONAL_LOCKS: "0" },
       },
     );
     const tips = new Map<string, SessionBranchTip>();
@@ -641,6 +672,7 @@ async function sessionBranchCreations(projectPath: string): Promise<Map<string, 
       [
         "-C",
         projectPath,
+        ...READ_ONLY_GIT_CONFIG,
         "reflog",
         "show",
         "--all",
@@ -651,7 +683,7 @@ async function sessionBranchCreations(projectPath: string): Promise<Map<string, 
         windowsHide: true,
         timeout: PROBE_TIMEOUT_MS,
         maxBuffer: PROBE_MAX_BUFFER,
-        env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+        env: { ...childEnv(process.env), GIT_OPTIONAL_LOCKS: "0" },
       },
     );
     const created = new Map<string, string>();
@@ -685,12 +717,15 @@ async function patchEquivalentMerged(
   branch: string,
 ): Promise<boolean> {
   try {
-    const { stdout } = await exec("git", ["-C", projectPath, "cherry", baseRef, branch], {
+    const { stdout } = await exec(
+      "git",
+      ["-C", projectPath, ...READ_ONLY_GIT_CONFIG, "cherry", baseRef, branch],
+      {
       windowsHide: true,
       timeout: PROBE_TIMEOUT_MS,
       maxBuffer: PROBE_MAX_BUFFER,
       // 只读查询不要刷新 index / 和 agent 的 git 操作抢锁。
-      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+      env: { ...childEnv(process.env), GIT_OPTIONAL_LOCKS: "0" },
     });
     const lines = stdout.split("\n").map((line) => line.trim()).filter(Boolean);
     return lines.length > 0 && lines.every((line) => line.startsWith("- "));
@@ -734,12 +769,12 @@ export async function mergedSessionBranches(projectPath: string): Promise<MergeS
   try {
     const { stdout } = await exec(
       "git",
-      ["-C", projectPath, "branch", "--merged", base.ref, "--format=%(refname:short)"],
+      ["-C", projectPath, ...READ_ONLY_GIT_CONFIG, "branch", "--merged", base.ref, "--format=%(refname:short)"],
       {
         windowsHide: true,
         timeout: PROBE_TIMEOUT_MS,
         maxBuffer: PROBE_MAX_BUFFER,
-        env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+        env: { ...childEnv(process.env), GIT_OPTIONAL_LOCKS: "0" },
       },
     );
     const ancestorMerged = stdout
@@ -838,7 +873,7 @@ async function runGit(
       windowsHide: true,
       timeout: GIT_ACTION_TIMEOUT_MS,
       maxBuffer: GIT_ACTION_MAX_BUFFER,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      env: { ...childEnv(process.env), GIT_TERMINAL_PROMPT: "0" },
     });
   } catch (error) {
     throw gitError(error, fallback);
@@ -880,12 +915,15 @@ function parseStatusEntries(output: string): string[] {
 
 async function readStatusEntries(cwd: string, timeoutMs = DIFF_TIMEOUT_MS): Promise<string[]> {
   try {
-    const { stdout } = await exec("git", ["-C", cwd, "status", "--porcelain=v1", "-z"], {
+    const { stdout } = await exec(
+      "git",
+      ["-C", cwd, ...READ_ONLY_GIT_CONFIG, "status", "--porcelain=v1", "-z"],
+      {
       windowsHide: true,
       timeout: timeoutMs,
       maxBuffer: STATUS_MAX_BUFFER,
       // 只读查询不抢 index 锁。
-      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+      env: { ...childEnv(process.env), GIT_OPTIONAL_LOCKS: "0" },
     });
     return parseStatusEntries(stdout);
   } catch (error) {
@@ -908,13 +946,13 @@ export async function changedPaths(cwd: string, git: boolean): Promise<string[]>
   try {
     ({ stdout } = await exec(
       "git",
-      ["-C", cwd, "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+      ["-C", cwd, ...READ_ONLY_GIT_CONFIG, "status", "--porcelain=v1", "-z", "--untracked-files=all"],
       {
         windowsHide: true,
         timeout: DIFF_TIMEOUT_MS,
         maxBuffer: DIFF_MAX_BUFFER,
         // 只读查询不抢 index 锁。
-        env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+        env: { ...childEnv(process.env), GIT_OPTIONAL_LOCKS: "0" },
       },
     ));
   } catch (error) {
@@ -972,7 +1010,7 @@ export async function commitAndPush(
         windowsHide: true,
         timeout: GIT_ACTION_TIMEOUT_MS,
         maxBuffer: GIT_ACTION_MAX_BUFFER,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+        env: { ...childEnv(process.env), GIT_TERMINAL_PROMPT: "0" },
       });
     } catch {
       throw new Error("这个仓库没有 origin 远端");

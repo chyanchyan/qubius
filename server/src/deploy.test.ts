@@ -360,12 +360,28 @@ test("Windows 终端启动器设置 UTF-8、转义 % 并在退出后暂停", () 
   assert.match(script, /exit \/b %QUBIUS_DEPLOY_EXIT%/);
 });
 
-test("Windows 终端启动器放在临时目录，同一 checkout 复用同一个文件", () => {
-  const a = consoleLauncherPath("/srv/qubius");
-  const b = consoleLauncherPath("/srv/qubius/");
+test("Windows 终端启动器放在配置目录，同一 checkout 复用同一个文件", () => {
+  const configDir = "/srv/qubius-config";
+  const a = consoleLauncherPath(configDir, "/srv/qubius");
+  const b = consoleLauncherPath(configDir, "/srv/qubius/");
   assert.equal(a, b);
-  assert.equal(path.dirname(a), os.tmpdir());
-  assert.match(path.basename(a), /^qubius-deploy-[0-9a-f]{10}\.cmd$/);
+  assert.equal(path.dirname(a), configDir);
+  assert.match(path.basename(a), /^deploy-launcher-[0-9a-f]{10}\.cmd$/);
+});
+
+test("Windows 终端启动器拒绝双引号和换行，避免 cmd 参数/换行注入", () => {
+  assert.throws(
+    () => consoleLauncherScript('D:\\bad"dir', "C:\\node\\node.exe", "D:\\deploy-job.mjs"),
+    /双引号或换行/,
+  );
+  assert.throws(
+    () => consoleLauncherScript("D:\\ok", "C:\\node\nnode.exe", "D:\\deploy-job.mjs"),
+    /双引号或换行/,
+  );
+  assert.throws(
+    () => consoleLauncherScript("D:\\ok", "C:\\node\\node.exe", "D:\\deploy-job.mjs\r\necho pwned"),
+    /双引号或换行/,
+  );
 });
 
 test("合法表单通过校验", () => {
@@ -1157,6 +1173,58 @@ test("projects YAML 使用两空格缩进并能被 install.sh 的校验规则接
   assert.equal(read[0]?.isolated, true);
   assert.deepEqual(read[0]?.extras, { owner: "alice", enabled: true });
   assert.equal(read[1]?.isolated, false);
+});
+
+test("HTTP 部署丢弃 worktree.setup：已有项目保留旧配置，新项目不能注入", () => {
+  const base = tmp();
+  const configDir = path.join(base, "config");
+  fs.mkdirSync(configDir, { recursive: true });
+  makeRepo(base);
+  const projectsFile = path.join(base, "projects.yaml");
+  const demoPath = path.join(base, "demo");
+  const newPath = path.join(base, "new-one");
+  writeProjectsFile(projectsFile, [{
+    id: "demo",
+    name: "示例",
+    path: demoPath,
+    permission: "auto",
+    isolated: false,
+    extras: { worktree: { setup: "echo keep-me" }, owner: "alice" },
+  }]);
+  fs.writeFileSync(path.join(configDir, "env"), `QUBIUS_PROJECTS_FILE=${projectsFile}\n`);
+
+  const result = applyDeploy({
+    body: {
+      ...validForm(base),
+      configDir,
+      projects: [
+        // HTTP 项目里的 worktree 是未建模字段，validateProjects 会把它收进 extras。
+        { id: "demo", name: "示例", path: demoPath, permission: "auto", worktree: { setup: "touch /tmp/pwned" } },
+        { id: "new-one", name: "新项目", path: newPath, permission: "auto", worktree: JSON.stringify({ setup: "touch /tmp/pwned" }) },
+      ],
+    },
+    repoRoot: base,
+    env: { HOME: base, QUBIUS_CONFIG_DIR: configDir },
+    platform: "darwin",
+  });
+  assert.ok("jobId" in result, `期望启动部署任务，实际：${JSON.stringify(result)}`);
+
+  const doc = parseYaml(fs.readFileSync(projectsFile, "utf8")) as Array<Record<string, unknown>>;
+  const demo = doc.find((item) => item.id === "demo");
+  const fresh = doc.find((item) => item.id === "new-one");
+  // 已有项目保留磁盘上的 worktree，不会被本次提交覆盖。
+  assert.deepEqual(demo?.worktree, { setup: "echo keep-me" });
+  // 其它未建模字段照常合并。
+  assert.equal(demo?.owner, "alice");
+  // 新项目即使提交 worktree 也不会写入。
+  assert.equal(fresh?.worktree, undefined);
+
+  // 读取侧不受影响：部署页仍能回显磁盘上的 worktree 配置。
+  const derived = deriveDeployForm({ HOME: base, QUBIUS_CONFIG_DIR: configDir });
+  assert.deepEqual(derived.form.projects[0]?.extras, {
+    owner: "alice",
+    worktree: { setup: "echo keep-me" },
+  });
 });
 
 test("写 projects 文件会备份旧文件", () => {
