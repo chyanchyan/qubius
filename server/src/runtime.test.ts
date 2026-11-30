@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -28,7 +29,7 @@ import { PROVISIONAL_TITLE, type TitleSummarizer, type TitleSummaryInput } from 
 import { ROOT_FORK_POINT } from "./session-rewind.js";
 import { Store, type CreateSessionInput } from "./store.js";
 import type { ReviewLevel, WorkflowSkill } from "./types.js";
-import type { PrimaryConsultDeps } from "./prl-consult.js";
+import { runPrimaryConsult, type PrimaryConsultDeps } from "./prl-consult.js";
 
 /**
  * canSubmit 是纯同步的状态检查：用临时 Store + fake 模式覆盖空会话/正常会话，
@@ -849,7 +850,7 @@ test("runReview：off、读工具、没有执行模型时都不评审", async ()
       });
       const advice = await runReviewOf(runtime)("s1", {
         phase: "before",
-        toolName: "toolName" in options ? options.toolName : "Edit",
+        toolName: ("toolName" in options ? options.toolName : "Edit") ?? "Edit",
         toolInput: {},
       }, new AbortController().signal);
       assert.equal(advice, undefined);
@@ -979,7 +980,7 @@ test("primaryConsultDeps：快照缺失时回退最近用户消息", async () =>
   }
 });
 
-test("primaryConsultDeps：prl 记录触发消息，插话不覆盖，新一轮覆盖", async () => {
+test("primaryConsultDeps：prl 记录触发消息，插话作为补充要求追加，新一轮清空", async () => {
   const dataDir = tempDir();
   try {
     const store = new Store(dataDir);
@@ -1008,7 +1009,8 @@ test("primaryConsultDeps：prl 记录触发消息，插话不覆盖，新一轮�
     }, "prl", new AbortController().signal);
     assert.match(prepared ?? "", /主模型协作/);
 
-    // 插话（不带 prl token，同一 startedAt）也注入协作说明，但不覆盖触发消息。
+    // 插话（不带 prl token，同一 startedAt）也注入协作说明，不覆盖触发消息，
+    // 但会作为「同一轮补充要求」出现在 request() 里，供后续主模型评审使用。
     store.addUserMessage("s1", "插话：顺手加日志");
     const interjection = await preparePromptOf(runtime)("s1", {
       id: "p2",
@@ -1017,9 +1019,36 @@ test("primaryConsultDeps：prl 记录触发消息，插话不覆盖，新一轮�
       images: [],
     }, undefined, new AbortController().signal);
     assert.match(interjection ?? "", /主模型协作/);
-    assert.equal(deps.request(), "原始触发消息");
+    assert.equal(
+      deps.request(),
+      "原始触发消息\n\n【同一轮补充要求】\n- 插话：顺手加日志",
+    );
 
-    // 新一轮 prl：startedAt 变化，记录新的触发消息。
+    // 同一条插话再次进入 preparePrompt：同一个 id 不重复追加。
+    await preparePromptOf(runtime)("s1", {
+      id: "p2",
+      createdAt: new Date().toISOString(),
+      text: "插话：顺手加日志",
+      images: [],
+    }, undefined, new AbortController().signal);
+    assert.equal(
+      deps.request(),
+      "原始触发消息\n\n【同一轮补充要求】\n- 插话：顺手加日志",
+    );
+
+    // 新的插话按顺序追加为第二条补充要求。
+    await preparePromptOf(runtime)("s1", {
+      id: "p4",
+      createdAt: new Date().toISOString(),
+      text: "补充：把日志也格式化",
+      images: [],
+    }, undefined, new AbortController().signal);
+    assert.equal(
+      deps.request(),
+      "原始触发消息\n\n【同一轮补充要求】\n- 插话：顺手加日志\n- 补充：把日志也格式化",
+    );
+
+    // 新一轮 prl：startedAt 变化，记录新的触发消息并清空上一轮的补充要求。
     const internal = (store as unknown as {
       sessions: Map<string, {
         workflow?: { skill: string; startedAt: string; endedAt?: string };
@@ -1207,6 +1236,323 @@ test("primaryConsultDeps：consult 透传 kind，字符串结果归一化为 {te
   }
 });
 
+test("primaryConsultDeps：等待状态用栈恢复，失败/中止/会话删除都会清理", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    store.setWorkflow("s1", "prl");
+    const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
+
+    // 先后两次等待：栈顶（后开始的）生效。
+    const waitUnit = deps.beginWait!({
+      kind: "review_unit",
+      unitIndex: 1,
+      unitTitle: "登录",
+      round: 2,
+    });
+    const first = store.summary("s1").planning;
+    assert.equal(first?.stage, "review_unit");
+    assert.equal(first?.unitIndex, 1);
+    assert.equal(first?.unitTitle, "登录");
+    assert.equal(first?.round, 2);
+    assert.ok(first?.startedAt);
+
+    const waitDecompose = deps.beginWait!({ kind: "decompose" });
+    const top = store.summary("s1").planning;
+    assert.equal(top?.stage, "decompose");
+    assert.equal(top?.unitIndex, undefined);
+    assert.equal(top?.unitTitle, undefined);
+    assert.equal(top?.round, undefined);
+
+    // 栈顶先结束：恢复到单元评审，并保留它原来的 startedAt。
+    deps.endWait!(waitDecompose);
+    const restored = store.summary("s1").planning;
+    assert.equal(restored?.stage, "review_unit");
+    assert.equal(restored?.unitIndex, 1);
+    assert.equal(restored?.unitTitle, "登录");
+    assert.equal(restored?.round, 2);
+    assert.equal(restored?.startedAt, first?.startedAt);
+
+    // 底部后结束：清掉等待状态。
+    deps.endWait!(waitUnit);
+    assert.equal(store.summary("s1").planning, undefined);
+
+    // 反向：底部先结束，栈顶保持生效，恢复时仍是栈顶自己的 startedAt。
+    const bottom = deps.beginWait!({ kind: "review_unit", unitIndex: 2, unitTitle: "底部" });
+    const topAgain = deps.beginWait!({ kind: "decompose" });
+    const topStartedAt = store.summary("s1").planning?.startedAt;
+    deps.endWait!(bottom);
+    const stillTop = store.summary("s1").planning;
+    assert.equal(stillTop?.stage, "decompose");
+    assert.equal(stillTop?.startedAt, topStartedAt);
+    deps.endWait!(topAgain);
+    assert.equal(store.summary("s1").planning, undefined);
+
+    // 中止时 runPrimaryConsult 的 finally 也要清理。
+    const controller = new AbortController();
+    const abortRuntime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+      consultant: async () => {
+        controller.abort();
+        throw new Error("调用被 abort");
+      },
+    });
+    const abortDeps = primaryConsultDepsOf(abortRuntime)("s1", controller.signal);
+    const aborted = await runPrimaryConsult(
+      { kind: "review_integration", context: "验证摘要" },
+      abortDeps,
+    );
+    assert.equal(aborted.isError, true);
+    assert.ok(aborted.text.includes("已停止"));
+    assert.equal(store.summary("s1").planning, undefined);
+
+    // 会话在等待期间被删除：endWait 不抛错，栈也清空。
+    const orphan = deps.beginWait!({ kind: "decompose" });
+    assert.ok(store.summary("s1").planning);
+    store.remove("s1");
+    deps.endWait!(orphan);
+    assert.equal(
+      (runtime as unknown as { consultPlanning: Map<string, unknown[]> }).consultPlanning.size,
+      0,
+    );
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("Store.beginPlanning/endPlanning：owner 不匹配时不清别人的等待状态", () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    store.create(createInput("s1"));
+    const planner = { providerId: "p1", providerName: "服务商", model: "model-x" };
+
+    // consult 的等待状态不会被普通规划结束清掉。
+    store.beginPlanning("s1", planner, { stage: "review_unit", unitIndex: 1 }, undefined, "consult");
+    store.endPlanning("s1", "prompt");
+    assert.equal(store.summary("s1").planning?.stage, "review_unit");
+    store.endPlanning("s1", "consult");
+    assert.equal(store.summary("s1").planning, undefined);
+
+    // 反之，普通规划的等待状态也不会被 consult 结束清掉。
+    store.beginPlanning("s1", planner, undefined, undefined, "prompt");
+    store.endPlanning("s1", "consult");
+    assert.ok(store.summary("s1").planning);
+    store.endPlanning("s1", "prompt");
+    assert.equal(store.summary("s1").planning, undefined);
+
+    // 不传 owner 仍保持旧行为：无条件清除。
+    store.beginPlanning("s1", planner);
+    store.endPlanning("s1");
+    assert.equal(store.summary("s1").planning, undefined);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：长触发消息下补充要求仍进入主模型 prompt", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const prompts: string[] = [];
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+      consultant: async (input) => {
+        prompts.push(input.prompt);
+        return "结论：PASS";
+      },
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    store.setWorkflow("s1", "prl");
+    const signal = new AbortController().signal;
+
+    // 触发消息接近 request 上限，插话内容不能被整段截掉。
+    await preparePromptOf(runtime)("s1", {
+      id: "p1",
+      createdAt: new Date().toISOString(),
+      text: "长".repeat(3_900),
+      images: [],
+    }, "prl", signal);
+    await preparePromptOf(runtime)("s1", {
+      id: "p2",
+      createdAt: new Date().toISOString(),
+      text: "插话边界标记 EXTRA-MARKER-7f2a",
+      images: [],
+    }, undefined, signal);
+
+    const deps = primaryConsultDepsOf(runtime)("s1", signal);
+    const request = deps.request() ?? "";
+    assert.ok(request.length <= 4_000);
+    assert.match(request, /EXTRA-MARKER-7f2a/);
+
+    const result = await runPrimaryConsult(
+      { kind: "review_unit", unitIndex: 1, unitTitle: "单元" },
+      deps,
+    );
+    assert.equal(result.isError, undefined);
+    assert.match(prompts[0] ?? "", /EXTRA-MARKER-7f2a/);
+    assert.match(prompts[0] ?? "", /【同一轮补充要求】/);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：短插话不会挤压长触发消息的预算", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    store.setWorkflow("s1", "prl");
+    const signal = new AbortController().signal;
+
+    // 触发消息约 3_900 字；短插话只占很少预算，触发内容应保留到尾部标记。
+    await preparePromptOf(runtime)("s1", {
+      id: "p1",
+      createdAt: new Date().toISOString(),
+      text: "长".repeat(3_880) + "TRIGGER-END-MARKER",
+      images: [],
+    }, "prl", signal);
+    await preparePromptOf(runtime)("s1", {
+      id: "p2",
+      createdAt: new Date().toISOString(),
+      text: "短插话MARK",
+      images: [],
+    }, undefined, signal);
+
+    const deps = primaryConsultDepsOf(runtime)("s1", signal);
+    const request = deps.request() ?? "";
+    assert.ok(request.length <= 4_000);
+    assert.match(request, /TRIGGER-END-MARKER/);
+    assert.match(request, /短插话MARK/);
+    // 旧实现固定把触发消息截到 2_600，短插话时不应再这样浪费预算。
+    assert.ok(request.length > 3_900);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：非 git 工作区明确提示读不到 diff", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+    });
+    store.create(createInput("s1"));
+    const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
+
+    const text = await deps.diff(["src/a.ts"]);
+    assert.match(text, /【工作区不是 git 仓库，服务端读不到 diff】/);
+    assert.match(text, /context 里提供本单元改动摘要/);
+    assert.match(text, /最终报告里说明该限制/);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：带 files 过滤时列出清单外改动路径", async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "rc-runtime-diff-"));
+  const cwd = path.join(base, "work");
+  const dataDir = path.join(base, "data");
+  fs.mkdirSync(cwd);
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" });
+  try {
+    execFileSync("git", ["init", "-q", "-b", "main", cwd], { encoding: "utf8" });
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.com");
+    fs.mkdirSync(path.join(cwd, "src"));
+    fs.writeFileSync(path.join(cwd, "src", "owned.ts"), "export const a = 1;\n");
+    git("add", "-A");
+    git("commit", "-qm", "init");
+    fs.writeFileSync(path.join(cwd, "src", "owned.ts"), "export const a = 2;\n");
+    fs.writeFileSync(path.join(cwd, "src", "extra.ts"), "export const b = 1;\n");
+    fs.writeFileSync(path.join(cwd, "outside.ts"), "export const c = 1;\n");
+
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+    });
+    store.create({ ...createInput("s1"), cwd, git: true });
+    const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
+
+    const text = await deps.diff(["src/owned.ts"]);
+    const hintStart = text.indexOf("【未列入本单元但有改动的文件");
+    assert.ok(hintStart >= 0, "缺少清单外改动提示");
+    const hint = text.slice(hintStart);
+    assert.match(hint, /src\/extra\.ts/);
+    assert.match(hint, /outside\.ts/);
+    // 清单内的文件不算「未列入」。
+    assert.doesNotMatch(hint, /src\/owned\.ts/);
+    // 清单内文件的真实 diff 仍在正文里。
+    assert.match(text, /owned\.ts/);
+
+    // 目录前缀覆盖其下所有文件：files=["src"] 时只列出 outside.ts。
+    const dirText = await deps.diff(["src"]);
+    const dirHintStart = dirText.indexOf("【未列入本单元但有改动的文件");
+    assert.ok(dirHintStart >= 0);
+    assert.doesNotMatch(dirText.slice(dirHintStart), /src\//);
+    assert.match(dirText.slice(dirHintStart), /outside\.ts/);
+
+    // 归一化口径一致：`./` 和 magic 不会让本单元文件被误报成「清单外」。
+    const normalizedText = await deps.diff(["./src/owned.ts", ":(exclude)src/owned.ts"]);
+    const normalizedHintStart = normalizedText.indexOf("【未列入本单元但有改动的文件");
+    assert.ok(normalizedHintStart >= 0);
+    assert.doesNotMatch(
+      normalizedText.slice(normalizedHintStart),
+      /src\/owned\.ts/,
+    );
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
 test("primaryConsultDeps：recordPlan/recordReview/recordFailure 写入正确记录", async () => {
   const dataDir = tempDir();
   try {
@@ -1275,14 +1621,33 @@ test("primaryConsultDeps：recordPlan/recordReview/recordFailure 写入正确记
 
     // 拆解失败写计划，评审失败写失败的评审；错误信息已由 prl-consult 脱敏后传入。
     deps.recordFailure({ kind: "decompose", text: "拆解失败" });
-    assert.equal(lastOf("plan")?.text, "拆解失败");
+    assert.equal(
+      lastOf("plan")?.text,
+      "（主模型拆解失败：拆解失败）\n\n执行模型将退回原 prl 流程。",
+    );
 
-    deps.recordFailure({ kind: "review_unit", text: "评审失败" });
+    deps.recordFailure({
+      kind: "review_unit",
+      text: "评审失败",
+      unit: { index: 2, title: "登录" },
+      round: 3,
+    });
     const failed = lastOf("review");
     assert.ok(failed);
-    assert.equal(failed.text, "评审失败");
+    assert.equal(failed.text, "（主模型单元评审失败：评审失败）");
     assert.equal(failed.review?.toolName, "consult_primary");
     assert.equal(failed.review?.failed, true);
+    assert.deepEqual(failed.review?.unit, { index: 2, title: "登录" });
+    assert.equal(failed.review?.integration, undefined);
+    assert.equal(failed.review?.round, 3);
+
+    deps.recordFailure({ kind: "review_integration", text: "集成失败", round: 2 });
+    const integrationFailed = lastOf("review");
+    assert.equal(integrationFailed?.text, "（主模型集成评审失败：集成失败）");
+    assert.equal(integrationFailed?.review?.unit, undefined);
+    // 失败集成评审也要标明 integration，前端才能显示「集成评审 · 第 N 轮」。
+    assert.equal(integrationFailed?.review?.integration, true);
+    assert.equal(integrationFailed?.review?.round, 2);
 
     // 全 0 usage 在这一层直接透传；过滤占位 usage 是 prl-consult 的 runPrimaryConsult 负责。
     const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };

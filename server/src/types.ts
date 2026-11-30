@@ -439,7 +439,21 @@ export interface PlannerState {
   providerId: string;
   providerName: string;
   model: string;
+  /**
+   * prl 主模型协作的节点；普通规划没有这个字段。前端据此把「主模型规划中」
+   * 换成拆解 / 单元评审 / 集成评审等更具体的等待提示。
+   */
+  stage?: PlannerStage;
+  /** review_unit：工作单元序号。 */
+  unitIndex?: number;
+  /** review_unit：工作单元标题。 */
+  unitTitle?: string;
+  /** 评审轮次，从 1 开始；decompose 没有轮次。 */
+  round?: number;
 }
+
+/** prl 主模型协作里正在进行的节点。 */
+export type PlannerStage = "decompose" | "review_unit" | "review_integration";
 
 export interface SessionCore {
   id: string;

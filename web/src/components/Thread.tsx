@@ -43,7 +43,8 @@ import {
   type EditDiff,
 } from "../edit-diff";
 import { estimateTokens, formatThinkingDuration } from "../thinking";
-import { formatToolDuration, summarizeTool } from "../tool-summary";
+import { formatToolDuration, summarizeTool, toolDisplayName } from "../tool-summary";
+import { reviewSummary, reviewVerdictLabel, reviewVerdictTone } from "../review-meta";
 import {
   activeDiscussionModel,
   currentTurnModel,
@@ -154,6 +155,45 @@ const EMPTY_GROUPS: TranscriptGroup[] = [];
 /* 流式 partial 的 Markdown 重排节流：每 250ms 最多解析一次；结束时立刻用
    完整文本，最后一个增量不会丢。 */
 const PARTIAL_RENDER_MS = 250;
+
+/** 主模型规划/拆解/评审的等待文案；prl 协作时按 stage 说得更具体。 */
+export function planningLabel(
+  planning: NonNullable<Session["planning"]>,
+  elapsed?: string,
+): string {
+  let label: string;
+  switch (planning.stage) {
+    case "decompose":
+      label = "主模型拆解中";
+      break;
+    case "review_unit": {
+      label = planning.unitIndex === undefined
+        ? "主模型评审中"
+        : `主模型评审中 · 单元 ${planning.unitIndex}`;
+      if ((planning.round ?? 1) > 1) label += ` · 第 ${planning.round} 轮`;
+      break;
+    }
+    case "review_integration": {
+      label = "主模型集成评审中";
+      if ((planning.round ?? 1) > 1) label += ` · 第 ${planning.round} 轮`;
+      break;
+    }
+    default:
+      label = "主模型规划中";
+      break;
+  }
+  return elapsed ? `${label} · ${elapsed}` : label;
+}
+
+/** 等待提示的 tooltip：说明主模型这一阶段在做什么、之后交给执行模型。 */
+export function planningTitle(planning: NonNullable<Session["planning"]>): string {
+  const action = planning.stage === "decompose"
+    ? "拆解"
+    : planning.stage === "review_unit" || planning.stage === "review_integration"
+      ? "评审"
+      : "规划";
+  return `主模型 ${planning.providerName} / ${planning.model} 正在${action}，完成后交给执行模型`;
+}
 
 /**
  * The conversation transcript: messages, running indicator and subagents. The
@@ -462,17 +502,16 @@ export function Thread({
           )}
           <span>{session.phase === "queued" ? "排队" : "进行中"}</span>
           {planning ? (
-            <span
-              className="loading-model"
-              title={`主模型 ${planning.providerName} / ${planning.model} 正在规划，完成后交给执行模型`}
-            >
-              主模型规划中{planningElapsed ? ` · ${planningElapsed}` : ""}
+            <span className="loading-model" title={planningTitle(planning)}>
+              {planningLabel(planning, planningElapsed)}
             </span>
           ) : runningModel && (
             <span
               className="loading-model"
               title={session.executor
-                ? `执行模型 ${runningModel}（主模型 ${session.model} 负责规划）`
+                ? session.workflow?.skill === "prl"
+                  ? `执行模型 ${runningModel}（主模型 ${session.model} 负责拆解与评审）`
+                  : `执行模型 ${runningModel}（主模型 ${session.model} 负责规划）`
                 : "本轮使用的模型"}
             >
               {runningModel}
@@ -632,9 +671,7 @@ function renderRow(item: Transcript, ctx: RowContext): ReactElement | null {
       <ReviewRow
         key={item.id}
         text={item.text}
-        phase={item.review?.phase ?? "before"}
-        toolName={item.review?.toolName}
-        failed={item.review?.failed}
+        meta={item.review}
         model={item.model}
         scrollRef={ctx.scrollRef}
         stickRef={ctx.stickRef}
@@ -1712,9 +1749,11 @@ function LoadedMarkdown({ text, scrollRef, stickRef }: {
   return <LazyMarkdown text={text} />;
 }
 
-/* 主模型评审：折叠在动作流里，摘要标出阶段、工具和产出评审的模型。 */
+/* 主模型评审：折叠在动作流里，摘要标出阶段/单元、工具和结论，并显示产出
+   评审的模型。节点评审（单元/集成）不再显示「执行后」。 */
 const ReviewRow = memo(function ReviewRow({
   text,
+  meta,
   phase,
   toolName,
   failed,
@@ -1723,23 +1762,30 @@ const ReviewRow = memo(function ReviewRow({
   stickRef,
 }: {
   text: string;
-  phase: "before" | "after";
+  /** 完整评审元信息；新调用统一传这个。 */
+  meta?: Transcript["review"];
+  /** 旧调用兼容：没有 meta 时用 phase/toolName/failed 拼出等价的 meta。 */
+  phase?: "before" | "after";
   toolName?: string;
   failed?: boolean;
   model?: string;
   scrollRef: RefObject<HTMLDivElement | null>;
   stickRef?: RefObject<boolean>;
 }) {
-  const extra = [
-    phase === "before" ? "执行前" : "执行后",
+  const resolved: NonNullable<Transcript["review"]> = meta ?? {
+    phase: phase ?? "before",
     toolName,
-    failed ? "失败" : undefined,
-  ].filter(Boolean).join(" · ");
+    failed,
+  };
+  const summary = reviewSummary(resolved);
+  const verdict = reviewVerdictLabel(resolved);
+  const tone = reviewVerdictTone(resolved);
   return (
-    <details className="tool review" data-kind="review" data-tone={failed ? "bad" : undefined}>
+    <details className="tool review" data-kind="review" data-tone={resolved.failed ? "bad" : undefined}>
       <summary>
         <span className="tool-name tool-badge">主模型评审</span>
-        <span className="tool-extra">{extra}</span>
+        <span className="tool-extra">{summary}</span>
+        {verdict && <span className="review-verdict" data-verdict={tone}>{verdict}</span>}
         {model && <span className="tool-model" title="产出这条评审的模型">{model}</span>}
       </summary>
       <div className="thinking-body" tabIndex={0}>
@@ -2015,7 +2061,7 @@ const ToolRow = memo(function ToolRow({
       }}
     >
       <summary>
-        <span className="tool-name tool-badge">{name}</span>
+        <span className="tool-name tool-badge">{toolDisplayName(name)}</span>
         {extra && <span className="tool-extra">{extra}</span>}
         {duration && <span className="tool-duration">{duration}</span>}
         {canBackground && (

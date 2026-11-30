@@ -1,4 +1,4 @@
-import type { Session, Subagent, WorkflowSkill } from "./api";
+import type { PlannerState, Session, Subagent, WorkflowSkill } from "./api";
 
 /**
  * prl / ser 底部进度条的纯逻辑。
@@ -15,6 +15,8 @@ export type WorkflowUnitState =
   | "dev-running"
   | "waiting-review"
   | "review-running"
+  /** 主模型已 CHANGES_REQUESTED，同一个 dev 子任务还没重新跑起来的间隙。 */
+  | "fix-pending"
   | "fixing"
   | "done"
   | "failed"
@@ -53,6 +55,8 @@ export interface WorkflowUnit {
   /** 开发和评审各自的累计运行次数，用来还原阶段历史。 */
   devRuns: number;
   reviewRuns: number;
+  /** 虚拟的集成评审行：没有开发/评审子任务，状态由主模型集成评审决定。 */
+  integration?: boolean;
   /** 单元从最早开始到最近结束（运行中取当前时间）的用时。 */
   durationMs?: number;
 }
@@ -199,23 +203,30 @@ export function deriveWorkflow(session: Session, now: number): WorkflowView | nu
     ? collectConsultReviews(session, workflow.startedAt)
     : undefined;
   const consultMode = consultReviews !== undefined
-    && (Boolean(session.executor) || consultReviews.size > 0);
+    && (Boolean(session.executor)
+      || consultReviews.units.size > 0
+      || consultReviews.integration !== undefined);
   // 提前算会话状态：本轮已完成时，本地消息窗口可能缺少早期 PASS 评审，
   // 需要按终态强制收敛单元。
   const state = workflowState(session);
-  if (consultMode && consultReviews) applyConsultReviews(units, consultReviews, state === "done");
+  if (consultMode && consultReviews) {
+    applyConsultReviews(units, consultReviews.units, session.planning, state === "done", now);
+    // 主模型集成评审没有对应的子任务：planning 或评审消息出现时补一条虚拟 final 行。
+    applyConsultIntegration(units, consultReviews.integration, session.planning, state);
+  }
 
   const numericUnits = units.filter((unit) => unit.unit !== "final");
   const doneUnits = numericUnits.filter((unit) => unit.state === "done").length;
   const failedUnits = numericUnits.filter((unit) => unit.state === "failed").length;
-  const hasFailures = scoped.some((agent) => agent.status === "failed");
+  const hasFailures = scoped.some((agent) => agent.status === "failed")
+    || units.some((unit) => unit.unit === "final" && unit.state === "failed");
 
   let stepsTotal = 0;
   let stepsDone = 0;
   if (tagged.length > 0) {
     for (const unit of units) {
       if (unit.unit === "final") {
-        if (unit.dev || unit.review) {
+        if (unit.dev || unit.review || unit.integration) {
           stepsTotal += 1;
           if (unit.state === "done") stepsDone += 1;
         }
@@ -233,8 +244,15 @@ export function deriveWorkflow(session: Session, now: number): WorkflowView | nu
       }
     }
   } else {
-    stepsTotal = units.length;
-    stepsDone = units.filter((unit) => unit.agent?.status === "completed").length;
+    // 无标签时一个子任务算一步；虚拟集成行单独算一步。
+    for (const unit of units) {
+      stepsTotal += 1;
+      if (unit.integration) {
+        if (unit.state === "done") stepsDone += 1;
+      } else if (unit.agent?.status === "completed") {
+        stepsDone += 1;
+      }
+    }
   }
 
   const percent = state === "done"
@@ -243,13 +261,19 @@ export function deriveWorkflow(session: Session, now: number): WorkflowView | nu
       ? 0
       : Math.min(99, Math.round((stepsDone / stepsTotal) * 100));
 
-  const fixing = units.find((unit) => unit.state === "fixing");
+  const fixing = units.find((unit) => unit.state === "fixing" || unit.state === "fix-pending");
   const devRunning = numericUnits.some((unit) => unit.state === "dev-running" || unit.state === "fixing");
-  // consult 模式里开发完成后没有 review 子任务在跑，主模型评审期间也要显示“并行评审”。
-  const consultReviewing = consultMode
-    && numericUnits.some((unit) => unit.dev?.status === "completed" && unit.state !== "done");
-  const reviewRunning = consultReviewing
-    || numericUnits.some((unit) => unit.state === "review-running");
+  // 主模型协作时评审由 consult_primary 完成，不再有 review 子任务：
+  // 以 planning 下发的阶段为准，单元状态里的 review-running 作为补充。
+  const planningStage = session.planning?.stage;
+  const reviewRunning = numericUnits.some((unit) => unit.state === "review-running")
+    || planningStage === "review_unit"
+    // 没有 planning 下发时（旧服务端 / 两次 consult 之间的间隙）沿用旧判据：
+    // dev 已完成、还在等评审的单元视为评审中。有 planning 时完全以它为准。
+    || (planningStage === undefined
+      && consultMode
+      && numericUnits.some((unit) => unit.dev?.status === "completed" && unit.state === "waiting-review"));
+  const integrationRunning = planningStage === "review_integration";
   const focusUnit = numericUnits.find((unit) => unit.state !== "done")
     ?? units[units.length - 1];
   const focusIndex = typeof focusUnit?.unit === "number" ? focusUnit.unit : undefined;
@@ -263,8 +287,13 @@ export function deriveWorkflow(session: Session, now: number): WorkflowView | nu
     stage = "等待确认";
     detail = session.pending?.toolName ?? "";
   } else if (state === "done") {
-    stage = workflow.skill === "plan" ? "计划完成" : "完成";
-    detail = unitTotal > 0 ? `${doneUnits}/${unitTotal} 单元` : "";
+    if (units.some((unit) => unit.unit === "final" && unit.state === "failed")) {
+      stage = "集成未通过";
+      detail = "需人工确认";
+    } else {
+      stage = workflow.skill === "plan" ? "计划完成" : "完成";
+      detail = unitTotal > 0 ? `${doneUnits}/${unitTotal} 单元` : "";
+    }
   } else if (state === "failed") {
     stage = "本轮失败";
     detail = failedUnits > 0 ? `${failedUnits} 个单元失败` : "";
@@ -272,7 +301,14 @@ export function deriveWorkflow(session: Session, now: number): WorkflowView | nu
     stage = "已停止";
     detail = unitTotal > 0 ? `${doneUnits}/${unitTotal} 单元` : "";
   } else if (units.length === 0) {
-    stage = workflow.skill === "prl" ? "分析拆解中" : workflow.skill === "ser" ? "串行分析中" : "分析需求";
+    if (planningStage === "review_unit") {
+      // 主模型已经在评审，但子任务还没落到本地列表：阶段和 current 保持一致。
+      stage = workflow.skill === "prl" ? "并行评审" : workflow.skill === "ser" ? "评审单元" : "评审计划";
+    } else if (planningStage === "review_integration") {
+      stage = "集成评审中";
+    } else {
+      stage = workflow.skill === "prl" ? "分析拆解中" : workflow.skill === "ser" ? "串行分析中" : "分析需求";
+    }
     detail = "";
   } else if (fixing) {
     stage = workflow.skill === "plan"
@@ -281,6 +317,9 @@ export function deriveWorkflow(session: Session, now: number): WorkflowView | nu
     detail = workflow.skill === "ser" && focusIndex !== undefined
       ? `${focusIndex}/${unitTotal} 单元`
       : `${doneUnits}/${unitTotal} 单元`;
+  } else if (integrationRunning) {
+    stage = "集成评审中";
+    detail = `${doneUnits}/${unitTotal} 单元`;
   } else if (reviewRunning) {
     stage = workflow.skill === "prl" ? "并行评审" : workflow.skill === "ser" ? "评审单元" : "评审计划";
     detail = workflow.skill === "ser" && focusIndex !== undefined
@@ -292,7 +331,11 @@ export function deriveWorkflow(session: Session, now: number): WorkflowView | nu
       ? `${focusIndex}/${unitTotal} 单元`
       : `${doneUnits}/${unitTotal} 单元`;
   } else if (unitTotal > 0 && doneUnits === unitTotal) {
-    stage = workflow.skill === "plan" ? "整理结论" : "集成验证中";
+    // 主模型集成评审 PASS 后 planning 会清空，但会话可能还在收尾：不要退回“集成验证中”。
+    const integrationDone = units.some((unit) => unit.unit === "final" && unit.state === "done");
+    stage = workflow.skill === "plan"
+      ? "整理结论"
+      : integrationDone ? "集成完成" : "集成验证中";
     detail = `${unitTotal}/${unitTotal} 单元`;
   } else {
     stage = workflow.skill === "prl" ? "并行推进" : workflow.skill === "ser" ? "串行推进" : "计划推进";
@@ -325,7 +368,15 @@ export function deriveWorkflow(session: Session, now: number): WorkflowView | nu
     stepsTotal,
     percent,
     elapsedMs,
-    stageIndex: stageIndex(state, { units, doneUnits, unitTotal, fixing, devRunning, reviewRunning }),
+    stageIndex: stageIndex(state, {
+      units,
+      doneUnits,
+      unitTotal,
+      fixing,
+      devRunning,
+      reviewRunning,
+      integrationRunning,
+    }),
     focusUnit,
   };
 }
@@ -433,10 +484,35 @@ export function unitStages(unit: WorkflowUnit, skill: WorkflowSkill): UnitStage[
     return stages;
   }
 
+  // consult 模式没有 review 子任务，主模型评审 / 等待评审 / 等待修复不会出现在
+  // devRuns / reviewRuns 的种子阶段里，按当前状态补一个胶囊（已有同标签则改状态）。
+  const pushStage = (stage: UnitStage) => {
+    const existing = stages.find((item) => item.label === stage.label);
+    if (existing) existing.state = stage.state;
+    else stages.push(stage);
+  };
+  if (unit.state === "review-running") {
+    if (unit.integration) {
+      // reviewRuns 已包含 planning 的当前轮：当前轮标进行中，不要显示成已完成。
+      markLast("review", "running");
+      pushStage({ label: "集成评审中", state: "running" });
+    } else if (unit.unit === "final") {
+      // 真实 final 行也可能由主模型做集成评审：当前轮同样标进行中。
+      markLast("review", "running");
+    } else if (!unit.review) {
+      // reviewRuns 已含当前评审轮次（planning.round 会提升它）。
+      pushStage({ label: `第${Math.max(1, unit.reviewRuns)}轮评审`, state: "running" });
+    }
+  } else if (unit.state === "waiting-review" && !unit.review) {
+    pushStage({ label: "待评审", state: "pending" });
+  } else if (unit.state === "fix-pending") {
+    pushStage({ label: "待修复", state: "pending" });
+  }
+
   if (unit.state === "dev-running" || unit.state === "fixing") {
     markLast("dev", "running");
   } else if (unit.state === "review-running" && unit.review?.status === "running") {
-    // consult 模式没有 review 子任务；等主模型评审时不要把评审胶囊标成进行中。
+    // 有 review 子任务且仍在跑：标记最后一轮评审为进行中。
     markLast("review", "running");
   } else if (unit.state === "failed" || unit.state === "stopped") {
     if (unit.review && (unit.review.status === "failed" || unit.review.status === "stopped")) {
@@ -507,58 +583,85 @@ function parseTime(value?: string): number | undefined {
   return Number.isFinite(time) ? time : undefined;
 }
 
-/** 本轮 prl 主模型协作的一条单元评审消息。 */
+/** 本轮 prl 主模型协作的一条评审消息。 */
 interface ConsultReview {
   atMs: number;
   round?: number;
   verdict: "pass" | "changes" | "unknown";
-  unit: { index: number; title: string };
+}
+
+/** 本轮收集到的评审：单元评审按单元序号索引，集成评审单独一条。 */
+interface ConsultReviews {
+  units: Map<number, ConsultReview>;
+  integration?: ConsultReview;
 }
 
 /**
- * 收集本轮 prl 主模型协作的单元评审：单元序号 → 该单元最新一条评审。
+ * 收集本轮 prl 主模型协作的评审：单元序号 → 该单元最新一条评审，
+ * 以及最新一条带 verdict 的集成评审。
  *
- * 只认带了 verdict 且带 unit 的 review（普通动作评审和集成评审不参与）；
+ * 单元评审只认带了 verdict 且带 unit 的 review；集成评审认 integration === true。
  * 按最新时间覆盖，同一时间再比轮次，不依赖 messages 数组顺序。
  * startedAt 无法解析时不做时间过滤，避免整轮评审被丢弃。
  */
-function collectConsultReviews(session: Session, startedAt: string): Map<number, ConsultReview> {
-  const byUnit = new Map<number, ConsultReview>();
+function collectConsultReviews(session: Session, startedAt: string): ConsultReviews {
+  const units = new Map<number, ConsultReview>();
+  let integration: ConsultReview | undefined;
   const startedMs = parseTime(startedAt);
   for (const message of session.messages ?? []) {
     const meta = message.review;
     if (message.kind !== "review" || !meta || meta.verdict === undefined) continue;
-    const unit = meta.unit;
-    if (!unit) continue;
     const atMs = parseTime(message.at);
     if (atMs === undefined) continue;
     if (startedMs !== undefined && atMs < startedMs) continue;
-    const review: ConsultReview = { atMs, round: meta.round, verdict: meta.verdict, unit };
-    const previous = byUnit.get(unit.index);
-    const newer = !previous
-      || atMs > previous.atMs
-      || (atMs === previous.atMs && (review.round ?? 1) >= (previous.round ?? 1));
-    if (newer) byUnit.set(unit.index, review);
+    const review: ConsultReview = { atMs, round: meta.round, verdict: meta.verdict };
+    if (meta.unit) {
+      if (isNewerReview(review, units.get(meta.unit.index))) units.set(meta.unit.index, review);
+    } else if (meta.integration === true) {
+      if (isNewerReview(review, integration)) integration = review;
+    }
   }
-  return byUnit;
+  return { units, integration };
 }
 
-/** 把最新评审应用到数字单元：补齐轮次、推进 done / fixing，本轮完成时收敛。 */
+/** 同一目标的两条评审按时间取最新，时间相同再取较大轮次。 */
+function isNewerReview(review: ConsultReview, previous: ConsultReview | undefined): boolean {
+  if (!previous) return true;
+  return review.atMs > previous.atMs
+    || (review.atMs === previous.atMs && (review.round ?? 1) >= (previous.round ?? 1));
+}
+
+/** 把最新评审应用到数字单元：补齐轮次、推进 done / 修复、本轮完成时收敛。 */
 function applyConsultReviews(
   units: WorkflowUnit[],
   byUnit: Map<number, ConsultReview>,
+  planning: PlannerState | undefined,
   finished: boolean,
+  now: number,
 ): void {
   for (const unit of units) {
     if (typeof unit.unit !== "number") continue;
     const review = byUnit.get(unit.unit);
+    // 主模型正在评审这个单元；planning 只在本轮运行期间下发。
+    const reviewFocus = planning?.stage === "review_unit" && planning.unitIndex === unit.unit;
+    const dev = unit.dev;
     if (review) {
       unit.reviewRuns = Math.max(unit.reviewRuns, review.round ?? 1);
       unit.runs = Math.max(unit.runs, unit.reviewRuns);
-      const dev = unit.dev;
+    }
+    if (dev?.status === "completed" && reviewFocus) {
+      // 正在评审就以 planning 为准：即使已有的评审结论已经陈旧（dev 之后重跑过），
+      // 或者还没有评审消息，都算评审中；轮次由 planning.round 提升。
+      unit.state = "review-running";
+      unit.reviewRuns = Math.max(unit.reviewRuns, planning?.round ?? 1);
+      unit.runs = Math.max(unit.runs, unit.reviewRuns);
+    } else if (review) {
       if (dev?.status === "completed") {
         if (review.verdict === "pass" && reviewIsFresh(dev.endedAt, review.atMs)) {
           unit.state = "done";
+        } else if (review.verdict !== "pass" && reviewIsFresh(dev.endedAt, review.atMs)) {
+          // 评审结束后到 dev 重新跑起来之间是“待修复”，等执行模型把意见发回同一个 dev。
+          unit.state = "fix-pending";
         }
       } else if (
         dev?.status === "running"
@@ -568,10 +671,67 @@ function applyConsultReviews(
         unit.state = "fixing";
       }
     }
+    // 主模型评审也算单元用时：从 dev 开始算到最新评审，评审中则算到当前。
+    if (dev?.startedAt) {
+      const startMs = parseTime(dev.startedAt);
+      const endMs = reviewFocus ? now : review?.atMs;
+      if (startMs !== undefined && endMs !== undefined) {
+        unit.durationMs = Math.max(unit.durationMs ?? 0, endMs - startMs);
+      }
+    }
     // 本轮已经完成：消息窗口可能缺少早期的 PASS 评审，非失败单元按终态收敛为 done。
     if (finished && unit.state !== "failed" && unit.state !== "stopped") {
       unit.state = "done";
     }
+  }
+}
+
+/**
+ * 生成或更新集成评审行。
+ *
+ * - planning 指向集成评审时立刻建行并标为 review-running，轮次取
+ *   `max(最新集成评审轮次, planning.round)`；
+ * - planning 清空后按最新集成评审结论回落：PASS → done，CHANGES → 待修复/失败；
+ * - 标签里已有真实 final 行时不新增虚拟行，而是把集成结论回填到该行。
+ */
+function applyConsultIntegration(
+  units: WorkflowUnit[],
+  review: ConsultReview | undefined,
+  planning: PlannerState | undefined,
+  state: WorkflowState,
+): void {
+  const integrationPlanning = planning?.stage === "review_integration";
+  // 没有集成评审信息时不动已有 final 行，也不新建。
+  if (!review && !integrationPlanning) return;
+  // 已有真实 final 行时把集成结论回填进去，不新增第二行。
+  const existing = units.find((unit) => unit.unit === "final");
+  const unit: WorkflowUnit = existing ?? {
+    unit: "final",
+    title: "集成评审",
+    integration: true,
+    state: "review-running",
+    runs: 0,
+    devRuns: 0,
+    reviewRuns: 0,
+  };
+  if (!existing) units.push(unit);
+
+  unit.reviewRuns = Math.max(
+    unit.reviewRuns,
+    review?.round ?? 0,
+    integrationPlanning ? planning?.round ?? 1 : 0,
+    1,
+  );
+  unit.runs = Math.max(unit.runs, unit.reviewRuns);
+
+  const terminal = state === "done" || state === "failed" || state === "stopped";
+  if (terminal) {
+    unit.state = review ? (review.verdict === "pass" ? "done" : "failed") : "pending";
+  } else if (integrationPlanning) {
+    unit.state = "review-running";
+  } else if (review) {
+    // 运行中：执行模型正在安排回修。
+    unit.state = review.verdict === "pass" ? "done" : "fix-pending";
   }
 }
 
@@ -642,11 +802,13 @@ function stageIndex(
     fixing?: WorkflowUnit;
     devRunning: boolean;
     reviewRunning: boolean;
+    integrationRunning: boolean;
   },
 ): number {
   if (state === "done") return 5;
   if (view.units.length === 0) return 0;
   if (view.fixing) return 3;
+  if (view.integrationRunning) return 4;
   if (view.devRunning) return 1;
   if (view.reviewRunning) return 2;
   // 全部数字单元都评审完成、且没有 agent 在跑，才是集成/整理阶段。
@@ -659,6 +821,24 @@ function stageIndex(
 function currentText(units: WorkflowUnit[], scoped: Subagent[], session: Session): string {
   // 终态不再展示“当前子任务”，避免显示一个已经结束的工具名。
   if (session.phase === "completed" || session.phase === "failed" || session.phase === "stopped") return "";
+  // 主模型规划阶段优先于子任务工具名：consult_primary 期间没有新消息，但 planning 会实时下发。
+  const planning = session.planning;
+  if (session.phase === "running" && planning?.stage) {
+    if (planning.stage === "decompose") return "主模型拆解中";
+    if (planning.stage === "review_unit") {
+      let text = "主模型评审中";
+      if (planning.unitIndex !== undefined) {
+        text += ` · 单元 ${planning.unitIndex}`;
+        if (planning.unitTitle) text += ` · ${planning.unitTitle}`;
+      }
+      if ((planning.round ?? 1) > 1) text += ` · 第 ${planning.round} 轮`;
+      return text;
+    }
+    if (planning.stage === "review_integration") {
+      const round = (planning.round ?? 1) > 1 ? ` · 第 ${planning.round} 轮` : "";
+      return `主模型集成评审中${round}`;
+    }
+  }
   const running = units.find((unit) =>
     unit.dev?.status === "running" || unit.review?.status === "running" || unit.agent?.status === "running");
   const agent = running?.dev?.status === "running"

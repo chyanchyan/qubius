@@ -7,6 +7,7 @@ import {
   type Transcript,
 } from "./api";
 import { formatMessageFullTime } from "./format";
+import { isConsultReview, reviewSummary, reviewVerdictLabel } from "./review-meta";
 
 /**
  * 会话导出为 Markdown。纯函数部分（sessionToMarkdown）不触碰 DOM，测试可以直接跑；
@@ -33,16 +34,26 @@ function heading(label: string, at?: string): string {
   return time ? `## ${label} · ${time}` : `## ${label}`;
 }
 
+/** `<summary>` 内联文本：压成一行并转义 HTML 特殊字符，避免标题破坏折叠块。 */
+function summaryText(text: string): string {
+  return oneLine(text)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
 function transcriptToMarkdown(sessionId: string, item: Transcript): string[] {
   const images = imageLines(sessionId, item.images);
 
   if (item.kind === "review") {
     const time = formatMessageFullTime(item.at);
-    const phase = item.review?.phase === "after" ? "执行后" : "执行前";
-    const tool = item.review?.toolName ? ` · ${item.review.toolName}` : "";
+    const meta = item.review ?? { phase: "before" as const };
+    // 结论只存在于节点评审；普通动作评审的 review.verdict 缺省。
+    const verdict = isConsultReview(meta) ? reviewVerdictLabel(meta) : undefined;
+    const label = summaryText([reviewSummary(meta), verdict, time].filter(Boolean).join(" · "));
     return [
       "<details>",
-      `<summary>主模型评审 · ${phase}${tool}${time ? ` · ${time}` : ""}</summary>`,
+      `<summary>主模型评审 · ${label}</summary>`,
       "",
       item.text || "_（空）_",
       "",

@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  changedPaths,
   commitAndPush,
   createWorktree,
   diffSummary,
@@ -13,6 +14,7 @@ import {
   gitStatus,
   isGitRepo,
   mergedSessionBranches,
+  normalizeReviewPaths,
   redactGitCredentials,
   removeWorktree,
   untrackedText,
@@ -80,6 +82,150 @@ test("diffSummary / untrackedText 支持按 paths 过滤，且不展开符号链
     const all = await untrackedText(work, true, 10_000);
     assert.doesNotMatch(all, /SECRET-CONTENT/);
     if (linked) assert.doesNotMatch(all, /leak\.txt/);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("changedPaths 非 git 目录返回空", async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "rc-git-changed-"));
+  try {
+    assert.deepEqual(await changedPaths(base, false), []);
+    // git=true 但根本不是仓库时也安全返回空，不抛错。
+    assert.deepEqual(await changedPaths(path.join(base, "missing"), true), []);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("changedPaths 列出暂存、未暂存、未跟踪和改名后的路径", async () => {
+  const { base, work } = setupRepo();
+  try {
+    // 已提交 b.txt 后改名，验证 -z 下跳过了重命名条目后面的原路径。
+    fs.writeFileSync(path.join(work, "b.txt"), "b\n");
+    git(work, "add", "b.txt");
+    git(work, "commit", "-qm", "add b");
+    git(work, "mv", "b.txt", "c.txt");
+
+    fs.writeFileSync(path.join(work, "a.txt"), "changed\n");
+    fs.writeFileSync(path.join(work, "staged.txt"), "staged\n");
+    git(work, "add", "staged.txt");
+    fs.writeFileSync(path.join(work, "new.txt"), "new\n");
+    // 未跟踪目录必须展开成文件，不能只返回 `newdir/`。
+    fs.mkdirSync(path.join(work, "newdir"));
+    fs.writeFileSync(path.join(work, "newdir", "one.ts"), "1\n");
+    fs.writeFileSync(path.join(work, "newdir", "two.ts"), "2\n");
+    // 含空格和引号的路径要原样返回，不能被转义。
+    fs.writeFileSync(path.join(work, "quo te 'quoted'.txt"), "q\n");
+
+    const paths = await changedPaths(work, true);
+    assert.deepEqual(
+      [...paths].sort(),
+      [
+        "a.txt",
+        "c.txt",
+        "new.txt",
+        "newdir/one.ts",
+        "newdir/two.ts",
+        "quo te 'quoted'.txt",
+        "staged.txt",
+      ].sort(),
+    );
+    assert.ok(!paths.includes("b.txt"), "不应把改名前的原路径当成改动");
+    assert.ok(!paths.includes("newdir/"), "未跟踪目录应展开成具体文件");
+
+    // 同一文件既暂存又再修改时只出现一次（去重保序）。
+    fs.writeFileSync(path.join(work, "staged.txt"), "staged again\n");
+    const again = await changedPaths(work, true);
+    assert.equal(again.filter((file) => file === "staged.txt").length, 1);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("normalizeReviewPaths 统一 ./、反斜杠并丢弃 magic/绝对路径", () => {
+  assert.deepEqual(
+    normalizeReviewPaths([
+      "./src/a.ts",
+      "src\\b.ts",
+      "src//c.ts",
+      "src/a.ts",
+      ":(exclude)src/a.ts",
+      "/etc/passwd",
+      "C:\\Windows\\win.ini",
+      "../outside.ts",
+      "",
+      "   ",
+    ]),
+    ["src/a.ts", "src/b.ts", "src/c.ts"],
+  );
+  assert.deepEqual(normalizeReviewPaths(undefined), []);
+  // 目录前缀保留，供 diff 按目录过滤。
+  assert.deepEqual(normalizeReviewPaths(["src/"]), ["src"]);
+});
+
+test("diffSummary / untrackedText 拒绝 pathspec magic、绝对路径和 ..", async () => {
+  const { base, work } = setupRepo();
+  try {
+    fs.writeFileSync(path.join(work, "a.txt"), "two\n");
+    const secret = path.join(base, "secret.txt");
+    fs.writeFileSync(secret, "SECRET-CONTENT\n");
+
+    // 绝对路径不能把仓库外的文件读进 diff。
+    assert.doesNotMatch(await untrackedText(work, true, 10_000, [secret]), /SECRET-CONTENT/);
+    assert.doesNotMatch(
+      await untrackedText(work, true, 10_000, ["../secret.txt"]),
+      /SECRET-CONTENT/,
+    );
+
+    // :(exclude) 之类的 pathspec magic 被丢弃，不能用排除规则隐藏改动。
+    const safe = await diffSummary(work, true, ["a.txt", ":(exclude)a.txt"]);
+    assert.match(safe.patch, /a\.txt/);
+    assert.match(safe.patch, /\+two/);
+
+    // 开头的 ./ 被去掉；目录前缀语义保留。
+    fs.mkdirSync(path.join(work, "src"));
+    fs.writeFileSync(path.join(work, "src", "x.ts"), "export const x = 1;\n");
+    assert.match(await untrackedText(work, true, 10_000, ["./src/x.ts"]), /src\/x\.ts/);
+    assert.match(await untrackedText(work, true, 10_000, ["src"]), /src\/x\.ts/);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("diffSummary 直接按目录前缀过滤已跟踪改动", async () => {
+  const { base, work } = setupRepo();
+  try {
+    fs.mkdirSync(path.join(work, "src"));
+    fs.writeFileSync(path.join(work, "src", "tracked.ts"), "export const a = 1;\n");
+    fs.writeFileSync(path.join(work, "other.ts"), "export const b = 1;\n");
+    git(work, "add", "-A");
+    git(work, "commit", "-qm", "add sources");
+    fs.writeFileSync(path.join(work, "src", "tracked.ts"), "export const a = 2;\n");
+    fs.writeFileSync(path.join(work, "other.ts"), "export const b = 2;\n");
+
+    const onlySrc = await diffSummary(work, true, ["src"]);
+    assert.match(onlySrc.patch, /src\/tracked\.ts/);
+    assert.doesNotMatch(onlySrc.patch, /other\.ts/);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("changedPaths 达到上限时只返回已收集的前 1000 条", async () => {
+  const { base, work } = setupRepo();
+  try {
+    const dir = path.join(work, "many");
+    fs.mkdirSync(dir);
+    for (let index = 0; index < 1_005; index += 1) {
+      fs.writeFileSync(
+        path.join(dir, `f${String(index).padStart(4, "0")}.txt`),
+        "x\n",
+      );
+    }
+    const paths = await changedPaths(work, true);
+    assert.equal(paths.length, 1_000);
+    assert.ok(paths.every((file) => file.startsWith("many/")));
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }

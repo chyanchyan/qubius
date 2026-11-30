@@ -34,6 +34,7 @@ import {
   type Effort,
   type ImageRef,
   type PendingRequest,
+  type PlannerStage,
   type ReviewLevel,
   type RoleKind,
   type RoleRunPhase,
@@ -219,6 +220,11 @@ export class Store {
   private deferredWorkflows = new Map<string, Array<WorkflowSkill | undefined>>();
   /** flush() 的等待者：没有在途/待写快照时统一唤醒。 */
   private flushWaiters = new Set<() => void>();
+  /**
+   * 当前 planning 状态的写入方（普通规划 / consult）。结束等待时只清掉与
+   * 自己 owner 匹配的状态，避免并行流程互相清掉对方的「等待中」反馈。
+   */
+  private planningOwners = new Map<string, string>();
   private writeSeq = 0;
 
   constructor(private dataDir: string) {
@@ -1222,24 +1228,57 @@ export class Store {
    * 主模型开始规划：写入一个运行时状态，前端据此显示「规划中 · 已等待」。
    * 规划通常是一次非流式调用，期间没有 transcript 变化，没有这个状态界面
    * 会像卡住一样完全没有反馈。
+   *
+   * prl 的 consult_primary 会带 stage（以及单元/轮次）和 startedAt：多个
+   * consult 并行时，运行时用栈保留每个调用的已等待时长，恢复时传入原始
+   * startedAt，避免界面把等待时长重置。
    */
   beginPlanning(
     id: string,
     planner: { providerId: string; providerName: string; model: string },
+    stage?: {
+      stage: PlannerStage;
+      unitIndex?: number;
+      unitTitle?: string;
+      round?: number;
+    },
+    startedAt?: string,
+    owner?: string,
   ): SessionCore {
     const current = this.require(id);
     const now = new Date().toISOString();
+    if (owner !== undefined) this.planningOwners.set(id, owner);
+    else this.planningOwners.delete(id);
+    // 只取约定的阶段字段，避免调用方传进来的其它字段（例如 startedAt）
+    // 意外覆盖上面的时间。
+    const stageState = stage
+      ? {
+          stage: stage.stage,
+          ...(stage.unitIndex !== undefined ? { unitIndex: stage.unitIndex } : {}),
+          ...(stage.unitTitle !== undefined ? { unitTitle: stage.unitTitle } : {}),
+          ...(stage.round !== undefined ? { round: stage.round } : {}),
+        }
+      : {};
     return this.commit({
       ...current,
-      planning: { startedAt: now, ...planner },
+      planning: { startedAt: startedAt ?? now, ...planner, ...stageState },
       updatedAt: now,
     });
   }
 
-  /** 规划结束（成功、失败或停止）：清除运行时状态。 */
-  endPlanning(id: string): void {
+  /**
+   * 规划结束（成功、失败或停止）：清除运行时状态。
+   * 传 owner 时只清自己写入的状态；别的流程（例如仍在执行的 consult）写的
+   * 等待状态保持不动。不传 owner 保持旧行为，无条件清除。
+   */
+  endPlanning(id: string, owner?: string): void {
+    if (owner !== undefined && this.planningOwners.get(id) !== owner) return;
     const current = this.get(id);
-    if (!current?.planning) return;
+    if (!current?.planning) {
+      this.planningOwners.delete(id);
+      return;
+    }
+    this.planningOwners.delete(id);
     const next = { ...current };
     delete next.planning;
     this.commit(next);
@@ -2007,6 +2046,7 @@ export class Store {
     this.seenSets.delete(id);
     this.awaitingResult.delete(id);
     this.deferredWorkflows.delete(id);
+    this.planningOwners.delete(id);
     const file = path.join(this.dir(), `${id}.json`);
     // 删除后 sessions 里已没有该 id，在途写会在 rename 后自检并清掉文件。
     if (fs.existsSync(file)) fs.rmSync(file);

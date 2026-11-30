@@ -246,6 +246,19 @@ test("主模型评审和工具/思考一起归入活动组，并计入评审数"
   assert.match(summary.meta, /思考/);
 });
 
+test("summarizeActivity：主模型协作工具折叠行显示人话而非原始 MCP 名", () => {
+  const group = activity([
+    tool("t1", "consult_primary"),
+    tool("t2", "mcp__qubius-primary__consult_primary"),
+    tool("t3", "Bash"),
+  ]);
+  assert.deepEqual(summarizeActivity(group), {
+    title: "执行 3 步",
+    meta: "主模型协作 ×2 · Bash",
+  });
+  assert.ok(!summarizeActivity(group).meta.includes("consult_primary"));
+});
+
 test("summarizeActivity：空组不抛错", () => {
   const empty: ActivityGroup = {
     kind: "activity",

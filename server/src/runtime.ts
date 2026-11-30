@@ -74,8 +74,10 @@ import {
   createPrimaryConsultServer,
   PRIMARY_CONSULT_SERVER_NAME,
   prlPrimaryCollabInstruction,
+  REQUEST_MAX,
   type PrlConsultKind,
   type PrimaryConsultDeps,
+  type PrimaryConsultWait,
 } from "./prl-consult.js";
 import { SESSION_MEMORY_SERVER_NAME } from "./session-memory.js";
 import { entriesFromSdkMessages, recoverForkPoints } from "./session-rewind.js";
@@ -99,7 +101,12 @@ import {
   type TranscriptItem,
   type WorkflowSkill,
 } from "./types.js";
-import { diffSummary, untrackedText } from "./worktree.js";
+import {
+  changedPaths,
+  diffSummary,
+  normalizeReviewPaths,
+  untrackedText,
+} from "./worktree.js";
 
 const APPEND_PROMPT = [
   "你在远程开发控制台中工作。",
@@ -109,6 +116,17 @@ const APPEND_PROMPT = [
   "下载、安装等耗时命令请用 Bash 的 run_in_background 启动，并保留进度输出（例如 curl -#、wget 默认进度），不要在 agent 侧反复轮询 BashOutput 汇报进度；客户端会直接显示实时进度。",
   "如果后续步骤依赖该命令，等它结束后检查输出和退出码再继续。",
 ].join("\n");
+
+/**
+ * prl request 的拼接预算：「同一轮补充要求」先按实际内容占用预算（上限
+ * PRL_REQUEST_EXTRA_MAX），剩余额度再给触发消息，整体用 REQUEST_MAX 兜底。
+ * 这样短插话不会把长触发消息固定截到 2_600 字，补充要求也不会被整段丢掉。
+ */
+const PRL_REQUEST_EXTRA_MAX = 1_200;
+
+/** 普通规划与 consult 各用独立 owner，结束等待时只清理自己写入的状态。 */
+const PROMPT_PLANNING_OWNER = "prompt";
+const CONSULT_PLANNING_OWNER = "consult";
 
 /** 启用会话记忆时追加到系统提示的用法说明。 */
 const SESSION_MEMORY_PROMPT_HINT = [
@@ -413,6 +431,33 @@ function latestPlan(messages: ReadonlyArray<TranscriptItem>): string | undefined
   return undefined;
 }
 
+/**
+ * prl 单元文件清单是否覆盖某个改动路径：完全相等，或位于清单里的目录下。
+ * 清单项可能带结尾斜杠，归一化后统一用「项 + /」判断。
+ */
+function diffPathCovered(path: string, files: ReadonlyArray<string>): boolean {
+  // 与 diff 过滤、prompt 展示共用归一化口径：`./`、反斜杠或被丢弃的 magic
+  // 不会让本单元文件被误报成「清单外」。
+  return normalizeReviewPaths(files).some((file) => {
+    return path === file || path.startsWith(`${file}/`);
+  });
+}
+
+/** consult 等待令牌 -> store.beginPlanning 需要的阶段字段。 */
+function consultWaitStage(wait: PrimaryConsultWait): {
+  stage: PrlConsultKind;
+  unitIndex?: number;
+  unitTitle?: string;
+  round?: number;
+} {
+  return {
+    stage: wait.kind,
+    ...(wait.unitIndex !== undefined ? { unitIndex: wait.unitIndex } : {}),
+    ...(wait.unitTitle !== undefined ? { unitTitle: wait.unitTitle } : {}),
+    ...(wait.round !== undefined ? { round: wait.round } : {}),
+  };
+}
+
 /** 最近的执行过程摘要：执行模型正文和工具调用/结果；跳过当前这次动作。 */
 function recentProcess(
   messages: ReadonlyArray<TranscriptItem>,
@@ -655,8 +700,20 @@ export class Runtime {
   private shutdownPromise: Promise<void> | null = null;
   /** 当前生效的确认超时（毫秒）；设置页保存后由 setApprovalTimeoutMinutes 即时更新。 */
   private approvalTimeoutMs: number;
-  /** prl 轮次的触发消息；按 workflow.startedAt 区分，插话不覆盖。 */
-  private prlRequests = new Map<string, { startedAt: string; text: string }>();
+  /** prl 轮次的触发消息；按 workflow.startedAt 区分，插话不覆盖，作为补充要求追加。 */
+  private prlRequests = new Map<
+    string,
+    {
+      startedAt: string;
+      text: string;
+      extra: Array<{ id: string; text: string }>;
+    }
+  >();
+  /**
+   * consult_primary 执行期间按会话维护的等待状态栈。并行调用时只有栈顶生效；
+   * 一个调用结束就恢复上一个调用的 startedAt，界面上的已等待时长不会重置。
+   */
+  private consultPlanning = new Map<string, PrimaryConsultWait[]>();
   /** 本轮 prl 拆解出的单元文件归属；按 workflow.startedAt 区分，供单元评审过滤 diff。 */
   private prlUnitFiles = new Map<
     string,
@@ -1996,11 +2053,12 @@ export class Runtime {
     if (session && isActivePhase(session.phase)) this.store.stop(id, "已停止");
   }
 
-  /** 删除会话时清掉它记住的放行、prl 原始请求快照和单元文件归属。 */
+  /** 删除会话时清掉它记住的放行、prl 原始请求快照、单元文件归属和咨询等待栈。 */
   forgetApprovals(id: string): void {
     clearRemembered(this.remembered, id);
     this.prlRequests.delete(id);
     this.prlUnitFiles.delete(id);
+    this.consultPlanning.delete(id);
   }
 
   /** 收到退出信号后立即停止接收新工作，具体清理由 shutdown() 完成。 */
@@ -2218,13 +2276,20 @@ export class Runtime {
       && !session.workflow.endedAt;
     if (prlActive) {
       // 真正触发本轮的 prl 消息在消费时写入；prl 运行中的插话（skill undefined，
-      // 同一 startedAt）不覆盖它。新一轮 prl 的 startedAt 变化时才覆盖。
+      // 同一 startedAt）不覆盖它，而是作为「同一轮补充要求」追加，让后续主模型
+      // 评审也能看到。新一轮 prl 的 startedAt 变化时才覆盖并清空补充要求。
       const startedAt = session.workflow?.startedAt ?? "";
       const existing = this.prlRequests.get(id);
       if (!existing || existing.startedAt !== startedAt) {
-        this.prlRequests.set(id, { startedAt, text: item.text });
+        this.prlRequests.set(id, { startedAt, text: item.text, extra: [] });
         // 新一轮 prl 重新拆解，清掉上一轮记住的单元文件归属。
         this.prlUnitFiles.delete(id);
+      } else if (
+        item.text.trim() &&
+        !existing.extra.some((entry) => entry.id === item.id) &&
+        item.text !== existing.text
+      ) {
+        existing.extra.push({ id: item.id, text: item.text });
       }
       return prlPrimaryCollabInstruction(planner);
     }
@@ -2237,7 +2302,7 @@ export class Runtime {
     // 规划是一次非流式调用：先写运行时状态，让界面显示「规划中 · 已等待」，
     // 结束时（无论成功、失败还是停止）在 finally 里清掉。
     const startedAt = Date.now();
-    this.store.beginPlanning(id, planner);
+    this.store.beginPlanning(id, planner, undefined, undefined, PROMPT_PLANNING_OWNER);
     try {
       const raw = this.deps.planner
         ? await this.deps.planner({ session, prompt: request, context, signal })
@@ -2284,7 +2349,7 @@ export class Runtime {
       }
       return executorPlanFailureInstruction(detail);
     } finally {
-      this.store.endPlanning(id);
+      this.store.endPlanning(id, PROMPT_PLANNING_OWNER);
     }
   }
 
@@ -2405,16 +2470,45 @@ export class Runtime {
         const current = this.store.get(id);
         if (!current) return undefined;
         const stored = this.prlRequests.get(id);
-        if (stored && stored.startedAt === (current.workflow?.startedAt ?? "")) return stored.text;
+        if (stored && stored.startedAt === (current.workflow?.startedAt ?? "")) {
+          if (stored.extra.length === 0) return capMessageText(stored.text, REQUEST_MAX);
+          // 补充要求先占预算，剩余额度给触发消息；短插话不会挤压长触发消息。
+          const extra = capMessageText(
+            `【同一轮补充要求】\n${stored.extra
+              .map((entry) => `- ${entry.text}`)
+              .join("\n")}`,
+            PRL_REQUEST_EXTRA_MAX,
+          );
+          const triggerBudget = Math.max(0, REQUEST_MAX - extra.length - 2);
+          const trigger = capMessageText(stored.text, triggerBudget);
+          return capMessageText(`${trigger}\n\n${extra}`, REQUEST_MAX);
+        }
         return latestUserRequest(current.messages);
       },
       diff: async (files) => {
         const current = this.store.get(id);
         if (!current) return "";
+        if (!current.git) {
+          return [
+            "【工作区不是 git 仓库，服务端读不到 diff】",
+            "请执行模型在下一次 review_unit 的 context 里提供本单元改动摘要（改了哪些文件、关键逻辑、自测结果），并在最终报告里说明该限制。",
+          ].join("\n");
+        }
         const base = formatRoleDiff(await diffSummary(current.cwd, current.git, files));
-        const untracked = await untrackedText(current.cwd, current.git, 15_000, files);
+        // 未跟踪文件的内容预算比已跟踪 patch 小，单独限制，避免整段被裁掉。
+        const untracked = await untrackedText(current.cwd, current.git, 30_000, files);
         // 分别限预算：base 单独裁剪，避免它吃满上限后把新增文件内容整段截掉。
-        return [capMessageText(base, 45_000), untracked].filter(Boolean).join("\n\n");
+        const body = [capMessageText(base, 45_000), untracked].filter(Boolean).join("\n\n");
+        if (!files || files.length === 0) return body;
+        // 带文件过滤时，额外列出清单外的改动路径，帮助发现开发新建/修改了别的文件。
+        const changed = await changedPaths(current.cwd, current.git);
+        const uncovered = changed.filter((file) => !diffPathCovered(file, files));
+        if (uncovered.length === 0) return body;
+        const hint = [
+          "【未列入本单元但有改动的文件（仅路径，可能是其它并行单元）】",
+          capMessageText(uncovered.join("\n"), 2_000),
+        ].join("\n");
+        return body ? `${body}\n\n${hint}` : hint;
       },
       rememberUnits: (units) => {
         const current = this.store.get(id);
@@ -2435,6 +2529,65 @@ export class Runtime {
           return undefined;
         }
         return stored.units.get(index);
+      },
+      beginWait: (input) => {
+        const wait: PrimaryConsultWait = {
+          kind: input.kind,
+          startedAt: new Date().toISOString(),
+          ...(input.unitIndex !== undefined ? { unitIndex: input.unitIndex } : {}),
+          ...(input.unitTitle !== undefined ? { unitTitle: input.unitTitle } : {}),
+          ...(input.round !== undefined ? { round: input.round } : {}),
+        };
+        const current = this.store.get(id);
+        if (!current) return wait;
+        const planner = {
+          providerId: current.providerId,
+          providerName: current.providerName || current.providerId,
+          model: current.model,
+        };
+        // 并行 consult 用栈保存等待状态：只有栈顶生效，结束时恢复上一个调用的
+        // 原始 startedAt，界面上的已等待时长不会被重置。
+        const stack = this.consultPlanning.get(id) ?? [];
+        stack.push(wait);
+        this.consultPlanning.set(id, stack);
+        this.store.beginPlanning(
+          id,
+          planner,
+          consultWaitStage(wait),
+          wait.startedAt,
+          CONSULT_PLANNING_OWNER,
+        );
+        return wait;
+      },
+      endWait: (wait) => {
+        const entries = this.consultPlanning.get(id);
+        if (entries) {
+          const position = entries.lastIndexOf(wait);
+          if (position >= 0) entries.splice(position, 1);
+          if (entries.length === 0) {
+            this.consultPlanning.delete(id);
+          } else {
+            const top = entries[entries.length - 1]!;
+            const current = this.store.get(id);
+            if (current) {
+              const planner = {
+                providerId: current.providerId,
+                providerName: current.providerName || current.providerId,
+                model: current.model,
+              };
+              this.store.beginPlanning(
+                id,
+                planner,
+                consultWaitStage(top),
+                top.startedAt,
+                CONSULT_PLANNING_OWNER,
+              );
+            }
+          }
+        }
+        if (!this.consultPlanning.has(id)) {
+          this.store.endPlanning(id, CONSULT_PLANNING_OWNER);
+        }
       },
       consult: async (input) => {
         const current = this.store.get(id);
@@ -2493,7 +2646,7 @@ export class Runtime {
           ...(usage ? { usage } : {}),
         });
       },
-      recordFailure: ({ kind, text }) => {
+      recordFailure: ({ kind, text, unit, round }) => {
         const current = this.store.get(id);
         if (!current) return;
         const planner = {
@@ -2502,13 +2655,22 @@ export class Runtime {
           model: current.model,
         };
         if (kind === "decompose") {
-          this.store.appendPlanMessage(id, { text, ...planner });
+          this.store.appendPlanMessage(id, {
+            text: `（主模型拆解失败：${text}）\n\n执行模型将退回原 prl 流程。`,
+            ...planner,
+          });
         } else {
+          const prefix =
+            kind === "review_unit" ? "主模型单元评审失败" : "主模型集成评审失败";
           this.store.appendReviewMessage(id, {
-            text,
+            text: `（${prefix}：${text}）`,
             phase: "after",
             toolName: "consult_primary",
             failed: true,
+            // 失败记录也标明评审类型，前端才能显示「集成评审 · 第 N 轮」。
+            ...(kind === "review_integration" ? { integration: true } : {}),
+            ...(kind === "review_unit" && unit ? { unit } : {}),
+            ...(round !== undefined ? { round } : {}),
             ...planner,
           });
         }

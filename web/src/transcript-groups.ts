@@ -1,4 +1,5 @@
 import type { Transcript } from "./api";
+import { toolDisplayName } from "./tool-summary";
 
 /**
  * 对话渲染分组：连续的「活动条目」（工具调用和思考）合成一组，用户消息和
@@ -67,7 +68,7 @@ export function summarizeActivity(group: ActivityGroup): ActivitySummary {
   const counts = new Map<string, number>();
   for (const item of group.items) {
     if (item.role !== "tool") continue;
-    const name = item.toolName || "工具";
+    const name = toolDisplayName(item.toolName || "工具");
     counts.set(name, (counts.get(name) ?? 0) + 1);
   }
   const parts = [...counts.entries()]

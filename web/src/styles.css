@@ -1561,6 +1561,29 @@ button.agent-badge:hover:not(:disabled) { border-color: var(--muted); color: var
 }
 .tool[data-kind="review"] .tool-extra { font-size: 0.82em; }
 
+/* 评审结论徽标：紧跟摘要显示，胶囊观感与工作流 pill 一致。 */
+.review-verdict {
+  flex: none;
+  padding: 0 calc(6px * var(--control-scale));
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: var(--fs-11);
+  line-height: 1.35;
+  white-space: nowrap;
+}
+.review-verdict[data-verdict="pass"] {
+  border-color: color-mix(in srgb, var(--green) 45%, transparent);
+  color: var(--green);
+}
+.review-verdict[data-verdict="changes"] {
+  border-color: color-mix(in srgb, var(--warn) 55%, transparent);
+  color: var(--warn);
+}
+.review-verdict[data-verdict="unknown"] {
+  border-color: color-mix(in srgb, var(--muted) 35%, transparent);
+  color: var(--muted);
+}
+
 /* 耗时靠右，等宽数字避免状态切换时左右抖动。 */
 .tool[data-kind="tool"] .tool-duration,
 .tool:not([data-kind]) .tool-duration {

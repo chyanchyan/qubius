@@ -21,6 +21,8 @@ const DIFF_TIMEOUT_MS = timeoutFromEnv("QUBIUS_DIFF_TIMEOUT_MS", 60_000);
 const DIRTY_PROBE_TIMEOUT_MS = timeoutFromEnv("QUBIUS_DIRTY_PROBE_TIMEOUT_MS", 5_000);
 const PROBE_MAX_BUFFER = 1_000_000;
 const MAX_UNTRACKED_SHOWN = 200;
+/** changedPaths 的输出上限；超出时返回已收集部分，避免超大工作区撑爆 prompt。 */
+const MAX_CHANGED_PATHS = 1_000;
 const WORKTREE_MAX_BUFFER = 2_000_000;
 const DIFF_MAX_BUFFER = 10_000_000;
 
@@ -383,6 +385,40 @@ export async function removeWorktree(
   }
 }
 
+/**
+ * 归一化评审文件清单：把调用方传进来的路径收敛成安全的仓库内相对 pathspec。
+ * - 拒绝空串、绝对路径（含 Windows 盘符）、`..` 段；
+ * - 拒绝以 `:` 开头的 pathspec magic（例如 `:(exclude)`），避免执行模型
+ *   借排除规则让不想被评审的改动消失；
+ * - 去掉开头的 `./`，统一分隔符并去重；保留目录前缀语义。
+ * 返回可能为空数组；需要「没有过滤」语义时调用方自行把空数组当 undefined。
+ * prl 的 diff 过滤、覆盖判断和 prompt 展示共用这一份口径。
+ */
+export function normalizeReviewPaths(paths: ReadonlyArray<string> | undefined): string[] {
+  if (!paths || paths.length === 0) return [];
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of paths) {
+    if (typeof raw !== "string") continue;
+    let file = raw.trim();
+    while (file.startsWith("./")) file = file.slice(2);
+    if (!file || file.startsWith(":") || file.startsWith("\\")) continue;
+    if (path.isAbsolute(file) || /^[A-Za-z]:[\\/]/.test(file)) continue;
+    const segments = file.split(/[\\/]+/);
+    if (segments.some((segment) => segment === "..")) continue;
+    file = segments.filter((segment) => segment.length > 0 && segment !== ".").join("/");
+    if (!file || seen.has(file)) continue;
+    seen.add(file);
+    result.push(file);
+  }
+  return result;
+}
+
+function safePathspecs(paths: ReadonlyArray<string> | undefined): string[] | undefined {
+  const normalized = normalizeReviewPaths(paths);
+  return normalized.length > 0 ? normalized : undefined;
+}
+
 export async function diffSummary(
   cwd: string,
   git: boolean,
@@ -390,7 +426,9 @@ export async function diffSummary(
 ): Promise<{ stat: string; patch: string }> {
   if (!git) return { stat: "这个目录不是 git 仓库，没有 diff。", patch: "" };
   // 可选 pathspec：prl 单元评审只读该单元负责的文件，避免并行单元互相污染。
-  const pathArgs = paths && paths.length > 0 ? ["--", ...paths] : [];
+  // 先做净化，拒绝执行模型传入的绝对路径和 pathspec magic。
+  const safePaths = safePathspecs(paths);
+  const pathArgs = safePaths ? ["--", ...safePaths] : [];
   const [unstagedStat, stagedStat, unstaged, staged, status] = await Promise.all([
     gitText(cwd, ["diff", "--stat", ...pathArgs]),
     gitText(cwd, ["diff", "--cached", "--stat", ...pathArgs]),
@@ -456,7 +494,8 @@ export async function untrackedText(
   paths?: string[],
 ): Promise<string> {
   if (!git) return "";
-  const pathArgs = paths && paths.length > 0 ? ["--", ...paths] : [];
+  const safePaths = safePathspecs(paths);
+  const pathArgs = safePaths ? ["--", ...safePaths] : [];
   const list = await gitText(cwd, ["ls-files", "--others", "--exclude-standard", "-z", ...pathArgs]);
   const files = list.split("\0").filter(Boolean).slice(0, MAX_UNTRACKED_SHOWN);
   const chunks: string[] = [];
@@ -850,6 +889,49 @@ async function readStatusEntries(cwd: string, timeoutMs = DIFF_TIMEOUT_MS): Prom
   } catch (error) {
     throw gitError(error, "读取 git 状态失败");
   }
+}
+
+/**
+ * 工作区里有改动（暂存、未暂存、未跟踪）的所有路径，去重并保持 git 输出顺序。
+ * prl 单元评审用它发现开发在文件清单之外新建/修改了哪些文件；非 git 或读取
+ * 失败时返回空数组，调用方按「没有额外改动」处理。
+ *
+ * 用 --untracked-files=all：normal 会把未跟踪目录折叠成 `dir/`，既会误报
+ * 「清单外」，也会让按路径过滤的 diff 把整个目录带进来。路径数超过上限时
+ * 返回已收集部分，避免超大工作区把 prompt 撑爆。
+ */
+export async function changedPaths(cwd: string, git: boolean): Promise<string[]> {
+  if (!git) return [];
+  let stdout: string;
+  try {
+    ({ stdout } = await exec(
+      "git",
+      ["-C", cwd, "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+      {
+        windowsHide: true,
+        timeout: DIFF_TIMEOUT_MS,
+        maxBuffer: DIFF_MAX_BUFFER,
+        // 只读查询不抢 index 锁。
+        env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+      },
+    ));
+  } catch (error) {
+    // 超大未跟踪目录下 --untracked-files=all 可能超时或超过 maxBuffer；这时
+    // 只能降级返回空数组，prl 的「清单外改动」提示会缺失。记录一条告警让
+    // 运维能发现，不打印任何文件内容。
+    const detail = error instanceof Error ? error.message : String(error);
+    console.warn(`[worktree] 读取改动路径失败，清单外文件提示将缺失：${detail}`);
+    return [];
+  }
+  const seen = new Set<string>();
+  const paths: string[] = [];
+  for (const file of parseStatusEntries(stdout)) {
+    if (seen.has(file)) continue;
+    seen.add(file);
+    paths.push(file);
+    if (paths.length >= MAX_CHANGED_PATHS) break;
+  }
+  return paths;
 }
 
 export async function gitStatus(cwd: string): Promise<GitStatus> {

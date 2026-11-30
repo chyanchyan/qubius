@@ -39,6 +39,7 @@ function trackFromUnit(state: WorkflowUnitState): WorkflowTrackState {
       return "stopped";
     case "dev-running":
     case "review-running":
+    case "fix-pending":
     case "fixing":
       return "active";
     default:
@@ -65,6 +66,9 @@ function unitStateLabel(state: WorkflowUnitState, skill: WorkflowSkill): string 
       return "待评审";
     case "review-running":
       return "评审中";
+    case "fix-pending":
+      // prl 的单元状态由阶段胶囊展示「待修复」；这里保留文案，避免 switch 遗漏状态。
+      return "待修复";
     case "fixing":
       return skill === "plan" ? "修改中" : "修复中";
     case "done":
@@ -138,7 +142,7 @@ export function WorkflowDock({ session }: { session: Session }) {
   const numericUnits = view.units.filter((unit) => typeof unit.unit === "number");
   /* 还没有子任务落地的占位单元（例如 ser 队列里还没轮到的单元）只在轨道和
      单元队列里体现规划，不在明细列表里显示成没有工作的“子任务 N”。 */
-  const listedUnits = view.units.filter((unit) => unit.dev || unit.review || unit.agent);
+  const listedUnits = view.units.filter((unit) => unit.dev || unit.review || unit.agent || unit.integration);
   /* 有 `[wf:...]` 标签时单元按开发/评审两格展示；无标签回退成一个子任务一格。 */
   const labeled = view.units.some((unit) => unit.agent === undefined);
   const trackCells: WorkflowTrackState[] = prl

@@ -13,7 +13,7 @@ export interface WorkflowOption {
 /** 发送区下拉的选项顺序：普通在最前，工作流按常用程度排列。 */
 export const WORKFLOW_OPTIONS: WorkflowOption[] = [
   { value: "", label: "普通", description: "直接对话，不启动工作流" },
-  { value: "prl", label: "prl 并行", description: "多个 agent 并行开发，逐项评审", tone: "prl" },
+  { value: "prl", label: "prl 并行", description: "多个 agent 并行开发；配置执行模型时由主模型拆解并按单元评审", tone: "prl" },
   { value: "ser", label: "ser 串行", description: "单线程逐个实现并评审", tone: "ser" },
   { value: "plan", label: "plan 计划", description: "只输出开发计划，不改代码", tone: "plan" },
   { value: "discuss", label: "discuss 讨论", description: "多个模型依次回答、审阅，最后给出结论", tone: "discuss" },

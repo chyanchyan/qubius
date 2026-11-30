@@ -54,3 +54,10 @@ test("WORKFLOW_OPTIONS：每项都有说明，工作流项带强调色", () => {
     assert.equal(option.tone, option.value || undefined);
   }
 });
+
+test("WORKFLOW_OPTIONS：prl 说明体现主模型协作", () => {
+  const prl = WORKFLOW_OPTIONS.find((option) => option.value === "prl");
+  assert.ok(prl);
+  assert.match(prl.description, /执行模型/);
+  assert.match(prl.description, /主模型/);
+});

@@ -102,6 +102,71 @@ test("工具缺少名称和正文时仍然可读", () => {
   assert.match(markdown, /（无输出）/);
 });
 
+test("评审条目导出单元、轮次和结论", () => {
+  const markdown = sessionToMarkdown(makeSession({
+    messages: [
+      message("assistant", "结论：CHANGES_REQUESTED", {
+        kind: "review",
+        review: {
+          phase: "after",
+          unit: { index: 2, title: "登录接口" },
+          round: 2,
+          verdict: "changes",
+        },
+      }),
+      message("assistant", "结论：PASS", {
+        kind: "review",
+        review: { phase: "after", integration: true, round: 3, verdict: "pass" },
+      }),
+      message("assistant", "这个编辑没问题", {
+        kind: "review",
+        review: { phase: "after", toolName: "Edit" },
+      }),
+    ],
+  }));
+
+  assert.match(
+    markdown,
+    /<summary>主模型评审 · 单元 2 · 登录接口 · 第 2 轮 · 需修改<\/summary>/,
+  );
+  assert.match(
+    markdown,
+    /<summary>主模型评审 · 集成评审 · 第 3 轮 · 通过<\/summary>/,
+  );
+  // 普通动作评审保持「执行后 · 工具」，没有轮次和结论。
+  assert.match(markdown, /<summary>主模型评审 · 执行后 · Edit<\/summary>/);
+});
+
+test("失败的集成评审缺少 integration 时也按集成评审导出", () => {
+  const markdown = sessionToMarkdown(makeSession({
+    messages: [
+      message("assistant", "评审失败", {
+        kind: "review",
+        review: { phase: "after", toolName: "consult_primary", round: 2, failed: true },
+      }),
+    ],
+  }));
+  assert.match(
+    markdown,
+    /<summary>主模型评审 · 集成评审 · 第 2 轮 · 失败<\/summary>/,
+  );
+});
+
+test("导出摘要压成一行并转义 HTML 特殊字符", () => {
+  const markdown = sessionToMarkdown(makeSession({
+    messages: [
+      message("assistant", "评审结果", {
+        kind: "review",
+        review: { phase: "after", unit: { index: 1, title: "a<b>&c\n换行" } },
+      }),
+    ],
+  }));
+  assert.match(
+    markdown,
+    /<summary>主模型评审 · 单元 1 · a&lt;b&gt;&amp;c 换行 · 第 1 轮<\/summary>/,
+  );
+});
+
 test("下载文件名清洗非法字符并以标题为基础", () => {
   assert.equal(safeFileName("a/b:c*d?e\"f<g>h|i"), "a b c d e f g h i");
   assert.equal(safeFileName("   .hidden  "), "hidden");

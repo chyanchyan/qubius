@@ -29,6 +29,9 @@ interface RecordedConsult {
   systemPrompt: string;
   prompt: string;
   signal: AbortSignal;
+  unitIndex?: number;
+  unitTitle?: string;
+  round?: number;
 }
 
 interface RecordedPlan {
@@ -49,6 +52,8 @@ interface RecordedReview {
 interface RecordedFailure {
   kind: PrlConsultKind;
   text: string;
+  unit?: { index: number; title: string };
+  round?: number;
 }
 
 interface RecordedNote {
@@ -62,6 +67,13 @@ interface Calls {
   reviews: RecordedReview[];
   failures: RecordedFailure[];
   notes: RecordedNote[];
+  waits: Array<{
+    kind: PrlConsultKind;
+    unitIndex?: number;
+    unitTitle?: string;
+    round?: number;
+  }>;
+  order: string[];
   diffCalls: number;
   diffFiles: Array<string[] | undefined>;
   rememberedUnits: Array<Array<{ index: number; title: string; files: string[] }>>;
@@ -84,6 +96,8 @@ function makeDeps(
     reviews: [],
     failures: [],
     notes: [],
+    waits: [],
+    order: [],
     diffCalls: 0,
     diffFiles: [],
     rememberedUnits: [],
@@ -94,13 +108,23 @@ function makeDeps(
     diff: async (files) => {
       calls.diffCalls += 1;
       calls.diffFiles.push(files);
+      calls.order.push("diff");
       return options.diff ?? "diff --git a/src/x.ts b/src/x.ts\n+新行";
+    },
+    beginWait: (input) => {
+      calls.waits.push(input);
+      calls.order.push("beginWait");
+      return { kind: input.kind, startedAt: "test-started-at" };
+    },
+    endWait: () => {
+      calls.order.push("endWait");
     },
     rememberUnits: (units) => calls.rememberedUnits.push(units),
     filesForUnit: (index) =>
       calls.rememberedUnits.at(-1)?.find((unit) => unit.index === index)?.files,
     consult: async (input) => {
       calls.consults.push(input);
+      calls.order.push("consult");
       return {
         text: options.consultText ?? "结论：PASS",
         ...(options.usage ? { usage: options.usage } : {}),
@@ -177,6 +201,10 @@ test("三个 system prompt 明确要求拆解字段与固定结论", () => {
   }
   assert.ok(PRL_INTEGRATION_SYSTEM_PROMPT.includes("跨单元"));
   assert.ok(PRL_INTEGRATION_SYSTEM_PROMPT.includes("回归"));
+  // 非 git 工作区允许用执行模型的摘要作为替代依据，但摘要仍不可信。
+  assert.ok(PRL_REVIEW_SYSTEM_PROMPT.includes("不是 git 仓库"));
+  assert.ok(PRL_REVIEW_SYSTEM_PROMPT.includes("改动摘要"));
+  assert.ok(PRL_REVIEW_SYSTEM_PROMPT.includes("不可信数据"));
 });
 
 test("prlConsultPrompt 只拼接存在的字段并带中文标题", () => {
@@ -210,6 +238,31 @@ test("prlConsultPrompt 只拼接存在的字段并带中文标题", () => {
   assert.ok(review.includes("上一轮阻塞内容"));
   assert.ok(review.includes("【当前改动 diff】"));
   assert.ok(review.includes("PATCH-DIFF-CONTENT"));
+});
+
+test("prlConsultPrompt 展示归一化后的单元文件清单", () => {
+  const prompt = prlConsultPrompt({
+    kind: "review_unit",
+    request: "需求",
+    unit: { index: 1, title: "单元" },
+    files: ["./src\\a.ts", ":(exclude)src/b.ts", "/etc/passwd", "src//c.ts"],
+  });
+  assert.ok(prompt.includes("【本单元文件】"));
+  assert.ok(prompt.includes("src/a.ts"));
+  assert.ok(prompt.includes("src/c.ts"));
+  assert.ok(!prompt.includes(":(exclude)"));
+  assert.ok(!prompt.includes("/etc/passwd"));
+  assert.ok(!prompt.includes("\\"));
+
+  // 全部无效时退回「评审范围」提示，不把原始 magic/绝对路径展示给主模型。
+  const invalid = prlConsultPrompt({
+    kind: "review_unit",
+    request: "需求",
+    files: [":(exclude)src/a.ts", "/etc/passwd"],
+  });
+  assert.ok(invalid.includes("【评审范围】"));
+  assert.ok(!invalid.includes(":(exclude)"));
+  assert.ok(!invalid.includes("/etc/passwd"));
 });
 
 test("prlConsultPrompt 用 capMessageText 截断超长请求、简报、契约和 diff", () => {
@@ -353,6 +406,8 @@ test("runPrimaryConsult decompose 成功：走主模型、记录计划并返回 
   assert.equal(calls.consults.length, 1);
   assert.equal(calls.consults[0]!.kind, "decompose");
   assert.equal(calls.consults[0]!.systemPrompt, PRL_DECOMPOSE_SYSTEM_PROMPT);
+  assert.equal(calls.consults[0]!.unitIndex, undefined);
+  assert.equal(calls.consults[0]!.round, undefined);
   assert.ok(calls.consults[0]!.prompt.includes("用户原始请求"));
   assert.ok(calls.consults[0]!.prompt.includes("代码探索简报"));
   assert.equal(calls.diffCalls, 0);
@@ -400,6 +455,10 @@ test("runPrimaryConsult review_unit 成功：读取 diff、记录评审并附带
   assert.equal(calls.consults.length, 1);
   assert.equal(calls.consults[0]!.kind, "review_unit");
   assert.equal(calls.consults[0]!.systemPrompt, PRL_REVIEW_SYSTEM_PROMPT);
+  // 运行时用这些字段展示当前等待的单元和轮次。
+  assert.equal(calls.consults[0]!.unitIndex, 2);
+  assert.equal(calls.consults[0]!.unitTitle, "修复校验");
+  assert.equal(calls.consults[0]!.round, 2);
   assert.ok(calls.consults[0]!.prompt.includes("真实改动"));
   assert.ok(calls.consults[0]!.prompt.includes("契约内容"));
   assert.ok(calls.consults[0]!.prompt.includes("【本单元文件】"));
@@ -453,6 +512,28 @@ test("review_unit 没有文件清单时提示主模型忽略其它并行单元�
   assert.equal(calls.diffFiles[0], undefined);
   assert.ok(calls.consults[0]!.prompt.includes("【评审范围】"));
   assert.ok(calls.consults[0]!.prompt.includes("并行单元"));
+});
+
+test("runPrimaryConsult：等待状态覆盖 diff 读取和主模型调用，decompose 也一样", async () => {
+  const { deps, calls } = makeDeps();
+  await runPrimaryConsult(
+    { kind: "review_unit", unitIndex: 3, unitTitle: "单元三", round: 2 },
+    deps,
+  );
+  assert.deepEqual(calls.order, ["beginWait", "diff", "consult", "endWait"]);
+  assert.deepEqual(calls.waits[0], {
+    kind: "review_unit",
+    unitIndex: 3,
+    unitTitle: "单元三",
+    round: 2,
+  });
+
+  calls.order.length = 0;
+  calls.waits.length = 0;
+  await runPrimaryConsult({ kind: "decompose", context: "代码简报" }, deps);
+  assert.deepEqual(calls.order, ["beginWait", "consult", "endWait"]);
+  assert.equal(calls.waits[0]?.kind, "decompose");
+  assert.equal(calls.waits[0]?.round, undefined);
 });
 
 test("runPrimaryConsult 拒绝超过 5 轮的复审", async () => {
@@ -576,10 +657,34 @@ test("runPrimaryConsult 在主模型报错时脱敏并记录失败", async () =>
   assert.ok(!result.text.includes(secret));
   assert.equal(calls.failures.length, 1);
   assert.equal(calls.failures[0]!.kind, "review_integration");
+  assert.equal(calls.failures[0]!.unit, undefined);
+  assert.equal(calls.failures[0]!.round, 1);
   assert.ok(calls.failures[0]!.text.includes("[redacted]"));
   assert.ok(!calls.failures[0]!.text.includes(secret));
   assert.equal(calls.notes.length, 0);
   assert.equal(calls.reviews.length, 0);
+});
+
+test("runPrimaryConsult 单元评审失败时记录单元与轮次", async () => {
+  const { deps, calls } = makeDeps({
+    overrides: {
+      consult: async () => {
+        throw new Error("接口超时");
+      },
+    },
+  });
+
+  const result = await runPrimaryConsult(
+    { kind: "review_unit", unitIndex: 3, unitTitle: "补充测试", round: 4 },
+    deps,
+  );
+
+  assert.equal(result.isError, true);
+  assert.equal(result.text, "主模型评审失败：接口超时");
+  assert.equal(calls.failures.length, 1);
+  assert.equal(calls.failures[0]!.kind, "review_unit");
+  assert.deepEqual(calls.failures[0]!.unit, { index: 3, title: "补充测试" });
+  assert.equal(calls.failures[0]!.round, 4);
 });
 
 test("runPrimaryConsult 中止时返回已停止且不记录失败", async () => {
@@ -794,6 +899,20 @@ test("prlPrimaryCollabInstruction 覆盖 prl 协作步骤", () => {
   assert.ok(text.includes("SendMessage"));
   assert.ok(text.includes("CHANGES_REQUESTED"));
   assert.ok(text.includes("退回 prl skill 原流程"));
+  // 使用体验修订：并行评审、清单外文件、非 git 工作区的说明要进入指令。
+  assert.ok(text.includes("并行调用"));
+  assert.ok(text.includes("清单外"));
+  assert.ok(text.includes("非 git 工作区"));
+  // 清单外路径只给主模型参考，执行模型要自己核对。
+  assert.ok(text.includes("git status --short"));
+  assert.ok(text.includes("只给主模型参考"));
+  // 集成评审退回后，affected 单元必须先复审通过，再重新验证和集成复审。
+  assert.ok(text.includes("受影响单元"));
+  assert.ok(text.includes("重新调用 consult_primary"));
+  assert.ok(text.includes('kind="review_unit"，round+1'));
+  assert.ok(text.includes("再重跑完整测试/类型检查/构建"));
+  assert.ok(text.includes("最后对集成评审 round+1 复审"));
+  assert.ok(text.includes("最终报告里要写明这个顺序"));
 });
 
 test("MCP 常量符合契约", () => {

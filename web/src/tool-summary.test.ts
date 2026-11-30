@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   formatToolDuration,
+  isPrimaryConsultTool,
   summarizeTool,
+  toolDisplayName,
   toolInputRecord,
 } from "./tool-summary";
 
@@ -260,4 +262,75 @@ test("formatToolDuration：四档", () => {
   assert.equal(formatToolDuration(1200), "1.2s");
   assert.equal(formatToolDuration(65_000), "1分5秒");
   assert.equal(formatToolDuration(60_000), "1分0秒");
+});
+
+test("isPrimaryConsultTool：只精确匹配裸名和真实 SDK 名", () => {
+  assert.equal(isPrimaryConsultTool("consult_primary"), true);
+  assert.equal(isPrimaryConsultTool("mcp__qubius-primary__consult_primary"), true);
+  // 第三方 server 的同名工具、以及拼接出来的变体都不能命中。
+  assert.equal(isPrimaryConsultTool("mcp__other__consult_primary"), false);
+  assert.equal(isPrimaryConsultTool("consult_primary_extra"), false);
+  assert.equal(isPrimaryConsultTool("Bash"), false);
+});
+
+test("toolDisplayName：主模型协作工具显示成人话，其它原样", () => {
+  assert.equal(toolDisplayName("consult_primary"), "主模型协作");
+  assert.equal(toolDisplayName("mcp__qubius-primary__consult_primary"), "主模型协作");
+  assert.equal(toolDisplayName("mcp__other__consult_primary"), "mcp__other__consult_primary");
+  assert.equal(toolDisplayName("Bash"), "Bash");
+  assert.equal(toolDisplayName("Read"), "Read");
+});
+
+test("summarizeTool：主模型协作按 kind 生成摘要", () => {
+  assert.equal(
+    summarizeTool(
+      "consult_primary",
+      json({ kind: "decompose", question: "拆解这个任务" }),
+    ),
+    "拆解 · 代码探索简报",
+  );
+  assert.equal(
+    summarizeTool(
+      "mcp__qubius-primary__consult_primary",
+      json({ kind: "review_unit", unitIndex: 2, unitTitle: "登录接口", round: 2 }),
+    ),
+    "单元 2 · 登录接口 · 第 2 轮",
+  );
+  assert.equal(
+    summarizeTool(
+      "consult_primary",
+      json({ kind: "review_unit", unitIndex: 1, round: 1 }),
+    ),
+    "单元 1 · 第 1 轮",
+  );
+  assert.equal(
+    summarizeTool(
+      "consult_primary",
+      json({ kind: "review_unit", unitIndex: 3, unitTitle: "会话存储" }),
+    ),
+    "单元 3 · 会话存储 · 第 1 轮",
+  );
+  assert.equal(
+    summarizeTool("consult_primary", json({ kind: "review_integration", round: 3 })),
+    "集成评审 · 第 3 轮",
+  );
+  assert.equal(
+    summarizeTool("consult_primary", json({ kind: "review_integration" })),
+    "集成评审 · 第 1 轮",
+  );
+});
+
+test("summarizeTool：主模型协作输入坏掉或未知 kind 时回退 generic", () => {
+  // 坏 JSON 沿用通用的首个非空行回退，不会因为 consult 特判变成空摘要。
+  assert.equal(
+    summarizeTool("consult_primary", '{"kind":"review_unit","unitIndex":1'),
+    '{"kind":"review_unit","unitIndex":1',
+  );
+  assert.equal(
+    summarizeTool(
+      "consult_primary",
+      json({ kind: "unknown", description: "随便看看" }),
+    ),
+    "随便看看",
+  );
 });

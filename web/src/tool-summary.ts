@@ -46,11 +46,36 @@ const MAX_SUMMARY = 80;
 /** TodoWrite 进行中条目的正文最多展示多少字。 */
 const TODO_ACTIVE_LIMIT = 30;
 
+/**
+ * prl 主模型协作工具：裸名，以及 in-process MCP server 暴露的完整 SDK 名
+ * （与服务端 PRIMARY_CONSULT_SERVER_NAME / PRIMARY_CONSULT_TOOL_NAME 对齐）。
+ * 用精确匹配，避免把第三方 server 下的同名工具误判。
+ */
+const PRIMARY_CONSULT_TOOLS = new Set([
+  "consult_primary",
+  "mcp__qubius-primary__consult_primary",
+]);
+
+export function isPrimaryConsultTool(name: string): boolean {
+  return PRIMARY_CONSULT_TOOLS.has(name);
+}
+
+/** 工具徽标文案：主模型协作工具统一显示成人话，其它工具原样返回。 */
+export function toolDisplayName(name: string): string {
+  return isPrimaryConsultTool(name) ? "主模型协作" : name;
+}
+
 export function summarizeTool(toolName: string, input: string, cwd?: string): string {
   const trimmed = input.trim();
   if (!trimmed) return "";
 
   const record = toolInputRecord(trimmed);
+  // 主模型协作的输入是结构化 JSON（kind/unitIndex/...）；解析失败时回退到
+  // generic 逻辑，保证坏输入仍有一行可读摘要。
+  if (record && isPrimaryConsultTool(toolName)) {
+    const consult = consultSummary(record);
+    if (consult) return finish(consult);
+  }
   if (!record) return finish(fallbackSummary(trimmed, cwd));
 
   let summary = "";
@@ -201,6 +226,24 @@ function numberValue(value: unknown): number | undefined {
     if (Number.isFinite(parsed)) return parsed;
   }
   return undefined;
+}
+
+/** prl 主模型协作的调用摘要；无法识别的 kind 返回空串，交给 generic 逻辑。 */
+function consultSummary(record: Record<string, unknown>): string {
+  const kind = stringValue(record.kind);
+  if (kind === "decompose") return "拆解 · 代码探索简报";
+  if (kind === "review_unit") {
+    const index = numberValue(record.unitIndex);
+    if (index === undefined) return "";
+    const title = stringValue(record.unitTitle);
+    const round = numberValue(record.round) ?? 1;
+    return `单元 ${index}${title ? ` · ${title}` : ""} · 第 ${round} 轮`;
+  }
+  if (kind === "review_integration") {
+    const round = numberValue(record.round) ?? 1;
+    return `集成评审 · 第 ${round} 轮`;
+  }
+  return "";
 }
 
 function genericSummary(record: Record<string, unknown>, cwd?: string): string {

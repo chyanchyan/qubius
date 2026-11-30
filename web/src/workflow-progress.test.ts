@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { Executor, Session, Subagent, Transcript } from "./api";
+import type { Executor, PlannerState, Session, Subagent, Transcript } from "./api";
 import {
   deriveWorkflow,
   formatElapsed,
@@ -65,6 +65,17 @@ function reviewMessage(
       round,
       verdict,
     },
+  };
+}
+
+/** 构造服务端在 consult_primary 期间下发的 planning 状态。 */
+function planning(partial: Partial<PlannerState> & Pick<PlannerState, "stage">): PlannerState {
+  return {
+    startedAt: STARTED,
+    providerId: "primary",
+    providerName: "主模型",
+    model: "primary-model",
+    ...partial,
   };
 }
 
@@ -447,8 +458,10 @@ test("deriveWorkflow：同一单元的评审按时间取最新一条，不依赖
     ],
   }), Date.parse(STARTED));
   assert.ok(view);
-  assert.equal(view.units[0]?.state, "waiting-review");
+  // 最新一条是 CHANGES：dev 还没重新跑起来，进入待修复。
+  assert.equal(view.units[0]?.state, "fix-pending");
   assert.equal(view.units[0]?.reviewRuns, 2);
+  assert.match(view.stage, /修复复审/);
   assert.equal(view.doneUnits, 0);
   assert.equal(view.stepsDone, 1);
 });
@@ -502,7 +515,12 @@ test("deriveWorkflow：本 workflow 开始前和仅集成的评审不影响数�
   assert.ok(integrationOnly);
   assert.equal(integrationOnly.units[0]?.state, "waiting-review");
   assert.equal(integrationOnly.doneUnits, 0);
-  assert.equal(integrationOnly.stepsDone, 1);
+  // 集成评审现在单独补一条虚拟 final 行，计入 1 步；数字单元仍不受影响。
+  const finalUnit = integrationOnly.units.find((unit) => unit.unit === "final");
+  assert.equal(finalUnit?.integration, true);
+  assert.equal(finalUnit?.state, "done");
+  assert.equal(integrationOnly.stepsDone, 2);
+  assert.equal(integrationOnly.stepsTotal, 3);
 });
 
 test("deriveWorkflow：本轮完成时评审消息缺失或被裁剪也全部收敛 done", () => {
@@ -742,6 +760,82 @@ test("unitStages：评审失败标在评审胶囊上", () => {
   ]);
 });
 
+test("unitStages：consult 模式补出评审中 / 待评审 / 待修复胶囊", () => {
+  // dev 已完成、主模型正在评审：没有 review 子任务时追加下一轮评审。
+  const reviewing = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED },
+    planning: planning({ stage: "review_unit", unitIndex: 1 }),
+    subagents: [scoped("[wf:prl:1/1:dev] 单元1", "completed", { taskId: "d1" })],
+  }), Date.parse(STARTED) + 5000);
+  assert.ok(reviewing);
+  assert.deepEqual(unitStages(reviewing.units[0]!, "prl"), [
+    { label: "开发", state: "done" },
+    { label: "第1轮评审", state: "running" },
+  ]);
+
+  // dev 完成、还没有评审。
+  const waiting = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED },
+    subagents: [scoped("[wf:prl:1/1:dev] 单元1", "completed", { taskId: "d1" })],
+  }), Date.parse(STARTED));
+  assert.ok(waiting);
+  assert.equal(waiting.units[0]?.state, "waiting-review");
+  assert.deepEqual(unitStages(waiting.units[0]!, "prl"), [
+    { label: "开发", state: "done" },
+    { label: "待评审", state: "pending" },
+  ]);
+
+  // CHANGES 后等执行模型把意见发回 dev。
+  const pending = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED },
+    subagents: [scoped("[wf:prl:1/1:dev] 单元1", "completed", { taskId: "d1" })],
+    messages: [reviewMessage({ index: 1, title: "单元1" }, "changes", 1, "2026-01-01T00:00:20.000Z")],
+  }), Date.parse(STARTED) + 30_000);
+  assert.ok(pending);
+  assert.equal(pending.units[0]?.state, "fix-pending");
+  assert.deepEqual(unitStages(pending.units[0]!, "prl"), [
+    { label: "开发", state: "done" },
+    { label: "第1轮评审", state: "done" },
+    { label: "待修复", state: "pending" },
+  ]);
+});
+
+test("unitStages：集成评审进行中显示集成胶囊", () => {
+  const view = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED },
+    planning: planning({ stage: "review_integration", round: 2 }),
+    subagents: [scoped("[wf:prl:1/1:dev] 单元1", "completed", { taskId: "d1" })],
+    messages: [reviewMessage(undefined, "pass", 1, "2026-01-01T00:00:30.000Z")],
+  }), Date.parse("2026-01-01T00:01:00.000Z"));
+  assert.ok(view);
+  const final = view.units.find((unit) => unit.unit === "final");
+  assert.ok(final);
+  assert.deepEqual(unitStages(final, "prl"), [
+    { label: "第1轮评审", state: "done" },
+    { label: "第2轮评审", state: "running" },
+    { label: "集成评审中", state: "running" },
+  ]);
+});
+
+test("unitStages：有 review 子 agent 的评审中不重复追加下一轮", () => {
+  const view = deriveWorkflow(session({
+    workflow: { skill: "prl", startedAt: STARTED },
+    subagents: [
+      scoped("[wf:prl:1/1:dev] 单元1", "completed", { taskId: "d1" }),
+      scoped("[wf:prl:1/1:review] 单元1", "running", { taskId: "r1" }),
+    ],
+  }), Date.parse(STARTED));
+  assert.ok(view);
+  assert.deepEqual(unitStages(view.units[0]!, "prl"), [
+    { label: "开发", state: "done" },
+    { label: "第1轮评审", state: "running" },
+  ]);
+});
+
 test("deriveWorkflow：子任务用时取 agent 最早开始到最近结束/当前时间", () => {
   const running = deriveWorkflow(session({
     workflow: { skill: "prl", startedAt: STARTED },
@@ -785,4 +879,380 @@ test("deriveWorkflow：子任务用时取 agent 最早开始到最近结束/当�
   }), Date.parse(STARTED));
   assert.ok(unknown);
   assert.equal(unknown.units[0]?.durationMs, undefined);
+});
+
+test("deriveWorkflow：主模型评审单元时单元进入评审中并显示轮次", () => {
+  const view = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED },
+    planning: planning({ stage: "review_unit", unitIndex: 1, unitTitle: "登录接口", round: 2 }),
+    subagents: [scoped("[wf:prl:1/2:dev] 单元1", "completed", { taskId: "d1" })],
+  }), Date.parse(STARTED) + 5000);
+  assert.ok(view);
+  assert.equal(view.units[0]?.state, "review-running");
+  assert.equal(view.current, "主模型评审中 · 单元 1 · 登录接口 · 第 2 轮");
+  assert.equal(view.stage, "并行评审");
+  assert.equal(view.stageIndex, 2);
+  assert.equal(prlTrackCells(view)[1], "active");
+});
+
+test("deriveWorkflow：评审退回后 planning 没指向该单元时进入待修复", () => {
+  const view = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED },
+    // 主模型正在评审另一个单元；单元1 的 CHANGES 意见还没发回 dev。
+    planning: planning({ stage: "review_unit", unitIndex: 2, round: 1 }),
+    subagents: [scoped("[wf:prl:1/2:dev] 单元1", "completed", { taskId: "d1" })],
+    messages: [reviewMessage({ index: 1, title: "单元1" }, "changes", 1, "2026-01-01T00:00:20.000Z")],
+  }), Date.parse(STARTED) + 30_000);
+  assert.ok(view);
+  assert.equal(view.units[0]?.state, "fix-pending");
+  assert.equal(view.current, "主模型评审中 · 单元 2");
+  assert.equal(view.stage, "修复复审");
+  assert.equal(view.stageIndex, 3);
+  assert.equal(prlTrackCells(view)[1], "active");
+  assert.equal(view.stepsDone, 1);
+  assert.equal(view.stepsTotal, 2);
+  assert.equal(view.percent, 50);
+});
+
+test("deriveWorkflow：主模型评审耗时计入单元用时", () => {
+  const base: Partial<Session> = {
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED },
+    subagents: [scoped("[wf:prl:1/1:dev] 单元1", "completed", {
+      taskId: "d1",
+      startedAt: "2026-01-01T00:00:00.000Z",
+      endedAt: "2026-01-01T00:00:30.000Z",
+    })],
+  };
+  // 评审消息比 dev 结束晚：单元用时算到评审时间，而不是停在 dev 结束。
+  const reviewed = deriveWorkflow(session({
+    ...base,
+    messages: [reviewMessage({ index: 1, title: "单元1" }, "pass", 1, "2026-01-01T00:00:45.000Z")],
+  }), Date.parse("2026-01-01T00:01:00.000Z"));
+  assert.ok(reviewed);
+  assert.equal(reviewed.units[0]?.durationMs, 45_000);
+
+  // 主模型还在评审：用时算到当前时间。
+  const reviewing = deriveWorkflow(session({
+    ...base,
+    planning: planning({ stage: "review_unit", unitIndex: 1 }),
+  }), Date.parse("2026-01-01T00:01:10.000Z"));
+  assert.ok(reviewing);
+  assert.equal(reviewing.units[0]?.state, "review-running");
+  assert.equal(reviewing.units[0]?.durationMs, 70_000);
+});
+
+test("deriveWorkflow：集成评审生成虚拟 final 行并按 verdict / planning 推导", () => {
+  const base: Partial<Session> = {
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED },
+    subagents: [scoped("[wf:prl:1/1:dev] 单元1", "completed", { taskId: "d1" })],
+  };
+
+  const passing = deriveWorkflow(session({
+    ...base,
+    messages: [
+      reviewMessage({ index: 1, title: "单元1" }, "pass", 1, "2026-01-01T00:00:20.000Z"),
+      reviewMessage(undefined, "pass", 1, "2026-01-01T00:00:30.000Z"),
+    ],
+  }), Date.parse("2026-01-01T00:01:00.000Z"));
+  assert.ok(passing);
+  const passedFinal = passing.units.find((unit) => unit.unit === "final");
+  assert.ok(passedFinal);
+  assert.equal(passedFinal.integration, true);
+  assert.equal(passedFinal.title, "集成评审");
+  assert.equal(passedFinal.state, "done");
+  assert.equal(passing.stepsTotal, 3);
+  assert.equal(passing.stepsDone, 3);
+  assert.deepEqual(prlTrackCells(passing), ["done", "done", "done"]);
+  assert.deepEqual(unitStages(passedFinal, "prl"), [
+    { label: "第1轮评审", state: "done" },
+    { label: "通过", state: "done" },
+  ]);
+
+  // 运行中的集成 CHANGES：等执行模型安排回修。
+  const changes = deriveWorkflow(session({
+    ...base,
+    messages: [reviewMessage(undefined, "changes", 1, "2026-01-01T00:00:30.000Z")],
+  }), Date.parse("2026-01-01T00:01:00.000Z"));
+  assert.ok(changes);
+  assert.equal(changes.units.find((unit) => unit.unit === "final")?.state, "fix-pending");
+  assert.equal(changes.stage, "修复复审");
+  assert.equal(changes.stageIndex, 3);
+
+  // 本轮结束仍未通过集成：final 标失败，需人工确认。
+  const finished = deriveWorkflow(session({
+    ...base,
+    phase: "completed",
+    workflow: { skill: "prl", startedAt: STARTED, endedAt: STARTED },
+    messages: [reviewMessage(undefined, "changes", 1, "2026-01-01T00:00:30.000Z")],
+  }), Date.parse(STARTED));
+  assert.ok(finished);
+  assert.equal(finished.units.find((unit) => unit.unit === "final")?.state, "failed");
+  assert.equal(finished.doneUnits, 1);
+  assert.equal(prlTrackCells(finished).at(-1), "failed");
+
+  // planning 指向集成评审时优先显示评审中。
+  const integrating = deriveWorkflow(session({
+    ...base,
+    planning: planning({ stage: "review_integration", round: 2 }),
+    messages: [reviewMessage(undefined, "pass", 1, "2026-01-01T00:00:30.000Z")],
+  }), Date.parse("2026-01-01T00:01:00.000Z"));
+  assert.ok(integrating);
+  assert.equal(integrating.units.find((unit) => unit.unit === "final")?.state, "review-running");
+  assert.equal(integrating.stage, "集成评审中");
+  assert.equal(integrating.stageIndex, 4);
+  assert.equal(integrating.current, "主模型集成评审中 · 第 2 轮");
+});
+
+test("deriveWorkflow：第 2 轮评审时陈旧的 CHANGES 不把单元卡在待评审", () => {
+  const view = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED },
+    planning: planning({ stage: "review_unit", unitIndex: 1, round: 2 }),
+    subagents: [scoped("[wf:prl:1/1:dev] 单元1", "completed", {
+      taskId: "d1",
+      runs: 2,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      // dev 在第 1 轮 CHANGES 之后重跑结束，评审结论相对 dev 已陈旧。
+      endedAt: "2026-01-01T00:00:40.000Z",
+    })],
+    messages: [reviewMessage({ index: 1, title: "单元1" }, "changes", 1, "2026-01-01T00:00:20.000Z")],
+  }), Date.parse("2026-01-01T00:01:00.000Z"));
+  assert.ok(view);
+  const unit = view.units[0];
+  assert.equal(unit?.state, "review-running");
+  assert.equal(unit?.reviewRuns, 2);
+  assert.equal(unit?.runs, 2);
+  assert.equal(view.stage, "并行评审");
+  assert.equal(view.stageIndex, 2);
+  assert.deepEqual(unitStages(unit!, "prl"), [
+    { label: "开发", state: "done" },
+    { label: "第1轮评审", state: "done" },
+    { label: "第1轮修复", state: "done" },
+    { label: "第2轮评审", state: "running" },
+  ]);
+});
+
+test("deriveWorkflow：陈旧的 CHANGES 不进入待修复", () => {
+  const view = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED },
+    subagents: [scoped("[wf:prl:1/1:dev] 单元1", "completed", {
+      taskId: "d1",
+      endedAt: "2026-01-01T00:00:30.000Z",
+    })],
+    messages: [reviewMessage({ index: 1, title: "单元1" }, "changes", 1, "2026-01-01T00:00:10.000Z")],
+  }), Date.parse("2026-01-01T00:01:00.000Z"));
+  assert.ok(view);
+  assert.equal(view.units[0]?.state, "waiting-review");
+});
+
+test("deriveWorkflow：只有 planning 时也生成集成评审行", () => {
+  const view = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED },
+    planning: planning({ stage: "review_integration", round: 1 }),
+    subagents: [scoped("[wf:prl:1/1:dev] 单元1", "completed", { taskId: "d1" })],
+  }), Date.parse(STARTED) + 5000);
+  assert.ok(view);
+  const final = view.units.find((unit) => unit.unit === "final");
+  assert.ok(final);
+  assert.equal(final.integration, true);
+  assert.equal(final.state, "review-running");
+  assert.equal(final.reviewRuns, 1);
+  assert.equal(view.stage, "集成评审中");
+  assert.equal(view.current, "主模型集成评审中");
+  assert.equal(view.stepsTotal, 3);
+  assert.equal(view.stepsDone, 1);
+  assert.equal(view.percent, 33);
+  assert.deepEqual(unitStages(final, "prl"), [
+    { label: "第1轮评审", state: "running" },
+    { label: "集成评审中", state: "running" },
+  ]);
+});
+
+test("deriveWorkflow：第 2 轮集成 planning 使用 planning 轮次", () => {
+  const view = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED },
+    planning: planning({ stage: "review_integration", round: 2 }),
+    subagents: [scoped("[wf:prl:1/1:dev] 单元1", "completed", { taskId: "d1" })],
+    messages: [reviewMessage(undefined, "pass", 1, "2026-01-01T00:00:30.000Z")],
+  }), Date.parse("2026-01-01T00:01:00.000Z"));
+  assert.ok(view);
+  const final = view.units.find((unit) => unit.unit === "final");
+  assert.ok(final);
+  assert.equal(final.state, "review-running");
+  assert.equal(final.reviewRuns, 2);
+  const labels = unitStages(final, "prl").map((stage) => stage.label);
+  assert.ok(labels.includes("第2轮评审"));
+  assert.deepEqual(unitStages(final, "prl").find((stage) => stage.label === "第2轮评审"), {
+    label: "第2轮评审",
+    state: "running",
+  });
+  assert.equal(unitStages(final, "prl").at(-1)?.label, "集成评审中");
+  assert.equal(unitStages(final, "prl").at(-1)?.state, "running");
+});
+
+test("deriveWorkflow：集成 PASS 后 planning 清空仍显示集成完成", () => {
+  const view = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED },
+    subagents: [scoped("[wf:prl:1/1:dev] 单元1", "completed", { taskId: "d1" })],
+    messages: [
+      reviewMessage({ index: 1, title: "单元1" }, "pass", 1, "2026-01-01T00:00:20.000Z"),
+      reviewMessage(undefined, "pass", 1, "2026-01-01T00:00:30.000Z"),
+    ],
+  }), Date.parse("2026-01-01T00:01:00.000Z"));
+  assert.ok(view);
+  assert.equal(view.state, "running");
+  assert.equal(view.units.find((unit) => unit.unit === "final")?.state, "done");
+  assert.equal(view.stage, "集成完成");
+  assert.equal(view.stageIndex, 4);
+});
+
+test("deriveWorkflow：终态集成未通过时标失败并提示人工确认", () => {
+  const view = deriveWorkflow(session({
+    phase: "completed",
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED, endedAt: STARTED },
+    subagents: [scoped("[wf:prl:1/1:dev] 单元1", "completed", { taskId: "d1" })],
+    messages: [
+      reviewMessage({ index: 1, title: "单元1" }, "pass", 1, "2026-01-01T00:00:10.000Z"),
+      reviewMessage(undefined, "changes", 1, "2026-01-01T00:00:20.000Z"),
+    ],
+  }), Date.parse(STARTED));
+  assert.ok(view);
+  assert.equal(view.units.find((unit) => unit.unit === "final")?.state, "failed");
+  assert.equal(view.hasFailures, true);
+  assert.equal(view.stage, "集成未通过");
+  assert.equal(view.detail, "需人工确认");
+});
+
+test("deriveWorkflow：真实 final 行存在时不叠加虚拟集成行", () => {
+  const view = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED },
+    subagents: [
+      scoped("[wf:prl:1/1:dev] 单元1", "completed", { taskId: "d1" }),
+      scoped("[wf:prl:final:review] 集成检查", "completed", { taskId: "f1" }),
+    ],
+    messages: [
+      reviewMessage({ index: 1, title: "单元1" }, "pass", 1, "2026-01-01T00:00:20.000Z"),
+      reviewMessage(undefined, "pass", 1, "2026-01-01T00:00:30.000Z"),
+    ],
+  }), Date.parse(STARTED));
+  assert.ok(view);
+  const finals = view.units.filter((unit) => unit.unit === "final");
+  assert.equal(finals.length, 1);
+  assert.equal(finals[0]?.integration, undefined);
+  assert.equal(finals[0]?.review?.status, "completed");
+});
+
+test("deriveWorkflow：真实 final 行回填集成评审结论", () => {
+  const view = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED },
+    subagents: [
+      scoped("[wf:prl:1/1:dev] 单元1", "completed", { taskId: "d1" }),
+      scoped("[wf:prl:final:review] 集成检查", "completed", { taskId: "f1" }),
+    ],
+    messages: [
+      reviewMessage({ index: 1, title: "单元1" }, "pass", 1, "2026-01-01T00:00:20.000Z"),
+      reviewMessage(undefined, "changes", 2, "2026-01-01T00:00:30.000Z"),
+    ],
+  }), Date.parse("2026-01-01T00:01:00.000Z"));
+  assert.ok(view);
+  const final = view.units.find((unit) => unit.unit === "final");
+  assert.ok(final);
+  // 仍是真实 final 行，但集成 CHANGES 不能被忽略。
+  assert.equal(final.integration, undefined);
+  assert.equal(final.reviewRuns, 2);
+  assert.equal(final.state, "fix-pending");
+  assert.match(view.stage, /^修复复审/);
+
+  // 集成评审进行中时，真实 final 的当前轮也标 running。
+  const reviewing = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED },
+    planning: planning({ stage: "review_integration", round: 2 }),
+    subagents: [
+      scoped("[wf:prl:1/1:dev] 单元1", "completed", { taskId: "d1" }),
+      scoped("[wf:prl:final:review] 集成检查", "completed", { taskId: "f1" }),
+    ],
+    messages: [reviewMessage(undefined, "pass", 1, "2026-01-01T00:00:30.000Z")],
+  }), Date.parse("2026-01-01T00:01:00.000Z"));
+  assert.ok(reviewing);
+  const reviewingFinal = reviewing.units.find((unit) => unit.unit === "final");
+  assert.ok(reviewingFinal);
+  assert.equal(reviewingFinal.state, "review-running");
+  assert.equal(unitStages(reviewingFinal, "prl").at(-1)?.state, "running");
+
+  // 终态集成 CHANGES：真实 final 同样标失败并计入 hasFailures。
+  const terminal = deriveWorkflow(session({
+    phase: "completed",
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED, endedAt: STARTED },
+    subagents: [
+      scoped("[wf:prl:1/1:dev] 单元1", "completed", { taskId: "d1" }),
+      scoped("[wf:prl:final:review] 集成检查", "completed", { taskId: "f1" }),
+    ],
+    messages: [
+      reviewMessage({ index: 1, title: "单元1" }, "pass", 1, "2026-01-01T00:00:10.000Z"),
+      reviewMessage(undefined, "changes", 1, "2026-01-01T00:00:20.000Z"),
+    ],
+  }), Date.parse(STARTED));
+  assert.ok(terminal);
+  assert.equal(terminal.units.find((unit) => unit.unit === "final")?.state, "failed");
+  assert.equal(terminal.hasFailures, true);
+  assert.equal(terminal.stage, "集成未通过");
+});
+
+test("deriveWorkflow：无标签子任务分支也计入集成行", () => {
+  const view = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED },
+    subagents: [
+      scoped("查看项目结构", "completed", { taskId: "a1" }),
+      scoped("实现接口", "completed", { taskId: "a2" }),
+    ],
+    messages: [reviewMessage(undefined, "pass", 1, "2026-01-01T00:00:30.000Z")],
+  }), Date.parse(STARTED));
+  assert.ok(view);
+  assert.equal(view.units.length, 3);
+  const final = view.units.find((unit) => unit.unit === "final");
+  assert.equal(final?.integration, true);
+  assert.equal(final?.state, "done");
+  assert.equal(view.stepsTotal, 3);
+  assert.equal(view.stepsDone, 3);
+  assert.equal(view.stage, "集成完成");
+});
+
+test("deriveWorkflow：还没有子任务时 planning 评审阶段与 current 一致", () => {
+  const view = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED },
+    planning: planning({ stage: "review_unit", unitIndex: 3, round: 2 }),
+    subagents: [],
+  }), Date.parse(STARTED));
+  assert.ok(view);
+  assert.equal(view.units.length, 0);
+  assert.equal(view.stage, "并行评审");
+  assert.equal(view.current, "主模型评审中 · 单元 3 · 第 2 轮");
+});
+
+test("deriveWorkflow：终态即使残留 planning 也不再显示当前动作", () => {
+  const view = deriveWorkflow(session({
+    phase: "completed",
+    executor: EXECUTOR,
+    planning: planning({ stage: "review_unit", unitIndex: 1, round: 2 }),
+    workflow: { skill: "prl", startedAt: STARTED, endedAt: STARTED },
+    subagents: [scoped("[wf:prl:1/1:dev] 单元1", "completed", { taskId: "d1" })],
+  }), Date.parse(STARTED));
+  assert.ok(view);
+  assert.equal(view.current, "");
+  assert.equal(view.state, "done");
 });
