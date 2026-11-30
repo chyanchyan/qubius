@@ -17,6 +17,7 @@ import {
   type AppConfig,
   type ProjectConfig,
 } from "./config.js";
+import { expandHomePath, isTildeUserPath } from "./home-path.js";
 import {
   DeployDataDirChangeError,
   DeployValidationError,
@@ -361,6 +362,38 @@ function originAllowed(req: IncomingMessage, allowedHosts: readonly string[] | u
   });
 }
 
+/**
+ * 令牌重置后的 60 秒宽限期只放行不敏感的只读请求。
+ * 旧令牌不能用来读取当前令牌明文、设置（含 API key 明文）、部署和终端，
+ * 否则轮换在泄漏场景下形同虚设；任何写请求也一律要求当前令牌。
+ */
+function tokenGraceAllowed(method: string, pathname: string): boolean {
+  const upper = method.toUpperCase();
+  if (upper !== "GET" && upper !== "HEAD") return false;
+  // /api/instance 会带 secondary.logTail 原文，可能含部署输出/仓库地址。
+  const sensitivePrefixes = [
+    "/api/config/token",
+    "/api/settings",
+    "/api/deploy",
+    "/api/terminal",
+    "/api/instance",
+  ];
+  return !sensitivePrefixes.some(
+    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
+  );
+}
+
+/**
+ * 项目路径只允许展开 `~` 和 `~/`；`~user` 无法可靠解析，继续按字面量走会
+ * 在配置目录下建出 `~user` 目录甚至 git init，这里直接拒绝。
+ */
+function expandProjectPath(value: string, label: string): string {
+  if (isTildeUserPath(value)) {
+    throw new HttpError(400, `${label}不支持 ~user 写法，请使用 ~/... 或绝对路径`);
+  }
+  return expandHomePath(value);
+}
+
 function validateApiRequest(
   req: IncomingMessage,
   method: string,
@@ -387,11 +420,12 @@ function validateApiRequest(
   const previous = tokenState.previousUntil && Date.now() < tokenState.previousUntil
     ? tokenState.previous
     : undefined;
+  const grace = previous !== undefined && tokenGraceAllowed(method, pathname) ? previous : undefined;
   if (
     current
     && pathname !== "/api/health"
     && !tokenMatches(current, provided)
-    && !(previous && tokenMatches(previous, provided))
+    && !(grace && tokenMatches(grace, provided))
   ) {
     throw new HttpError(401, "需要访问令牌");
   }
@@ -697,6 +731,8 @@ export function createAppServer(options: {
           repoRoot,
           env: process.env,
           state: tokenState,
+          // --config 自定义路径时 configDir 推导出的文件名是错的，必须用真实配置文件。
+          ...(options.configFile ? { configFile: options.configFile } : {}),
         });
         sendJson(res, 200, { ok: true, ...result });
       } catch (error) {
@@ -911,20 +947,24 @@ export function createAppServer(options: {
     if (url.pathname === "/api/settings" && method === "PUT") {
       const body = await readJson(req);
       if (!body || typeof body !== "object") throw new HttpError(400, "请求不是 JSON 对象");
+      let next: ReturnType<typeof applySettingsPatch>;
       try {
-        ctx.settings.current = applySettingsPatch(ctx.settings.current, body as Record<string, unknown>);
+        next = applySettingsPatch(ctx.settings.current, body as Record<string, unknown>);
       } catch (error) {
         throw new HttpError(400, error instanceof Error ? error.message : "设置无效");
       }
-      saveSettings(config.dataDir, ctx.settings.current);
+      // 先落盘再改内存：写盘失败时返回 500，运行参数保持旧值，
+      // 避免内存里已是新设置、重启后又退回旧文件的不一致状态。
+      saveSettings(config.dataDir, next);
+      ctx.settings.current = next;
       // 运行参数即时生效：并发上限调高后立即启动排队中的对话；确认超时、
       // 会话/请求上限和归档保留天数同样不需要重启。
-      const next = resolveSettings(ctx.settings.current);
-      ctx.runtime.setMaxConcurrent(next.maxConcurrent);
-      ctx.runtime.setApprovalTimeoutMinutes(next.approvalTimeoutMinutes);
-      configureLimits(next.limits);
-      ctx.sweeper?.setRetentionDays(next.archiveRetentionDays);
-      sendJson(res, 200, settingsView(ctx.settings.current));
+      const resolved = resolveSettings(next);
+      ctx.runtime.setMaxConcurrent(resolved.maxConcurrent);
+      ctx.runtime.setApprovalTimeoutMinutes(resolved.approvalTimeoutMinutes);
+      configureLimits(resolved.limits);
+      ctx.sweeper?.setRetentionDays(resolved.archiveRetentionDays);
+      sendJson(res, 200, settingsView(next));
       return;
     }
     if (url.pathname === "/api/settings/agy-login" && method === "POST") {
@@ -1072,8 +1112,20 @@ export function createAppServer(options: {
       if (method === "PUT") {
         const body = await readJson(req);
         const content = requireString(body, "content", "内容");
+        // 可选乐观锁：页面带上读取时的 updatedAt，文件被其他会话改过时返回 409。
+        // 字段存在但类型不对时必须报 400，不能静默当成“未提供”让锁失效。
+        const expectedUpdatedAt = bodyRecord(body).expectedUpdatedAt;
+        if (expectedUpdatedAt !== undefined && typeof expectedUpdatedAt !== "string") {
+          throw new HttpError(400, "expectedUpdatedAt 必须是字符串");
+        }
         try {
-          const skill = writeSkill(skillsOptions(), domainId, dir, content);
+          const skill = writeSkill(
+            skillsOptions(),
+            domainId,
+            dir,
+            content,
+            expectedUpdatedAt && expectedUpdatedAt.trim() ? expectedUpdatedAt.trim() : undefined,
+          );
           skillStore.touch();
           sendJson(res, 200, { skill });
         } catch (error) {
@@ -1179,7 +1231,8 @@ export function createAppServer(options: {
       if (config.projects.some((project) => project.id === id)) {
         throw new HttpError(409, `项目 id 已存在：${id}`);
       }
-      const projectPath = path.resolve(config.configDir, rawPath);
+      // 允许 ~/ 写法：与部署 env 的路径展开一致，避免把 ~ 当作配置目录下的名字。
+      const projectPath = path.resolve(config.configDir, expandProjectPath(rawPath, "路径"));
       // 先预检额外项目文件：文件损坏或 id 已占用时不要先在磁盘上建出目录/仓库。
       const projectsFile = config.projectsFile ?? path.join(config.configDir, "projects.yaml");
       const precheck = readProjectsFile(projectsFile, config.configDir);
@@ -1270,7 +1323,10 @@ export function createAppServer(options: {
       const id = newRepoProjectId(name, config, existing.projects);
       let target: string;
       try {
-        target = resolveNewRepoPath(path.resolve(config.configDir, rawParent), name);
+        target = resolveNewRepoPath(
+          path.resolve(config.configDir, expandProjectPath(rawParent, "目录路径")),
+          name,
+        );
         await createGitRepo(target);
       } catch (error) {
         if (error instanceof RepoCreateError) throw new HttpError(error.status, error.message);
@@ -1352,7 +1408,28 @@ export function createAppServer(options: {
       if (session !== null && !ID_RE.test(session)) throw new HttpError(400, "对话 id 无效");
       // 打开会话时先补一次回滚截断点：被停止/抢占的轮次没有 user 回显，
       // 消息会一直不可回滚；首帧必须带上修好的状态，气泡才能点。
-      if (session !== null) await ctx.runtime.repairForkPoints(session);
+      if (session !== null) {
+        // repairForkPoints 可能耗时；等待期间客户端可能已经断开。这里先登记
+        // 关闭状态，await 后复查，避免对已销毁的响应建立 SSE（ping 定时器和
+        // store 订阅将永远没有机会清理）。req 的 close 只在真正断开时才算数，
+        // 正常读完 GET 请求不会把它置位。
+        let clientClosed = req.destroyed || res.destroyed || res.writableEnded;
+        const markClosed = (): void => {
+          clientClosed = true;
+        };
+        const markRequestClosed = (): void => {
+          if (req.destroyed) clientClosed = true;
+        };
+        res.on("close", markClosed);
+        req.on("close", markRequestClosed);
+        try {
+          await ctx.runtime.repairForkPoints(session);
+        } finally {
+          res.off("close", markClosed);
+          req.off("close", markRequestClosed);
+        }
+        if (clientClosed || req.destroyed || res.destroyed || res.writableEnded) return;
+      }
       streamEvents(req, res, store, session, withQueue, currentLimits().historyPage);
       return;
     }
@@ -3163,6 +3240,8 @@ function streamEvents(
   enrich: (summary: SessionEvent) => SessionEvent,
   historyPage: number,
 ): void {
+  // 调用方 await 之后客户端可能已经断开；此时写响应头会失败，订阅也会泄漏。
+  if (req.destroyed || res.destroyed || res.writableEnded) return;
   const gzip = acceptsGzip(req.headers["accept-encoding"]) ? createGzip() : null;
   res.writeHead(200, {
     ...securityHeaders(),
@@ -3203,7 +3282,11 @@ function streamEvents(
     const ping = setInterval(() => {
       if (!queue.isBlocked) writeChunk(": ping\n\n");
     }, 20_000);
+    // error/close 可能先后触发，stop 必须幂等，避免重复清理。
+    let stopped = false;
     const stop = () => {
+      if (stopped) return;
+      stopped = true;
       clearInterval(ping);
       unsubscribe();
       stopGzip();
@@ -3275,7 +3358,10 @@ function streamEvents(
   const ping = setInterval(() => {
     if (!queue.isBlocked) writeChunk(": ping\n\n");
   }, 20_000);
+  let stopped = false;
   const stop = () => {
+    if (stopped) return;
+    stopped = true;
     clearInterval(ping);
     unsubscribe();
     stopGzip();

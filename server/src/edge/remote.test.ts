@@ -271,7 +271,7 @@ test("writeRemoteFileInPlace 通过 stdin 原地 cat >，不换 inode", () => {
   assert.ok(remoteScript(calls[0]!).includes(registry.vps.caddyfile));
 });
 
-test("caddyValidateCandidate：可写目录、候选名、stdin 内容、清理命令", () => {
+test("caddyValidateCandidate：可写目录、随机候选目录、stdin 内容、清理命令", () => {
   const registry = baseRegistry();
   const content = "candidate\n";
   const { runner, calls } = fakeRunner(() => ({}));
@@ -279,15 +279,25 @@ test("caddyValidateCandidate：可写目录、候选名、stdin 内容、清理�
 
   assert.equal(result.fallback, false);
   assert.equal(result.candidateDir, path.posix.dirname(registry.vps.caddyfileContainer));
-  assert.equal(result.candidate, `${result.candidateDir}/.qubius-candidate-job-1`);
+  // 候选放在一次性随机子目录里，避免共享目录下被预置同名文件/symlink。
+  assert.ok(result.candidate.startsWith(`${result.candidateDir}/.qubius-candidate-job-1-`));
+  assert.match(result.candidate, /[0-9a-f-]{36}\/Caddyfile$/);
+  const folder = path.posix.dirname(result.candidate);
   assert.equal(calls.length, 2); // probe + validate
   assert.match(remoteScript(calls[0]!), /test -d .* && test -w/);
   const script = remoteScript(calls[1]!);
   assert.match(script, /docker exec -i 'example-caddy' sh -c '/);
-  assert.match(script, /umask 077; cat > '.*\.qubius-candidate-job-1'/);
-  assert.match(script, /caddy validate --config .*\.qubius-candidate-job-1.* --adapter caddyfile/);
-  assert.match(script, /rc=\$\?; rm -f .*\.qubius-candidate-job-1.*; exit \$rc/);
+  // 内层脚本通过 shellQuote 传入，单引号会被转义成 '\''；还原后再断言完整命令。
+  const inner = script.replace(/'\\''/g, "'");
+  assert.ok(inner.includes(`umask 077; mkdir -m 700 '${folder}'`));
+  assert.ok(inner.includes(`cat > '${result.candidate}'`));
+  assert.ok(inner.includes(`caddy validate --config '${result.candidate}' --adapter caddyfile`));
+  assert.ok(inner.includes(`rc=$?; rm -rf '${folder}'; exit $rc`));
   assert.equal(calls[1]!.input, content);
+
+  // 每次调用使用不同的随机目录，不能复用可预测的名字。
+  const again = caddyValidateCandidate(registry, content, "job-1", { runner });
+  assert.notEqual(again.candidate, result.candidate);
 });
 
 test("caddyValidateCandidate：目录不可写回退 /tmp 并注明", () => {
@@ -299,8 +309,8 @@ test("caddyValidateCandidate：目录不可写回退 /tmp 并注明", () => {
   const result = caddyValidateCandidate(registry, "x\n", "job-2", { runner });
   assert.equal(result.fallback, true);
   assert.equal(result.candidateDir, "/tmp");
-  assert.equal(result.candidate, "/tmp/.qubius-candidate-job-2");
-  assert.ok(remoteScript(calls[1]!).includes("/tmp/.qubius-candidate-job-2"));
+  assert.ok(result.candidate.startsWith("/tmp/.qubius-candidate-job-2-"));
+  assert.ok(remoteScript(calls[1]!).includes(result.candidate));
 });
 
 test("caddyValidateCandidate：checkWritable=false 时跳过探测", () => {

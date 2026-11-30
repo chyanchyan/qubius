@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   createDraftStore,
+  DRAFT_TTL_MS,
   hasDraftContent,
   parseDraft,
   projectDraftKey,
@@ -62,7 +63,7 @@ test("脏文本附件逐条丢弃，不影响其余内容", () => {
 
 test("存取和清除使用同一份存储；空草稿视为清除", () => {
   const storage = fakeStorage();
-  const store = createDraftStore(storage);
+  const store = createDraftStore(storage, () => draft.savedAt);
   const key = sessionDraftKey("s1");
   assert.equal(store.save(key, draft), true);
   assert.deepEqual(store.load(key), draft);
@@ -81,6 +82,36 @@ test("损坏的已存草稿会被清理，避免每次进入页面都反复解�
   const store = createDraftStore(storage);
   assert.equal(store.load(key), null);
   assert.equal(storage.data.has(key), false);
+});
+
+test("超过大小上限的草稿保存失败，同时删除旧草稿避免恢复更旧内容", () => {
+  const storage = fakeStorage();
+  const key = sessionDraftKey("big");
+  const store = createDraftStore(storage, () => draft.savedAt);
+  assert.equal(store.save(key, draft), true);
+  const huge: Draft = { text: "x".repeat(1_000_001), texts: [], savedAt: draft.savedAt };
+  assert.equal(store.save(key, huge), false);
+  assert.equal(storage.data.has(key), false);
+  assert.equal(store.load(key), null);
+});
+
+test("读取时丢弃过期草稿并从存储删除", () => {
+  const storage = fakeStorage();
+  const key = projectDraftKey("old");
+  const savedAt = 1_700_000_000_000;
+  storage.data.set(key, serializeDraft({ ...draft, savedAt: savedAt - DRAFT_TTL_MS - 1 }));
+  const store = createDraftStore(storage, () => savedAt);
+  assert.equal(store.load(key), null);
+  assert.equal(storage.data.has(key), false);
+});
+
+test("未过期（含正好到期）的草稿正常读取", () => {
+  const savedAt = 1_700_000_000_000;
+  const storage = fakeStorage();
+  const key = projectDraftKey("fresh");
+  const store = createDraftStore(storage, () => savedAt + DRAFT_TTL_MS);
+  assert.equal(store.save(key, { ...draft, savedAt }), true);
+  assert.deepEqual(store.load(key), { ...draft, savedAt });
 });
 
 test("存储抛错时保存失败但不抛出", () => {

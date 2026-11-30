@@ -9,13 +9,24 @@ test("inline：图片 data: 和 blob: 直接显示", () => {
   assert.equal(classifyImageSrc("blob:https://example.com/1234"), "inline");
 });
 
-test("inline：相对路径直接显示（含 /x，但不含 //host）", () => {
-  assert.equal(classifyImageSrc("foo.png"), "inline");
-  assert.equal(classifyImageSrc("./x.png"), "inline");
-  assert.equal(classifyImageSrc("../x"), "inline");
-  assert.equal(classifyImageSrc("/x"), "inline");
-  assert.equal(classifyImageSrc("images/a b.png"), "inline");
-  assert.equal(classifyImageSrc("  ./spaced.png  "), "inline");
+test("inline：只有会话图片路由的同源地址直接显示", () => {
+  assert.equal(classifyImageSrc("/api/sessions/abc/images/img-1"), "inline");
+  assert.equal(classifyImageSrc("/api/sessions/abc/images/img-1?download=1"), "inline");
+  assert.equal(classifyImageSrc("  /api/sessions/abc/images/img-1  "), "inline");
+});
+
+test("external：其它同源相对路径点击后才加载，避免自动请求不结束的 SSE", () => {
+  assert.equal(classifyImageSrc("/api/events"), "external");
+  assert.equal(classifyImageSrc("/api/sessions/abc/events"), "external");
+  assert.equal(classifyImageSrc("/api/sessions/abc/images"), "external");
+  assert.equal(classifyImageSrc("/api/sessions/abc/images/"), "external");
+  assert.equal(classifyImageSrc("/api/sessions/abc/images/img-1/extra"), "external");
+  assert.equal(classifyImageSrc("foo.png"), "external");
+  assert.equal(classifyImageSrc("./x.png"), "external");
+  assert.equal(classifyImageSrc("../x"), "external");
+  assert.equal(classifyImageSrc("/x"), "external");
+  assert.equal(classifyImageSrc("images/a b.png"), "external");
+  assert.equal(classifyImageSrc("  ./spaced.png  "), "external");
 });
 
 test("external：http(s) 与协议相对地址需要点击加载", () => {

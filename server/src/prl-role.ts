@@ -274,15 +274,32 @@ export interface RoleVerdict {
   issues: string;
 }
 
-const VERDICT_RE = /结论\s*[：:]\s*(PASS|CHANGES|通过|需要修改|需要改动)/gi;
-
-/** 解析审核回复的裁定；取最后一次出现的结论。 */
+/**
+ * 解析审核回复最后一条有效行的裁定；没有找到裁定行时按未通过处理（宁可多修一轮）。
+ *
+ * 只锚定最后一行，避免把正文/diff 里引用的旧「结论：PASS」当成最终结论；
+ * 跳过空行和只有代码围栏/分隔线的尾行，兼容模型在结论后补闭合围栏。
+ * 与 prl-consult.ts 的 parsePrlVerdict 保持同样的末行锚定策略。
+ */
 export function parseRoleVerdict(text: string): RoleVerdict {
-  const matches = [...text.matchAll(VERDICT_RE)];
-  const last = matches[matches.length - 1];
+  const fenceOrRule = /^(?:`{3,}|~{3,}|-{3,}|\*{3,}|_{3,})$/;
+  let lastLine = "";
+  const lines = text.split(/\r?\n/);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const trimmed = lines[index]!.trim();
+    if (!trimmed) continue;
+    // 模型偶尔会用 **结论：PASS** 这类 Markdown 包裹；剥掉常见包裹符号再匹配。
+    const unwrapped = trimmed.replace(/^[*_`\s]+/, "").replace(/[*_`\s]+$/, "");
+    if (fenceOrRule.test(trimmed) || fenceOrRule.test(unwrapped)) continue;
+    lastLine = unwrapped;
+    break;
+  }
   const issues = clip(text.trim(), 8_000);
-  if (!last) return { pass: false, unknown: true, issues };
-  const value = last[1]!.toLowerCase();
+  const match = /^结论\s*[：:]\s*(PASS|CHANGES_REQUESTED|CHANGES|通过|需要修改|需要改动)$/i.exec(
+    lastLine,
+  );
+  if (!match) return { pass: false, unknown: true, issues };
+  const value = match[1]!.toLowerCase();
   return { pass: value === "pass" || value === "通过", unknown: false, issues };
 }
 

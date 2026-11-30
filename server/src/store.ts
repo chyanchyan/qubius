@@ -160,6 +160,12 @@ type Listener = (session: SessionEvent) => void;
 const PERSIST_DEBOUNCE_MS = 1_000;
 /** 流式输出期间防抖会被不断重置；最多等这么久必须强制落盘一次。 */
 const PERSIST_MAX_WAIT_MS = 5_000;
+/** 落盘失败后的首次重试延迟；连续失败按指数退避。 */
+const PERSIST_RETRY_BASE_MS = 1_000;
+/** 退避上限：ENOSPC/EIO 持续存在时也不要无限拉长，更不能热循环。 */
+const PERSIST_RETRY_MAX_MS = 30_000;
+/** 摘要/列表/Board 帧里每类最多保留多少条已结束条目（运行中的永远保留）。 */
+const MAX_ENDED_IN_SUMMARY = 20;
 
 /**
  * 搜索时需要的小写正文按消息对象缓存。消息对象不可变替换，替换后旧对象
@@ -167,7 +173,8 @@ const PERSIST_MAX_WAIT_MS = 5_000;
  */
 const loweredText = new WeakMap<TranscriptItem, string>();
 
-function toLowerText(item: TranscriptItem): string {
+/** 消息正文的小写缓存；跨会话搜索（session-memory）也复用它，避免重复小写。 */
+export function toLowerText(item: TranscriptItem): string {
   const cached = loweredText.get(item);
   if (cached !== undefined) return cached;
   const lower = item.text.toLowerCase();
@@ -198,6 +205,10 @@ export class Store {
   private subagentStreams = new Set<string>();
   /** 最近一次落盘失败的会话，供 flush() 重试/上报。 */
   private failures = new Map<string, Error>();
+  /** 连续落盘失败次数，用于计算退避重试的延迟；成功后清零。 */
+  private retryAttempts = new Map<string, number>();
+  /** 等待中的退避重试定时器；成功落盘或删除会话时取消。 */
+  private retryTimers = new Map<string, NodeJS.Timeout>();
   private emitTimers = new Map<string, NodeJS.Timeout>();
   private lastEmitAt = new Map<string, number>();
   /**
@@ -266,6 +277,13 @@ export class Store {
       }
       try {
         const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as SessionCore;
+        // 文件名就是会话 id；内容缺失或对不上（例如空对象 {}）时按损坏跳过。
+        // 否则会以 undefined 为键载入，后续修复落盘还会多出 undefined.json。
+        const expectedId = name.slice(0, -".json".length);
+        if (!parsed || typeof parsed.id !== "string" || !parsed.id || parsed.id !== expectedId) {
+          console.warn(`[store] 跳过 id 与文件名不一致的会话文件 ${name}`);
+          continue;
+        }
         const recovered = recover(parsed);
         this.sessions.set(parsed.id, recovered);
         this.seenSets.set(parsed.id, new Set(recovered.seen));
@@ -323,12 +341,12 @@ export class Store {
   list(projectId?: string): SessionSummary[] {
     return this.sortedForList()
       .filter((session) => !projectId || session.projectId === projectId)
-      .map((session) => this.summaryOf(session, false));
+      .map((session) => this.summaryOf(session, false, true));
   }
 
   /** 所有项目的会话：置顶优先，其余按创建时间倒序。 */
   listAll(): SessionEvent[] {
-    return this.sortedForList().map((session) => this.summaryOf(session, false));
+    return this.sortedForList().map((session) => this.summaryOf(session, false, true));
   }
 
   /** 进行中（排队/运行/等确认）的会话数；重启服务会中断它们。 */
@@ -355,7 +373,7 @@ export class Store {
           (item.role === "user" || item.role === "assistant" || item.role === "tool")
           && typeof item.text === "string"
           && toLowerText(item).includes(needle)))
-      .map((session) => this.summaryOf(session, false));
+      .map((session) => this.summaryOf(session, false, true));
   }
 
   /** 置顶在前，其余 createdAt 降序（相同时间保持插入顺序）。 */
@@ -432,8 +450,16 @@ export class Store {
    * 会话摘要；额外带上内存中的实时输出速度。速度只用于顶栏显示，
    * 不落盘、不参与归档与恢复，取整后省略 0 值。
    */
-  private summaryOf(session: SessionCore, detail: boolean): SessionSummary {
+  private summaryOf(session: SessionCore, detail: boolean, compact = false): SessionSummary {
     const summary = toSummary(session, detail);
+    if (compact) {
+      // 只有列表/Board 广播帧做裁剪：长会话积累的历史子任务/后台命令会无限
+      // 撑大每次广播。详情读取（summary(id, true)/detailSummary/detailSlice）
+      // 必须保留完整历史，否则前端“显示更早/全部”和 workflow-progress 统计
+      // 会永久丢数据；落盘和归档同样保留完整数组。
+      summary.subagents = capEndedInSummary(summary.subagents);
+      if (summary.backgroundTasks) summary.backgroundTasks = capEndedInSummary(summary.backgroundTasks);
+    }
     const tokensPerSecond = Math.round(this.tokenRates.get(session.id)?.rate() ?? 0);
     if (tokensPerSecond > 0) summary.tokensPerSecond = tokensPerSecond;
     return summary;
@@ -2051,7 +2077,7 @@ export class Store {
     this.tokenRates.delete(id);
     this.subagentOutputAt.delete(id);
     this.subagentStreams.delete(id);
-    this.failures.delete(id);
+    this.clearRetry(id);
     const emitTimer = this.emitTimers.get(id);
     if (emitTimer) clearTimeout(emitTimer);
     this.emitTimers.delete(id);
@@ -2087,6 +2113,9 @@ export class Store {
       clearTimeout(this.scheduler);
       this.scheduler = undefined;
     }
+    // 退避重试由本次 flush 统一强制触发，先取消等待中的定时器，避免重复写。
+    for (const timer of this.retryTimers.values()) clearTimeout(timer);
+    this.retryTimers.clear();
     for (const id of [...this.dirty]) this.drain(id);
     await this.waitForWrites();
     // 落盘失败的会话做一次有界重试；仍失败则让调用方看到。
@@ -2237,12 +2266,17 @@ export class Store {
     this.pending.delete(id);
     const task = this.persistAsync(session)
       .then(() => {
-        this.failures.delete(id);
+        this.clearRetry(id);
       })
       .catch((error) => {
+        // 会话已被删除：在途写自行清理，不再记录失败或安排重试。
+        if (!this.sessions.has(id)) return;
         // 记住失败，flush() 会重试并上报；内存中的会话不受影响。
         this.failures.set(id, error instanceof Error ? error : new Error(String(error)));
         console.error(`[store] 保存对话失败 ${id}:`, error);
+        // 短暂磁盘错误（ENOSPC/EIO）过一会往往能恢复；不自动重排的话，
+        // 最新状态会一直只在内存里，直到下一次变更或退出。
+        this.scheduleRetry(id);
       })
       .finally(() => {
         this.writes.delete(id);
@@ -2250,6 +2284,41 @@ export class Store {
         else this.settleFlush();
       });
     this.writes.set(id, task);
+  }
+
+  /** 落盘成功：清掉失败记录，并取消还在等待的退避重试。 */
+  private clearRetry(id: string): void {
+    this.failures.delete(id);
+    this.retryAttempts.delete(id);
+    const timer = this.retryTimers.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      this.retryTimers.delete(id);
+    }
+  }
+
+  /**
+   * 落盘失败后延迟重排，按连续失败次数指数退避（1s、2s、4s…，封顶 30s）。
+   *
+   * 已有新的待写快照（pending/dirty）时不再额外排：那次写会带上最新状态，
+   * 如果它也失败会重新排；这样不会在 ENOSPC 时把同一快照写成热循环。
+   */
+  private scheduleRetry(id: string): void {
+    if (!this.sessions.has(id) || this.pending.has(id) || this.dirty.has(id)) return;
+    const previous = this.retryTimers.get(id);
+    if (previous) clearTimeout(previous);
+    const attempts = (this.retryAttempts.get(id) ?? 0) + 1;
+    this.retryAttempts.set(id, attempts);
+    const wait = Math.min(PERSIST_RETRY_MAX_MS, PERSIST_RETRY_BASE_MS * 2 ** (attempts - 1));
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(id);
+      // 期间可能已由其它路径写成功，或会话已被删除；在途写也以最新快照为准。
+      if (!this.failures.has(id) || !this.sessions.has(id) || this.writes.has(id)) return;
+      this.markDirty(id);
+    }, wait);
+    // 重试不应阻止进程退出；flush() 会强制再试并上报。
+    timer.unref?.();
+    this.retryTimers.set(id, timer);
   }
 
   private async persistAsync(session: SessionCore): Promise<void> {
@@ -2271,13 +2340,22 @@ export class Store {
     const tmp = `${file}.${process.pid}.${++this.writeSeq}.tmp`;
     await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
     try {
-      await fs.promises.writeFile(tmp, data, { encoding: "utf8", mode: 0o600 });
+      // 先写 tmp 并 fsync，再 rename：rename 本身是原子的，但如果页缓存没落盘，
+      // 断电后可能留下一个空文件把上一份完好的会话覆盖掉（load 会当损坏跳过）。
+      const handle = await fs.promises.open(tmp, "w", 0o600);
+      try {
+        await handle.writeFile(data, "utf8");
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
       // 写期间会话可能已被删除：不要用 rename 把它“复活”。
       if (!this.sessions.has(session.id)) {
         await fs.promises.rm(tmp, { force: true });
         return;
       }
       await fs.promises.rename(tmp, file);
+      await syncDir(dir);
       // remove() 可能恰好发生在 rename 进行时，补一次清理。
       if (!this.sessions.has(session.id)) {
         await fs.promises.rm(file, { force: true });
@@ -2298,11 +2376,11 @@ export class Store {
   private emit(session: SessionCore): void {
     // 事件只带 summary：大对话的 messages 全量复制很贵，订阅方需要时再 summary(id, true)。
     const summary: SessionEvent = {
-      ...this.summaryOf(session, false),
+      ...this.summaryOf(session, false, true),
       turnEnd: this.turnEnds.get(session.id) ?? 0,
       lastResult: session.lastResult,
     };
-    for (const listener of this.listeners) listener(summary);
+    for (const listener of this.listeners) this.notifyListener(listener, summary);
   }
 
   private emitRemoved(id: string): void {
@@ -2329,7 +2407,33 @@ export class Store {
       updatedAt: "",
       removed: true,
     };
-    for (const listener of this.listeners) listener(tombstone);
+    for (const listener of this.listeners) this.notifyListener(listener, tombstone);
+  }
+
+  /**
+   * 单个监听器抛错不能沿 commit/删除路径冒泡：那会把正在运行的轮次 fail 掉，
+   * 也会让排在其后的订阅者收不到这次事件。只记录日志，继续通知其他人。
+   */
+  private notifyListener(listener: Listener, event: SessionEvent): void {
+    try {
+      listener(event);
+    } catch (error) {
+      console.error(`[store] 会话事件监听器失败 ${event.id}:`, error);
+    }
+  }
+}
+
+/** 尽力 fsync 目录，让 rename 本身也落盘；部分平台/文件系统不支持，失败忽略。 */
+async function syncDir(dir: string): Promise<void> {
+  try {
+    const handle = await fs.promises.open(dir, "r");
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    // 目录 fsync 只是耐久性增强，不影响本次落盘结果。
   }
 }
 
@@ -2916,6 +3020,44 @@ export function toSummary(session: SessionCore, detail: boolean): SessionSummary
   }
   if (detail) summary.messages = session.messages.map(strip);
   return summary;
+}
+
+/**
+ * 列表/Board 帧裁剪：运行中的条目全部保留，已结束的按结束时间保留最近
+ * MAX_ENDED_IN_SUMMARY 条；failed 条目无条件保留（失败通知和 TaskRail 的
+ * running→终态切换不能因为裁剪丢失）。
+ *
+ * 不能按数组追加顺序取尾部：先启动、后结束的长任务在数组头部，终态那一帧
+ * 会被误裁，前端观察不到它结束。endedAt 缺失时回退到数组位置（越靠后越新）。
+ * 数组顺序保持不变；无需裁剪时直接复用原数组，避免每次广播都复制。
+ */
+function capEndedInSummary<T extends { status: string; endedAt?: string }>(items: T[]): T[] {
+  let ended = 0;
+  for (const item of items) if (item.status !== "running") ended += 1;
+  if (ended <= MAX_ENDED_IN_SUMMARY) return items;
+  const endedAtMs = (item: T): number | undefined => {
+    const value = typeof item.endedAt === "string" ? Date.parse(item.endedAt) : Number.NaN;
+    return Number.isFinite(value) ? value : undefined;
+  };
+  const recent = new Set<T>();
+  items
+    .map((item, index) => ({ item, index }))
+    .filter(({ item }) => item.status !== "running")
+    .sort((a, b) => {
+      const aAt = endedAtMs(a.item);
+      const bAt = endedAtMs(b.item);
+      // 有结束时间的按时间倒序（相同时间按位置，后出现的更新），并且统一排在
+      // 缺失结束时间的条目前面；缺失的之间按位置回退。这样比较关系可传递，
+      // 不会把刚结束的条目误当成最旧。
+      if (aAt !== undefined && bAt !== undefined) return bAt - aAt || b.index - a.index;
+      if (aAt !== undefined) return -1;
+      if (bAt !== undefined) return 1;
+      return b.index - a.index;
+    })
+    .slice(0, MAX_ENDED_IN_SUMMARY)
+    .forEach(({ item }) => recent.add(item));
+  return items.filter((item) =>
+    item.status === "running" || item.status === "failed" || recent.has(item));
 }
 
 /** 列表帧用的 roleRun：把较长的单元文本裁到 200 字，避免 SSE 体积随运行增长。 */

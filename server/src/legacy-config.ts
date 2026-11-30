@@ -95,8 +95,22 @@ function nonEmpty(value: string | undefined): string | undefined {
   return trimmed ? trimmed : undefined;
 }
 
+/**
+ * 解析符号链接后用于比较的绝对路径。
+ * 旧配置目录常被做成兼容链接（如 ~/.config/qoder -> ~/.config/qubius），
+ * 只做 path.resolve 会把它当成另一个目录，迁移时可能顺着链接删掉当前配置。
+ * 路径不存在（例如 env 里指向的路径还没创建）时退回 resolve。
+ */
+function realPath(target: string): string {
+  try {
+    return fs.realpathSync.native(target);
+  } catch {
+    return path.resolve(target);
+  }
+}
+
 function pathKey(target: string, platform: NodeJS.Platform): string {
-  const resolved = path.resolve(target);
+  const resolved = realPath(target);
   return platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
@@ -564,8 +578,24 @@ export function migrateLegacyConfig(options: {
   const deleted: string[] = [];
   const failures: string[] = [];
   for (const file of planned) {
+    const sourceFile = path.join(candidate.path, file.name);
+    const targetFile = path.join(targetDir, file.name);
     try {
-      fs.unlinkSync(path.join(candidate.path, file.name));
+      // 删除前确认源和目标不是同一个文件：符号链接目录或硬链接都可能让
+      // unlink 源文件等于删掉当前配置目录里的文件。
+      // FAT/exFAT/部分网络盘不提供 inode（ino 为 0），此时不能按 ino 判定
+      // 同一文件，否则普通迁移会全部跳过删除。
+      const sourceStat = fs.statSync(sourceFile);
+      const targetStat = fs.statSync(targetFile);
+      const sameFile = sourceStat.ino !== 0
+        && targetStat.ino !== 0
+        && sourceStat.dev === targetStat.dev
+        && sourceStat.ino === targetStat.ino;
+      if (sameFile) {
+        failures.push(file.name);
+        continue;
+      }
+      fs.unlinkSync(sourceFile);
       deleted.push(file.name);
     } catch {
       failures.push(file.name);

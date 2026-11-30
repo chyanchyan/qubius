@@ -170,6 +170,11 @@ const MAX_BUFFERED_PROMPTS = 20;
 const MAX_WAITING_SESSIONS = 200;
 /** stop/delete 等待 run 收尾的上限；SDK 卡死时不能永久悬挂。 */
 const STOP_TIMEOUT_MS = 30_000;
+/**
+ * 退出时等待在跑 run/标题任务收尾的上限。index.ts 会在 10 秒后强制退出，
+ * 无界等待会让随后的 store.flush() 永远轮不到，未落盘状态反而丢失。
+ */
+const SHUTDOWN_RUN_TIMEOUT_MS = 5_000;
 
 export interface Approval {
   behavior: "allow" | "deny";
@@ -287,10 +292,21 @@ export type SubmitCheck =
   | { ok: true }
   | { ok: false; status: number; error: string };
 
+/**
+ * 一次等待中的确认。同一会话的确认按 FIFO 排队：只有队首会写进
+ * store.pending 并计审批超时，排队期间不算超时。
+ */
 interface Waiter {
   requestId: string;
+  /** 队首时展示的确认；接棒时会补上从当时起算的 expiresAt。 */
+  pending: PendingRequest;
   resolve: (approval: Approval) => void;
   reject: (error: Error) => void;
+  settled: boolean;
+  /** 只有成为队首后才存在的审批超时定时器。 */
+  timer?: ReturnType<typeof setTimeout>;
+  signal: AbortSignal;
+  onAbort: () => void;
 }
 
 /** 发给 SDK 的一条用户消息。图片用 base64，只在这一轮里用。 */
@@ -544,7 +560,18 @@ type QueueItem = QueuedPrompt & { deferred: boolean };
 export class PromptQueue {
   private items: QueueItem[] = [];
   private waiters: Array<() => void> = [];
+  /**
+   * 是否已经有消息被 agent 取走过。run 在消费前同步失败（例如接口被删、
+   * key 被清空）时队列里还是完整的一批消息，finally 据此避免原样重新入队，
+   * 否则 schedule() 会立刻再启动同一个 run，形成无间隔的热循环。
+   */
+  private tookMessage = false;
   closed = false;
+
+  /** 这个队列是否已经有过消息真正交给 agent。 */
+  get consumed(): boolean {
+    return this.tookMessage;
+  }
 
   /**
    * shouldRestart 返回 true 时停止消费，让 start() 用新配置重启 query。
@@ -652,6 +679,9 @@ export class PromptQueue {
       if (this.shouldRestart?.()) return;
       const [item] = this.items.splice(index, 1);
       if (!item) continue;
+      // 已经离开队列、即将交给 agent：即使随后的 prepare 抛错，这条消息也
+      // 算被消费过，finally 不能再把它当作「消费前的失败」处理。
+      this.tookMessage = true;
       // 显式选择优先；没有显式字段时再看正文末尾的 token。消费时解析，
       // 排队期间不能提前生效。
       const skill = item.workflow ?? detectWorkflowSkill(item.text) ?? undefined;
@@ -701,7 +731,11 @@ export class Runtime {
   private startingDiscussions = new Set<string>();
   /** 启动时已开启 enableFileCheckpointing 的会话；只有这些会话能回滚文件。 */
   private checkpointed = new Set<string>();
-  private waiters = new Map<string, Waiter>();
+  /**
+   * 每个会话的确认等待队列（FIFO）。并行子 agent 可能同时请求确认，
+   * 只有队首会展示在 store.pending 上；旧请求不会被新请求挤掉。
+   */
+  private waiters = new Map<string, Waiter[]>();
   private releasing = new Set<string>();
   /** stop 超时后仍未收尾的僵尸 run；在新 run 启动前保持阻塞。 */
   private zombies = new Set<string>();
@@ -728,6 +762,8 @@ export class Runtime {
   private shutdownPromise: Promise<void> | null = null;
   /** 当前生效的确认超时（毫秒）；设置页保存后由 setApprovalTimeoutMinutes 即时更新。 */
   private approvalTimeoutMs: number;
+  /** 退出时等待 run/标题任务收尾的上限（毫秒）。 */
+  private readonly shutdownTimeoutMs: number;
   /** prl 轮次的触发消息；按 workflow.startedAt 区分，插话不覆盖，作为补充要求追加。 */
   private prlRequests = new Map<
     string,
@@ -760,6 +796,8 @@ export class Runtime {
       secrets: () => string[];
       /** 等待确认的超时时间，默认 10 分钟；0 表示一直等，不显示倒计时也不自动拒绝。 */
       approvalTimeoutMinutes?: number;
+      /** 退出时等待 run/标题任务收尾的上限（毫秒）；缺省用 SHUTDOWN_RUN_TIMEOUT_MS。 */
+      shutdownTimeoutMs?: number;
       /**
        * 技能开关：按项目返回应启用的 SDK 技能名；undefined 表示沿用 SDK 默认。
        * version 在开关变化时递增，用于让进行中的会话在下一轮重启 query。
@@ -828,6 +866,7 @@ export class Runtime {
   ) {
     const minutes = deps.approvalTimeoutMinutes ?? DEFAULT_APPROVAL_TIMEOUT_MINUTES;
     this.approvalTimeoutMs = minutes * 60_000;
+    this.shutdownTimeoutMs = deps.shutdownTimeoutMs ?? SHUTDOWN_RUN_TIMEOUT_MS;
     this.maxConcurrent = deps.maxConcurrent;
   }
 
@@ -979,6 +1018,9 @@ export class Runtime {
       this.runs.set(id, run);
     } finally {
       this.startingDiscussions.delete(id);
+      // 准备期间被 schedule() 挡回的普通消息要在这里重新有机会启动：
+      // 成功时 discussions 已占位，schedule() 会继续挡住；失败时则恢复排队。
+      this.schedule();
     }
   }
 
@@ -1071,6 +1113,9 @@ export class Runtime {
       this.runs.set(id, run);
     } finally {
       this.startingRoleRuns.delete(id);
+      // 准备期间被 schedule() 挡回的普通消息要在这里重新有机会启动：
+      // 成功时 roleRuns 已占位，schedule() 会继续挡住；失败时则恢复排队。
+      this.schedule();
     }
   }
 
@@ -1659,8 +1704,12 @@ export class Runtime {
     if (this.zombies.has(id)) return { ok: false, status: 409, error: "对话进程卡住，正在清理" };
     if (this.stopping.has(id)) return { ok: false, status: 409, error: "对话正在停止" };
     if (!this.store.get(id)) return { ok: false, status: 404, error: "找不到对话" };
-    // 角色团队运行（或准备启动）期间不能再往同一会话提交普通消息：
-    // 那会另起一个 SDK run，和角色团队的执行者同时改同一个工作区。
+    // 讨论运行（或准备启动）期间不能再往同一会话提交普通消息：讨论占用
+    // 同一个 active 槽但不走 SDK 队列，另起 run 会覆盖 aborters/runs，
+    // 让 stop() 停不掉讨论。角色团队同理。
+    if (this.discussions.has(id) || this.startingDiscussions.has(id)) {
+      return { ok: false, status: 409, error: "讨论正在启动或运行，等讨论结束后再发消息" };
+    }
     if (this.roleRuns.has(id) || this.startingRoleRuns.has(id)) {
       return { ok: false, status: 409, error: "角色团队正在运行，等它结束后再发消息" };
     }
@@ -2032,10 +2081,12 @@ export class Runtime {
     ) {
       throw new Error("需要展开完整输入后才能允许");
     }
-    const waiter = this.waiters.get(id);
+    // 只允许回答队首：排在后面的确认等前一个结束后才会成为 pending。
+    const waiter = this.waiters.get(id)?.[0];
     if (!waiter || waiter.requestId !== requestId) throw new Error("没有等待中的确认");
-    this.waiters.delete(id);
-    this.store.clearPending(id);
+    // 先让队首离开队列并让下一个接棒，再放行本次确认。
+    const removed = this.detachWaiter(id, waiter);
+    if (!removed) throw new Error("没有等待中的确认");
     waiter.resolve(approval);
   }
 
@@ -2116,12 +2167,14 @@ export class Runtime {
     if (session && isActivePhase(session.phase)) this.store.stop(id, "已停止");
   }
 
-  /** 删除会话时清掉它记住的放行、prl 原始请求快照、单元文件归属和咨询等待栈。 */
+  /** 删除会话时清掉它记住的放行、prl 原始请求快照、单元文件归属、咨询等待栈和补回滚标记缓存。 */
   forgetApprovals(id: string): void {
     clearRemembered(this.remembered, id);
     this.prlRequests.delete(id);
     this.prlUnitFiles.delete(id);
     this.consultPlanning.delete(id);
+    // 会话已经删除：补回滚标记的失败指纹不能留在运行时里。
+    this.repairAttempts.delete(id);
   }
 
   /** 收到退出信号后立即停止接收新工作，具体清理由 shutdown() 完成。 */
@@ -2150,7 +2203,21 @@ export class Runtime {
     for (const abort of this.titleAborts.values()) abort.abort();
     for (const id of [...this.waiters.keys()]) this.rejectWaiter(id, new Error("服务正在退出"));
     // 等所有在跑的 start() 收尾（它们会按 abort 状态调用 store.stop 或 store.fail 结束进行中的轮次）。
-    await Promise.allSettled([...this.runs.values(), ...this.titleJobs.values()]);
+    // SDK 或子进程可能卡死：index.ts 10 秒后会强制退出，这里若无界等待就永远
+    // 走不到 flush，未落盘的状态会丢。给等待加有界超时；正常退出仍会完整等
+    // 所有任务收尾，只有卡死的 run 才会被放弃（其内存状态由下面的 flush 保住）。
+    const finishing = Promise.allSettled([...this.runs.values(), ...this.titleJobs.values()]);
+    let timer: NodeJS.Timeout | undefined;
+    const timedOut = await Promise.race([
+      finishing.then(() => false),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(true), this.shutdownTimeoutMs);
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
+    if (timedOut) {
+      console.error(`[runtime] 退出时仍有任务未收尾（超过 ${this.shutdownTimeoutMs}ms），先落盘已有状态`);
+    }
     // flush() 由并行的 store 改动提供；尚未合并时跳过，保证这里仍可独立编译。
     const store = this.store as Store & { flush?: () => Promise<void> };
     if (typeof store.flush === "function") await store.flush();
@@ -2168,6 +2235,18 @@ export class Runtime {
       }
       if (!this.store.get(id) || this.stopping.has(id)) {
         this.buffered.delete(id);
+        continue;
+      }
+      // 讨论/角色团队运行（或准备启动）期间不能为同一会话另起 SDK run：
+      // 它们只占 active 槽、不走 start()，这里启动会覆盖 aborters/runs 并让
+      // stop() 停不掉原任务。先留在 waiting 里，它们的收尾会再调用 schedule()。
+      if (
+        this.discussions.has(id)
+        || this.startingDiscussions.has(id)
+        || this.roleRuns.has(id)
+        || this.startingRoleRuns.has(id)
+      ) {
+        this.waiting.push(id);
         continue;
       }
       // 上一轮还在收尾的会话不能立刻再起一轮，否则新队列会被旧 finally 清掉；
@@ -2288,6 +2367,9 @@ export class Runtime {
       // query 进程结束（releaseIdle/配置切换/异常/用户停止）时后台 shell 也随之死亡，
       // 不能把 store 里的任务永远留在 running。用户 stop 已先收敛过，这里幂等。
       this.store.stopBackgroundTasks(id, "对话进程已结束");
+      // 这两个标记决定剩余消息是不是正常重排，必须在下面清掉之前记下来。
+      const restarting = this.restarting.has(id);
+      const releasingIdle = this.releasing.has(id);
       this.restarting.delete(id);
       this.runConfigs.delete(id);
       const leftover = queue.drain();
@@ -2301,9 +2383,17 @@ export class Runtime {
       if (leftover.length > 0 && !abort.signal.aborted) {
         // 重启前剩下的消息在前，重启后新提交的消息在后，保持提交顺序。
         this.buffered.set(id, [...leftover, ...(this.buffered.get(id) ?? [])]);
-        if (!this.waiting.includes(id)) this.waiting.push(id);
-        // 因并发槽已满暂时起不来时，会话应显示“排队”而不是已停止。
-        if (this.store.get(id)) this.store.markQueued(id);
+        if (queue.consumed || restarting || releasingIdle) {
+          if (!this.waiting.includes(id)) this.waiting.push(id);
+          // 因并发槽已满暂时起不来时，会话应显示“排队”而不是已停止。
+          if (this.store.get(id)) this.store.markQueued(id);
+        } else {
+          // run 在消费任何消息之前就失败（接口配置被删、key 被清空等）：
+          // 重新排队会立刻启动同一个 run 再失败一次，形成无间隔热循环。
+          // 消息留在 buffered 里（不丢失、排队面板可见），等用户修复后
+          // 再发消息或点“现在发送”时重试；会话已由 catch 落定为 failed。
+          this.waiting = this.waiting.filter((candidate) => candidate !== id);
+        }
       }
       // 本轮在回显前结束（停止/抢占/异常）时补回滚截断点；open 会话时还会再补一次。
       void this.repairForkPoints(id, { force: true }).catch((error) => {
@@ -3023,56 +3113,110 @@ export class Runtime {
     }
   }
 
+  /**
+   * 登记一次确认等待。同一会话的多个确认按 FIFO 排队：只有队首展示在
+   * store.pending 上并从接棒时开始计审批超时；前一个结束（回答、超时或
+   * 中止）后下一个自动接棒。新请求绝不拒绝已经排在前面的确认。
+   */
   private waitApproval(id: string, pending: PendingRequest, signal: AbortSignal): Promise<Approval> {
-    this.rejectWaiter(id, new Error("被新的确认请求替换"));
-    this.store.setPending(id, pending);
     return new Promise((resolve, reject) => {
-      let settled = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const settle = (finish: () => void) => {
-        if (settled) return;
-        settled = true;
-        if (timer) clearTimeout(timer);
-        signal.removeEventListener("abort", onAbort);
-        finish();
+      const waiter: Waiter = {
+        requestId: pending.requestId,
+        pending,
+        resolve,
+        reject,
+        settled: false,
+        signal,
+        onAbort: () => {
+          // 只撤销自己：并行子 agent 共用一个 query 时，别的工具被中止
+          // 不能顺带拒绝这里；整队清理由 rejectWaiter 负责。
+          if (waiter.settled) return;
+          this.detachWaiter(id, waiter);
+          waiter.reject(new Error("已停止"));
+        },
       };
-      const onAbort = () => {
-        this.waiters.delete(id);
-        this.store.clearPending(id);
-        settle(() => reject(new Error("已停止")));
-      };
-      // 用户长时间不回应时自动拒绝，清掉 pending，避免整轮永远挂着。
-      // 超时配置为 0 时一直等待，不启动定时器。
-      if (this.approvalTimeoutMs > 0) {
-        timer = setTimeout(() => {
-          if (this.waiters.get(id)?.requestId !== pending.requestId) return;
-          this.waiters.delete(id);
-          this.store.clearPending(id);
-          settle(() => reject(new ApprovalTimeoutError("确认超时")));
-        }, this.approvalTimeoutMs);
-        timer.unref();
-      }
+      const queue = this.waiters.get(id) ?? [];
+      queue.push(waiter);
+      this.waiters.set(id, queue);
       if (signal.aborted) {
-        onAbort();
+        waiter.onAbort();
         return;
       }
-      signal.addEventListener("abort", onAbort, { once: true });
-      this.waiters.set(id, {
-        requestId: pending.requestId,
-        resolve: (approval) => settle(() => resolve(approval)),
-        reject: (error) => {
-          this.store.clearPending(id);
-          settle(() => reject(error));
-        },
-      });
+      signal.addEventListener("abort", waiter.onAbort, { once: true });
+      // 只有队首才需要展示和计时；排队的等前面结束。
+      if (queue[0] === waiter) this.showApprovalHead(id);
     });
   }
 
+  /** 让当前队首成为 store 展示的确认，并从现在开始计审批超时。 */
+  private showApprovalHead(id: string): void {
+    const head = this.waiters.get(id)?.[0];
+    if (!head) {
+      this.waiters.delete(id);
+      this.store.clearPending(id);
+      return;
+    }
+    // 会话可能已被删除（超时/中止回调晚到）：没有展示对象，整队拒绝，避免悬挂。
+    if (!this.store.get(id)) {
+      this.rejectWaiter(id, new Error("对话已结束"));
+      return;
+    }
+    // 排队期间不计超时：接棒时才写入新的 expiresAt 并启动计时器。
+    head.pending = {
+      ...head.pending,
+      expiresAt: pendingExpiresAt(Date.now(), this.approvalTimeoutMs),
+    };
+    this.store.setPending(id, head.pending);
+    if (!head.timer && this.approvalTimeoutMs > 0) {
+      head.timer = setTimeout(() => {
+        if (head.settled) return;
+        this.detachWaiter(id, head);
+        head.reject(new ApprovalTimeoutError("确认超时"));
+      }, this.approvalTimeoutMs);
+      head.timer.unref();
+    }
+  }
+
+  /**
+   * 从等待队列移除一个确认并清掉它的计时器/中止监听。
+   * 队首离开时让下一个接棒（刷新 store.pending）；返回它原本是否队首。
+   */
+  private detachWaiter(id: string, waiter: Waiter): boolean {
+    if (waiter.settled) return false;
+    waiter.settled = true;
+    if (waiter.timer) {
+      clearTimeout(waiter.timer);
+      waiter.timer = undefined;
+    }
+    waiter.signal.removeEventListener("abort", waiter.onAbort);
+    const queue = this.waiters.get(id);
+    if (!queue) return false;
+    const index = queue.indexOf(waiter);
+    if (index < 0) return false;
+    queue.splice(index, 1);
+    if (queue.length === 0) this.waiters.delete(id);
+    const wasHead = index === 0;
+    // 非队首离开不影响展示，也不能顺带重置队首的超时。
+    if (wasHead) this.showApprovalHead(id);
+    return wasHead;
+  }
+
+  /** 拒绝一个会话当前所有等待中的确认（停止/退出/进程结束）。 */
   private rejectWaiter(id: string, error: Error): void {
-    const waiter = this.waiters.get(id);
-    if (!waiter) return;
+    const queue = this.waiters.get(id);
+    if (!queue || queue.length === 0) {
+      this.waiters.delete(id);
+      return;
+    }
     this.waiters.delete(id);
-    waiter.reject(error);
+    for (const waiter of queue) {
+      if (waiter.settled) continue;
+      waiter.settled = true;
+      if (waiter.timer) clearTimeout(waiter.timer);
+      waiter.signal.removeEventListener("abort", waiter.onAbort);
+      waiter.reject(error);
+    }
+    this.store.clearPending(id);
   }
 
   private releaseIdle(): void {

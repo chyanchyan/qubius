@@ -2637,3 +2637,308 @@ test("updateRunConfig 切换接口后立即刷新 usageReport 归账", async () 
   }
 });
 
+
+test("load 跳过 id 缺失或与文件名不一致的会话文件，不再生成 undefined.json", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  const originalWarn = console.warn;
+  console.warn = () => undefined;
+  try {
+    const dir = sessionsDir(dataDir);
+    fs.mkdirSync(dir, { recursive: true });
+    // 空对象 / id 与文件名不符：都按损坏跳过。
+    fs.writeFileSync(path.join(dir, "s1.json"), "{}");
+    fs.writeFileSync(path.join(dir, "s2.json"), JSON.stringify(minimalSession("other")));
+    fs.writeFileSync(path.join(dir, "s3.json"), JSON.stringify(minimalSession("s3")));
+
+    store = new Store(dataDir);
+    assert.deepEqual(store.listAll().map((item) => item.id), ["s3"]);
+    assert.equal(store.count(), 1);
+    await store.flush();
+    // 损坏文件原样保留，但不能以 undefined 为 id 多写出一份会话。
+    assert.deepEqual(fs.readdirSync(dir).sort(), ["s1.json", "s2.json", "s3.json"]);
+  } finally {
+    console.warn = originalWarn;
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("落盘失败后自动按退避重试，无需新的变更；flush 仍会强制重试", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  const originalRename = fs.promises.rename;
+  const originalError = console.error;
+  let renames = 0;
+  const failTarget = `${path.sep}s1.json`;
+  (fs.promises as unknown as { rename: typeof fs.promises.rename }).rename = (async (
+    from: fs.PathLike,
+    to: fs.PathLike,
+  ) => {
+    if (String(to).endsWith(failTarget)) {
+      renames += 1;
+      if (renames <= 2) {
+        const error = new Error("模拟磁盘错误") as NodeJS.ErrnoException;
+        error.code = "EIO";
+        throw error;
+      }
+    }
+    return originalRename(from, to);
+  }) as typeof fs.promises.rename;
+  console.error = () => undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "第一问"));
+    // flush 先写一次、失败后强制重试一次；两次都失败时把错误抛给调用方。
+    await assert.rejects(store.flush());
+    assert.equal(renames, 2);
+    assert.equal(fs.existsSync(sessionFile(dataDir, "s1")), false);
+
+    // 退避：连续失败两次后下一次要等 2s；短时间内不能立刻重试（防 ENOSPC 热循环）。
+    await delay(300);
+    assert.equal(renames, 2);
+    assert.equal(fs.existsSync(sessionFile(dataDir, "s1")), false);
+
+    // 没有任何新的 commit：等退避定时器自己把最新快照写下去。
+    const deadline = Date.now() + 4_000;
+    while (!fs.existsSync(sessionFile(dataDir, "s1")) && Date.now() < deadline) {
+      await delay(50);
+    }
+    assert.equal(readSession(dataDir, "s1").summary, "第一问");
+    assert.deepEqual(tmpFiles(sessionsDir(dataDir)), []);
+  } finally {
+    (fs.promises as unknown as { rename: typeof fs.promises.rename }).rename = originalRename;
+    console.error = originalError;
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("落盘写临时文件后会先 fsync 再 rename", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  const originalOpen = fs.promises.open;
+  const originalRename = fs.promises.rename;
+  let syncedTmp: string | undefined;
+  let renameSawSyncedTmp = false;
+  const patchedOpen = async (
+    file: fs.PathLike,
+    flags: string | number,
+    mode?: fs.Mode,
+  ): Promise<import("node:fs/promises").FileHandle> => {
+    const handle = await originalOpen(file, flags, mode);
+    if (String(file).endsWith(".tmp")) {
+      const originalSync = handle.sync.bind(handle);
+      handle.sync = async () => {
+        const result = await originalSync();
+        syncedTmp = String(file);
+        return result;
+      };
+    }
+    return handle;
+  };
+  (fs.promises as unknown as { open: typeof patchedOpen }).open = patchedOpen;
+  (fs.promises as unknown as { rename: typeof fs.promises.rename }).rename = (async (
+    from: fs.PathLike,
+    to: fs.PathLike,
+  ) => {
+    // rename 的源文件必须先被 fsync 过，否则断电可能留下空会话文件。
+    if (syncedTmp !== undefined && String(from) === syncedTmp) renameSawSyncedTmp = true;
+    return originalRename(from, to);
+  }) as typeof fs.promises.rename;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "第一问"));
+    await store.flush();
+    assert.equal(syncedTmp !== undefined, true);
+    assert.equal(renameSawSyncedTmp, true);
+  } finally {
+    (fs.promises as unknown as { open: typeof fs.promises.open }).open = originalOpen;
+    (fs.promises as unknown as { rename: typeof fs.promises.rename }).rename = originalRename;
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("监听器抛错不会中断 commit 或影响其它监听器", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  const originalError = console.error;
+  console.error = () => undefined;
+  try {
+    const current = new Store(dataDir);
+    store = current;
+    const events: SessionEvent[] = [];
+    current.subscribe(() => {
+      throw new Error("监听器失败");
+    });
+    current.subscribe((event) => events.push(event));
+
+    assert.doesNotThrow(() => current.create(createInput("s1", "第一问")));
+    assert.deepEqual(events.map((event) => event.id), ["s1"]);
+    assert.equal(current.get("s1")?.summary, "第一问");
+
+    assert.doesNotThrow(() => current.remove("s1"));
+    assert.equal(events.length, 2);
+    assert.equal(events[1]?.removed, true);
+  } finally {
+    console.error = originalError;
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("列表/Board 帧按结束时间裁剪，长任务和失败条目不会丢，详情保持完整", async () => {
+  const dataDir = tempDir();
+  const store = new Store(dataDir);
+  const events: SessionEvent[] = [];
+  store.subscribe((event) => events.push(event));
+  const startTask = (
+    taskId: string,
+    uuid: string,
+    timestamp: string,
+    taskType = "local_agent",
+  ): void => {
+    store.apply("s1", {
+      type: "system",
+      subtype: "task_started",
+      uuid,
+      task_id: taskId,
+      task_type: taskType,
+      description: taskId,
+      timestamp,
+    });
+  };
+  const endTask = (
+    taskId: string,
+    uuid: string,
+    timestamp: string,
+    status = "completed",
+  ): void => {
+    store.apply("s1", {
+      type: "system",
+      subtype: "task_notification",
+      uuid,
+      task_id: taskId,
+      status,
+      summary: "结束",
+      timestamp,
+    });
+  };
+  try {
+    store.create(createInput("s1", "起点"));
+    // 最早启动、最后结束的长任务：数组头部，终态帧必须还能看到它。
+    startTask("long", "long-start", "2026-01-01T00:00:00.000Z");
+    // 很早失败的任务：按结束时间进不了最近 20 条，但 failed 不能被裁掉。
+    startTask("failed", "failed-start", "2026-01-01T00:01:00.000Z");
+    endTask("failed", "failed-end", "2026-01-01T00:02:00.000Z", "failed");
+    for (let index = 0; index < 22; index += 1) {
+      const taskId = `fast-${index}`;
+      const at = new Date(Date.parse("2026-01-01T00:10:00.000Z") + index * 1_000).toISOString();
+      startTask(taskId, `fast-start-${index}`, at);
+      endTask(taskId, `fast-end-${index}`, at);
+    }
+    // 长任务最后结束（按结束时间是最新的之一）。
+    endTask("long", "long-end", "2026-01-01T01:00:00.000Z");
+    // 同一个 taskId 续跑：数组位置没变，但结束时间最新，必须保留。
+    store.apply("s1", {
+      type: "system",
+      subtype: "task_started",
+      uuid: "fast-rerun-start",
+      task_id: "fast-0",
+      task_type: "local_agent",
+      description: "fast-0 再次运行",
+      run_id: "run-2",
+      timestamp: "2026-01-01T02:00:00.000Z",
+    });
+    store.apply("s1", {
+      type: "system",
+      subtype: "task_notification",
+      uuid: "fast-rerun-end",
+      task_id: "fast-0",
+      run_id: "run-2",
+      status: "completed",
+      summary: "再次完成",
+      timestamp: "2026-01-01T03:00:00.000Z",
+    });
+
+    // 详情读取（GET /api/sessions/:id、detailSummary、详情 SSE）保持完整历史。
+    const detail = store.summary("s1", true);
+    assert.equal(detail.subagents.length, 24);
+    assert.equal(store.summary("s1").subagents.length, 24);
+    assert.equal(store.detailSummary("s1").subagents.length, 24);
+    assert.equal(store.detailSlice("s1", 0)?.summary.subagents.length, 24);
+    assert.equal(store.get("s1")?.subagents.length, 24);
+
+    // 列表帧：running 全留、failed 全留、其余按 endedAt 取最近 20。
+    const listed = store.list()[0];
+    assert.ok(listed);
+    assert.equal(listed.subagents.some((item) => item.taskId === "long"), true);
+    assert.equal(listed.subagents.some((item) => item.taskId === "failed"), true);
+    assert.equal(listed.subagents.some((item) => item.taskId === "fast-0"), true);
+    assert.equal(listed.subagents.some((item) => item.taskId === "fast-1"), false);
+    assert.equal(listed.subagents.length, 21);
+    // 进度计数仍按完整历史统计，不受帧裁剪影响。
+    assert.equal(listed.subagentTotal, 24);
+
+    // Board SSE 走真实 emit 路径，终态帧同样能看到长任务、续跑任务和失败条目。
+    await delay(120);
+    const latest = events.filter((event) => event.id === "s1").at(-1);
+    assert.ok(latest);
+    assert.equal(latest.subagents.some((item) => item.taskId === "long"), true);
+    assert.equal(latest.subagents.some((item) => item.taskId === "failed"), true);
+    assert.equal(latest.subagents.some((item) => item.taskId === "fast-0"), true);
+    assert.equal(latest.subagents.some((item) => item.taskId === "fast-1"), false);
+
+    // 后台 shell 任务同样只在列表/Board 帧裁剪，详情仍完整。
+    for (let index = 0; index < 25; index += 1) {
+      const taskId = `bg-${index}`;
+      startTask(taskId, `bg-start-${index}`, "2026-01-01T04:00:00.000Z", "local_bash");
+      endTask(taskId, `bg-end-${index}`, "2026-01-01T04:00:00.000Z");
+    }
+    const listedWithBackground = store.list()[0];
+    assert.ok(listedWithBackground);
+    assert.equal(listedWithBackground.backgroundTasks?.length, 20);
+    assert.equal(listedWithBackground.backgroundTasks?.some((item) => item.taskId === "bg-0"), false);
+    assert.equal(listedWithBackground.backgroundTasks?.some((item) => item.taskId === "bg-24"), true);
+    assert.equal(store.detailSummary("s1").backgroundTasks?.length, 25);
+  } finally {
+    await store.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("删除会话会清掉挂起的退避重试", async () => {
+  const dataDir = tempDir();
+  const originalRename = fs.promises.rename;
+  const originalError = console.error;
+  console.error = () => undefined;
+  (fs.promises as unknown as { rename: typeof fs.promises.rename }).rename = (async () => {
+    throw new Error("模拟磁盘错误");
+  }) as typeof fs.promises.rename;
+  try {
+    const store = new Store(dataDir);
+    const internals = store as unknown as {
+      retryTimers: Map<string, NodeJS.Timeout>;
+      retryAttempts: Map<string, number>;
+      failures: Map<string, Error>;
+    };
+    store.create(createInput("s1", "第一问"));
+    // 等首次写入失败并排上退避重试。
+    const deadline = Date.now() + 2_000;
+    while (internals.retryTimers.size === 0 && Date.now() < deadline) await delay(20);
+    assert.equal(internals.retryTimers.size, 1);
+    assert.equal(internals.retryAttempts.get("s1"), 1);
+
+    store.remove("s1");
+    // 删除后不能留着一个迟到定时器去写已被删除的会话。
+    assert.equal(internals.retryTimers.size, 0);
+    assert.equal(internals.retryAttempts.size, 0);
+    assert.equal(internals.failures.size, 0);
+    assert.equal(fs.existsSync(sessionFile(dataDir, "s1")), false);
+  } finally {
+    (fs.promises as unknown as { rename: typeof fs.promises.rename }).rename = originalRename;
+    console.error = originalError;
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

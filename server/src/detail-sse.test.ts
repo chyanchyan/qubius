@@ -19,7 +19,7 @@ interface Harness {
   close: () => Promise<void>;
 }
 
-async function startHarness(): Promise<Harness> {
+async function startHarness(runtimeOverrides: Partial<Runtime> = {}): Promise<Harness> {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "rc-detail-sse-"));
   const dataDir = path.join(base, "data");
   fs.mkdirSync(dataDir, { recursive: true });
@@ -40,6 +40,7 @@ async function startHarness(): Promise<Harness> {
   const runtime = {
     queueSnapshot: () => [],
     repairForkPoints: async () => {},
+    ...runtimeOverrides,
   } as unknown as Runtime;
   const settings = { current: { effort: "high", providers: [], maxConcurrent: 4 } as StoredSettings };
   const server = createAppServer({
@@ -641,6 +642,43 @@ test("SSE 在客户端接受 gzip 时压缩事件流，帧仍可正常解析", a
     } finally {
       plain.close();
     }
+  } finally {
+    await harness.close();
+  }
+});
+
+test("修复回滚截断点期间客户端断开时，不建立 SSE 订阅和定时器", async () => {
+  let releaseRepair!: () => void;
+  let repairStarted!: () => void;
+  const repairing = new Promise<void>((resolve) => {
+    releaseRepair = resolve;
+  });
+  const started = new Promise<void>((resolve) => {
+    repairStarted = resolve;
+  });
+  const harness = await startHarness({
+    repairForkPoints: async () => {
+      repairStarted();
+      await repairing;
+    },
+  });
+  try {
+    const id = createSession(harness, ["断开"]);
+    const controller = new AbortController();
+    const request = fetch(`${harness.url}/api/events?session=${id}`, {
+      signal: controller.signal,
+    }).catch(() => undefined);
+    await started;
+    // 在 repairForkPoints 还没返回时断开客户端；之后服务端才继续建立 SSE。
+    controller.abort();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    releaseRepair();
+    await request;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    // 修复完成后不能再往 store 订阅，否则 ping 定时器和订阅会永久泄漏。
+    const listeners = (harness.store as unknown as { listeners: Set<unknown> }).listeners;
+    assert.equal(listeners.size, 0);
   } finally {
     await harness.close();
   }

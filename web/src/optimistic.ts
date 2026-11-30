@@ -45,8 +45,9 @@ export function dropOptimistic(session: Session, id: string): Session {
 }
 
 /**
- * 一次发送期间需要记住的信息：临时条目，以及服务端在发送前的消息总数。
- * `baseCount` 用来判断新帧里是否已经包含这条消息（服务端总数涨了即已落库）。
+ * 一次发送期间需要记住的信息：临时条目，以及发送前的消息总数。
+ * `baseCount` 是“发送后新增条目”的起始下标：`historyStart + 本地下标 >=
+ * baseCount` 的条目才可能是这次发送的回执，用来排除历史里的同文本消息。
  */
 export interface OptimisticSend {
   item: Transcript;
@@ -65,19 +66,41 @@ export function beginOptimisticSend(
 }
 
 /**
+ * 服务端记录里是否已经出现这次发送的真实用户条目。
+ *
+ * 不能只看消息总数：运行中插话时，assistant 的流式输出也会让总数增长，
+ * 那时临时条目会被提前删掉，POST 返回后真实条目才出现，界面闪一下。
+ * 客户端 transcript 不含 sdkUuid，按正文 + 图片数匹配；服务端落库前会把
+ * prompt 去掉首尾空白（建会话和发消息都一样），客户端乐观条目保留原始输入，
+ * 所以正文要按 trim 后比较。再加上 `historyStart + index >= baseCount`，
+ * 只认发送之后新增的条目，避免把历史里同样正文的消息（例如重复发“继续”）
+ * 当成回执。
+ */
+function hasConfirmedOptimistic(session: Session, pending: OptimisticSend): boolean {
+  const messages = session.messages ?? [];
+  const start = session.historyStart ?? 0;
+  return messages.some((message, index) => {
+    if (message.role !== "user" || isOptimistic(message)) return false;
+    if (message.text !== pending.item.text.trim()) return false;
+    if ((message.images?.length ?? 0) !== (pending.item.pendingImages?.length ?? 0)) return false;
+    return start + index >= pending.baseCount;
+  });
+}
+
+/**
  * 把服务端数据与在途的乐观消息对齐。
  *
- * - 服务端消息总数已经超过发送前（说明这条已经落库）：删掉本地临时条目，
- *   以服务端条目为准。
- * - 还没超过（帧比 POST 旧）：重新把临时条目接回末尾，避免它被旧帧冲掉。
+ * - 服务端记录里已经出现这条用户消息（见 hasConfirmedOptimistic）：删掉本地
+ *   临时条目，以服务端条目为准。
+ * - 还没出现（帧比 POST 旧，或只是 assistant 输出让计数增长）：重新把临时
+ *   条目接回末尾，避免它被旧帧冲掉。
  */
 export function reconcileOptimistic(
   session: Session,
   pending: OptimisticSend | null,
 ): Session {
   if (!pending) return session;
-  const count = session.messageCount ?? session.messages?.length ?? 0;
-  return count > pending.baseCount
+  return hasConfirmedOptimistic(session, pending)
     ? dropOptimistic(session, pending.item.id)
     : appendOptimistic(session, pending.item);
 }

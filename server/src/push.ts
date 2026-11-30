@@ -65,7 +65,7 @@ export type PushSender = (subscription: PushSubscriptionInput, payload: string) 
 /** 订阅校验失败等用户可修正的错误。 */
 export class PushError extends Error {}
 
-const DEFAULT_VAPID_SUBJECT = "mailto:admin@example.com";
+export const DEFAULT_VAPID_SUBJECT = "mailto:admin@example.com";
 
 /**
  * VAPID subject 告诉推送服务如何联系站点管理员。
@@ -86,6 +86,21 @@ export function vapidSubject(env: NodeJS.ProcessEnv = process.env): string {
     throw new PushError("QUBIUS_VAPID_SUBJECT 不是合法的 URL");
   }
   return subject;
+}
+
+/**
+ * 启动时提醒一次：占位 subject 会让部分推送服务拒绝请求，但不改变默认行为。
+ * 由 index.ts 在创建 PushService 时调用，避免每次发通知都刷日志。
+ */
+export function warnDefaultVapidSubject(
+  env: NodeJS.ProcessEnv = process.env,
+  warn: (message: string) => void = console.warn,
+): void {
+  if (env.QUBIUS_VAPID_SUBJECT?.trim()) return;
+  warn(
+    `[push] 未设置 QUBIUS_VAPID_SUBJECT，使用占位地址 ${DEFAULT_VAPID_SUBJECT}；`
+      + "部分推送服务会拒绝，建议部署时配置真实联系地址（mailto: 或 https://）",
+  );
 }
 
 /**

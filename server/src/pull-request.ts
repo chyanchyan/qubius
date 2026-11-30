@@ -119,9 +119,12 @@ export function parseRemoteHost(remoteUrl: string): string | null {
 /** github.* / gitlab（含自建域名）识别；其它托管平台不支持。 */
 export function detectProvider(host: string | null): "github" | "gitlab" | null {
   if (!host) return null;
-  const value = host.toLowerCase();
+  const value = host.toLowerCase().replace(/\.$/, "");
   if (value === "github.com" || value.startsWith("github.")) return "github";
-  if (value === "gitlab.com" || value.includes("gitlab")) return "gitlab";
+  // 按 `.` 和 `-` 拆域名标签，只认恰好为 gitlab 的标签：notgitlab 不误判，
+  // my-gitlab.example.com / gitlab-ssh.example.com 仍能识别。
+  const labels = value.split(/[.-]/);
+  if (value === "gitlab.com" || labels.includes("gitlab")) return "gitlab";
   return null;
 }
 

@@ -343,7 +343,7 @@ test("apply 成功：写注册表、远端校验/应用、清理 plan/request/�
   assert.equal(state?.planHash, fixture.plan.planHash);
 });
 
-test("apply 失败且远端仍为 old：failed，不覆盖", async () => {
+test("apply 失败且远端仍为 old：failed，不覆盖，并回滚本地注册表", async () => {
   const fixture = setup();
   const remote = fakeRemote({ reads: [fixture.oldRaw, fixture.oldRaw, fixture.oldRaw] });
   const job = await runEdgeJob(
@@ -356,6 +356,23 @@ test("apply 失败且远端仍为 old：failed，不覆盖", async () => {
   assert.equal(
     fs.existsSync(path.join(fixture.configDir, "edge-unknown-job-1.Caddyfile")),
     false,
+  );
+  // 远端分毫未动：注册表必须回滚到计划原文，不能停留在候选内容（含 code.example.com）。
+  assert.equal(
+    fs.readFileSync(fixture.registryPath, "utf8"),
+    fs.readFileSync(path.join(FIXTURE_DIR, "edgectl.yaml"), "utf8"),
+  );
+  assert.doesNotMatch(fs.readFileSync(fixture.registryPath, "utf8"), /code\.example\.com/);
+  // edge.json 记录失败现场：远端仍是 old，备份可用，供 restore 表单预填。
+  const lastFailure = readEdgeState(fixture.configDir)?.lastFailure as
+    | Record<string, unknown>
+    | undefined;
+  assert.equal(lastFailure?.remoteSha, fixture.oldSha);
+  assert.equal(lastFailure?.backup, "edge-backup-job-1.Caddyfile");
+  assert.equal(lastFailure?.backupSha, fixture.oldSha);
+  assert.equal(
+    fs.existsSync(path.join(fixture.configDir, "edge-backup-job-1.Caddyfile")),
+    true,
   );
   // 失败保留 request/plan 供人工重试。
   assert.equal(fs.existsSync(edgePlanFile(fixture.configDir)), true);

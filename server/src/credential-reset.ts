@@ -266,6 +266,15 @@ export function resetLanPassword(options: {
   };
 }
 
+/** 配置文件里是否已经有 authToken 行；有就必须每次重置都同步，否则重启后回退。 */
+function configHasAuthToken(file: string): boolean {
+  try {
+    return /^authToken\s*:/m.test(fs.readFileSync(file, "utf8"));
+  } catch {
+    return false;
+  }
+}
+
 /** 把新令牌写进 config.yaml；仅当前令牌来自配置文件时需要。 */
 function patchConfigAuth(file: string, token: string): void {
   let text: string;
@@ -300,6 +309,11 @@ export function resetAuthToken(options: {
   repoRoot: string;
   env?: NodeJS.ProcessEnv;
   state: AuthTokenState;
+  /**
+   * 实际使用的配置文件路径（`--config` 自定义路径）。缺省按 configDir + 角色推导，
+   * 仅在调用方没有真实路径时使用。
+   */
+  configFile?: string;
 }): ResetAuthTokenResult {
   const env = options.env ?? process.env;
   const token = randomBytes(32).toString("hex");
@@ -323,19 +337,22 @@ export function resetAuthToken(options: {
   );
 
   const source = options.state.source;
+  const configFile = options.configFile
+    ? path.resolve(options.configFile)
+    : path.join(
+      options.configDir,
+      options.config.role === "secondary" ? "config-secondary.yaml" : "config.yaml",
+    );
   let file: string | undefined;
   if (source === "file") {
     file = options.state.file ?? path.join(options.config.dataDir, AUTH_TOKEN_FILE);
     writeSecretAtomic(file, token, 0o600);
-  } else if (source === "config") {
-    // config.yaml 里的 authToken 优先级高于 env；必须同步改掉，否则重启后回退。
-    patchConfigAuth(
-      path.join(
-        options.configDir,
-        options.config.role === "secondary" ? "config-secondary.yaml" : "config.yaml",
-      ),
-      token,
-    );
+  }
+  // 与 source 无关：只要目标配置文件里已经有 authToken 行就必须同步，
+  // 否则重启后 config.yaml（优先级高于 env）会让旧令牌复活。
+  // 第一次重置后 state.source 会变成 env，所以不能只在 source=config 时 patch。
+  if (source === "config" || configHasAuthToken(configFile)) {
+    patchConfigAuth(configFile, token);
   }
 
   options.state.previous = options.state.current;

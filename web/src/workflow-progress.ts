@@ -603,6 +603,11 @@ interface ConsultReviews {
  * 单元评审只认带了 verdict 且带 unit 的 review；集成评审认 integration === true。
  * 按最新时间覆盖，同一时间再比轮次，不依赖 messages 数组顺序。
  * startedAt 无法解析时不做时间过滤，避免整轮评审被丢弃。
+ *
+ * 注意：入参是本地 messages，窗口化后可能缺少早期的单元评审。本轮已完成时
+ * 由 applyConsultReviews 的 finished 分支按终态收敛（不会把 PASS 过的单元
+ * 显示成失败）；运行中没法从窗口外恢复 PASS，进度只是暂时少计，等本轮结束、
+ * 或用户展开更早历史后自然补齐。
  */
 function collectConsultReviews(session: Session, startedAt: string): ConsultReviews {
   const units = new Map<number, ConsultReview>();

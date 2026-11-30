@@ -54,6 +54,7 @@
 
 .diff-review-status[data-tone="ok"] { color: var(--green); }
 .diff-review-status[data-tone="error"] { color: var(--error); }
+.diff-review-status[data-tone="warn"] { color: var(--warn); }
 
 .diff-review-file + .diff-review-file {
   border-top: 1px solid var(--line);
@@ -290,6 +291,14 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* “分段未知 / 代码位置已变化”等降级标记，和评论头部其它标签区分开。 */
+.diff-review-comment-note {
+  padding: 0 calc(4px * var(--control-scale));
+  border: 1px solid color-mix(in srgb, var(--warn) 55%, var(--line));
+  border-radius: 4px;
+  color: var(--warn);
+}
+
 .diff-review-comment-resolved {
   padding: 0 calc(4px * var(--control-scale));
   border: 1px solid var(--line);
@@ -314,6 +323,16 @@
   min-height: calc(22px * var(--control-scale));
   padding: 0 calc(5px * var(--control-scale));
   font-size: var(--fs-12);
+}
+
+/* 找不到行/原分段已消失的评论集中列在底部，用暖色背景提示需要人工处理。 */
+.diff-review-orphans {
+  border-top: 1px solid var(--line);
+  background: color-mix(in srgb, var(--warn) 8%, transparent);
+}
+
+.diff-review-orphans .diff-review-comment {
+  margin-left: calc(8px * var(--control-scale));
 }
 
 @media (prefers-reduced-motion: reduce) {

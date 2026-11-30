@@ -106,6 +106,9 @@ const RESTART_WAIT_MS = 90_000;
 const RELOCATE_FAILURES = 4;
 const RELOAD_DELAY_MS = 1500;
 
+/** 额外项目行的本地 key：删除中间行时保持其它行的输入框状态和焦点。 */
+let nextProjectKey = 1;
+
 function cloneForm(form: DeployForm): DeployForm {
   return {
     ...form,
@@ -284,10 +287,19 @@ function CheckIcon() {
 
 function CopyButton({ value, label = "" }: { value: string; label?: string }) {
   const [copied, setCopied] = useState(false);
+  const resetTimer = useRef<number | null>(null);
+  // 卸载或连续点击时清掉旧计时器，避免组件卸载后还 setState。
+  useEffect(() => () => {
+    if (resetTimer.current !== null) window.clearTimeout(resetTimer.current);
+  }, []);
   async function onCopy() {
     if (!(await copyToClipboard(value))) return;
     setCopied(true);
-    window.setTimeout(() => setCopied(false), 1500);
+    if (resetTimer.current !== null) window.clearTimeout(resetTimer.current);
+    resetTimer.current = window.setTimeout(() => {
+      resetTimer.current = null;
+      setCopied(false);
+    }, 1500);
   }
   return (
     <button
@@ -537,6 +549,8 @@ export function DeployPage() {
   const [legacyError, setLegacyError] = useState("");
   const [legacyNotice, setLegacyNotice] = useState("");
   const [form, setForm] = useState<DeployForm | null>(null);
+  /** 与 form.projects 一一对应的稳定 key，不用数组下标当 React key。 */
+  const [projectKeys, setProjectKeys] = useState<number[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
@@ -786,19 +800,19 @@ export function DeployPage() {
         setGithubRepoError("");
         setGithubRepoNotice("");
         // 首次部署默认使用当前运行的 checkout，并尽量从 origin 补上仓库地址。
-        setForm(
-          data.setupRequired
-            ? prepareWizardForm(
-              {
-                repoDir: data.repoDir,
-                role: data.role,
-                detectedRepoUrl: data.detectedRepoUrl,
-                browserHost: window.location.hostname,
-              },
-              cloneForm(data.form),
-            )
-            : cloneForm(data.form),
-        );
+        const nextForm = data.setupRequired
+          ? prepareWizardForm(
+            {
+              repoDir: data.repoDir,
+              role: data.role,
+              detectedRepoUrl: data.detectedRepoUrl,
+              browserHost: window.location.hostname,
+            },
+            cloneForm(data.form),
+          )
+          : cloneForm(data.form);
+        setForm(nextForm);
+        setProjectKeys(nextForm.projects.map(() => nextProjectKey++));
         // 用户主动切到完整表单后，本标签页内不再自动弹回向导。
         setShowWizard(
           data.setupRequired && window.sessionStorage.getItem(WIZARD_SKIP_KEY) !== "1",
@@ -960,6 +974,7 @@ export function DeployPage() {
 
   function addProject() {
     setForm((current) => (current ? { ...current, projects: [...current.projects, blankProject()] } : current));
+    setProjectKeys((current) => [...current, nextProjectKey++]);
     setFormError("");
   }
 
@@ -968,6 +983,7 @@ export function DeployPage() {
       if (!current) return current;
       return { ...current, projects: current.projects.filter((_, item) => item !== index) };
     });
+    setProjectKeys((current) => current.filter((_, item) => item !== index));
     setFormError("");
   }
 
@@ -2291,7 +2307,7 @@ export function DeployPage() {
           )}
           <div className="deploy-projects">
             {form.projects.map((project, index) => (
-              <div className="deploy-project" key={index}>
+              <div className="deploy-project" key={projectKeys[index] ?? index}>
                 <TextField
                   label={`项目 ${index + 1} id`}
                   value={project.id}

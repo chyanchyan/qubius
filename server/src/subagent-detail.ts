@@ -164,7 +164,10 @@ export function parseSubagentTranscript(raw: string, options: ParseOptions = {})
     const firstPrompt = maxEntries > 0 ? entries.find((item) => item.kind === "prompt") : undefined;
     const keepTail = maxEntries - (firstPrompt ? 1 : 0);
     const tail = keepTail > 0 ? entries.slice(-keepTail) : [];
-    return { entries: firstPrompt ? [firstPrompt, ...tail] : tail, truncated };
+    // firstPrompt 也可能已经落在 tail 范围里（条目不多、尾部正好包含它）：
+    // 按 id 去重，避免同一条提示输出两次、id 重复。
+    const rest = firstPrompt ? tail.filter((item) => item.id !== firstPrompt.id) : tail;
+    return { entries: firstPrompt ? [firstPrompt, ...rest] : rest, truncated };
   }
   return { entries, truncated };
 }

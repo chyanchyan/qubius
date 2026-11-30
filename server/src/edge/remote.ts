@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -362,12 +363,18 @@ function candidateLive(registry: EdgeRegistry): { container: string; dir: string
 
 /**
  * 用候选内容在容器内做一次 Caddy 语法校验：
- *   docker exec -i <caddy> sh -c 'umask 077; cat > <dir>/.qubius-candidate-<jobId>
- *     && caddy validate --config <candidate> --adapter caddyfile;
- *     rc=$?; rm -f <candidate>; exit $rc'
+ *   docker exec -i <caddy> sh -c 'umask 077;
+ *     mkdir -m 700 <dir>/.qubius-candidate-<jobId>-<random> &&
+ *     cat > <dir>/.qubius-candidate-<jobId>-<random>/Caddyfile &&
+ *     caddy validate --config <candidate> --adapter caddyfile;
+ *     rc=$?; rm -rf <dir>; exit $rc'
  *
  * 候选目录默认取 `dirname(caddyfile_container)`；先探测目录可写，不可写则
  * 回退 /tmp 并在返回值里标明。内容走 stdin，不会出现在 argv 或远程命令行里。
+ *
+ * 回退 /tmp 时共享目录下的文件名可预测，恶意进程可以预置同名 symlink；因此
+ * 每次使用随机子目录，并用 mkdir（已存在即失败）取得 O_EXCL 语义，写入不会
+ * 跟随别人预置的路径。
  */
 export function caddyValidateCandidate(
   registry: EdgeRegistry,
@@ -393,11 +400,18 @@ export function caddyValidateCandidate(
     }
   }
 
-  const candidate = path.posix.join(candidateDir, `${CANDIDATE_FILE_PREFIX}${safeJobId}`);
+  // 一次性随机子目录：mkdir 失败即说明同名路径已存在（包括别人预置的
+  // symlink），不会覆盖或跟随。
+  const candidateFolder = path.posix.join(
+    candidateDir,
+    `${CANDIDATE_FILE_PREFIX}${safeJobId}-${randomUUID()}`,
+  );
+  const candidate = path.posix.join(candidateFolder, "Caddyfile");
   const inner =
-    `umask 077; cat > ${shellQuote(candidate)} && ` +
+    `umask 077; mkdir -m 700 ${shellQuote(candidateFolder)} && ` +
+    `cat > ${shellQuote(candidate)} && ` +
     `caddy validate --config ${shellQuote(candidate)} --adapter caddyfile; ` +
-    `rc=$?; rm -f ${shellQuote(candidate)}; exit $rc`;
+    `rc=$?; rm -rf ${shellQuote(candidateFolder)}; exit $rc`;
   const { result } = runRemoteWith(
     { ...options, timeoutMs: options.timeoutMs ?? 60_000 },
     sshCommand(registry, options.env),

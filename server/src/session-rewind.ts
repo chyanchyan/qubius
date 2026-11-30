@@ -132,9 +132,33 @@ export function remapForks(
 
   const next = messages.slice();
   let cursor = prompts.length - 1;
+  // 右侧最近一条已配对真实 prompt 的 chain 下标；local 消息的截断点取它前面的条目。
+  let nextPromptIndex: number | undefined;
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const item = messages[i];
     if (item.role !== "user") continue;
+    if (item.local === true) {
+      // 讨论/角色团队的触发消息只存在于本地，永远不会进 SDK transcript：
+      // 不能拿它去配对，否则同文的真实消息反而会丢失入口。
+      // 它自己的截断点按位置重算：右侧如果有真实 prompt，取那条 prompt 之前的
+      // chain 条目（本地内容不占 chain）；否则保留整段 transcript。
+      if (entries.length === 0) {
+        if (item.sdkUuid !== undefined || item.forkPoint !== undefined) {
+          const cleaned = { ...item };
+          delete cleaned.sdkUuid;
+          delete cleaned.forkPoint;
+          next[i] = cleaned;
+        }
+        continue;
+      }
+      next[i] = {
+        ...item,
+        forkPoint: nextPromptIndex !== undefined
+          ? (nextPromptIndex > 0 ? entries[nextPromptIndex - 1]!.uuid : ROOT_FORK_POINT)
+          : entries.at(-1)!.uuid,
+      };
+      continue;
+    }
     let matched = -1;
     for (let j = cursor; j >= 0; j -= 1) {
       if (matchesPrompt(prompts[j].entry, item)) {
@@ -154,6 +178,7 @@ export function remapForks(
     }
     const { entry, index } = prompts[matched];
     cursor = matched - 1;
+    nextPromptIndex = index;
     next[i] = {
       ...item,
       sdkUuid: entry.uuid,

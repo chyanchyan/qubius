@@ -13,6 +13,7 @@ import {
   readSessionMemory,
   searchSessionMemory,
   SESSION_MEMORY_DEFAULTS,
+  SESSION_MEMORY_SCAN_CHARS,
 } from "./session-memory.js";
 import { Store, type CreateSessionInput } from "./store.js";
 import type { SessionCore, TranscriptItem } from "./types.js";
@@ -269,4 +270,68 @@ test("默认索引条数可被 limit 覆盖", () => {
   ]);
   assert.equal(collectSessionMemory(store, { currentSessionId: "s1" }).length, SESSION_MEMORY_DEFAULTS.indexSessions);
   assert.equal(collectSessionMemory(store, { currentSessionId: "s1", limit: 3 }).length, 3);
+});
+
+test("搜索时每条消息只小写一次", () => {
+  const text = "ABC 下载失败";
+  const store = storeWith([
+    session("s2", {
+      messages: [
+        message("m1", "user", text),
+        message("m2", "assistant", "另一个消息"),
+      ],
+    }),
+  ]);
+  const original = String.prototype.toLowerCase;
+  let calls = 0;
+  (String.prototype as unknown as { toLowerCase: () => string }).toLowerCase = function patched(
+    this: string,
+  ) {
+    if (this === text) calls += 1;
+    return original.call(this);
+  };
+  let firstCalls = 0;
+  let secondCalls = 0;
+  try {
+    const hits = searchSessionMemory(store, "下载", { currentSessionId: "s1" });
+    assert.equal(hits.length, 1);
+    // 命中的消息在正文扫描和片段提取里共用同一次小写结果。
+    firstCalls = calls;
+    // 第二次搜索复用 store 的 toLowerText 缓存，不再重复小写同一条消息。
+    calls = 0;
+    searchSessionMemory(store, "下载", { currentSessionId: "s1" });
+    secondCalls = calls;
+  } finally {
+    (String.prototype as unknown as { toLowerCase: typeof original }).toLowerCase = original;
+  }
+  assert.equal(firstCalls, 1);
+  assert.equal(secondCalls, 0);
+});
+
+test("正文扫描有预算上限，超出后仍按标题/摘要评分", () => {
+  const perMessage = 200_000;
+  const bodyCount = Math.ceil(SESSION_MEMORY_SCAN_CHARS / perMessage) + 1;
+  const messages: TranscriptItem[] = Array.from({ length: bodyCount }, (_, index) =>
+    message(`m${index}`, "assistant", index === 0
+      ? `needle ${"a".repeat(perMessage - 7)}`
+      : "a".repeat(perMessage)));
+  const store = storeWith([
+    // 最新的会话吃掉整个正文预算。
+    session("s2", {
+      updatedAt: "2026-01-03T00:00:00.000Z",
+      messages,
+    }),
+    // 标题命中：即使正文预算用完，元数据仍参与评分。
+    session("s3", {
+      title: "needle 标题",
+      updatedAt: "2026-01-02T00:00:00.000Z",
+    }),
+    // 只有正文命中，且排在预算耗尽之后：不再扫描，避免一次搜索长时间阻塞。
+    session("s4", {
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      messages: [message("m1", "user", "needle")],
+    }),
+  ]);
+  const hits = searchSessionMemory(store, "needle", { currentSessionId: "s1" });
+  assert.deepEqual(hits.map((hit) => hit.entry.id), ["s3", "s2"]);
 });

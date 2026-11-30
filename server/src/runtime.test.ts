@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { PermissionResult, SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
   approvalInput,
   executorMounted,
@@ -108,7 +108,11 @@ function within<T>(promise: Promise<T>, ms: number): Promise<T> {
 
 function makeRuntime(
   dataDir: string,
-  extra: { titleSummarizer?: TitleSummarizer } = {},
+  extra: {
+    titleSummarizer?: TitleSummarizer;
+    shutdownTimeoutMs?: number;
+    approvalTimeoutMinutes?: number;
+  } = {},
 ): { store: Store; runtime: Runtime } {
   const store = new Store(dataDir);
   const runtime = new Runtime(store, {
@@ -145,6 +149,174 @@ test("canSubmit：正常会话返回可提交", async () => {
     assert.deepEqual(runtime.canSubmit("s1"), { ok: true });
     await store.flush();
   } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("canSubmit：讨论进行中拒绝普通消息，讨论自身状态不受影响", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    const runtimeStore = new Store(dataDir);
+    store = runtimeStore;
+    let started!: () => void;
+    const startedPromise = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const runtime = new Runtime(runtimeStore, {
+      maxConcurrent: 2,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      // 第一次发言卡住，让讨论保持 running，模拟用户在这期间发普通消息。
+      discussant: async (request) => {
+        started();
+        await gate;
+        return request.kind === "review" ? "没有阻塞性问题。\n裁定：一致" : `${request.participant.name} 的回答`;
+      },
+    });
+    runtimeStore.create(createInput("s1"));
+    // 进入讨论配置阶段：清掉新建会话的排队状态，才能开始讨论。
+    runtimeStore.prepareDiscussion("s1");
+    await runtime.startDiscussion("s1", [
+      { name: "甲", providerId: "prov1", providerName: "服务商", model: "m1", effort: "high" },
+      { name: "乙", providerId: "prov1", providerName: "服务商", model: "m2", effort: "high" },
+    ]);
+    await startedPromise;
+    assert.equal(runtime.isDiscussing("s1"), true);
+
+    // 旧实现只挡角色团队：这里会返回 ok，API/CLI 随后另起 SDK run 并覆盖讨论。
+    assert.deepEqual(runtime.canSubmit("s1"), {
+      ok: false,
+      status: 409,
+      error: "讨论正在启动或运行，等讨论结束后再发消息",
+    });
+    assert.equal(runtime.isDiscussing("s1"), true);
+    assert.equal(runtimeStore.get("s1")?.discussion?.phase, "running");
+
+    // 讨论本身仍能正常收尾。
+    release();
+    await waitUntil(() => runtimeStore.get("s1")?.discussion?.phase === "completed");
+    assert.equal(runtime.isDiscussing("s1"), false);
+    assert.equal(runtimeStore.get("s1")?.phase, "completed");
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("canSubmit：讨论正在启动（startingDiscussions）时也返回 409", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    const runtimeStore = new Store(dataDir);
+    store = runtimeStore;
+    const runtime = new Runtime(runtimeStore, {
+      maxConcurrent: 2,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      discussant: async (request) => (request.kind === "review" ? "没有阻塞性问题。\n裁定：一致" : "回答"),
+    });
+    runtimeStore.create(createInput("s1"));
+    // 先跑完一轮，留下一个仍开着的空闲 query；startDiscussion 会先 stop 它。
+    runtime.submit("s1", { text: "先跑一轮", images: [] });
+    await waitUntil(() => runtimeStore.get("s1")?.phase === "completed");
+    // 把 stop 卡在 await 上，让 startDiscussion 停留在 startingDiscussions 阶段。
+    const privateRuntime = runtime as unknown as { stop: (id: string) => Promise<void> };
+    const originalStop = privateRuntime.stop.bind(runtime);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    privateRuntime.stop = async (id: string) => {
+      await gate;
+      return originalStop(id);
+    };
+
+    const starting = runtime.startDiscussion("s1", [
+      { name: "甲", providerId: "prov1", providerName: "服务商", model: "m1", effort: "high" },
+      { name: "乙", providerId: "prov1", providerName: "服务商", model: "m2", effort: "high" },
+    ]);
+    // 同步执行到 await stop(id)：startingDiscussions 已占位，但讨论还没真正开始。
+    assert.deepEqual(runtime.canSubmit("s1"), {
+      ok: false,
+      status: 409,
+      error: "讨论正在启动或运行，等讨论结束后再发消息",
+    });
+    release();
+    await within(starting, 2000);
+    await waitUntil(() => runtimeStore.get("s1")?.discussion?.phase === "completed");
+    await runtime.stop("s1");
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("讨论进行中被 schedule() 挡下的普通消息，在讨论结束后恢复执行", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    const runtimeStore = new Store(dataDir);
+    store = runtimeStore;
+    let started!: () => void;
+    const startedPromise = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const runtime = new Runtime(runtimeStore, {
+      maxConcurrent: 2,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      discussant: async (request) => {
+        started();
+        await gate;
+        return request.kind === "review" ? "没有阻塞性问题。\n裁定：一致" : "回答";
+      },
+    });
+    runtimeStore.create(createInput("s1"));
+    runtimeStore.prepareDiscussion("s1");
+    await runtime.startDiscussion("s1", [
+      { name: "甲", providerId: "prov1", providerName: "服务商", model: "m1", effort: "high" },
+      { name: "乙", providerId: "prov1", providerName: "服务商", model: "m2", effort: "high" },
+    ]);
+    await startedPromise;
+    assert.equal(runtime.isDiscussing("s1"), true);
+
+    // 绕过 canSubmit 直接提交（模拟旧页面/竞态）：schedule() 不能为同一会话
+    // 另起 SDK run，应把消息留在 waiting 里等讨论收尾。
+    runtime.submit("s1", { text: "讨论结束后执行", images: [] });
+    assert.deepEqual(runtime.queueSnapshot("s1").map((item) => item.text), ["讨论结束后执行"]);
+    assert.equal(runtime.isDiscussing("s1"), true);
+    assert.equal(runtimeStore.get("s1")?.discussion?.phase, "running");
+
+    // 讨论结束后 schedule() 恢复这条消息；用户消息在真正被 agent 取走时才落库。
+    release();
+    await waitUntil(() => {
+      const session = runtimeStore.get("s1");
+      return !!session && session.messages.some((item) => item.role === "user" && item.text === "讨论结束后执行");
+    }, 3000);
+    await waitUntil(() => {
+      const session = runtimeStore.get("s1");
+      return !!session && session.phase === "completed" && !session.turnActive;
+    }, 3000);
+    assert.deepEqual(runtime.queueSnapshot("s1"), []);
+    assert.equal(runtimeStore.get("s1")?.discussion?.phase, "completed");
+    await runtime.stop("s1");
+  } finally {
+    await store?.flush().catch(() => undefined);
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
@@ -316,9 +488,12 @@ test("PromptQueue：排队消息要 releaseNext 才放行，promote 立即放行
   queue.push({ id: "p1", createdAt: at, text: "先跑", images: [] });
   queue.push({ id: "p2", createdAt: at, text: "排队", images: [] }, true);
   const iterator = queue.messages();
+  // 只有真正交给 agent 的消息才算消费过；消费前失败不能触发重排队。
+  assert.equal(queue.consumed, false);
   const first = await iterator.next();
   assert.equal(first.done, false);
   assert.equal(queueText(first.value!), "先跑");
+  assert.equal(queue.consumed, true);
 
   // 排队消息不能自己冒出来：轮末由 runtime 调 releaseNext。
   const blocked = iterator.next();
@@ -1887,21 +2062,78 @@ test("isRemembered：只有文件工具按目录命中，命令和提问永不�
   assert.equal(isRemembered(new Set(["AskUserQuestion"]), "AskUserQuestion", {}), false);
 });
 
+/**
+ * 手工登记一个等待中的确认，用来在不起 SDK 的情况下测 answer()。
+ * 需要和 runtime 内部的 Waiter 结构保持一致（含队首计时器所需的字段）。
+ */
+function installWaiter(
+  runtime: Runtime,
+  id: string,
+  requestId: string,
+  resolve: (approval: Approval) => void,
+): void {
+  const waiters = (runtime as unknown as {
+    waiters: Map<string, Array<{
+      requestId: string;
+      pending: {
+        requestId: string;
+        kind: "permission";
+        toolName: string;
+        inputPreview: string;
+        inputText: string;
+        inputTruncated: boolean;
+      };
+      resolve: (approval: Approval) => void;
+      reject: (error: Error) => void;
+      settled: boolean;
+      signal: AbortSignal;
+      onAbort: () => void;
+    }>>;
+  }).waiters;
+  waiters.set(id, [{
+    requestId,
+    pending: {
+      requestId,
+      kind: "permission",
+      toolName: "Bash",
+      inputPreview: "",
+      inputText: "",
+      inputTruncated: false,
+    },
+    resolve,
+    reject: () => undefined,
+    settled: false,
+    signal: new AbortController().signal,
+    onAbort: () => undefined,
+  }]);
+}
+
+type AllowTool = (
+  id: string,
+  toolName: string,
+  input: Record<string, unknown>,
+  options: { signal: AbortSignal },
+) => Promise<PermissionResult>;
+
+/** 直接调用私有的 allowTool，验证 canUseTool 的确认排队行为。 */
+function allowToolOf(runtime: Runtime): AllowTool {
+  return (runtime as unknown as { allowTool: AllowTool }).allowTool.bind(runtime);
+}
+
+/** 读取某个会话当前确认队列里的 requestId（FIFO 顺序），用于验证排队分支。 */
+function waiterRequestIds(runtime: Runtime, id: string): string[] {
+  const waiters = (runtime as unknown as { waiters: Map<string, Array<{ requestId: string }>> }).waiters;
+  return (waiters.get(id) ?? []).map((waiter) => waiter.requestId);
+}
+
 test("需要展开的确认缺 approvedFull 时拒绝允许，补上后放行", async () => {
   const dataDir = tempDir();
   try {
     const { store, runtime } = makeRuntime(dataDir);
     store.create(createInput("s1"));
     let resolved: Approval | undefined;
-    const waiters = (runtime as unknown as {
-      waiters: Map<string, { requestId: string; resolve: (approval: Approval) => void; reject: (error: Error) => void }>;
-    }).waiters;
-    waiters.set("s1", {
-      requestId: "r1",
-      resolve: (approval) => {
-        resolved = approval;
-      },
-      reject: () => undefined,
+    installWaiter(runtime, "s1", "r1", (approval) => {
+      resolved = approval;
     });
     store.setPending("s1", {
       requestId: "r1",
@@ -1931,14 +2163,8 @@ test("需要展开的确认直接拒绝不需要 approvedFull", async () => {
     const { store, runtime } = makeRuntime(dataDir);
     store.create(createInput("s1"));
     let resolved: Approval | undefined;
-    (runtime as unknown as {
-      waiters: Map<string, { requestId: string; resolve: (approval: Approval) => void; reject: (error: Error) => void }>;
-    }).waiters.set("s1", {
-      requestId: "r1",
-      resolve: (approval) => {
-        resolved = approval;
-      },
-      reject: () => undefined,
+    installWaiter(runtime, "s1", "r1", (approval) => {
+      resolved = approval;
     });
     store.setPending("s1", {
       requestId: "r1",
@@ -1953,6 +2179,234 @@ test("需要展开的确认直接拒绝不需要 approvedFull", async () => {
     assert.equal(resolved?.behavior, "deny");
     await store.flush();
   } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("并发确认按 FIFO 排队：新请求不拒绝旧的，队首结束后下一个接棒", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    const runtimeStore = new Store(dataDir);
+    store = runtimeStore;
+    const runtime = new Runtime(runtimeStore, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+    });
+    runtimeStore.create(createInput("s1"));
+    // 开启审批超时（默认 0 表示一直等），用来验证排队时间不计入超时。
+    runtime.setApprovalTimeoutMinutes(1);
+    const allowTool = allowToolOf(runtime);
+    const signal = new AbortController().signal;
+    // 两个并行的子 agent 同时请求确认：旧实现第二个会拒绝第一个。
+    const first = allowTool("s1", "Bash", { command: "echo first" }, { signal });
+    const second = allowTool("s1", "Bash", { command: "echo second" }, { signal });
+
+    await waitUntil(() => runtimeStore.get("s1")?.pending?.inputText === "echo first");
+    const firstPending = runtimeStore.require("s1").pending!;
+    assert.match(firstPending.inputText, /echo first/);
+    // 后到的确认排队等待，不能挤掉队首。
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(runtimeStore.require("s1").pending?.requestId, firstPending.requestId);
+
+    runtime.answer("s1", firstPending.requestId, { behavior: "allow" });
+    assert.deepEqual(await within(first, 1000), { behavior: "allow" });
+
+    // 队首结束，第二个接棒；超时从接棒时刻重新起算，不把排队时间算进去。
+    await waitUntil(() => runtimeStore.get("s1")?.pending?.inputText === "echo second");
+    const secondPending = runtimeStore.require("s1").pending!;
+    assert.notEqual(secondPending.requestId, firstPending.requestId);
+    assert.ok(
+      Date.parse(secondPending.expiresAt!) > Date.parse(firstPending.expiresAt!),
+      "排队时间不应计入审批超时",
+    );
+    runtime.answer("s1", secondPending.requestId, { behavior: "allow" });
+    assert.deepEqual(await within(second, 1000), { behavior: "allow" });
+    assert.equal(runtimeStore.require("s1").pending, null);
+
+    await runtimeStore.flush();
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("停止时排队中的确认整队清理，不留下悬挂的 pending", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    const runtimeStore = new Store(dataDir);
+    store = runtimeStore;
+    const runtime = new Runtime(runtimeStore, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+    });
+    runtimeStore.create(createInput("s1"));
+    const allowTool = allowToolOf(runtime);
+    const signal = new AbortController().signal;
+    const first = allowTool("s1", "Bash", { command: "echo first" }, { signal });
+    const second = allowTool("s1", "Bash", { command: "echo second" }, { signal });
+    await waitUntil(() => runtimeStore.get("s1")?.pending !== null);
+
+    await within(runtime.stop("s1"), 1000);
+    assert.deepEqual(
+      (await within(Promise.all([first, second]), 1000)).map((result) => result.behavior),
+      ["deny", "deny"],
+    );
+    assert.equal(runtimeStore.get("s1")?.pending, null);
+
+    await runtimeStore.flush();
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("确认队列：单个请求 abort 只撤自己，队首和后续等待者不受影响", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    const { store: runtimeStore, runtime } = makeRuntime(dataDir);
+    store = runtimeStore;
+    runtimeStore.create(createInput("s1"));
+    // 开启超时才能观察队首的 expiresAt 有没有被非队首的中止重置。
+    runtime.setApprovalTimeoutMinutes(1);
+    const allowTool = allowToolOf(runtime);
+    const firstCtl = new AbortController();
+    const secondCtl = new AbortController();
+    const thirdCtl = new AbortController();
+    const first = allowTool("s1", "Bash", { command: "echo first" }, { signal: firstCtl.signal });
+    const second = allowTool("s1", "Bash", { command: "echo second" }, { signal: secondCtl.signal });
+    const third = allowTool("s1", "Bash", { command: "echo third" }, { signal: thirdCtl.signal });
+    await waitUntil(() => runtimeStore.get("s1")?.pending?.inputText === "echo first");
+    const headPending = runtimeStore.require("s1").pending!;
+
+    // 非队首被 abort：只拒绝自己，队首的展示和超时都不动。
+    secondCtl.abort();
+    assert.equal((await within(second, 1000)).behavior, "deny");
+    assert.equal(runtimeStore.require("s1").pending?.requestId, headPending.requestId);
+    assert.equal(runtimeStore.require("s1").pending?.expiresAt, headPending.expiresAt);
+
+    // 队首被 abort：只拒绝队首，下一个接棒而不是整队一起被拒。
+    firstCtl.abort();
+    assert.equal((await within(first, 1000)).behavior, "deny");
+    await waitUntil(() => runtimeStore.get("s1")?.pending?.inputText === "echo third");
+    const thirdPending = runtimeStore.require("s1").pending!;
+    runtime.answer("s1", thirdPending.requestId, { behavior: "allow" });
+    assert.equal((await within(third, 1000)).behavior, "allow");
+    assert.equal(runtimeStore.require("s1").pending, null);
+
+    await runtimeStore.flush();
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("确认队列：审批超时只拒绝当时的队首，接棒后重新计时", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    // 0.01 分钟 = 600ms，测试内能触发两次超时。
+    const { store: runtimeStore, runtime } = makeRuntime(dataDir, { approvalTimeoutMinutes: 0.01 });
+    store = runtimeStore;
+    runtimeStore.create(createInput("s1"));
+    const allowTool = allowToolOf(runtime);
+    const signal = new AbortController().signal;
+    const first = allowTool("s1", "Bash", { command: "echo first" }, { signal });
+    const second = allowTool("s1", "Bash", { command: "echo second" }, { signal });
+    const third = allowTool("s1", "Bash", { command: "echo third" }, { signal });
+    await waitUntil(() => runtimeStore.get("s1")?.pending?.inputText === "echo first");
+    const firstPending = runtimeStore.require("s1").pending!;
+
+    // 第一个到点只拒绝自己；第二个接棒且没有被连带拒绝，还能被用户放行。
+    const firstResult = await within(first, 2000);
+    assert.equal(firstResult.behavior, "deny");
+    await waitUntil(() => runtimeStore.get("s1")?.pending?.inputText === "echo second");
+    const secondPending = runtimeStore.require("s1").pending!;
+    assert.ok(
+      Date.parse(secondPending.expiresAt!) > Date.parse(firstPending.expiresAt!),
+      "接棒后应重新计时",
+    );
+    runtime.answer("s1", secondPending.requestId, { behavior: "allow" });
+    assert.equal((await within(second, 1000)).behavior, "allow");
+
+    // 第三个接棒后重新计时，到点只拒绝它自己。
+    await waitUntil(() => runtimeStore.get("s1")?.pending?.inputText === "echo third");
+    const thirdResult = await within(third, 2000);
+    assert.equal(thirdResult.behavior, "deny");
+    assert.equal(runtimeStore.require("s1").pending, null);
+    assert.deepEqual(waiterRequestIds(runtime, "s1"), []);
+
+    await runtimeStore.flush();
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("确认队列：用排队中的非队首 requestId 回答会被拒绝", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    const { store: runtimeStore, runtime } = makeRuntime(dataDir);
+    store = runtimeStore;
+    runtimeStore.create(createInput("s1"));
+    const allowTool = allowToolOf(runtime);
+    const signal = new AbortController().signal;
+    const first = allowTool("s1", "Bash", { command: "echo first" }, { signal });
+    const second = allowTool("s1", "Bash", { command: "echo second" }, { signal });
+    await waitUntil(() => runtimeStore.get("s1")?.pending?.inputText === "echo first");
+    const headId = runtimeStore.require("s1").pending!.requestId;
+    const queuedId = waiterRequestIds(runtime, "s1")[1]!;
+    assert.notEqual(queuedId, headId);
+
+    assert.throws(() => runtime.answer("s1", queuedId, { behavior: "allow" }), /没有等待中的确认/);
+    // 被拒后队首仍在，仍然可以正常回答。
+    assert.equal(runtimeStore.require("s1").pending?.requestId, headId);
+    runtime.answer("s1", headId, { behavior: "allow" });
+    assert.equal((await within(first, 1000)).behavior, "allow");
+    await waitUntil(() => runtimeStore.get("s1")?.pending?.requestId === queuedId);
+    runtime.answer("s1", queuedId, { behavior: "allow" });
+    assert.equal((await within(second, 1000)).behavior, "allow");
+
+    await runtimeStore.flush();
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("确认队列：shutdown 整队拒绝且清空 pending", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    const { store: runtimeStore, runtime } = makeRuntime(dataDir);
+    store = runtimeStore;
+    runtimeStore.create(createInput("s1"));
+    const allowTool = allowToolOf(runtime);
+    const signal = new AbortController().signal;
+    const first = allowTool("s1", "Bash", { command: "echo first" }, { signal });
+    const second = allowTool("s1", "Bash", { command: "echo second" }, { signal });
+    await waitUntil(() => runtimeStore.get("s1")?.pending !== null);
+
+    await within(runtime.shutdown(), 1000);
+    assert.deepEqual(
+      (await within(Promise.all([first, second]), 1000)).map((result) => result.behavior),
+      ["deny", "deny"],
+    );
+    assert.equal(runtimeStore.get("s1")?.pending, null);
+    assert.deepEqual(waiterRequestIds(runtime, "s1"), []);
+
+    await runtimeStore.flush();
+  } finally {
+    await store?.flush().catch(() => undefined);
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
@@ -1974,6 +2428,11 @@ test("forgetApprovals 对没有记录的会话也安全", async () => {
     runtimeStore.create(createInput("s1"));
     runtime.forgetApprovals("s1");
     runtime.forgetApprovals("missing");
+    // 删除会话时补回滚标记的失败指纹也要清掉，避免运行时缓存残留。
+    const repairAttempts = (runtime as unknown as { repairAttempts: Map<string, string> }).repairAttempts;
+    repairAttempts.set("s1", "fingerprint");
+    runtime.forgetApprovals("s1");
+    assert.equal(repairAttempts.has("s1"), false);
   } finally {
     await store?.flush().catch(() => undefined);
     fs.rmSync(dataDir, { recursive: true, force: true });
@@ -2034,6 +2493,93 @@ test("本轮已完成后 stop 只收掉空闲进程，不会把完成改写成�
     assert.equal(session?.phase, "completed");
     assert.equal(session?.lastResult, "success");
     assert.equal(session?.lastError, undefined);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("退出时卡住的 run 不会阻止落盘（有界等待后仍 flush）", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    const runtimeStore = new Store(dataDir);
+    store = runtimeStore;
+    // 用很短的退出等待上限，避免测试真的等 5 秒。
+    const runtime = new Runtime(runtimeStore, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      shutdownTimeoutMs: 30,
+    });
+    runtimeStore.create(createInput("s1"));
+    // 模拟一个永远不结束的 run：旧实现会在这里无界 await，走不到 flush。
+    (runtime as unknown as { runs: Map<string, Promise<void>> }).runs.set(
+      "s1",
+      new Promise<void>(() => undefined),
+    );
+    let flushed = false;
+    const originalFlush = runtimeStore.flush.bind(runtimeStore);
+    runtimeStore.flush = async () => {
+      flushed = true;
+      await originalFlush();
+    };
+
+    const started = Date.now();
+    await within(runtime.shutdown(), 1000);
+    assert.equal(flushed, true);
+    assert.ok(Date.now() - started < 1000);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("正常退出会等 run 收尾，不会因退出超时提前返回", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    const runtimeStore = new Store(dataDir);
+    store = runtimeStore;
+    const runtime = new Runtime(runtimeStore, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      shutdownTimeoutMs: 10_000,
+    });
+    runtimeStore.create(createInput("s1"));
+    // run 在几十毫秒内正常结束：shutdown 必须等它，而不是立刻走超时分支。
+    (runtime as unknown as { runs: Map<string, Promise<void>> }).runs.set(
+      "s1",
+      new Promise<void>((resolve) => setTimeout(resolve, 60)),
+    );
+    let flushed = false;
+    const originalFlush = runtimeStore.flush.bind(runtimeStore);
+    runtimeStore.flush = async () => {
+      flushed = true;
+      await originalFlush();
+    };
+    const logged: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => {
+      logged.push(args.map((item) => String(item)).join(" "));
+    };
+    try {
+      const started = Date.now();
+      await within(runtime.shutdown(), 1000);
+      // 已等 run 结束（约 60ms），不是立即返回也不是等满 10 秒。
+      const elapsed = Date.now() - started;
+      assert.ok(elapsed >= 50, `shutdown 过早返回：${elapsed}ms`);
+      assert.ok(elapsed < 1000, `shutdown 不应等满超时：${elapsed}ms`);
+      assert.equal(flushed, true);
+      assert.ok(!logged.some((line) => line.includes("退出时仍有任务未收尾")));
+    } finally {
+      console.error = originalError;
+    }
   } finally {
     await store?.flush().catch(() => undefined);
     fs.rmSync(dataDir, { recursive: true, force: true });
@@ -2329,6 +2875,195 @@ test("项目目录不存在时，开跑前给出可读错误而不是 SDK 的原
     assert.match(store.get("s1")?.lastError ?? "", /更新项目配置/);
     await store.flush();
   } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("接口 credential 抛错时只尝试一次并落定为失败，不无限重排队", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    const runtimeStore = new Store(dataDir);
+    store = runtimeStore;
+    let attempts = 0;
+    const runtime = new Runtime(runtimeStore, {
+      maxConcurrent: 1,
+      fake: false,
+      credential: () => {
+        attempts += 1;
+        throw new Error("这个接口配置还没有 API key");
+      },
+      permission: () => "default",
+      secrets: () => [],
+    });
+    const cwd = path.join(dataDir, "workspace");
+    fs.mkdirSync(cwd, { recursive: true });
+    runtimeStore.create({ ...createInput("s1"), cwd, projectPath: cwd });
+    // 旧实现会陷入微任务热循环，定时器根本不会触发；给 start 加调用上限，
+    // 让回归时测试能快速失败而不是整晚卡住。
+    const privateRuntime = runtime as unknown as {
+      start: (id: string) => Promise<void>;
+    };
+    const originalStart = privateRuntime.start.bind(runtime);
+    let starts = 0;
+    privateRuntime.start = (id: string) => {
+      starts += 1;
+      if (starts > 5) throw new Error("start 被反复调用：出现重排队热循环");
+      return originalStart(id);
+    };
+
+    runtime.submit("s1", { text: "你好", images: [] });
+    await waitUntil(() => runtimeStore.get("s1")?.phase === "failed");
+    // 旧实现会把没被消费的消息重新排队并立刻重试：3.8 秒内 10 万次，
+    // 这里多等一会确认不会再有后续尝试。
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(starts, 1);
+    assert.equal(attempts, 1);
+    assert.match(runtimeStore.get("s1")?.lastError ?? "", /API key/);
+    // 不静默丢消息：消息留在排队面板里，等用户修复接口后再发。
+    assert.deepEqual(runtime.queueSnapshot("s1").map((item) => item.text), ["你好"]);
+    assert.equal(runtime.isActive("s1"), false);
+
+    await runtime.stop("s1");
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("配置变化导致的重新排队仍然保留（插话消息在新配置下继续执行）", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    const runtimeStore = new Store(dataDir);
+    store = runtimeStore;
+    const runtime = new Runtime(runtimeStore, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+    });
+    runtimeStore.create(createInput("s1"));
+    // fake 的“慢慢来”会等 1200ms，给运行中改配置和插话留出窗口。
+    runtime.submit("s1", { text: "慢慢来", images: [] });
+    await waitUntil(() => runtimeStore.get("s1")?.turnActive === true);
+
+    runtimeStore.updateRunConfig("s1", {
+      providerId: "prov1",
+      providerName: "服务商",
+      model: "model-y",
+      effort: "low",
+    });
+    // 插话已放行但 agent 还没取走；旧 run 在下一轮看到配置过期后会重启，
+    // 这条消息必须重新排队，由新配置的 run 消费，而不是被 finally 丢掉。
+    runtime.submit("s1", { text: "插话", images: [] }, { interject: true });
+
+    await waitUntil(() => {
+      const session = runtimeStore.get("s1");
+      return !!session
+        && !session.turnActive
+        && session.messages.some((item) => item.role === "assistant" && item.model === "model-y");
+    }, 3000);
+    const session = runtimeStore.get("s1");
+    assert.equal(session?.phase, "completed");
+    // 每轮 fake 会写一条助手正文和一条结果摘要；两轮各一次，
+    // 第一轮 model-x，插话在新配置下用 model-y，没有重复执行。
+    const answers = (session?.messages ?? []).filter((item) => item.role === "assistant" && item.text);
+    assert.deepEqual(answers.map((item) => item.model), ["model-x", "model-x", "model-y", "model-y"]);
+    const slowUser = (session?.messages ?? []).filter((item) => item.role === "user" && item.text === "慢慢来");
+    assert.equal(slowUser.length, 1);
+    assert.deepEqual(runtime.queueSnapshot("s1"), []);
+
+    await runtime.stop("s1");
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("credential 失败后修复并重试，旧消息只执行一次", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    const runtimeStore = new Store(dataDir);
+    store = runtimeStore;
+    let broken = true;
+    let credentialCalls = 0;
+    const credential = (_providerId: string) => {
+      credentialCalls += 1;
+      if (broken) throw new Error("这个接口配置还没有 API key");
+      return { apiKey: "test-key", baseUrl: "http://localhost" };
+    };
+    const runtime = new Runtime(runtimeStore, {
+      maxConcurrent: 1,
+      fake: false,
+      credential,
+      permission: () => "default",
+      secrets: () => [],
+    });
+    const cwd = path.join(dataDir, "workspace");
+    fs.mkdirSync(cwd, { recursive: true });
+    runtimeStore.create({ ...createInput("s1"), cwd, projectPath: cwd });
+    // 复刻真实 runSdk 在消费队列前调用 credential 的校验；通过后用 fake 轮次
+    // 完成消费，避免测试真的启动 SDK 进程。
+    const privateRuntime = runtime as unknown as {
+      runSdk: (id: string, queue: PromptQueue, signal: AbortSignal) => Promise<void>;
+      runFake: (id: string, queue: PromptQueue, signal: AbortSignal) => Promise<void>;
+    };
+    const fakeRun = privateRuntime.runFake.bind(runtime);
+    let runs = 0;
+    privateRuntime.runSdk = async (id, queue, signal) => {
+      runs += 1;
+      const execution = executionBinding(runtimeStore.require(id), () => false);
+      credential(execution.providerId);
+      return fakeRun(id, queue, signal);
+    };
+
+    runtime.submit("s1", { text: "第一条", images: [] });
+    await waitUntil(() => runtimeStore.get("s1")?.phase === "failed");
+    assert.match(runtimeStore.get("s1")?.lastError ?? "", /API key/);
+    assert.equal(credentialCalls, 1);
+    const queued = runtime.queueSnapshot("s1");
+    assert.deepEqual(queued.map((item) => item.text), ["第一条"]);
+
+    // 修复接口后点“现在发送”：旧消息只执行一次。
+    broken = false;
+    assert.equal(runtime.promotePrompt("s1", queued[0]!.id), true);
+    await waitUntil(() => {
+      const session = runtimeStore.get("s1");
+      return !!session
+        && !session.turnActive
+        && session.messages.some((item) => item.role === "user" && item.text === "第一条");
+    });
+    assert.equal(runs, 2);
+    assert.equal(credentialCalls, 2);
+
+    // 再发一条新消息：旧消息不会跟着重复执行，两条各一次。
+    const resultText = "本轮完成。这是本地假运行，没有调用模型。";
+    runtime.submit("s1", { text: "第二条", images: [] });
+    await waitUntil(() => {
+      const session = runtimeStore.get("s1");
+      return !!session
+        && !session.turnActive
+        && session.messages.filter((item) => item.role === "assistant" && item.text === resultText).length === 2;
+    });
+    const session = runtimeStore.get("s1");
+    const userTexts = (session?.messages ?? [])
+      .filter((item) => item.role === "user")
+      .map((item) => item.text);
+    assert.equal(userTexts.filter((text) => text === "第一条").length, 1);
+    assert.equal(userTexts.filter((text) => text === "第二条").length, 1);
+    // 每轮 fake 写一条助手正文和一条结果摘要：两条消息共 4 条，没有重复轮次。
+    const answers = (session?.messages ?? []).filter((item) => item.role === "assistant" && item.text);
+    assert.equal(answers.length, 4);
+    // 第二次消息复用同一个空闲 query，没有为旧消息再启动一次 run。
+    assert.equal(runs, 2);
+    assert.deepEqual(runtime.queueSnapshot("s1"), []);
+
+    await runtime.stop("s1");
+  } finally {
+    await store?.flush().catch(() => undefined);
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });

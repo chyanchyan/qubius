@@ -60,6 +60,8 @@ interface ActiveLogin {
   completeTimer?: ReturnType<typeof setTimeout>;
   /** complete() 挂起的回调；cancel/退出时都要收口，避免前端一直等。 */
   onDone?: (result: AgyLoginResult) => void;
+  /** 启动阶段（还没拿到 URL）的中止回调；拿到 URL 后清空。 */
+  abortStart?: (detail: string) => void;
   outBaseline: number;
   errBaseline: number;
 }
@@ -95,34 +97,51 @@ export class AgyLoginManager {
       outBaseline: 0,
       errBaseline: 0,
     };
+    // 启动阶段（尚未拿到授权 URL）也放进 active：服务关闭时 cancelAll 才能
+    // 杀掉还在等待 URL 的进程，不能等 URL 出现才登记。
+    this.active.set(id, entry);
 
     return new Promise<AgyLoginStartResult>((resolve, reject) => {
       let startTimer: ReturnType<typeof setTimeout> | undefined;
+      let settled = false;
       const clearStartTimer = () => {
         if (!startTimer) return;
         clearTimeout(startTimer);
         startTimer = undefined;
+        entry.timer = undefined;
       };
-      startTimer = setTimeout(() => {
-        if (entry.status !== "waiting-url") return;
+      /** 启动失败/被取消时统一收口：拒绝 start()、清掉登记并杀掉进程。 */
+      const failStart = (detail: string): void => {
+        if (settled) return;
+        settled = true;
         entry.status = "done";
+        entry.abortStart = undefined;
         clearStartTimer();
+        this.remove(entry);
         try {
           proc.kill();
         } catch {
           // 进程可能已经退出。
         }
-        reject(new Error("agy 登录启动超时：没有拿到授权 URL"));
+        reject(new Error(detail));
+      };
+      // 服务关闭（cancelAll）时，start() 也要以明确错误落定，不能永远悬空。
+      entry.abortStart = failStart;
+      startTimer = setTimeout(() => {
+        failStart("agy 登录启动超时：没有拿到授权 URL");
       }, this.deps.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS);
+      // 启动计时器也挂在 entry 上，cancel/cancelAll/提前退出时统一清掉。
+      entry.timer = startTimer;
 
       // 授权 URL 可能在 stdout 或 stderr（人读提示与错误输出走 stderr），两处都找。
       const maybeResolveUrl = () => {
-        if (entry.status !== "waiting-url") return;
+        if (entry.status !== "waiting-url" || settled) return;
         const url = extractAgyLoginUrl(entry.stdout) ?? extractAgyLoginUrl(entry.stderr);
         if (!url) return;
+        settled = true;
+        entry.abortStart = undefined;
         clearStartTimer();
         entry.status = "waiting-code";
-        this.active.set(id, entry);
         entry.timer = setTimeout(() => {
           void this.cancel(id);
         }, this.deps.timeoutMs ?? DEFAULT_LOGIN_TIMEOUT_MS);
@@ -141,9 +160,7 @@ export class AgyLoginManager {
       proc.onError?.((error) => {
         entry.stderr += `\n${error.message}`;
         if (entry.status === "waiting-url") {
-          entry.status = "done";
-          clearStartTimer();
-          reject(new Error(`agy 登录进程启动失败：${error.message}`));
+          failStart(`agy 登录进程启动失败：${error.message}`);
           return;
         }
         if (entry.status !== "done") {
@@ -154,13 +171,12 @@ export class AgyLoginManager {
         }
       });
       proc.onClose((code) => {
-        clearStartTimer();
         entry.exitCode = code;
         if (entry.status === "waiting-url") {
-          entry.status = "done";
-          reject(new Error(`agy 登录进程提前退出：${entry.stderr.trim() || "未知错误"}`));
+          failStart(`agy 登录进程提前退出：${entry.stderr.trim() || "未知错误"}`);
           return;
         }
+        clearStartTimer();
         if (entry.status === "completing") {
           this.finish(entry, code);
         } else {
@@ -205,12 +221,22 @@ export class AgyLoginManager {
   async cancel(id: string): Promise<void> {
     const entry = this.active.get(id);
     if (!entry) return;
+    // 启动阶段（还没拿到 URL）：abortStart 会拒绝 start() 并清理登记。
+    if (entry.abortStart) {
+      entry.abortStart("登录已取消");
+      return;
+    }
     this.finish(entry, entry.exitCode, { ok: false, detail: "登录已取消" });
   }
 
   cancelAll(): void {
-    for (const id of [...this.active.keys()]) {
-      void this.cancel(id);
+    for (const entry of [...this.active.values()]) {
+      // 启动阶段的会话必须让 start() 以明确错误落定，不能只杀进程留悬空 Promise。
+      if (entry.abortStart) {
+        entry.abortStart("服务正在关闭，登录已取消");
+        continue;
+      }
+      void this.cancel(entry.id);
     }
   }
 

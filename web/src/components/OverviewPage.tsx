@@ -4,6 +4,8 @@ import {
   deleteSession,
   getProjects,
   PHASE_LABEL,
+  recheckArchiveTargets,
+  windowSessionSnapshot,
   type Phase,
   type Project,
   type Session,
@@ -117,6 +119,9 @@ function acceptsAfterDelete(
 
 export function OverviewPage({ go, children }: Props) {
   const [sessions, setSessions] = useState<Session[] | null>(null);
+  /* 供归档确认后按最新列表复查 phase；ref 不参与依赖，避免 SSE 更新让回调重建。 */
+  const sessionsRef = useRef<Session[] | null>(null);
+  sessionsRef.current = sessions;
   /* 是否至少成功完成过一次整表加载；决定空列表文案和“列表可能不完整”提示。 */
   const [loadedOnce, setLoadedOnce] = useState(false);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -324,8 +329,10 @@ export function OverviewPage({ go, children }: Props) {
   );
 
   function replaceSession(next: Session) {
-    /* 本地改名/置顶与 SSE 用同一套搜索规则：改名后不再命中时也会移出结果。 */
-    setSessions((current) => (current ? applySessionUpdate(current, next, queryRef.current) : current));
+    /* 本地改名/置顶与 SSE 用同一套搜索规则：改名后不再命中时也会移出结果。
+       HTTP 快照带完整 messages，窗口化后再进列表，避免长会话全量数组驻留。 */
+    const bounded = windowSessionSnapshot(next);
+    setSessions((current) => (current ? applySessionUpdate(current, bounded, queryRef.current) : current));
   }
 
   /* 列表里直接回答提问/授权，不进入详情页；后续 SSE 帧会覆盖同一会话。 */
@@ -410,6 +417,14 @@ export function OverviewPage({ go, children }: Props) {
       danger: true,
     });
     if (!ok) return;
+    // 确认期间会话可能已在别的标签页/手机上重新运行；服务端删除不做 phase
+    // 保护，会停掉当前轮并删掉 worktree/分支，先按最新列表复查一次。
+    // 列表里已不存在时仍按用户确认发请求（交由服务端给出最终结果）。
+    const check = recheckArchiveTargets([session], sessionsRef.current ?? []);
+    if (check.running.length > 0) {
+      setActionError(`「${check.running[0].title || name}」正在运行，等结束后再归档`);
+      return;
+    }
     setBusyId(session.id);
     setActionError("");
     try {

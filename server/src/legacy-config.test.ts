@@ -288,3 +288,86 @@ test("符号链接文件不迁移、也不删除链接", () => {
   migrateLegacyConfig({ requestedPath: legacy, currentConfigDir: target, env: envFor(home) });  // 链接本身既没被复制，也没被删除。
   assert.ok(fs.lstatSync(link).isSymbolicLink());
 });
+
+test("旧目录是指向当前配置目录的符号链接时不扫描、不删除当前文件", () => {
+  const home = tempHome();
+  // 当前配置目录是真实目录；~/.config/qoder 是指向它的兼容链接。
+  const current = path.join(home, ".config", "qubius");
+  writeLegacy(current, { "config.yaml": "role: primary\n", "env": "QUBIUS_AUTH=1\n" });
+  const link = path.join(home, ".config", "qoder");
+  fs.symlinkSync(current, link, "dir");
+
+  // realpath 之后链接与当前目录重叠，不能被当成旧配置来源。
+  assert.deepEqual(scan(home, current), []);
+  assert.throws(
+    () => migrateLegacyConfig({
+      requestedPath: link,
+      currentConfigDir: current,
+      env: envFor(home),
+      overwrite: true,
+    }),
+    (error) => error instanceof LegacyMigrationError && error.status === 404,
+  );
+  // 当前配置目录里的文件必须原样保留。
+  assert.equal(fs.readFileSync(path.join(current, "config.yaml"), "utf8"), "role: primary\n");
+  assert.equal(fs.readFileSync(path.join(current, "env"), "utf8"), "QUBIUS_AUTH=1\n");
+});
+
+test("ino 为 0 的文件系统不按同 inode 判断，普通迁移仍删除源文件", (t) => {
+  const home = tempHome();
+  const legacy = path.join(home, ".config", "qubius");
+  const target = path.join(home, "checkout", ".qubius");
+  writeLegacy(legacy, { "env": "QUBIUS_AUTH=1\n" });
+
+  const sourceFile = path.join(legacy, "env");
+  const targetFile = path.join(target, "env");
+  const originalStat = fs.statSync;
+  // FAT/exFAT/部分网络盘的 ino 恒为 0；模拟这种文件系统，确认不会误判同一文件。
+  const patchedStat = ((file: fs.PathLike) => {
+    const stat = originalStat(file);
+    if (String(file) === sourceFile || String(file) === targetFile) {
+      const fake = Object.create(stat) as fs.Stats;
+      Object.defineProperty(fake, "ino", { value: 0 });
+      return fake;
+    }
+    return stat;
+  }) as typeof fs.statSync;
+  (fs as unknown as { statSync: typeof fs.statSync }).statSync = patchedStat;
+  t.after(() => {
+    (fs as unknown as { statSync: typeof fs.statSync }).statSync = originalStat;
+  });
+
+  const result = migrateLegacyConfig({
+    requestedPath: legacy,
+    currentConfigDir: target,
+    env: envFor(home),
+  });
+  assert.deepEqual(result.deleted, ["env"]);
+  assert.deepEqual(result.leftovers, []);
+  assert.equal(fs.existsSync(sourceFile), false);
+  assert.equal(fs.readFileSync(targetFile, "utf8"), "QUBIUS_AUTH=1\n");
+});
+
+test("旧目录文件与当前配置是硬链接时，清理阶段不删除它", () => {
+  const home = tempHome();
+  const legacy = path.join(home, ".config", "qubius");
+  const target = path.join(home, "checkout", ".qubius");
+  writeLegacy(legacy, { "env": "QUBIUS_AUTH=1\n" });
+  writeLegacy(target, { "env": "QUBIUS_AUTH=1\n" });
+  // 同一 inode 的两个路径：内容相同记为 unchanged，但删除源路径会让链接数变化，
+  // 这里按 dev/ino 跳过，避免误碰当前配置目录里的文件。
+  fs.rmSync(path.join(legacy, "env"));
+  fs.linkSync(path.join(target, "env"), path.join(legacy, "env"));
+
+  const result = migrateLegacyConfig({
+    requestedPath: legacy,
+    currentConfigDir: target,
+    env: envFor(home),
+  });
+  assert.deepEqual(result.unchanged, ["env"]);
+  assert.deepEqual(result.deleted, []);
+  assert.deepEqual(result.leftovers, ["env"]);
+  assert.equal(result.removedDir, false);
+  assert.ok(fs.existsSync(path.join(legacy, "env")));
+  assert.equal(fs.readFileSync(path.join(target, "env"), "utf8"), "QUBIUS_AUTH=1\n");
+});

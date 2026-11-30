@@ -1,7 +1,9 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
 import type { ProjectConfig, WorktreeConfig } from "./config.js";
+import { expandHomePath, isTildeUserPath } from "./home-path.js";
 import { isPermission } from "./permissions.js";
 import { normalizeWorktreeConfig } from "./worktree-prep.js";
 
@@ -64,6 +66,11 @@ export function readProjectsFile(file: string, configDir: string): ProjectsFileR
     seen.add(id);
     if (!name) return { projects: [], error: `${at} name 不能为空` };
     if (!rawPath) return { projects: [], error: `${at} path 不能为空` };
+    // 与 HTTP 侧一致：`~user` 无法可靠展开，静默当字面量会在配置目录下建出
+    // 名为「~user」的目录，这里直接报校验错误。
+    if (isTildeUserPath(rawPath)) {
+      return { projects: [], error: `${at} path 不支持 ~user 写法，请使用 ~/... 或绝对路径` };
+    }
     const permission = record.permission === undefined ? "acceptEdits" : record.permission;
     if (!isPermission(permission)) {
       return { projects: [], error: `${at} permission 必须是 default、acceptEdits、plan、auto 或 bypassPermissions` };
@@ -81,7 +88,7 @@ export function readProjectsFile(file: string, configDir: string): ProjectsFileR
     projects.push({
       id,
       name,
-      path: path.resolve(configDir, rawPath),
+      path: path.resolve(configDir, expandHomePath(rawPath)),
       permission,
       isolated,
       ...(worktree ? { worktree } : {}),
@@ -196,7 +203,8 @@ export function removeProjectFromFile(file: string, id: string): boolean {
     if (!line.trim() || line.startsWith("#")) kept.push(line);
   }
 
-  const temp = `${file}.${process.pid}.tmp`;
+  // 临时名带随机后缀：同一 pid 的并发调用（worker 等）也不会撞名。
+  const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
   fs.writeFileSync(temp, kept.join("\n"), { mode: 0o644 });
   fs.renameSync(temp, file);
   return true;

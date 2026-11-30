@@ -11,9 +11,11 @@ import {
 import {
   buildReviewPrompt,
   commentAnchor,
+  findCommentTarget,
   parseReviewDiff,
   type ReviewFile,
   type ReviewLine,
+  type ReviewSection,
 } from "../diff-review";
 
 /*
@@ -26,6 +28,8 @@ import {
 
 interface DraftComment {
   file: string;
+  /** 评论所在分段；同一文件同时出现在两段时用来区分锚点。 */
+  section?: ReviewSection;
   side: DiffCommentSide;
   line: number;
   text: string;
@@ -70,6 +74,14 @@ export function DiffReview({ sessionId, text }: { sessionId: string; text: strin
     ? state
     : { sessionId, status: "loading", comments: [] };
   const comments = current.comments;
+  /* 评论到 diff 文件块的解析同时考虑分段：同一文件既已暂存又未暂存时，
+     评论只挂在正确的分段里，代码片段也从同一段取。找不到行的评论单独列出。 */
+  const commentTargets = useMemo(() => {
+    const targets = new Map<string, ReturnType<typeof findCommentTarget>>();
+    for (const comment of comments) targets.set(comment.id, findCommentTarget(files, comment));
+    return targets;
+  }, [comments, files]);
+  const orphanComments = comments.filter((comment) => !commentTargets.get(comment.id)?.file);
 
   const [openFiles, setOpenFiles] = useState<Record<string, boolean>>({});
   const [draft, setDraft] = useState<DraftComment | null>(null);
@@ -150,6 +162,7 @@ export function DiffReview({ sessionId, text }: { sessionId: string; text: strin
     try {
       const result = await createDiffComment(sessionId, {
         file: draft.file,
+        section: draft.section,
         side: draft.side,
         line: draft.line,
         text,
@@ -235,14 +248,25 @@ export function DiffReview({ sessionId, text }: { sessionId: string; text: strin
     }
   }
 
-  function openDraft(anchor: { file: string; side: DiffCommentSide; line: number }): void {
+  function openDraft(anchor: {
+    file: string;
+    section?: ReviewSection;
+    side: DiffCommentSide;
+    line: number;
+  }): void {
     setEditing(null);
-    setDraft({ file: anchor.file, side: anchor.side, line: anchor.line, text: "" });
+    setDraft({
+      file: anchor.file,
+      section: anchor.section,
+      side: anchor.side,
+      line: anchor.line,
+      text: "",
+    });
   }
 
   const unresolved = comments.filter((comment) => !comment.resolved).length;
 
-  function renderComment(comment: DiffComment) {
+  function renderComment(comment: DiffComment, orphan = false) {
     if (editing && editing.id === comment.id) {
       const saving = busyId === comment.id;
       return (
@@ -297,6 +321,14 @@ export function DiffReview({ sessionId, text }: { sessionId: string; text: strin
           <span className="diff-review-comment-side">
             {comment.side === "old" ? "旧行" : "新行"} {comment.line}
           </span>
+          {orphan && (
+            <span className="diff-review-comment-note">
+              {commentTargets.get(comment.id)?.missingSection ? "原分段已不存在" : "代码位置已变化"}
+            </span>
+          )}
+          {!orphan && commentTargets.get(comment.id)?.ambiguous && (
+            <span className="diff-review-comment-note">分段未知</span>
+          )}
           {comment.resolved && <span className="diff-review-comment-resolved">已解决</span>}
         </div>
         <div className="diff-review-comment-text">{comment.text}</div>
@@ -348,16 +380,26 @@ export function DiffReview({ sessionId, text }: { sessionId: string; text: strin
         </div>
       );
     }
+    if (line.kind === "truncated") {
+      return (
+        <div className="diff-review-status" data-tone="warn" key={`truncated-${index}`}>
+          {line.content}
+        </div>
+      );
+    }
     if (line.kind === "meta") return null;
 
     const anchor = commentAnchor(line);
     if (!anchor) return null;
+    /* 按解析出的目标文件块匹配，而不是只比 file.name：同一文件同时出现在
+       已暂存/未暂存时，评论只会渲染在它所属的那一段。 */
     const rowComments = comments.filter((comment) =>
-      comment.file === file.name
+      commentTargets.get(comment.id)?.file === file
       && ((comment.side === "old" && comment.line === line.oldLine)
         || (comment.side === "new" && comment.line === line.newLine)));
     const draftHere = draft !== null
       && draft.file === file.name
+      && draft.section === file.section
       && draft.side === anchor.side
       && draft.line === anchor.line;
     const mark = line.kind === "add" ? "+" : line.kind === "del" ? "−" : " ";
@@ -373,7 +415,12 @@ export function DiffReview({ sessionId, text }: { sessionId: string; text: strin
             className="diff-review-comment-btn"
             title="评论这一行"
             aria-label={`评论 ${file.name || "改动"} ${anchor.side === "old" ? "旧" : "新"}行 ${anchor.line}`}
-            onClick={() => openDraft({ file: file.name, side: anchor.side, line: anchor.line })}
+            onClick={() => openDraft({
+              file: file.name,
+              section: file.section,
+              side: anchor.side,
+              line: anchor.line,
+            })}
           >
             ＋
           </button>
@@ -498,6 +545,15 @@ export function DiffReview({ sessionId, text }: { sessionId: string; text: strin
           </details>
         );
       })}
+      {orphanComments.length > 0 && (
+        <div className="diff-review-orphans">
+          <div className="diff-review-status" data-tone="warn">
+            {orphanComments.length} 条评论在当前 diff 里找不到对应行（代码位置已变化或原分段不存在）；
+            仍可编辑或删除，发送给 agent 时会注明没有对应代码。
+          </div>
+          {orphanComments.map((comment) => renderComment(comment, true))}
+        </div>
+      )}
     </div>
   );
 }

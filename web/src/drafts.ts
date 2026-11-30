@@ -8,6 +8,12 @@ import { MAX_TEXT_ATTACHMENTS, MAX_TEXT_TOTAL_CHARS, type TextAttachment } from 
 export const DRAFT_VERSION = 1;
 export const DRAFT_PREFIX = "qcoder:draft:";
 const MAX_DRAFT_BYTES = 1_000_000;
+/*
+ * 草稿只在「离开后很快回来」时有价值。取 30 天与归档默认保留期一致：
+ * 更旧的草稿多半来自已归档或已废弃的会话，读取时清掉，避免长期占用
+ * localStorage 配额。
+ */
+export const DRAFT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 export interface Draft {
   text: string;
@@ -75,7 +81,15 @@ export function hasDraftContent(draft: Pick<Draft, "text" | "texts">): boolean {
   return draft.text.trim().length > 0 || draft.texts.length > 0;
 }
 
-export function createDraftStore(storage: DraftStorage | null) {
+export function createDraftStore(storage: DraftStorage | null, now: () => number = Date.now) {
+  function remove(key: string) {
+    try {
+      storage?.removeItem(key);
+    } catch {
+      // 清理失败不影响使用。
+    }
+  }
+
   function load(key: string): Draft | null {
     if (!storage) return null;
     let raw: string | null = null;
@@ -86,11 +100,12 @@ export function createDraftStore(storage: DraftStorage | null) {
     }
     const draft = parseDraft(raw);
     if (raw && !draft) {
-      try {
-        storage.removeItem(key);
-      } catch {
-        // 清理失败不影响使用。
-      }
+      remove(key);
+      return null;
+    }
+    if (draft && now() - draft.savedAt > DRAFT_TTL_MS) {
+      remove(key);
+      return null;
     }
     return draft;
   }
@@ -103,7 +118,12 @@ export function createDraftStore(storage: DraftStorage | null) {
     }
     try {
       const raw = serializeDraft(draft);
-      if (raw.length > MAX_DRAFT_BYTES) return false;
+      if (raw.length > MAX_DRAFT_BYTES) {
+        /* 超限的新草稿写不进去；旧的也一起删掉，否则下次会恢复出比当前
+           输入更旧的内容。 */
+        remove(key);
+        return false;
+      }
       storage.setItem(key, raw);
       return true;
     } catch {

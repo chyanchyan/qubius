@@ -228,7 +228,7 @@ test("终端环境保留原变量并补上 TERM", () => {
   assert.equal(env.COLORTERM, "truecolor");
 });
 
-test("终端环境按前缀和名字片段脱敏凭据变量", () => {
+test("终端环境按前缀片段和通用后缀脱敏凭据变量", () => {
   const removed = [
     "QUBIUS_AUTH_TOKEN",
     "REMOTE_CODER_AUTH_TOKEN",
@@ -241,10 +241,30 @@ test("终端环境按前缀和名字片段脱敏凭据变量", () => {
     "QUBIUS_LEGACY_PASSWD",
     "QUBIUS_SESSION_COOKIE",
     "qubius_lower_case_secret",
+    // 无受控前缀的通用凭据变量也按 *_TOKEN / *_KEY / *_SECRET / *_PASSWORD 等后缀识别。
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GITEA_TOKEN",
+    "GITHUB_TOKEN",
+    "NPM_TOKEN",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "SSH_PRIVATE_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "DB_PASSWORD",
+    "SOME_COOKIE",
+    "XQUBIUS_AUTH_TOKEN",
+    "REMOTE_CODERX_TOKEN",
+    // 没有下划线分隔的常见凭据名（与 endpoint.ts 的规则对齐）。
+    "PGPASSWORD",
+    "MYSQL_PWD",
+    "NPM_CONFIG__AUTHTOKEN",
   ];
   const kept = [
     "PATH",
     "HOME",
+    "PWD",
+    "OLDPWD",
     "QUBIUS_AUTH",
     "QUBIUS_TERMINAL",
     "QUBIUS_EDGECTL_CONFIG",
@@ -254,18 +274,39 @@ test("终端环境按前缀和名字片段脱敏凭据变量", () => {
     "QUBIUS_PUBLIC_HOST",
     "REMOTE_CODER_HOME",
     "EDGECTL_DEV",
-    "ANTHROPIC_API_KEY",
-    "OPENAI_API_KEY",
-    "GITEA_TOKEN",
-    // 前缀必须完整匹配，XQUBIUS_、REMOTE_CODERX_ 不是受控前缀。
-    "XQUBIUS_AUTH_TOKEN",
-    "REMOTE_CODERX_TOKEN",
+    "AWS_REGION",
+    // 只有“_KEY”这类完整片段才算凭据，KEY 出现在中间或作为单词一部分不误伤。
+    "MONKEY",
+    "KEYBOARD_LAYOUT",
+    "TURKEY_SOUP",
   ];
   const env = terminalEnv(
     Object.fromEntries([...removed, ...kept].map((key) => [key, "value"])),
   );
   for (const key of removed) assert.equal(key in env, false, `应删除 ${key}`);
   for (const key of kept) assert.equal(env[key], "value", `应保留 ${key}`);
+});
+
+test("终端环境移除 URL 内嵌凭据，保留普通 URL 和 PWD", () => {
+  const env = terminalEnv({
+    PWD: "/home/q/project",
+    OLDPWD: "/tmp",
+    DATABASE_URL: "postgres://user:secret@db.example.com/app",
+    HTTPS_PROXY: "http://user:pass@proxy.example.com:3128",
+    HTTP_PROXY: "http://proxy.example.com:3128",
+    WEIRD_URL: "https://example.com/path",
+    AWS_REGION: "us-east-1",
+    NPM_CONFIG_REGISTRY: "https://registry.npmmirror.com",
+  });
+  assert.equal(env.PWD, "/home/q/project");
+  assert.equal(env.OLDPWD, "/tmp");
+  assert.equal("DATABASE_URL" in env, false);
+  assert.equal("HTTPS_PROXY" in env, false);
+  // 没有内嵌凭据的 URL 是正常路由配置，必须保留。
+  assert.equal(env.HTTP_PROXY, "http://proxy.example.com:3128");
+  assert.equal(env.WEIRD_URL, "https://example.com/path");
+  assert.equal(env.AWS_REGION, "us-east-1");
+  assert.equal(env.NPM_CONFIG_REGISTRY, "https://registry.npmmirror.com");
 });
 
 test("暂停和恢复透传给 PTY，结束后不再调用", () => {

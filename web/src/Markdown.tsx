@@ -298,9 +298,13 @@ function imageHost(src: string): string {
   }
 }
 
+/* 带 scheme 或协议相对地址才是真正的外部图片；其余是点击加载的同源路径。 */
+const EXTERNAL_SRC = /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i;
+
 /**
- * 图片：同源/内联资源直接显示；外部 http(s) 先显示占位按钮，用户点击后
- * 才发起请求，避免被提示词注入的 Markdown 借图片 URL 自动外传数据。
+ * 图片：内联资源和已知的会话图片路由直接显示；外部 http(s) 与其它同源
+ * 相对路径先显示占位按钮，用户点击后才发起请求，避免被提示词注入的
+ * Markdown 借图片 URL 自动外传数据或占满连接。
  */
 function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
   const source = (src ?? "").trim();
@@ -314,8 +318,10 @@ function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
     return <img src={source} alt={alt ?? ""} loading="lazy" referrerPolicy="no-referrer" />;
   }
 
-  const host = imageHost(source);
-  const description = `外部图片 · ${host}（点击加载）`;
+  /* 同源相对路径现在也走点击加载；不要用解析相对 URL 的假域名冒充 host。 */
+  const description = EXTERNAL_SRC.test(source)
+    ? `外部图片 · ${imageHost(source)}（点击加载）`
+    : "同源图片（点击加载）";
   const label = alt?.trim() ? `${alt.trim()} · ${description}` : description;
   return (
     <button

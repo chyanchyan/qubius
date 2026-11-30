@@ -126,7 +126,7 @@ export function resolveHome(env: NodeJS.ProcessEnv = process.env): string {
   return process.cwd();
 }
 
-/** 只对这些前缀下的变量做凭据脱敏。 */
+/** 只对这些前缀下的变量做「名字片段」凭据脱敏。 */
 const SECRET_ENV_PREFIXES = ["QUBIUS_", "REMOTE_CODER_", "EDGECTL_"];
 
 /** 前缀之后的名字包含任一片段就算凭据。 */
@@ -141,24 +141,54 @@ const SECRET_ENV_FRAGMENTS = [
 ];
 
 /**
- * 部署脚本会把 env 文件整体导出给服务进程，其中 QUBIUS_、REMOTE_CODER_、
- * EDGECTL_ 前缀下的令牌、密码和密钥不应该一条 `env` 就显示在浏览器屏幕上。
- * 只按前缀和名字片段判断，不认识的凭据变量也能覆盖；无前缀的
- * GITEA_TOKEN、ANTHROPIC_API_KEY 等则原样保留。
+ * 通用凭据命名：与 endpoint.ts 的 claudeEnv 规则对齐，覆盖
+ * ANTHROPIC_API_KEY、AWS_ACCESS_KEY_ID、GITEA_TOKEN、DB_PASSWORD 等。
  */
-function isSecretEnvName(name: string): boolean {
+const SECRET_ENV_NAME =
+  /(^|_)(API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS?)($|_)/i;
+
+/**
+ * 没有下划线分隔的常见凭据名：PGPASSWORD、MYSQL_PWD、..._authToken 等。
+ * 故意不含 AUTH 后缀，避免误伤 QUBIUS_AUTH 这类布尔开关。
+ */
+const SECRET_ENV_SUFFIX =
+  /(?:PASSWORD|PASSWD|PWD|APIKEY|ACCESSKEY|PRIVATEKEY|SECRETKEY|AUTHTOKEN|COOKIE)$/i;
+
+/** `_PASS` 作为独立后缀，避免误伤 COMPASS/BYPASS。 */
+const SECRET_ENV_PASS = /(?:^|_)PASS$/i;
+
+/** 带 user:pass@ 的 URL（DATABASE_URL、HTTPS_PROXY 之类）本身就是凭据。 */
+const CREDENTIAL_URL = /:\/\/[^/\s@]*:[^/\s@]+@/;
+
+/** shell 依赖的基础变量，即使名字匹配 PWD 后缀也保留。 */
+const SECRET_ENV_EXEMPT = new Set(["PWD", "OLDPWD"]);
+
+/**
+ * 部署脚本会把 env 文件整体导出给服务进程，其中令牌、密码和密钥不应该
+ * 一条 `env` 就显示在浏览器屏幕上。受控前缀下按名字片段识别（覆盖
+ * QUBIUS_TOKEN_BUDGET 这类中间写法）；其它变量按 endpoint.ts 对齐的
+ * 命名规则和 URL 内嵌凭据识别，无前缀的 GITEA_TOKEN、PGPASSWORD、
+ * DATABASE_URL=postgres://user:pass@... 等也会被去掉。
+ */
+function isSecretEnv(name: string, value: string): boolean {
   const upper = name.toUpperCase();
+  if (SECRET_ENV_EXEMPT.has(upper)) return false;
   const prefix = SECRET_ENV_PREFIXES.find((candidate) => upper.startsWith(candidate));
-  if (!prefix) return false;
-  const rest = upper.slice(prefix.length);
-  return SECRET_ENV_FRAGMENTS.some((fragment) => rest.includes(fragment));
+  if (prefix) {
+    const rest = upper.slice(prefix.length);
+    if (SECRET_ENV_FRAGMENTS.some((fragment) => rest.includes(fragment))) return true;
+  }
+  if (SECRET_ENV_NAME.test(name) || SECRET_ENV_SUFFIX.test(name) || SECRET_ENV_PASS.test(name)) {
+    return true;
+  }
+  return CREDENTIAL_URL.test(value);
 }
 
 /** 继承服务端环境（去掉凭据），并显式声明终端类型，避免程序输出 ANSI 能力降级。 */
 export function terminalEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const result: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) {
-    if (typeof value === "string" && !isSecretEnvName(key)) result[key] = value;
+    if (typeof value === "string" && !isSecretEnv(key, value)) result[key] = value;
   }
   result.TERM = "xterm-256color";
   if (!result.COLORTERM) result.COLORTERM = "truecolor";

@@ -24,6 +24,9 @@ export interface ApprovalProps {
  * 换到新的 requestId 时清空，避免上一个请求的答案或「本对话记住」被沿用。
  */
 export function Approval({ pending, busy, variant = "detail", onAnswer }: ApprovalProps) {
+  /* 答案以题面字符串为键是 AskUserQuestion 协议的要求：服务端会把这个对象
+     原样放进 updatedInput.answers。因此同一个确认里出现两道完全相同的题时，
+     答案会合并成同一个键、互相覆盖；这是协议限制，不是界面状态问题。 */
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [customAnswers, setCustomAnswers] = useState<Record<string, string>>({});
   const [remember, setRemember] = useState(false);
@@ -33,6 +36,9 @@ export function Approval({ pending, busy, variant = "detail", onAnswer }: Approv
   const [confirmedTruncated, setConfirmedTruncated] = useState(false);
   const titleId = useId();
   const inputId = useId();
+  /* 单选框的 name 是文档级分组：看板/总览可能同时渲染多个确认框，
+     问题文本相同时会互相取消选中，所以给每个组件实例加前缀。 */
+  const groupId = useId();
   const headingRef = useRef<HTMLHeadingElement>(null);
   /* 逐题的自定义答复输入框，回车跳下一题时用来移动焦点。 */
   const customInputs = useRef<Array<HTMLInputElement | null>>([]);
@@ -100,15 +106,16 @@ export function Approval({ pending, busy, variant = "detail", onAnswer }: Approv
           {remaining > 0 ? `自动拒绝倒计时 ${formatCountdown(remaining)}` : "已超时，等待服务端处理"}
         </p>
       )}
+      {/* 问题文本可能重复（不同确认里很常见），key 用索引避免同一次确认内丢题。 */}
       {pending.kind === "question" && questions.map((question, index) => (
-        <fieldset key={question.question}>
+        <fieldset key={`${index}-${question.question}`}>
           <legend>{question.header || question.question}</legend>
           {question.header && <p>{question.question}</p>}
           {question.options.map((option) => (
             <label key={option.label} className="choice">
               <input
                 type={question.multiSelect ? "checkbox" : "radio"}
-                name={question.question}
+                name={`${groupId}-${index}`}
                 checked={question.multiSelect
                   ? (answers[question.question] || "").split(", ").includes(option.label)
                   : answers[question.question] === option.label}

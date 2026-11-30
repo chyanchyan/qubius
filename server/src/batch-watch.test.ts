@@ -160,8 +160,24 @@ test("normalizeBatchActions 校验收尾动作组合规则", () => {
   );
   assert.throws(
     () => normalizeBatchActions({ commit: true, mergeMode: "merge", push: false, deploy: false, baseBranch: "main;rm -rf" }),
-    /非法字符/,
+    /不是合法的 git 分支名/,
   );
+  // 结构上不合法的分支名同样提前拒绝（虽然 execFile 没有注入面）。
+  for (const baseBranch of ["..", "feature..x", "-main", "/main", "main/", "a//b", ".hidden", ".main/x", "a/b.lock"]) {
+    assert.throws(
+      () => normalizeBatchActions({ commit: true, mergeMode: "merge", push: false, deploy: false, baseBranch }),
+      /不是合法的 git 分支名/,
+      `应拒绝 ${baseBranch}`,
+    );
+  }
+  // 正常的发布/功能分支仍然接受。
+  for (const baseBranch of ["main", "develop", "release/1.2", "feat/x-y_z", "v1.0.0"]) {
+    assert.equal(
+      normalizeBatchActions({ commit: true, mergeMode: "merge", push: false, deploy: false, baseBranch })
+        .baseBranch,
+      baseBranch,
+    );
+  }
 });
 
 test("evaluateWatchTargets 正确区分等待、暂停与就绪", () => {

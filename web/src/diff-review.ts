@@ -1,4 +1,4 @@
-import type { DiffComment, DiffCommentSide } from "./api-diff-comments";
+import type { DiffComment, DiffCommentSection, DiffCommentSide } from "./api-diff-comments";
 
 /**
  * 可评论 diff 的纯解析与 prompt 组装。
@@ -8,9 +8,17 @@ import type { DiffComment, DiffCommentSide } from "./api-diff-comments";
  * `\ No newline at end of file`。这里只做纯函数，便于 node:test 直接覆盖。
  */
 
-export type ReviewSection = "已暂存" | "未暂存";
+export type ReviewSection = DiffCommentSection;
 
-export type ReviewLineKind = "add" | "del" | "context" | "hunk" | "meta" | "nonewline";
+export type ReviewLineKind =
+  | "add"
+  | "del"
+  | "context"
+  | "hunk"
+  | "meta"
+  | "nonewline"
+  /** 服务端 clipPatch 截断 patch 时加的提示，必须可见。 */
+  | "truncated";
 
 export interface ReviewLine {
   kind: ReviewLineKind;
@@ -34,15 +42,89 @@ export interface ReviewFile {
   lines: ReviewLine[];
 }
 
-const SECTION_LABELS = new Set<string>(["已暂存", "未暂存"]);
+const SECTION_LABELS = new Set<string>(["已暂存", "未暂存", "未跟踪"]);
 /* 同时取出两侧的行数（缺省为 1），用来在 hunk 内容耗尽时结束 inHunk。 */
 const HUNK_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+/** 服务端 worktree.ts 的 clipPatch 在截断处追加的标记。 */
+const TRUNCATED_MARK = "… diff 已截断";
+/* git 在 core.quotepath=true 时把带特殊字符的路径整体加引号。 */
+const GIT_QUOTED_PATH_RE = /"((?:[^"\\]|\\.)*)"\s*$/;
+
+const SIMPLE_ESCAPES: Record<string, number> = {
+  a: 7,
+  b: 8,
+  f: 12,
+  n: 10,
+  r: 13,
+  t: 9,
+  v: 11,
+  "\\": 92,
+  '"': 34,
+};
+
+const utf8Encoder = new TextEncoder();
+
+/**
+ * 还原 git 的 C 风格转义路径，例如 `"b/\344\270\255.txt"` → `"b/中文.txt"`。
+ *
+ * 服务端修复 core.quotepath 后会直接输出原始路径；旧服务端和旧数据仍可能是
+ * 八进制转义。前端兜底解码，保证显示名、评论匹配和 prompt 里的文件名一致。
+ */
+export function decodeGitQuotedPath(quoted: string): string {
+  let body = quoted.trim();
+  if (body.length >= 2 && body.startsWith('"') && body.endsWith('"')) {
+    body = body.slice(1, -1);
+  }
+  const bytes: number[] = [];
+  let index = 0;
+  while (index < body.length) {
+    const codePoint = body.codePointAt(index);
+    if (codePoint === undefined) break;
+    const char = String.fromCodePoint(codePoint);
+    if (char !== "\\") {
+      bytes.push(...utf8Encoder.encode(char));
+      index += char.length;
+      continue;
+    }
+    const next = body[index + 1];
+    if (next === undefined) {
+      bytes.push(92);
+      break;
+    }
+    const simple = SIMPLE_ESCAPES[next];
+    if (simple !== undefined) {
+      bytes.push(simple);
+      index += 2;
+      continue;
+    }
+    if (next >= "0" && next <= "7") {
+      let digits = next;
+      let cursor = index + 2;
+      while (digits.length < 3 && cursor < body.length) {
+        const digit = body[cursor]!;
+        if (digit < "0" || digit > "7") break;
+        digits += digit;
+        cursor += 1;
+      }
+      bytes.push(Number.parseInt(digits, 8) & 0xff);
+      index = cursor;
+      continue;
+    }
+    // 未知转义保留反斜杠本身，避免吞掉用户路径里的字符。
+    bytes.push(92);
+    index += 1;
+  }
+  return new TextDecoder().decode(new Uint8Array(bytes));
+}
 
 /** `diff --git a/x b/x` 的显示名；兼容带引号/空格的路径（重命名取目标名）。 */
 function fileNameFromGitLine(line: string): string {
   const rest = line.slice("diff --git ".length).trim();
-  const quoted = /"b\/(.+)"\s*$/.exec(rest);
-  if (quoted) return quoted[1];
+  const quoted = GIT_QUOTED_PATH_RE.exec(rest);
+  if (quoted) {
+    const decoded = decodeGitQuotedPath(quoted[1] ?? "");
+    return decoded.startsWith("b/") ? decoded.slice(2) : decoded;
+  }
   const marker = rest.lastIndexOf(" b/");
   return marker >= 0 ? rest.slice(marker + 3) : rest;
 }
@@ -53,6 +135,7 @@ function fileNameFromHeader(line: string, prefix: "a/" | "b/"): string {
   const tab = path.indexOf("\t");
   if (tab >= 0) path = path.slice(0, tab);
   if (path === "/dev/null") return "";
+  if (path.startsWith('"')) path = decodeGitQuotedPath(path);
   return path.startsWith(prefix) ? path.slice(2) : path;
 }
 
@@ -124,6 +207,19 @@ export function parseReviewDiff(text: string): ReviewFile[] {
     if (!current) {
       current = { name: "", section, added: 0, removed: 0, lines: [] };
       files.push(current);
+    }
+
+    /* 截断标记可能落在 hunk 中间；它既不是内容行也不是文件头，必须单独保留
+       并渲染出来，否则用户不知道后面的改动和文件已经被裁掉。必须是行首原样
+       标记：hunk 内以空格开头的 context 行内容恰好相同时不能误判。 */
+    if (line === TRUNCATED_MARK) {
+      current.lines.push({
+        kind: "truncated",
+        text: line,
+        content: "diff 内容过长，后面的改动已截断；被截掉的文件无法在这里添加评论。",
+      });
+      inHunk = false;
+      continue;
     }
 
     if (line.startsWith("@@")) {
@@ -223,20 +319,70 @@ function clip(content: string, max: number): string {
   return `${text.slice(0, Math.max(0, max - 1))}…`;
 }
 
-/** 按文件/侧/行号找到对应代码；找不到返回空串。 */
-export function lineSnippet(
-  files: ReviewFile[],
-  file: string,
-  side: DiffCommentSide,
-  lineNo: number,
-  max = 200,
-): string {
-  const target = files.find((item) => item.name === file);
-  if (!target) return "";
-  const match = target.lines.find((line) =>
-    side === "new" ? line.newLine === lineNo : line.oldLine === lineNo,
-  );
-  return clip(match?.content ?? "", max);
+/** 评论锚点是否落在这一行上。 */
+function matchesAnchor(line: ReviewLine, side: DiffCommentSide, lineNo: number): boolean {
+  return side === "new" ? line.newLine === lineNo : line.oldLine === lineNo;
+}
+
+/**
+ * 评论文件名可能的写法：先按原样精确匹配，匹配不到才把旧的八进制转义
+ * 还原成 UTF-8 再试。不能无条件解码——真实文件名里可能就有字面反斜杠
+ * （例如 `a\tb.txt`），无条件解码会把它错认成制表符。
+ */
+function commentFileCandidates(files: readonly ReviewFile[], name: string): ReviewFile[] {
+  const exact = files.filter((file) => file.name === name);
+  if (exact.length > 0) return exact;
+  if (!name.includes("\\")) return [];
+  const decoded = decodeGitQuotedPath(name);
+  return decoded === name ? [] : files.filter((file) => file.name === decoded);
+}
+
+export interface ReviewCommentTarget {
+  /** 精确命中的文件块；原分段不存在时为 null（评论按孤儿处理）。 */
+  file: ReviewFile | null;
+  line: ReviewLine | null;
+  /** 无法确定或无法安全附上代码片段。 */
+  ambiguous: boolean;
+  /**
+   * 评论记录了 section，但当前 diff 里没有该分段的同名文件块（被截断、
+   * git add/restore 改变了暂存状态）。此时绝不降级到另一个分段，避免
+   * UI 挂错段、prompt 把另一段代码发给 agent。
+   */
+  missingSection?: ReviewSection;
+}
+
+/**
+ * 找到评论对应的文件块和行。
+ *
+ * 只有 section 精确命中时才返回可用的代码片段；记录的分段已消失时返回
+ * missingSection 并置 ambiguous，由 UI 按孤儿评论展示。旧评论没有 section，
+ * 沿用“第一处匹配”的降级策略，避免同一文件出现在多个分段时渲染两次。
+ */
+export function findCommentTarget(
+  files: readonly ReviewFile[],
+  comment: Pick<DiffComment, "file" | "side" | "line" | "section">,
+): ReviewCommentTarget | undefined {
+  const matches: Array<{ file: ReviewFile; line: ReviewLine }> = [];
+  for (const file of commentFileCandidates(files, comment.file)) {
+    const line = file.lines.find((item) => matchesAnchor(item, comment.side, comment.line));
+    if (line) matches.push({ file, line });
+  }
+  if (matches.length === 0) return undefined;
+
+  if (comment.section) {
+    const scoped = matches.find((item) => item.file.section === comment.section);
+    if (scoped) return { file: scoped.file, line: scoped.line, ambiguous: false };
+    // 原分段块不存在或该位置已不在原分段：即使另一分段只有一个候选也
+    // 不能降级，否则评论会挂到错误分段、代码片段也会张冠李戴。
+    return {
+      file: null,
+      line: null,
+      ambiguous: true,
+      missingSection: comment.section,
+    };
+  }
+  const first = matches[0]!;
+  return { file: first.file, line: first.line, ambiguous: matches.length > 1 };
 }
 
 export interface ReviewPromptOptions {
@@ -276,12 +422,25 @@ export function buildReviewPrompt(
   });
 
   const blocks = sorted.map((comment) => {
-    const parts = [
-      `文件：${comment.file || "（未知文件）"}`,
-      `位置：${comment.side === "old" ? "旧行" : "新行"} ${comment.line}`,
-    ];
-    const snippet = lineSnippet(files, comment.file, comment.side, comment.line, maxSnippet);
-    if (snippet) parts.push(`代码：${snippet}`);
+    const target = findCommentTarget(files, comment);
+    // 精确命中时用解析后的文件名；旧转义名只有在匹配失败时才会走到这里。
+    const displayFile = target?.file?.name || comment.file || "（未知文件）";
+    const parts = [`文件：${displayFile}`];
+    // 同一文件可能既已暂存又未暂存；带上分段，agent 才能区分两份代码。
+    if (comment.section) parts.push(`分段：${comment.section}`);
+    parts.push(`位置：${comment.side === "old" ? "旧行" : "新行"} ${comment.line}`);
+    if (!target) {
+      // 行号已不存在（diff 变了）：保留评论，但明确告诉 agent 没有对应代码。
+      parts.push("代码：当前 diff 中找不到这段代码（行号或文件可能已变化）。");
+    } else if (target.missingSection) {
+      // 原分段已消失：不要把另一分段的代码发出去。
+      parts.push(`代码：原分段（${target.missingSection}）在当前 diff 中已不存在，代码片段已省略，请按文件、分段和行号查找。`);
+    } else if (target.ambiguous) {
+      // 旧评论缺分段信息：宁可不给片段，也不要把另一段的代码发给 agent。
+      parts.push("代码：旧评论缺少分段信息，同一行在已暂存/未暂存里都有，代码片段已省略，请按文件和行号查找。");
+    } else if (target.file && target.line) {
+      parts.push(`代码：${clip(target.line.content, maxSnippet)}`);
+    }
     parts.push(`意见：${comment.text.trim()}`);
     return parts.join("\n");
   });

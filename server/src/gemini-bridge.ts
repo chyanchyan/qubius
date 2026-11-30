@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import {
@@ -130,7 +131,7 @@ export class GeminiBridge {
         sendAnthropicError(res, 404, "not_found_error", "这个接口配置不存在或不是 Gemini 类型");
         return;
       }
-      if (requestKey(req) !== provider.apiKey.trim()) {
+      if (!apiKeyMatches(requestKey(req), provider.apiKey.trim())) {
         sendAnthropicError(res, 401, "authentication_error", "API key 无效");
         return;
       }
@@ -427,6 +428,19 @@ export class GeminiBridge {
     const doFetch = this.deps.fetch ?? fetchUpstream;
     return doFetch(url, init);
   }
+}
+
+/**
+ * 常量时间比较请求头里的 key 与配置的 API key：先比长度，长度相同再用
+ * timingSafeEqual，避免按字节提前返回把 key 前缀泄漏给同机进程。
+ */
+function apiKeyMatches(actual: string, expected: string): boolean {
+  if (actual.length !== expected.length) return false;
+  const left = Buffer.from(actual);
+  const right = Buffer.from(expected);
+  // 非 ASCII 字符的字符数相同但字节数可能不同，timingSafeEqual 要求等长。
+  if (left.length !== right.length) return false;
+  return timingSafeEqual(left, right);
 }
 
 function requestKey(req: IncomingMessage): string {

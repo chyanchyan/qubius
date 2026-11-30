@@ -96,7 +96,8 @@ export function useAttachments(): AttachmentState {
         readAllText(acceptedTexts),
       ]);
       if (imageResult.status === "fulfilled") {
-        const prepared = imageResult.value;
+        const { images: prepared, errors } = imageResult.value;
+        messages.push(...errors);
         // 并发 add 时在更新函数里重新算余量，避免用渲染期闭包把另一批挤掉。
         setImages((current) => {
           const roomNow = MAX_ATTACHMENTS - current.length;
@@ -202,19 +203,32 @@ function reasonMessage(reason: unknown, fallback: string): string {
 /**
  * 解码并发限制为 2：4 张手机原图同时解码的峰值内存可达数倍，
  * 低端移动端可能直接重载页面。结果顺序与输入保持一致。
+ * 单张失败只跳过它并汇总错误，不丢弃同批里已经成功的图片；
+ * prepare 参数只为测试注入，生产调用使用 prepareImage。
  */
-async function prepareAll(files: File[]): Promise<OutgoingImage[]> {
-  const results = new Array<OutgoingImage>(files.length);
+export async function prepareAll(
+  files: File[],
+  prepare: (file: File) => Promise<OutgoingImage> = prepareImage,
+): Promise<{ images: OutgoingImage[]; errors: string[] }> {
+  const results = new Array<OutgoingImage | undefined>(files.length);
+  const errors: string[] = [];
   let next = 0;
   async function worker(): Promise<void> {
     while (next < files.length) {
       const index = next;
       next += 1;
-      results[index] = await prepareImage(files[index]);
+      try {
+        results[index] = await prepare(files[index]);
+      } catch (reason) {
+        errors.push(reasonMessage(reason, `${files[index].name} 无法读取`));
+      }
     }
   }
   await Promise.all([worker(), worker()]);
-  return results;
+  return {
+    images: results.filter((item): item is OutgoingImage => item !== undefined),
+    errors,
+  };
 }
 
 /**

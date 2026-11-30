@@ -148,6 +148,57 @@ test("Anthropic 请求转换成 Gemini 请求：system、图片、工具和 tool
   assert.equal(toolNames.get("Read"), "Read");
 });
 
+test("过深或节点过多的工具 schema 会降级，不会递归失控", () => {
+  let deep: Record<string, unknown> = { type: "string" };
+  for (let index = 0; index < 200; index += 1) {
+    deep = { type: "object", properties: { child: deep } };
+  }
+  const deepBody: AnthropicMessagesRequest = {
+    model: "gemini-2.5-pro",
+    messages: [{ role: "user", content: "hi" }],
+    tools: [{ name: "Deep", input_schema: deep }],
+  };
+  const deepParameters = (buildGeminiRequest(deepBody).request.tools?.[0]
+    ?.functionDeclarations[0]?.parameters ?? {}) as {
+    type?: string;
+    properties?: { child?: unknown };
+  };
+  let node = deepParameters;
+  let depth = 0;
+  while (node.type === "object" && node.properties && typeof node.properties.child === "object") {
+    node = node.properties.child as typeof node;
+    depth += 1;
+  }
+  // 超过深度上限的子树降级成 string，而不是把 200 层原样带下去。
+  assert.equal(node.type, "string");
+  assert.ok(depth > 0 && depth <= 40, `降级深度异常：${depth}`);
+
+  const wideProperties: Record<string, unknown> = {};
+  for (let index = 0; index < 3_000; index += 1) {
+    wideProperties[`p${index}`] = {
+      type: "object",
+      properties: { value: { type: "string" } },
+    };
+  }
+  const wideBody: AnthropicMessagesRequest = {
+    model: "gemini-2.5-pro",
+    messages: [{ role: "user", content: "hi" }],
+    tools: [{
+      name: "Wide",
+      input_schema: { type: "object", properties: wideProperties },
+    }],
+  };
+  const wide = (buildGeminiRequest(wideBody).request.tools?.[0]
+    ?.functionDeclarations[0]?.parameters ?? {}) as {
+    properties?: Record<string, { type?: string }>;
+  };
+  const values = Object.values(wide.properties ?? {});
+  assert.equal(values.length, 3_000);
+  // 节点预算耗尽后的属性降级为 string，预算内仍保留 object 结构。
+  assert.ok(values.some((value) => value.type === "string"));
+  assert.ok(values.some((value) => value.type === "object"));
+});
+
 test("同一轮并行工具调用只有第一个带思考签名占位值", () => {
   const body: AnthropicMessagesRequest = {
     model: "gemini-3-pro-preview",

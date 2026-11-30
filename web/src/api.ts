@@ -1,3 +1,5 @@
+import { isActivePhase } from "./project-activity";
+
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
 /** setup：多模型讨论已创建，等用户配置参与模型。 */
 export type Phase = "queued" | "running" | "completed" | "failed" | "stopped" | "needs_input" | "setup";
@@ -467,15 +469,101 @@ export interface Session {
   createdAt: string;
   updatedAt: string;
   messages?: Transcript[];
-  /** 详情 SSE 帧里的消息总数（不含 messages）；Board 的 summary 帧不带。 */
+  /**
+   * 当前完整记录的消息总数（不含 messages）。详情 SSE 帧总会带；HTTP 快照
+   * 经 windowSessionSnapshot 窗口化后也会补上，供 Thread 计算隐藏条数、
+   * 导出判断本地是否只有一页。Board 的 summary 帧不带。
+   */
   messageCount?: number;
   /** SSE 帧里的 messages 在完整记录中的起始下标；缺省按 0（全量）处理。 */
   messagesFrom?: number;
   /** 首帧 / 截断或下标不可对齐时服务端带 reset，客户端应整段替换本地消息。 */
   reset?: boolean;
-  /** 本地 messages[0] 在完整记录里的下标；加载更早历史时向前推进。 */
+  /**
+   * 本地 messages[0] 在完整记录里的下标；分页加载和 HTTP 快照窗口化时设置。
+   * 有值时 Thread 按“已加载片段 + 隐藏条数”渲染，展开向服务端翻页。
+   */
   historyStart?: number;
   removed?: boolean;
+}
+
+/** 历史消息一页的条数：首屏只挂最近一页，更早的消息按页往前展开。 */
+export const HISTORY_PAGE = 200;
+
+/**
+ * 把一份 HTTP 会话快照（GET / POST 响应的 `summary(id, true)`）统一窗口化。
+ *
+ * 这些响应带完整 messages，但没有 `historyStart` / `messageCount`。直接放进
+ * state 时 Thread 会先按本地 200 条窗口渲染，而下一帧增量按
+ * `historyStart ?? 0` 合并，起点被重置成 0，整段历史会重新挂回页面：长会话
+ * 发一条消息后要渲染、解析几千条 Markdown，后续每个 token 的分组也变成 O(n)。
+ *
+ * 这里只保留尾部一页并补上计数和起点，Thread 因此保持 remote 窗口，
+ * “显示更早”仍按 historyStart 向服务端翻页。快照已经带 historyStart 时原样
+ * 返回；messages 缺省（只有元数据）时也保持原样。
+ */
+export function windowSessionSnapshot(session: Session, page = HISTORY_PAGE): Session {
+  if (!session.messages || session.historyStart !== undefined) return session;
+  const loaded = session.messages.length;
+  // 快照通常是完整记录；若服务端已经只给一页，仍按总数推算起点。
+  const total = Math.max(session.messageCount ?? 0, loaded);
+  const keep = Math.min(page, loaded);
+  const hidden = loaded - keep;
+  return {
+    ...session,
+    messages: hidden > 0 ? session.messages.slice(hidden) : session.messages,
+    historyStart: total - keep,
+    messageCount: total,
+  };
+}
+
+/**
+ * 本地 messages 是否不足以代表完整记录，需要按 id 再拉一次详情。
+ *
+ * HTTP 快照窗口化后 messages 非空但不完整；分页加载（historyStart > 0）同理。
+ * 重试要找回可能在窗口外的最后一条用户消息，导出要包含全部历史，都不能只看
+ * messages 是否存在。列表摘要/元数据帧甚至没有 messages，同样需要详情。
+ */
+export function needsFullHistory(
+  session: Pick<Session, "messages" | "messageCount" | "historyStart">,
+): boolean {
+  const loaded = session.messages?.length ?? 0;
+  if (session.messageCount !== undefined) return session.messageCount > loaded;
+  // 旧服务端/旧数据只有 historyStart：起点不是 0 就说明前面还有没加载的历史。
+  if ((session.historyStart ?? 0) > 0) return true;
+  // 没有 messageCount 的旧数据：messages 存在时按完整记录处理（summary(id,true)
+  // 本来就不带 messageCount）；messages 缺失说明只是列表摘要/元数据帧。
+  return session.messages === undefined;
+}
+
+/**
+ * 取完整会话：本地只是一页（或根本没有 messages）时先 getSession。
+ * 重试和导出共用同一判定；loadFull 可注入，测试不必真的走网络。
+ */
+export async function resolveFullSession(
+  session: Session,
+  loadFull: (id: string) => Promise<{ session: Session }> = getSession,
+): Promise<Session> {
+  if (!needsFullHistory(session)) return session;
+  const data = await loadFull(session.id);
+  return data.session;
+}
+
+/**
+ * 解析 `/api/events` 的 `event.data`。代理错误页或中断可能送来半截 JSON；
+ * 解析失败、不是对象或没有会话 id 时返回 null，调用方跳过这一帧即可，
+ * 不能让 handler 抛错丢掉后续事件。
+ */
+export function parseSessionEvent(data: string): Session | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(data);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  const id = (parsed as { id?: unknown }).id;
+  return typeof id === "string" && id ? (parsed as Session) : null;
 }
 
 /**
@@ -503,6 +591,12 @@ export function mergeSessionFrame(prev: Session | null, frame: Session): Session
   if (!frame.executor) delete merged.executor;
   // 评审级别缺省表示关闭；服务端省略时不能保留本地旧级别。
   if (!frame.reviewLevel) delete merged.reviewLevel;
+  // 规划结束/取消时服务端直接删掉 planning；展开合并会保留本地旧值，
+  // 不显式删除会让“主模型规划中”一直挂到下一轮，并且每秒重渲染。
+  if (!frame.planning) delete merged.planning;
+  // 新一轮开始或成功结束时服务端把 lastError 置空，JSON 里没有这个字段。
+  // 保留旧值会让上一轮的失败提示和「重试」停在界面上。
+  if (!frame.lastError) delete merged.lastError;
   const historyStart = prev?.historyStart ?? 0;
   if (messages) {
     if (reset) {
@@ -1181,6 +1275,31 @@ export function prependHistoryPage(session: Session, page: SessionMessagesPage):
     // 请求期间可能又追加了消息；页码里的总数只作为下限，避免计数回退。
     messageCount: Math.max(page.messageCount ?? 0, session.messageCount ?? 0),
   };
+}
+
+/**
+ * 批量归档每次 deleteSession 前按最新列表复查目标。
+ *
+ * 确认弹窗到真正删除之间可能隔着几十秒（逐个删除）；这段时间会话可能已经
+ * 在别的标签页或手机上重新运行。服务端 deleteSession 没有 phase 保护，会
+ * 直接停掉当前轮并删掉 worktree/分支，未提交的改动一起丢失。这里返回仍可
+ * 删除的目标（换成最新对象，标题等以最新为准）和必须跳过的运行中目标；
+ * 最新列表里已经不存在的目标也跳过，避免重复删除别的端已归档的会话。
+ */
+export function recheckArchiveTargets(
+  targets: readonly Session[],
+  latest: readonly Session[],
+): { ready: Session[]; running: Session[] } {
+  const byId = new Map(latest.map((item) => [item.id, item]));
+  const ready: Session[] = [];
+  const running: Session[] = [];
+  for (const target of targets) {
+    const current = byId.get(target.id);
+    if (!current) continue;
+    if (isActivePhase(current.phase)) running.push(current);
+    else ready.push(current);
+  }
+  return { ready, running };
 }
 
 export function sendMessage(

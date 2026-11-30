@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getSession, sendMessage, startRoleRun, type QueueEntry, type Session, type WorkflowSkill } from "../api";
+import { resolveFullSession, sendMessage, startRoleRun, type QueueEntry, type Session, type WorkflowSkill } from "../api";
 import { startDiscussion } from "../api-discussion";
 import { rewindSession } from "../api-rewind";
 import { continueKind, findRetryMessage, shouldRetryFailure } from "../continue-target";
@@ -71,8 +71,10 @@ export async function sendContinue(session: Session): Promise<Session> {
  */
 export async function sendRetry(session: Session): Promise<Session> {
   if (continueKind(session) !== "message") return sendContinue(session);
-  // 列表帧只有摘要，不带消息体；先拉详情再找最后一条用户消息。
-  const detailed = session.messages ? session : (await getSession(session.id)).session;
+  // 列表帧只有摘要；详情页的 HTTP 快照也会被窗口化（只留最近一页）。
+  // 不能只看 messages 是否存在：本地不完整时最后一条用户消息可能在窗口外，
+  // 必须先拉全量再找，否则会静默退化成发送「继续」。
+  const detailed = await resolveFullSession(session);
   const target = findRetryMessage(detailed.messages ?? []);
   if (!target) return sendContinue(detailed);
   const data = await rewindSession(detailed.id, target.id, false, {

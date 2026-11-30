@@ -113,6 +113,22 @@ test("start：拿到 URL 前超时会报错并杀掉进程", async () => {
   assert.equal(proc.killed, true);
 });
 
+test("start：拿到授权 URL 前 cancelAll 会拒绝启动并杀掉进程，且清理登记", async () => {
+  const proc = new FakeProcess();
+  const { manager } = managerWith(proc);
+  const active = manager as unknown as { active: Map<string, unknown> };
+  const pending = manager.start();
+  assert.equal(active.active.size, 1);
+  manager.cancelAll();
+  // 启动阶段的 Promise 必须以服务关闭的错误落定，不能永远悬空。
+  await assert.rejects(pending, /服务正在关闭|已取消/);
+  assert.equal(proc.killed, true);
+  // 取消后不能留下登记，服务关闭路径可重复执行。
+  assert.equal(active.active.size, 0);
+  manager.cancelAll();
+  assert.equal(active.active.size, 0);
+});
+
 test("start：spawn 失败时拒绝而不是抛出未处理错误", async () => {
   // 使用真实 defaultLoginSpawn；不存在的二进制会触发 child 'error'（ENOENT）。
   const manager = new AgyLoginManager({

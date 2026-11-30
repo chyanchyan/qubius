@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parse } from "yaml";
+import { expandHomePath, isTildeUserPath } from "./home-path.js";
 import { isPermission, type PermissionLevel } from "./permissions.js";
 import { mergeProjectLists, readProjectsFile, resolveProjectsFile } from "./project-source.js";
 import { normalizeWorktreeConfig } from "./worktree-prep.js";
@@ -122,6 +123,12 @@ export interface AppConfig {
   auth?: boolean;
   /** 显式 API 访问令牌（至少 16 个字符）；不写且 auth=true 时自动生成到 dataDir/auth-token。 */
   authToken?: string;
+  /**
+   * 令牌的真实来源：config.yaml 写了 authToken 时为 config，只有环境变量时是 env，
+   * 都没有（由 auth=true 自动生成到 auth-token 文件）时是 default。
+   * 不能只看 authToken 是否有值，否则 env 令牌会被误当成配置文件令牌。
+   */
+  authTokenSource?: "config" | "env" | "default";
   /** 浏览器命令行页；只有显式 false 才关闭（未写时开启）。 */
   terminal?: boolean;
   /** 会话/请求上限；未配置时使用 DEFAULT_LIMITS（旧测试夹具可以省略）。 */
@@ -151,7 +158,7 @@ export function loadConfig(file: string, env: NodeJS.ProcessEnv = process.env): 
   );
   const maxConcurrent = normalizeMax(record.maxConcurrent);
   const approvalTimeoutMinutes = normalizeApprovalTimeout(record.approvalTimeoutMinutes, env);
-  const projects = normalizeProjects(record.projects, configDir);
+  const projects = normalizeProjects(record.projects, configDir, env);
   // 页面始终有一个「普通对话」入口；用户可以自己在 projects 里定义同 id 项目来覆盖。
   // 目录放在 dataDir 下，随 dataDir 一起创建和备份，不依赖额外配置。
   if (!projects.some((project) => project.id === CHAT_PROJECT_ID)) {
@@ -177,6 +184,13 @@ export function loadConfig(file: string, env: NodeJS.ProcessEnv = process.env): 
   const allowedHosts = normalizeAllowedHosts(record.allowedHosts, env);
   const auth = normalizeAuth(record.auth, env);
   const authToken = normalizeAuthToken(record.authToken, env);
+  // 配置文件里显式写了 authToken 时才以 config 为准；否则看环境变量。
+  // 默认值（自动生成到 auth-token 文件）由 index.ts 解析后归为 file。
+  const authTokenSource: "config" | "env" | "default" = record.authToken !== undefined
+    ? "config"
+    : bootstrapEnv(env, "QUBIUS_AUTH_TOKEN")?.trim()
+      ? "env"
+      : "default";
   const terminal = normalizeTerminal(record.terminal, env);
   const limits = normalizeLimits(record.limits, env);
   return {
@@ -195,6 +209,7 @@ export function loadConfig(file: string, env: NodeJS.ProcessEnv = process.env): 
     allowedHosts,
     auth,
     authToken,
+    authTokenSource,
     terminal,
     limits,
   };
@@ -497,12 +512,23 @@ export function bootstrapConfig(
     allowedHosts: normalizeAllowedHosts(undefined, env),
     auth: bootstrapEnv(env, "QUBIUS_AUTH") === "1" ? true : undefined,
     authToken: bootstrapEnv(env, "QUBIUS_AUTH_TOKEN")?.trim() || undefined,
+    authTokenSource: bootstrapEnv(env, "QUBIUS_AUTH_TOKEN")?.trim() ? "env" : "default",
     terminal: normalizeTerminal(undefined, env),
     limits: normalizeLimits(undefined, env),
   };
 }
 
-function normalizeProjects(value: unknown, configDir: string): ProjectConfig[] {
+/**
+ * 展开项目路径里的用户主目录写法（~、~/）。
+ * 实现放在 home-path.ts，供 HTTP 项目创建等入口共用；保留导出以兼容现有调用方。
+ */
+export { expandHomePath };
+
+function normalizeProjects(
+  value: unknown,
+  configDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+): ProjectConfig[] {
   // 可以不配置项目：页面仍有内置的「普通对话」。
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) throw new Error("projects 必须是数组");
@@ -520,6 +546,11 @@ function normalizeProjects(value: unknown, configDir: string): ProjectConfig[] {
     seen.add(id);
     if (!name) throw new Error(`projects[${index}].name 不能为空`);
     if (!projectPath) throw new Error(`projects[${index}].path 不能为空`);
+    // 与项目创建入口、projects.yaml、部署 env 保持一致：~user 无法可靠展开，
+    // 继续按字面量解析会在配置目录下得到 <configDir>/~user/... 这种错误路径。
+    if (isTildeUserPath(projectPath)) {
+      throw new Error(`projects[${index}].path 不支持 ~user 写法，请使用 ~/... 或绝对路径`);
+    }
     const permission = record.permission === undefined ? "acceptEdits" : record.permission;
     if (!isPermission(permission)) {
       throw new Error(`projects[${index}].permission 必须是 default、acceptEdits、plan、auto 或 bypassPermissions`);
@@ -532,7 +563,7 @@ function normalizeProjects(value: unknown, configDir: string): ProjectConfig[] {
     return {
       id,
       name,
-      path: path.resolve(configDir, projectPath),
+      path: path.resolve(configDir, expandHomePath(projectPath, env)),
       permission,
       isolated,
       ...(worktree ? { worktree } : {}),

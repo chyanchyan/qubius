@@ -128,6 +128,11 @@ test("解析 ssh/https/scp 远端地址并识别托管平台", () => {
   assert.equal(detectProvider(parseRemoteHost("git@github.example.com:o/r.git")), "github");
   assert.equal(detectProvider(parseRemoteHost("https://gitlab.com/o/r.git")), "gitlab");
   assert.equal(detectProvider(parseRemoteHost("https://gitlab.example.com/o/r.git")), "gitlab");
+  // 只按域名标签识别，主机名里恰好包含 gitlab 子串不算；`-` 分隔的标签仍识别。
+  assert.equal(detectProvider("notgitlab.example.com"), null);
+  assert.equal(detectProvider("my-gitlab.example.com"), "gitlab");
+  assert.equal(detectProvider("gitlab-ssh.example.com"), "gitlab");
+  assert.equal(detectProvider("gitlab.example.com."), "gitlab");
   assert.equal(detectProvider("bitbucket.org"), null);
   assert.equal(detectProvider(null), null);
 });

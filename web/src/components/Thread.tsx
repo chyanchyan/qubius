@@ -23,6 +23,7 @@ import { createPortal } from "react-dom";
 import {
   backgroundTask,
   getSubagentTranscript,
+  HISTORY_PAGE,
   imageUrl,
   SUBAGENT_LABEL,
   type ImageRef,
@@ -95,25 +96,30 @@ const LazyTaskRail = lazy(() =>
   import("./TaskRail").then((module) => ({ default: module.TaskRail })),
 );
 
-/* 历史消息一页的条数：首屏只挂最近一页，更早的消息按页往前展开。 */
-export const HISTORY_PAGE = 200;
+/* 历史消息一页的条数定义在 api.ts：HTTP 快照窗口化也用同一个值。这里继续
+   导出，既有调用方（App）不必改 import。 */
+export { HISTORY_PAGE };
 
 /**
  * 计算还要显示多少条更早的消息。
  *
- * - `historyStart` 是数字（详情帧/翻页片段，含翻到 0 的情况）：保持 remote
- *   模式，隐藏数 = 总数 - 本地已加载条数，渲染全部已加载片段，展开向服务端要一页。
- * - `historyStart` 缺失（完整 GET / 发送响应等）：本地已有完整历史，按 200 条
- *   本地窗口切片，展开继续走本地窗口。
+ * - `historyStart` 是数字（详情帧/翻页片段/经 windowSessionSnapshot 窗口化的
+ *   HTTP 快照，含翻到 0 的情况）：保持 remote 模式，隐藏数 = 总数 - 本地已
+ *   加载条数，渲染全部已加载片段，展开向服务端要一页。
+ * - `historyStart` 缺失（异常路径：只有元数据，或外部直接塞入带 messages 的
+ *   会话）：不知道服务端总数，只能把本地消息当成完整历史按 200 条窗口切片。
+ *   App 内所有 HTTP 快照都会在进入 state 前补上 historyStart，正常路径不会
+ *   走到这个分支。
  */
 export function resolveHistoryView(
   session: Session,
   visibleCount: number,
 ): { usingRemoteHistory: boolean; hiddenCount: number; visibleMessages: Transcript[] } {
   const messages = session.messages ?? [];
-  // 只有 historyStart 缺失（完整 GET / 发送/停止等响应直接 setSession）才是
-  // “本地完整历史”，用本地 200 条窗口。分页翻到 start=0 时 historyStart 是
-  // 数字 0，必须继续保持 remote 模式，否则刚加载的历史会被本地窗口重新切掉。
+  // 只有 historyStart 缺失才是“本地完整历史”的兜底窗口。App 的 HTTP 快照
+  // 统一经 windowSessionSnapshot 处理，这里主要覆盖异常/外部数据。分页翻到
+  // start=0 时 historyStart 是数字 0，必须继续保持 remote 模式，否则刚加载
+  // 的历史会被本地窗口重新切掉。
   if (session.historyStart === undefined) {
     const localHiddenCount = Math.max(0, messages.length - visibleCount);
     return {
@@ -252,7 +258,10 @@ export function Thread({
 
   const { usingRemoteHistory, hiddenCount, visibleMessages } = resolveHistoryView(session, visibleCount);
 
-  /* 精简档运行中在底部指示器上显示本轮实时 token；其它密度保持原样。 */
+  /* 精简档运行中在底部指示器上显示本轮实时 token；其它密度保持原样。
+     窗口化后本地 messages 可能只是最近一页：若本轮用户消息在窗口外，
+     currentTurnUsage 只能统计已加载的尾部（少算，不会把上一轮算进来——
+     窗口里没有用户消息时整段都属于当前轮）。这里是估算值，保持少算语义。 */
   const turnUsage = useMemo(
     () => (density === "compact" && (session.phase === "queued" || session.phase === "running"))
       ? currentTurnUsage(session.messages ?? [])

@@ -6,6 +6,7 @@ import {
   capMessageText,
   configureLimits,
   currentLimits,
+  currentLimitsVersion,
   derivePhase,
   detectWorkflowSkill,
   limitTranscript,
@@ -2541,4 +2542,40 @@ test("detectWorkflowSkill：识别 prl-role，且优先于 prl", () => {
   assert.equal(detectWorkflowSkill("/prl-role 实现这个"), "prl-role");
   assert.equal(detectWorkflowSkill("实现这个 prl"), "prl");
   assert.equal(detectWorkflowSkill("拆开并行讨论 dis-prl"), "dis-prl");
+});
+
+test("运行期调小上限后，已缓存的裁剪结果重新生效", () => {
+  const messages: TranscriptItem[] = Array.from({ length: 6 }, (_, index) => ({
+    id: `v${index}`,
+    role: index === 0 ? "user" : "assistant",
+    text: "x",
+  }));
+  // 首次调用按默认上限裁剪，并把数组写入缓存。
+  assert.equal(limitTranscript(messages), messages);
+  try {
+    configureLimits({ transcriptMessages: 3 });
+    // 上限版本已变化，不能再用旧缓存直接复用整个数组。
+    const limited = limitTranscript(messages);
+    assert.notEqual(limited, messages);
+    assert.equal(limited.length, 3);
+    assert.equal(limited.at(-1)?.id, "v5");
+  } finally {
+    configureLimits();
+  }
+});
+
+test("configureLimits 只有上限变化时才推进缓存版本", () => {
+  const before = currentLimitsVersion();
+  try {
+    // 注入与当前完全相同的值不应让按数组缓存的裁剪结果失效。
+    configureLimits();
+    assert.equal(currentLimitsVersion(), before);
+    configureLimits(currentLimits());
+    assert.equal(currentLimitsVersion(), before);
+    // 真正调小上限才推进版本。
+    configureLimits({ transcriptMessages: 3 });
+    assert.equal(currentLimitsVersion(), before + 1);
+  } finally {
+    configureLimits();
+  }
 });

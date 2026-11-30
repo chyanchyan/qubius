@@ -799,10 +799,15 @@ test("POST /api/deploy/auth-token/reset 立即切换令牌，旧令牌短暂宽�
       headers: { "x-qubius-token": data.token },
     });
     assert.equal(withNew.status, 200);
-    const withOld = await fetch(`${harness.url}/api/deploy`, {
+    // 宽限期只放行普通只读接口；部署/设置/令牌等敏感接口必须用新令牌。
+    const withOld = await fetch(`${harness.url}/api/projects`, {
       headers: { "x-qubius-token": oldToken },
     });
-    assert.equal(withOld.status, 200, "60 秒宽限期内旧令牌仍可用");
+    assert.equal(withOld.status, 200, "60 秒宽限期内旧令牌仍可用于非敏感只读接口");
+    const withOldDeploy = await fetch(`${harness.url}/api/deploy`, {
+      headers: { "x-qubius-token": oldToken },
+    });
+    assert.equal(withOldDeploy.status, 401, "部署接口不接受旧令牌");
     const without = await fetch(`${harness.url}/api/deploy`);
     assert.equal(without.status, 401);
 

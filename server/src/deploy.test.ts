@@ -8,6 +8,7 @@ import { parse as parseYaml } from "yaml";
 import {
   DeployDataDirChangeError,
   DeployValidationError,
+  acquireDeployLock,
   applyDeploy,
   consoleLauncherPath,
   consoleLauncherScript,
@@ -963,6 +964,78 @@ test("已配置的 projects 文件损坏时 GET 暴露错误、apply 拒绝覆�
   assert.equal(backups.length, 1);
 });
 
+test("deriveDeployForm 与 project-source 对同一 projects.yaml 的 ~ 路径结果一致", () => {
+  const base = tmp();
+  const configDir = path.join(base, "cfg");
+  fs.mkdirSync(configDir, { recursive: true });
+  const home = path.join(base, "home");
+  fs.mkdirSync(home);
+  const projectsFile = path.join(base, "projects.yaml");
+  fs.writeFileSync(path.join(configDir, "env"), `QUBIUS_PROJECTS_FILE=${projectsFile}\n`);
+  const savedHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    fs.writeFileSync(projectsFile, [
+      "  - id: home-app",
+      "    name: Home App",
+      "    path: '~/repos/app'",
+      "    permission: acceptEdits",
+      "",
+    ].join("\n"));
+    const env = { HOME: home, QUBIUS_CONFIG_DIR: configDir };
+    const derived = deriveDeployForm(env, "primary");
+    const source = readProjectSourceFile(projectsFile, configDir);
+    assert.equal(derived.projectsError, undefined);
+    assert.equal(source.error, undefined);
+    // 两个读取器必须把同一份 path 解析成同一个绝对路径。
+    assert.deepEqual(
+      derived.form.projects.map((project) => project.path),
+      source.projects.map((project) => project.path),
+    );
+    assert.deepEqual(derived.form.projects[0]?.path, path.join(home, "repos", "app"));
+
+    // `~user`：两边都报错；部署页显示 projectsError，applyDeploy 拒绝覆盖。
+    fs.writeFileSync(projectsFile, [
+      "  - id: user-app",
+      "    name: User App",
+      "    path: '~someone/repos'",
+      "    permission: default",
+      "",
+    ].join("\n"));
+    const badDerived = deriveDeployForm(env, "primary");
+    const badSource = readProjectSourceFile(projectsFile, configDir);
+    assert.match(badDerived.projectsError ?? "", /~user/);
+    assert.match(badSource.error ?? "", /~user/);
+    assert.deepEqual(badDerived.form.projects, []);
+    assert.deepEqual(badSource.projects, []);
+    const before = fs.readFileSync(projectsFile, "utf8");
+    writeJob(base, "#!/bin/bash\nexit 0\n", "process.exit(0);\n");
+    assert.throws(
+      () => applyDeploy({
+        body: {
+          ...validForm(base),
+          configDir,
+          projects: [{
+            id: "keep",
+            name: "需要保留",
+            path: path.join(base, "keep"),
+            permission: "auto",
+          }],
+        },
+        repoRoot: base,
+        env,
+      }),
+      /~user/,
+    );
+    // 拒绝覆盖：文件保持原样。
+    assert.equal(fs.readFileSync(projectsFile, "utf8"), before);
+  } finally {
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
 test("projects 文件为空、纯空白或纯注释时视为空列表", () => {
   const base = tmp();
   const configDir = path.join(base, "cfg");
@@ -1158,6 +1231,80 @@ test("状态解析缓存下 running + pid 已死仍归一化为 failed", () => {
   const second = readDeployJob(dir);
   assert.equal(second?.state, "failed");
   assert.equal(second?.pid, 2_000_000_000);
+});
+
+test("acquireDeployLock：新锁不回收，真正陈旧的锁可回收", () => {
+  const dir = tmp();
+  const lock = path.join(dir, "deploy.job.lock");
+  fs.writeFileSync(lock, "");
+  // 刚创建、还没写 running 状态的锁可能属于另一个实例的在途 apply，不能删。
+  assert.equal(acquireDeployLock(dir), null);
+  assert.equal(fs.existsSync(lock), true);
+
+  // 明确陈旧（超过最小年龄）的锁按崩溃残留回收。
+  const past = new Date(Date.now() - 60_000);
+  fs.utimesSync(lock, past, past);
+  const release = acquireDeployLock(dir);
+  assert.ok(release);
+  assert.equal(fs.existsSync(lock), true);
+  release();
+  assert.equal(fs.existsSync(lock), false);
+});
+
+test("acquireDeployLock 释放时不会删掉已被替换的新锁", () => {
+  const dir = tmp();
+  const lock = path.join(dir, "deploy.job.lock");
+  const release = acquireDeployLock(dir);
+  assert.ok(release);
+  // 模拟锁被别的实例回收并重建；旧持有者释放时不能按路径误删新锁。
+  fs.writeFileSync(lock, "other-instance:new-token");
+  release();
+  assert.equal(fs.readFileSync(lock, "utf8"), "other-instance:new-token");
+});
+
+test("并发回收陈旧锁时只有一个实例成功", () => {
+  const dir = tmp();
+  const lock = path.join(dir, "deploy.job.lock");
+  fs.writeFileSync(lock, "crashed:stale-token");
+  const past = new Date(Date.now() - 60_000);
+  fs.utimesSync(lock, past, past);
+
+  const first = acquireDeployLock(dir);
+  assert.ok(first);
+  // 第二个实例看到的是第一个实例刚创建的新锁（年龄下限），不能再次回收。
+  assert.equal(acquireDeployLock(dir), null);
+  assert.ok(fs.existsSync(lock));
+  first();
+  assert.equal(fs.existsSync(lock), false);
+});
+
+test("running + pid=null 在启动宽限期内不判中断，超期后归一化为 failed", () => {
+  const dir = tmp();
+  writeDeployJob(dir, {
+    jobId: "console-starting",
+    state: "running",
+    step: "prepare",
+    message: "部署任务已在新终端窗口启动",
+    pid: null,
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+  });
+  assert.equal(readDeployJob(dir)?.state, "running");
+  assert.equal(deployBusy(dir), true);
+
+  writeDeployJob(dir, {
+    jobId: "console-stale",
+    state: "running",
+    step: "prepare",
+    message: "部署任务已在新终端窗口启动",
+    pid: null,
+    startedAt: new Date(Date.now() - 60_000).toISOString(),
+    finishedAt: null,
+  });
+  const stale = readDeployJob(dir);
+  assert.equal(stale?.state, "failed");
+  assert.equal(stale?.message, "部署任务已中断");
+  assert.equal(deployBusy(dir), false);
 });
 
 test("已有任务在跑时 startDeployJob 返回 busy，不会启动脚本", () => {

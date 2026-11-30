@@ -87,6 +87,26 @@ test("diffSummary / untrackedText 支持按 paths 过滤，且不展开符号链
   }
 });
 
+test("diffSummary 对中文文件名原样输出，不使用八进制转义", async () => {
+  const { base, work } = setupRepo();
+  try {
+    const name = "中文 文件.txt";
+    fs.writeFileSync(path.join(work, name), "one\n");
+    git(work, "add", "-A");
+    git(work, "commit", "-m", "add chinese file");
+    fs.writeFileSync(path.join(work, name), "two\n");
+
+    const diff = await diffSummary(work, true);
+    assert.match(diff.stat, /中文 文件\.txt/);
+    assert.match(diff.patch, /中文 文件\.txt/);
+    // 默认 core.quotepath=true 会输出 \344\270\255 这类转义。
+    assert.doesNotMatch(diff.stat, /\\[0-7]{3}/);
+    assert.doesNotMatch(diff.patch, /\\[0-7]{3}/);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
 test("changedPaths 非 git 目录返回空", async () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "rc-git-changed-"));
   try {

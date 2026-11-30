@@ -1256,3 +1256,41 @@ test("deriveWorkflow：终态即使残留 planning 也不再显示当前动作",
   assert.equal(view.current, "");
   assert.equal(view.state, "done");
 });
+
+/** 窗口化后的尾部：只有最近的 assistant 输出，早期评审不在本地。 */
+function windowedTail(count = 200): Transcript[] {
+  return Array.from({ length: count }, (_, index) => ({
+    id: `m${index + 2800}`,
+    role: "assistant" as const,
+    text: "尾部输出",
+  }));
+}
+
+test("deriveWorkflow：窗口化缺少早期 PASS 评审时，运行中暂时显示待评审", () => {
+  // 运行中无法从窗口外恢复 PASS，进度宁可少计也不误报失败；本轮结束由
+  // finished 分支收敛。这里锁定这个已知限制。
+  const view = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED },
+    subagents: [scoped("[wf:prl:1/1:dev] 单元1", "completed", { taskId: "d1" })],
+    messages: windowedTail(),
+    messageCount: 3000,
+    historyStart: 2800,
+  }), Date.parse(STARTED));
+  assert.ok(view);
+  assert.equal(view.units[0]?.state, "waiting-review");
+});
+
+test("deriveWorkflow：窗口化缺少早期 PASS 评审时，终态仍收敛为完成", () => {
+  const view = deriveWorkflow(session({
+    phase: "completed",
+    executor: EXECUTOR,
+    workflow: { skill: "prl", startedAt: STARTED, endedAt: STARTED },
+    subagents: [scoped("[wf:prl:1/1:dev] 单元1", "completed", { taskId: "d1" })],
+    messages: windowedTail(),
+    messageCount: 3000,
+    historyStart: 2800,
+  }), Date.parse(STARTED));
+  assert.ok(view);
+  assert.equal(view.units[0]?.state, "done");
+});

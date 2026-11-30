@@ -2,6 +2,7 @@ import {
   getSession,
   imageUrl,
   PHASE_LABEL,
+  resolveFullSession,
   type ImageRef,
   type Session,
   type Transcript,
@@ -148,16 +149,14 @@ export function safeFileName(title: string): string {
 
 /**
  * 本地只有最近一页历史时，导出前按需拉一次完整会话。
- * loadFull 可注入，测试不必真的走网络。
+ * 判定与「重试」共用 needsFullHistory：窗口化的 HTTP 快照、分页加载、
+ * 只有摘要的列表帧都算不完整。loadFull 可注入，测试不必真的走网络。
  */
 export async function resolveExportSession(
   session: Session,
   loadFull: (id: string) => Promise<{ session: Session }> = getSession,
 ): Promise<Session> {
-  const loaded = session.messages?.length ?? 0;
-  if (session.messageCount === undefined || session.messageCount <= loaded) return session;
-  const data = await loadFull(session.id);
-  return data.session;
+  return resolveFullSession(session, loadFull);
 }
 
 /**

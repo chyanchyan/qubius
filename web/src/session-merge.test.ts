@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   mergeSessionFrame,
   prependHistoryPage,
+  windowSessionSnapshot,
   type Session,
   type Transcript,
 } from "./api";
@@ -16,6 +17,10 @@ import {
 
 function transcript(id: string, text: string): Transcript {
   return { id, role: "assistant", text };
+}
+
+function messages(count: number): Transcript[] {
+  return Array.from({ length: count }, (_, index) => transcript(`m${index}`, `消息 ${index}`));
 }
 
 function session(overrides: Partial<Session> = {}): Session {
@@ -351,4 +356,119 @@ test("帧里带新 workflow 时覆盖本地旧工作流", () => {
 
   assert.ok(merged);
   assert.equal(merged.workflow?.skill, "plan");
+});
+
+test("帧里没有 planning 时清掉本地旧规划状态", () => {
+  // 服务端 endPlanning 会 delete 这个字段；客户端展开合并必须跟着删，
+  // 否则配置执行模型的会话规划结束后会一直显示“主模型规划中”。
+  const previous = session({
+    planning: {
+      startedAt: "2026-01-01T00:00:00.000Z",
+      providerId: "provider",
+      providerName: "主模型接口",
+      model: "main-model",
+    },
+  });
+  const frame = session({ phase: "running", updatedAt: "2026-01-01T00:01:00.000Z" });
+
+  const merged = mergeSessionFrame(previous, frame);
+
+  assert.ok(merged);
+  assert.equal(merged.planning, undefined);
+});
+
+test("帧里带新 planning 时覆盖本地旧规划状态", () => {
+  const previous = session({
+    planning: {
+      startedAt: "2026-01-01T00:00:00.000Z",
+      providerId: "provider",
+      providerName: "主模型接口",
+      model: "main-model",
+    },
+  });
+  const frame = session({
+    planning: {
+      startedAt: "2026-01-01T00:02:00.000Z",
+      providerId: "provider",
+      providerName: "主模型接口",
+      model: "main-model",
+      stage: "review_unit",
+      unitIndex: 2,
+    },
+    updatedAt: "2026-01-01T00:02:00.000Z",
+  });
+
+  const merged = mergeSessionFrame(previous, frame);
+
+  assert.ok(merged);
+  assert.equal(merged.planning?.stage, "review_unit");
+  assert.equal(merged.planning?.unitIndex, 2);
+});
+
+test("帧里没有 lastError 时清掉上一轮的错误", () => {
+  // 新一轮开始时服务端把 lastError 置空，JSON 里字段消失；保留旧值会让
+  // 失败提示和「重试」一直停在界面上。
+  const previous = session({ lastError: "上一轮超时", phase: "failed" });
+  const frame = session({ phase: "running", updatedAt: "2026-01-01T00:01:00.000Z" });
+
+  const merged = mergeSessionFrame(previous, frame);
+
+  assert.ok(merged);
+  assert.equal(merged.lastError, undefined);
+});
+
+test("帧里带 lastError 时保留新的错误", () => {
+  const frame = session({
+    phase: "failed",
+    lastError: "这一轮失败",
+    updatedAt: "2026-01-01T00:03:00.000Z",
+  });
+
+  const merged = mergeSessionFrame(session(), frame);
+
+  assert.ok(merged);
+  assert.equal(merged.lastError, "这一轮失败");
+});
+
+test("HTTP 全量快照窗口化后，第一帧增量不会把整段历史挂回页面", () => {
+  // GET/POST 响应带完整 messages 但没有 historyStart；不先窗口化的话，
+  // 第一帧增量会按 historyStart ?? 0 合并，把 3000 条全部挂回 Thread。
+  const snapshot = windowSessionSnapshot(session({ messages: messages(3000) }));
+
+  assert.equal(snapshot.messages?.length, 200);
+  assert.equal(snapshot.messages?.[0]?.id, "m2800");
+  assert.equal(snapshot.historyStart, 2800);
+  assert.equal(snapshot.messageCount, 3000);
+
+  const frame = session({
+    messagesFrom: 2800,
+    messageCount: 3001,
+    messages: [...messages(3000).slice(2800), transcript("new", "新消息")],
+  });
+  const merged = mergeSessionFrame(snapshot, frame);
+
+  assert.ok(merged);
+  assert.equal(merged.messages?.length, 201);
+  assert.equal(merged.historyStart, 2800);
+  assert.equal(merged.messageCount, 3001);
+});
+
+test("不足一页的快照也补上计数和历史起点", () => {
+  const snapshot = windowSessionSnapshot(session({ messages: messages(3) }));
+
+  assert.equal(snapshot.messages?.length, 3);
+  assert.equal(snapshot.historyStart, 0);
+  assert.equal(snapshot.messageCount, 3);
+});
+
+test("已经带 historyStart 的快照和只有元数据的快照保持原样", () => {
+  const windowed = session({
+    messages: messages(2),
+    historyStart: 10,
+    messageCount: 12,
+  });
+  assert.equal(windowSessionSnapshot(windowed), windowed);
+
+  const metaOnly = session();
+  assert.equal(windowSessionSnapshot(metaOnly), metaOnly);
 });

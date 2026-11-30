@@ -267,7 +267,7 @@ test("非法价格会被拒绝", () => {
   }), /价格必须是非负数/);
 });
 
-test("设置文件损坏时退回默认值并保留原文件作为证据", () => {
+test("单个接口价格非法时只丢弃价格，保留接口和密钥，不隔离整份文件", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-pricing-"));
   const file = path.join(dir, "secrets.json");
   fs.writeFileSync(file, JSON.stringify({
@@ -282,14 +282,75 @@ test("设置文件损坏时退回默认值并保留原文件作为证据", () =>
   }));
 
   const loaded = loadSettings(dir);
-  assert.deepEqual(loaded.providers, []);
+  // 价格是可选统计字段：坏了只丢这一项，接口和密钥必须还在。
+  assert.equal(loaded.providers.length, 1);
+  assert.equal(loaded.providers[0]?.apiKey, secret);
+  assert.equal(loaded.providers[0]?.pricing, undefined);
   assert.equal(loaded.maxConcurrent, 4);
-  // 原文件不被静默删除：改名成 secrets.json.corrupt.<时间戳>。
-  assert.equal(fs.existsSync(file), false);
-  const corrupt = fs.readdirSync(dir).filter((name) => name.startsWith("secrets.json.corrupt."));
-  assert.equal(corrupt.length, 1);
-  const saved = fs.readFileSync(path.join(dir, corrupt[0]!), "utf8");
-  assert.equal(JSON.parse(saved).providers[0].pricing.input, -5);
+  // 字段级错误不能触发整文件隔离。
+  assert.equal(fs.existsSync(file), true);
+  assert.equal(fs.readdirSync(dir).filter((name) => name.startsWith("secrets.json.corrupt.")).length, 0);
+});
+
+test("limits 单个字段非法时只回退该字段，保留接口和密钥", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-limits-tolerant-"));
+  const file = path.join(dir, "secrets.json");
+  fs.writeFileSync(file, JSON.stringify({
+    maxConcurrent: 999,
+    approvalTimeoutMinutes: "10",
+    limits: { historyPage: 500, transcriptMessages: -1 },
+    archiveRetentionDays: 0,
+    providers: [{
+      id: "p1",
+      name: "官方",
+      baseUrl: "https://api.anthropic.com",
+      apiKey: secret,
+      models: ["sonnet"],
+    }],
+  }));
+
+  const loaded = loadSettings(dir);
+  assert.equal(loaded.providers.length, 1);
+  assert.equal(loaded.providers[0]?.apiKey, secret);
+  // 非法数值回退默认值，合法字段照常生效。
+  assert.equal(loaded.maxConcurrent, 4);
+  assert.equal(loaded.approvalTimeoutMinutes, 0);
+  assert.equal(loaded.limits.historyPage, 500);
+  assert.equal(loaded.limits.transcriptMessages, 5_000);
+  assert.equal(loaded.archiveRetentionDays, 30);
+  assert.equal(fs.existsSync(file), true);
+  assert.equal(fs.readdirSync(dir).filter((name) => name.startsWith("secrets.json.corrupt.")).length, 0);
+});
+
+test("未知 kind 的接口被跳过，其它接口和密钥保留", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-provider-tolerant-"));
+  const file = path.join(dir, "secrets.json");
+  fs.writeFileSync(file, JSON.stringify({
+    providers: [
+      {
+        id: "p1",
+        name: "官方",
+        kind: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+        apiKey: secret,
+        models: ["sonnet"],
+      },
+      {
+        id: "p2",
+        name: "未知接口",
+        kind: "mystery",
+        baseUrl: "https://example.com",
+        apiKey: "sk-other",
+        models: ["x"],
+      },
+    ],
+  }));
+
+  const loaded = loadSettings(dir);
+  assert.deepEqual(loaded.providers.map((provider) => provider.id), ["p1"]);
+  assert.equal(loaded.providers[0]?.apiKey, secret);
+  assert.equal(fs.existsSync(file), true);
+  assert.equal(fs.readdirSync(dir).filter((name) => name.startsWith("secrets.json.corrupt.")).length, 0);
 });
 
 test("主文件损坏但备份可用时加载备份并隔离损坏文件", () => {

@@ -15,6 +15,7 @@ import {
 } from "./config.js";
 import { resolveDeployEnvFile, type DeployEnvSource } from "./deploy-env.js";
 import { normalizeGithubRepo } from "./github-version.js";
+import { expandHomePath, isTildeUserPath } from "./home-path.js";
 import { jobTimestamp } from "./job-state.js";
 import { tryLanAddress } from "./lan-address.js";
 import { scanLegacyConfigs, ignoredLegacyConfigs, type LegacyConfigCandidate } from "./legacy-config.js";
@@ -530,6 +531,14 @@ function readProjectsFile(file: string, configDir: string): ProjectsFileResult {
     if (!id || !name || !projectPath) {
       return { projects: [], error: `projects 文件第 ${index + 1} 项缺少 id、name 或 path` };
     }
+    // 与 project-source / HTTP 侧一致：`~user` 无法可靠展开，按字面量写回会
+    // 在配置目录下建出「~user」目录，这里直接报错让部署页拒绝覆盖。
+    if (isTildeUserPath(projectPath)) {
+      return {
+        projects: [],
+        error: `projects 文件第 ${index + 1} 项 path 不支持 ~user 写法，请使用 ~/... 或绝对路径`,
+      };
+    }
     const permission = record.permission === undefined ? "acceptEdits" : record.permission;
     if (!isPermission(permission)) {
       return { projects: [], error: `projects 文件第 ${index + 1} 项 permission 非法` };
@@ -542,7 +551,7 @@ function readProjectsFile(file: string, configDir: string): ProjectsFileResult {
     const project: DeployProject = {
       id,
       name,
-      path: resolveDir(configDir, projectPath),
+      path: resolveDir(configDir, expandHomePath(projectPath)),
       permission,
       isolated,
     };
@@ -1369,6 +1378,21 @@ function parseDeployJobText(text: string): DeployJobStatus | null {
   };
 }
 
+/**
+ * Windows 控制台部署用 `cmd /c start` 拉起新窗口，cmd 自己的 pid 会立刻退出，
+ * 不能当作任务 pid；任务脚本启动后会补写真实 pid。状态里先留 pid=null，并给
+ * 这段启动窗口一个宽限期，避免轮询把正在新窗口里启动的任务误判为已中断。
+ */
+const DEPLOY_STARTING_GRACE_MS = 15_000;
+
+function withinStartingGrace(job: DeployJobStatus, nowMs: number = Date.now()): boolean {
+  if (job.pid !== null) return false;
+  const started = Date.parse(job.startedAt);
+  if (!Number.isFinite(started)) return false;
+  const age = nowMs - started;
+  return age >= 0 && age < DEPLOY_STARTING_GRACE_MS;
+}
+
 /** 读取部署任务状态；文件不存在或内容损坏时返回 null，并附上日志尾部。 */
 export function readDeployJob(configDir: string): DeployJobStatus | null {
   const file = deployStatusFile(configDir);
@@ -1391,9 +1415,15 @@ export function readDeployJob(configDir: string): DeployJobStatus | null {
   const job: DeployJobStatus = { ...parsed };
   // 进程已死但状态还停在 running（server 被杀/崩溃）：归一化为失败，
   // 避免页面永久转圈，也避免 pid 复用导致 busy 误判。
-  if (job.state === "running" && !isAlive(job.pid)) {
+  if (job.state === "running" && !isAlive(job.pid) && !withinStartingGrace(job)) {
     job.state = "failed";
-    if (!job.message || job.message === "部署任务已启动") job.message = "部署任务已中断";
+    if (
+      !job.message ||
+      job.message === "部署任务已启动" ||
+      job.message === "部署任务已在新终端窗口启动"
+    ) {
+      job.message = "部署任务已中断";
+    }
     if (!job.finishedAt) job.finishedAt = jobTimestamp();
   }
   const logTail = tail(deployLogFile(configDir));
@@ -1407,7 +1437,10 @@ export function writeDeployJob(configDir: string, job: DeployJobStatus): void {
 
 export function deployBusy(configDir: string): boolean {
   const job = readDeployJob(configDir);
-  return job?.state === "running" && isAlive(job.pid);
+  if (job?.state !== "running") return false;
+  // 控制台模式在脚本补写 pid 前只有 pid=null；宽限期内仍算忙，避免刚启动
+  // 的任务被第二个 apply 打断。
+  return isAlive(job.pid) || withinStartingGrace(job);
 }
 
 function deployLockFile(configDir: string): string {
@@ -1415,18 +1448,56 @@ function deployLockFile(configDir: string): string {
 }
 
 /**
+ * 锁文件比这个还新时不回收：另一个实例可能刚拿到锁、还没来得及写 running
+ * 状态。macOS/Windows 没有 ops lock 兜底，误删在途锁会让两个 apply 双开。
+ */
+const DEPLOY_LOCK_MIN_STALE_MS = 10_000;
+
+interface DeployLockSnapshot {
+  token: string;
+  mtimeMs: number;
+}
+
+/** 用同一个 fd 读内容和 mtime，尽量拿到同一 inode 的一致快照。 */
+function readDeployLock(lock: string): DeployLockSnapshot | null {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(lock, "r");
+    const stat = fs.fstatSync(fd);
+    const token = fs.readFileSync(fd, "utf8");
+    return { token, mtimeMs: stat.mtimeMs };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // 关闭失败不影响快照。
+      }
+    }
+  }
+}
+
+/**
  * 用 O_EXCL 创建锁文件，把「busy 检查 → 写 running 状态」变成原子操作；
  * 主/副实例共享同一个 configDir 时也安全。返回 null 表示已有任务在跑。
  * 锁只覆盖 apply 的启动阶段，任务运行期间由状态文件里的 pid 判断 busy。
+ *
+ * 锁文件内容是本实例的唯一 token：回收陈旧锁前要确认内容没被换掉，释放时
+ * 也只删自己的锁，避免误删另一个实例刚重建的在途锁。
  */
 export function acquireDeployLock(configDir: string): (() => void) | null {
   fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
   const lock = deployLockFile(configDir);
+  const token = `${process.pid}:${randomUUID()}`;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      const fd = fs.openSync(lock, "wx", 0o600);
-      fs.closeSync(fd);
+      fs.writeFileSync(lock, token, { flag: "wx", mode: 0o600 });
       return () => {
+        // 锁可能已被回收并被新实例重建；只删内容仍是自己 token 的锁。
+        const current = readDeployLock(lock);
+        if (!current || current.token !== token) return;
         try {
           fs.unlinkSync(lock);
         } catch {
@@ -1437,7 +1508,14 @@ export function acquireDeployLock(configDir: string): (() => void) | null {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       const job = readDeployJob(configDir);
       if (job?.state === "running" && isAlive(job.pid)) return null;
-      // 没有存活任务却留着锁：上次 apply 中途崩溃，清掉后重试一次。
+      const observed = readDeployLock(lock);
+      if (!observed) continue; // 锁已被别的进程清掉：重试 open。
+      // 没有存活任务却留着锁：可能是上次 apply 中途崩溃，也可能是另一个实例
+      // 刚创建、尚未写 running 状态的在途锁。只有锁足够旧才回收。
+      if (Date.now() - observed.mtimeMs < DEPLOY_LOCK_MIN_STALE_MS) return null;
+      // 删除前再确认内容仍是刚才观察到的陈旧 token；判断期间被替换的新锁不删。
+      const confirmed = readDeployLock(lock);
+      if (!confirmed || confirmed.token !== observed.token) return null;
       try {
         fs.unlinkSync(lock);
       } catch {
@@ -1668,10 +1746,12 @@ export function startDeployJob(options: StartDeployOptions): { jobId: string } |
 
   // 补上 running 状态和 pid 供 busy 判断使用；如果脚本已经写了同 jobId 的
   // 进度（甚至已经成功），不要覆盖它。
+  // 控制台模式下 child 是很快退出的 cmd/start，不是任务进程，不能把它的 pid
+  // 持久化；任务脚本会补写自己的 pid，期间由启动宽限期兜底。
   try {
     const current = readDeployJob(configDir);
     if (!current || current.jobId !== jobId) {
-      writeDeployJob(configDir, { ...initial, pid: child.pid ?? null });
+      writeDeployJob(configDir, { ...initial, pid: consoleMode ? null : child.pid ?? null });
     }
   } catch {
     // 状态文件只是展示用途，更新失败不影响任务本身。

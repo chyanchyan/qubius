@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { LiveStatus } from "./ui";
-import { subscribeBoard, type BoardSubscription } from "./board-stream";
+import { createReconnectingStream, subscribeBoard, type BoardSubscription } from "./board-stream";
 
 /** EventSource 的在线状态；用于断线提示和手动重连。 */
 export type StreamStatus = LiveStatus;
@@ -48,6 +48,44 @@ export interface EventStreamState {
 
 function tabVisible(): boolean {
   return typeof document === "undefined" || document.visibilityState !== "hidden";
+}
+
+export interface OfflineTimerOptions {
+  /** 断线多久后从「重连中」变成「已断开」。 */
+  afterMs: number;
+  onExpire: () => void;
+  setTimer?: (callback: () => void, ms: number) => number;
+  clearTimer?: (id: number) => void;
+}
+
+export interface OfflineTimer {
+  /** 开始计时；重复调用不会重置已经开始的计时。 */
+  arm: () => void;
+  clear: () => void;
+}
+
+/**
+ * 离线计时器：断线后只启动一次，连接恢复时取消。抽成独立对象便于
+ * 在 node 测试里用 fake timers 覆盖，不依赖 React 渲染。
+ */
+export function createOfflineTimer(options: OfflineTimerOptions): OfflineTimer {
+  const setTimer = options.setTimer ?? ((callback, ms) => window.setTimeout(callback, ms));
+  const clearTimer = options.clearTimer ?? ((id) => window.clearTimeout(id));
+  let timer = 0;
+  return {
+    arm() {
+      if (timer) return;
+      timer = setTimer(() => {
+        timer = 0;
+        options.onExpire();
+      }, options.afterMs);
+    },
+    clear() {
+      if (!timer) return;
+      clearTimer(timer);
+      timer = 0;
+    },
+  };
 }
 
 /** 把看板事件包装成处理函数期望的 MessageEvent；测试环境没有构造器时退化为对象。 */
@@ -98,19 +136,12 @@ export function useEventStream({
   useEffect(() => {
     if (!active) return;
     let disposed = false;
-    let offlineTimer = 0;
-    const clearOfflineTimer = () => {
-      if (!offlineTimer) return;
-      window.clearTimeout(offlineTimer);
-      offlineTimer = 0;
-    };
-    const armOfflineTimer = () => {
-      if (offlineTimer) return;
-      offlineTimer = window.setTimeout(() => {
-        offlineTimer = 0;
+    const offline = createOfflineTimer({
+      afterMs: offlineAfterMs,
+      onExpire: () => {
         if (!disposed) setStatus((current) => nextStreamStatus(current, "fatal"));
-      }, offlineAfterMs);
-    };
+      },
+    });
 
     setStatus((current) => nextStreamStatus(current, "start"));
 
@@ -118,19 +149,19 @@ export function useEventStream({
       const subscription = subscribeBoard({
         onEvent: (data) => handlersRef.current.session?.(boardEvent(data)),
         onOpen: () => {
-          clearOfflineTimer();
+          offline.clear();
           setStatus((current) => nextStreamStatus(current, "open"));
           onOpenRef.current?.();
         },
         onError: () => {
           setStatus((current) => nextStreamStatus(current, "error"));
-          armOfflineTimer();
+          offline.arm();
         },
       });
       boardSubscription.current = subscription;
       return () => {
         disposed = true;
-        clearOfflineTimer();
+        offline.clear();
         if (boardSubscription.current === subscription) boardSubscription.current = null;
         subscription.unsubscribe();
       };
@@ -141,50 +172,44 @@ export function useEventStream({
       return;
     }
 
-    let source: EventSource;
-    try {
-      source = new EventSource(url);
-    } catch {
-      setStatus((current) => nextStreamStatus(current, "fatal"));
-      return;
-    }
-
-    const onOpenEvent = () => {
-      if (disposed) return;
-      clearOfflineTimer();
-      setStatus((current) => nextStreamStatus(current, "open"));
-      onOpenRef.current?.();
-    };
-    const onErrorEvent = () => {
-      if (disposed) return;
-      setStatus((current) => nextStreamStatus(current, "error"));
-      if (source.readyState === EventSource.CLOSED) {
-        setStatus((current) => nextStreamStatus(current, "fatal"));
-        return;
-      }
-      armOfflineTimer();
-    };
-
-    source.addEventListener("open", onOpenEvent);
-    source.addEventListener("error", onErrorEvent);
-
-    const named: Array<[string, (event: Event) => void]> = [];
-    for (const name of Object.keys(handlersRef.current)) {
-      const listener = (event: Event) => {
+    /* 非 200 响应（例如部署重启期间反代返回 502）会让浏览器直接放弃重连
+       （readyState=CLOSED）；重连状态机按指数退避自动重建，也会在任何错误
+       （含 CLOSED）后启动离线计时器，长时间连不上仍给出手动重连入口。 */
+    const stream = createReconnectingStream({
+      createSource: () => new EventSource(url),
+      eventNames: Object.keys(handlersRef.current),
+      onEvent: (name, event) => {
         if (disposed) return;
         handlersRef.current[name]?.(event as MessageEvent);
-      };
-      named.push([name, listener]);
-      source.addEventListener(name, listener);
-    }
+      },
+      onOpen: () => {
+        if (disposed) return;
+        offline.clear();
+        setStatus((current) => nextStreamStatus(current, "open"));
+        onOpenRef.current?.();
+      },
+      onError: () => {
+        if (disposed) return;
+        setStatus((current) => nextStreamStatus(current, "error"));
+        offline.arm();
+      },
+      onFatal: () => {
+        if (!disposed) setStatus((current) => nextStreamStatus(current, "fatal"));
+      },
+    });
+
+    /* 网络恢复时立刻重建，不用等退避计时器；浏览器自己在 CONNECTING 状态
+       重试的连接不干预。 */
+    const onOnline = () => stream.retryIfIdle();
+    window.addEventListener("online", onOnline);
+
+    stream.start();
 
     return () => {
       disposed = true;
-      clearOfflineTimer();
-      source.removeEventListener("open", onOpenEvent);
-      source.removeEventListener("error", onErrorEvent);
-      for (const [name, listener] of named) source.removeEventListener(name, listener);
-      source.close();
+      window.removeEventListener("online", onOnline);
+      offline.clear();
+      stream.stop();
     };
   }, [url, active, epoch, offlineAfterMs]);
 

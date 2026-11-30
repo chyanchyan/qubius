@@ -209,6 +209,44 @@ test("读取、编辑和新建技能，并拒绝越界路径与非法内容", ()
   );
 });
 
+test("writeSkill 支持 expectedUpdatedAt 乐观锁，不带时保持兼容", () => {
+  const f = fixture();
+  const file = writeSkillFile(path.join(f.configDir, "skills"), "prl", "prl", "并行开发");
+  const options = { config: f.config, configDir: f.configDir };
+  const detail = readSkill(options, "user", "prl");
+  assert.ok(detail.skill.updatedAt);
+
+  // 版本匹配时正常保存。
+  const saved = writeSkill(
+    options,
+    "user",
+    "prl",
+    "---\nname: prl\ndescription: 第一次修改\n---\n",
+    detail.skill.updatedAt,
+  );
+  assert.equal(saved.description, "第一次修改");
+  assert.ok(saved.updatedAt);
+  // 把 mtime 明确改到过去，避免文件系统时间精度让“过期版本”恰好相同。
+  const past = new Date(Date.now() - 60_000);
+  fs.utimesSync(file, past, past);
+
+  // 页面拿到的版本已过期：拒绝覆盖并返回 409。
+  assert.throws(
+    () => writeSkill(
+      options,
+      "user",
+      "prl",
+      "---\nname: prl\ndescription: 过期覆盖\n---\n",
+      detail.skill.updatedAt,
+    ),
+    (error: unknown) => error instanceof SkillError && error.status === 409,
+  );
+  assert.match(fs.readFileSync(file, "utf8"), /第一次修改/);
+  // 不带版本字段的旧客户端仍能保存。
+  const legacy = writeSkill(options, "user", "prl", "---\nname: prl\ndescription: 旧客户端\n---\n");
+  assert.equal(legacy.description, "旧客户端");
+});
+
 test("插件技能只读", () => {
   const f = fixture();
   writeSkillFile(

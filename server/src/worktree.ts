@@ -466,7 +466,9 @@ function untrackedFiles(status: string): string[] {
 
 async function gitText(cwd: string, args: string[]): Promise<string> {
   try {
-    const { stdout } = await exec("git", ["-C", cwd, ...args], {
+    // -c core.quotepath=false：diff/stat 里的中文等非 ASCII 文件名按 UTF-8 原样
+    // 输出，不再变成八进制转义，和 `git status -z` 得到的真实路径一致。
+    const { stdout } = await exec("git", ["-C", cwd, "-c", "core.quotepath=false", ...args], {
       windowsHide: true,
       timeout: DIFF_TIMEOUT_MS,
       maxBuffer: DIFF_MAX_BUFFER,

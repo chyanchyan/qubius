@@ -265,3 +265,75 @@ test("sliceBefore / sliceThrough 按目标消息切分并处理越界", () => {
   assert.deepEqual(sliceThrough(messages, -1), []);
   assert.deepEqual(sliceThrough(messages, 99).map((item) => item.id), ["m1", "m2", "m3"]);
 });
+
+test("remapForks：跳过 local 消息，不抢占同文真实消息的 uuid", () => {
+  const entries = entriesFromSdkMessages([
+    user("u1", "第一问"),
+    sdk("assistant", "a1", [{ type: "text", text: "回答一" }]),
+    user("u2", "第二问"),
+    sdk("assistant", "a2", [{ type: "text", text: "回答二" }]),
+  ]);
+  const messages: TranscriptItem[] = [
+    { id: "m1", role: "user", text: "第一问", sdkUuid: "old-1", forkPoint: "old-p1" },
+    { id: "m2", role: "user", text: "第二问", sdkUuid: "old-2", forkPoint: "old-p2" },
+    // 讨论触发消息与上一条真实消息同文；它从不进入 transcript。
+    { id: "m3", role: "user", text: "第二问", local: true, sdkUuid: "local-sdk", forkPoint: "old-p3" },
+  ];
+  const result = remapForks(messages, entries);
+  // 真实消息按自己的顺序配对，不被后面的 local 消息抢走。
+  assert.equal(result.messages[0]?.sdkUuid, "u1");
+  assert.equal(result.messages[0]?.forkPoint, ROOT_FORK_POINT);
+  assert.equal(result.messages[1]?.sdkUuid, "u2");
+  assert.equal(result.messages[1]?.forkPoint, "a1");
+  // local 消息保留自己的合成 sdkUuid；截断点重算为 transcript 末尾。
+  assert.equal(result.messages[2]?.sdkUuid, "local-sdk");
+  assert.equal(result.messages[2]?.forkPoint, "a2");
+  assert.equal(result.lastSdkUuid, "a2");
+});
+
+test("remapForks：local 消息的截断点取右侧最近真实 prompt 之前的 chain 条目", () => {
+  const entries = entriesFromSdkMessages([
+    user("u1", "第一问"),
+    sdk("assistant", "a1", [{ type: "text", text: "回答一" }]),
+    user("u2", "第二问"),
+    sdk("assistant", "a2", [{ type: "text", text: "回答二" }]),
+  ]);
+  const messages: TranscriptItem[] = [
+    { id: "m1", role: "user", text: "第一问" },
+    { id: "m2", role: "user", text: "开始讨论", local: true, sdkUuid: "local-sdk", forkPoint: "old" },
+    { id: "m3", role: "user", text: "第二问" },
+  ];
+  const result = remapForks(messages, entries);
+  assert.equal(result.messages[0]?.sdkUuid, "u1");
+  assert.equal(result.messages[0]?.forkPoint, ROOT_FORK_POINT);
+  // 回滚到 local 消息时应保留第一条真实 prompt 及其回答，截止在 u2 之前。
+  assert.equal(result.messages[1]?.forkPoint, "a1");
+  assert.equal(result.messages[2]?.sdkUuid, "u2");
+  assert.equal(result.messages[2]?.forkPoint, "a1");
+});
+
+test("remapForks：没有 transcript 时 local 消息也清掉旧指针", () => {
+  const result = remapForks([
+    { id: "m1", role: "user", text: "开始讨论", local: true, sdkUuid: "local-sdk", forkPoint: "old" },
+  ], []);
+  assert.equal(result.messages[0]?.sdkUuid, undefined);
+  assert.equal(result.messages[0]?.forkPoint, undefined);
+  assert.equal(result.lastSdkUuid, undefined);
+});
+
+test("remapForks：local 消息位于首个真实 prompt 之前时截断点为 ROOT", () => {
+  const entries = entriesFromSdkMessages([
+    user("u1", "第一问"),
+    sdk("assistant", "a1", [{ type: "text", text: "回答一" }]),
+  ]);
+  const messages: TranscriptItem[] = [
+    { id: "m1", role: "user", text: "开始讨论", local: true, sdkUuid: "local-sdk", forkPoint: "old" },
+    { id: "m2", role: "user", text: "第一问" },
+  ];
+  const result = remapForks(messages, entries);
+  // 右侧最近的已配对 prompt 是 transcript 的第一条，local 之前没有 chain 条目。
+  assert.equal(result.messages[0]?.forkPoint, ROOT_FORK_POINT);
+  assert.equal(result.messages[0]?.sdkUuid, "local-sdk");
+  assert.equal(result.messages[1]?.sdkUuid, "u1");
+  assert.equal(result.messages[1]?.forkPoint, ROOT_FORK_POINT);
+});

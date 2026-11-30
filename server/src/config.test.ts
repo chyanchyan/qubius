@@ -3,7 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { bootstrapConfig, DEFAULT_ALLOWED_HOSTS, DEFAULT_LIMITS, loadConfig, parseListen } from "./config.js";
+import { bootstrapConfig, DEFAULT_ALLOWED_HOSTS, DEFAULT_LIMITS, expandHomePath, loadConfig, parseListen } from "./config.js";
+import { expandHomePath as expandHomePathFromModule, isTildeUserPath } from "./home-path.js";
 
 // 开发 shell 可能带着部署用的 QUBIUS_PROJECTS_FILE；测试只读临时目录。
 delete process.env.QUBIUS_PROJECTS_FILE;
@@ -39,6 +40,65 @@ test("相对 dataDir 和项目路径相对配置文件解析", () => {
   assert.equal(config.projects[0]?.permission, "acceptEdits");
   assert.equal(config.maxConcurrent, 4);
   assert.equal(config.approvalTimeoutMinutes, 0);
+});
+
+test("项目路径支持 ~ 和 ~/，~user 被拒绝", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "rc-home-"));
+  // config.ts 的导出是 home-path.ts 的 re-export，现有调用方无需改 import。
+  assert.equal(expandHomePath, expandHomePathFromModule);
+  assert.equal(expandHomePath("~/code/app", { HOME: home }), path.join(home, "code", "app"));
+  assert.equal(expandHomePath("~", { HOME: home }), home);
+  // helper 本身不展开 ~user；各入口用共享判定决定拒绝。
+  assert.equal(expandHomePath("~other/code", { HOME: home }), "~other/code");
+  for (const value of ["~other", "~other/code"]) {
+    assert.equal(isTildeUserPath(value), true, `${value} 应识别为 ~user`);
+  }
+  for (const value of ["~", "~/code", "~\\code", "/tmp/~other", "code"]) {
+    assert.equal(isTildeUserPath(value), false, `${value} 不应识别为 ~user`);
+  }
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "remote-coder-config-"));
+  const file = path.join(dir, "config.yaml");
+  const projectConfig = (projectPath: string): string => [
+    "listen: 127.0.0.1:8787",
+    "projects:",
+    "  - id: sample",
+    "    name: Sample",
+    `    path: ${projectPath}`,
+    "",
+  ].join("\n");
+
+  fs.writeFileSync(file, projectConfig("~/repo"));
+  assert.equal(loadConfig(file, { HOME: home }).projects[0]?.path, path.join(home, "repo"));
+
+  // 裸 ~ 在 YAML 里是 null，必须加引号才是字符串路径。
+  fs.writeFileSync(file, projectConfig('"~"'));
+  assert.equal(loadConfig(file, { HOME: home }).projects[0]?.path, home);
+
+  // 内联项目与 HTTP 创建、projects.yaml、部署 env 保持一致，拒绝 ~user。
+  fs.writeFileSync(file, projectConfig("~other/repo"));
+  assert.throws(
+    () => loadConfig(file, { HOME: home }),
+    /projects\[0\]\.path 不支持 ~user 写法/,
+  );
+});
+
+test("loadConfig 暴露令牌真实来源：config / env / default", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "remote-coder-token-source-"));
+  const file = path.join(dir, "config.yaml");
+  fs.writeFileSync(file, "listen: 127.0.0.1:8787\nauthToken: config-token-0123456789\n");
+  const fromConfig = loadConfig(file, {});
+  assert.equal(fromConfig.authToken, "config-token-0123456789");
+  assert.equal(fromConfig.authTokenSource, "config");
+
+  fs.writeFileSync(file, "listen: 127.0.0.1:8787\n");
+  const fromEnv = loadConfig(file, { QUBIUS_AUTH_TOKEN: "env-token-0123456789" });
+  assert.equal(fromEnv.authToken, "env-token-0123456789");
+  assert.equal(fromEnv.authTokenSource, "env");
+
+  const fromDefault = loadConfig(file, {});
+  assert.equal(fromDefault.authToken, undefined);
+  assert.equal(fromDefault.authTokenSource, "default");
 });
 
 test("approvalTimeoutMinutes 可配置，0 表示不自动拒绝，非法值会被拒绝", () => {

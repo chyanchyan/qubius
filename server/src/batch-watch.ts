@@ -150,6 +150,24 @@ export function isBatchMergeMode(value: unknown): value is BatchMergeMode {
   return typeof value === "string" && (MERGE_MODES as readonly string[]).includes(value);
 }
 
+/**
+ * 目标分支名合法性：虽然执行走 execFile 没有注入面，但 `..`、前导 `-`、
+ * `//`、`.lock` 结尾等会让 git 命令报错或产生歧义，提前拒绝并给出 400。
+ */
+export function isValidBaseBranch(name: string): boolean {
+  if (name.length === 0 || name.length > MAX_BASE_BRANCH) return false;
+  if (!/^[A-Za-z0-9._/-]+$/.test(name)) return false;
+  if (name.startsWith("-") || name.startsWith("/") || name.endsWith("/") || name.endsWith(".")) {
+    return false;
+  }
+  if (name.includes("..") || name.includes("//") || name.includes("@{") || name.includes("\\")) {
+    return false;
+  }
+  return name.split("/").every(
+    (part) => part !== "" && part !== "." && part !== ".." && !part.startsWith(".") && !part.endsWith(".lock"),
+  );
+}
+
 /** 校验并归一化收尾动作组合，避免出现「未合入却要推送/部署」这类矛盾配置。 */
 export function normalizeBatchActions(raw: unknown): BatchWatchActions {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -167,8 +185,8 @@ export function normalizeBatchActions(raw: unknown): BatchWatchActions {
   if (rawBase.length > MAX_BASE_BRANCH) {
     throw new BatchWatchError(400, `目标分支名不能超过 ${MAX_BASE_BRANCH} 字`);
   }
-  if (rawBase && !/^[a-zA-Z0-9._/-]+$/.test(rawBase)) {
-    throw new BatchWatchError(400, "目标分支名包含非法字符");
+  if (rawBase && !isValidBaseBranch(rawBase)) {
+    throw new BatchWatchError(400, "目标分支名不是合法的 git 分支名");
   }
   if (mergeMode !== "none" && !commit) {
     throw new BatchWatchError(400, "启用合并或 rebase 时必须同时勾选「提交」");

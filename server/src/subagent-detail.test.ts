@@ -119,3 +119,17 @@ test("从目录里读取 sidechain transcript；找不到或路径不合法时�
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test("firstPrompt 落在尾部范围内时按 id 去重，不重复输出", () => {
+  const raw = [
+    assistant({ type: "text", text: "第一段" }),
+    assistant({ type: "text", text: "第二段" }),
+    user("最后的提示"),
+  ].join("\n");
+  const detail = parseSubagentTranscript(raw, { maxEntries: 2 });
+  assert.equal(detail.truncated, true);
+  const ids = detail.entries.map((item) => item.id);
+  assert.equal(new Set(ids).size, ids.length);
+  // 尾部只有这条提示时保留一次即可。
+  assert.deepEqual(detail.entries.map((item) => item.text), ["最后的提示"]);
+});

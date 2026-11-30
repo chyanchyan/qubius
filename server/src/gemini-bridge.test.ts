@@ -297,6 +297,19 @@ test("适配服务校验 API key 和接口类型", async () => {
     assert.equal(wrongKey.status, 401);
     assert.equal(upstreamCalls, 0);
 
+    // 等长 key（只有最后一个字符不同）也必须拒绝；长度不同的 key 同样拒绝。
+    const sameLengthWrong = await post(base, "/v1/messages", {
+      model: "gemini-2.5-pro",
+      messages: [{ role: "user", content: "hi" }],
+    }, apiKey.slice(0, -1) + "z");
+    assert.equal(sameLengthWrong.status, 401);
+    const longerWrong = await post(base, "/v1/messages", {
+      model: "gemini-2.5-pro",
+      messages: [{ role: "user", content: "hi" }],
+    }, `${apiKey}-extra`);
+    assert.equal(longerWrong.status, 401);
+    assert.equal(upstreamCalls, 0);
+
     const unknownProvider = await post(bridge.baseUrl("missing"), "/v1/messages", {
       model: "gemini-2.5-pro",
       messages: [{ role: "user", content: "hi" }],

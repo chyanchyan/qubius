@@ -44,6 +44,55 @@ interface Row {
 
 let nextRowKey = 1;
 
+/** 与服务端 http.ts 的参与者名称上限保持一致。 */
+const MAX_PARTICIPANT_NAME = 40;
+
+/** 把基础名裁到 suffix 之外还能放下的长度，保证结果不超过服务端上限。 */
+function fitParticipantName(base: string, suffix: string): string {
+  const room = Math.max(0, MAX_PARTICIPANT_NAME - suffix.length);
+  return `${base.slice(0, room)}${suffix}`;
+}
+
+/**
+ * 生成参与讨论的显示名。
+ *
+ * 服务端允许参与者重名（同一模型可配不同接口/effort 各加一行），但讨论记录、
+ * 进度和子任务里只有 name 可用来区分。默认沿用模型名，出现重复时按行序加
+ * `#1`、`#2`，保证同一讨论里的名字唯一。服务端限制 name 最多 40 字符，
+ * 长模型名要截断基础名后再加后缀，否则会被 400 拒绝。
+ */
+export function participantNames(models: readonly string[]): string[] {
+  const totals = new Map<string, number>();
+  for (const model of models) {
+    const name = model.trim() || "未选择模型";
+    totals.set(name, (totals.get(name) ?? 0) + 1);
+  }
+  const seen = new Map<string, number>();
+  const used = new Set<string>();
+  return models.map((model) => {
+    const name = model.trim() || "未选择模型";
+    const duplicate = (totals.get(name) ?? 0) > 1;
+    let ordinal = 0;
+    if (duplicate) {
+      ordinal = (seen.get(name) ?? 0) + 1;
+      seen.set(name, ordinal);
+    }
+    let candidate = fitParticipantName(name, duplicate ? ` #${ordinal}` : "");
+    // 模型名本身可能长得像生成出来的后缀（如 "gpt #1"）或截断后撞名，
+    // 再兜底加短后缀保证唯一；后缀同样受 40 字符上限约束。
+    let salt = 2;
+    while (used.has(candidate)) {
+      candidate = fitParticipantName(
+        name,
+        duplicate ? ` #${ordinal} (${salt})` : ` (${salt})`,
+      );
+      salt += 1;
+    }
+    used.add(candidate);
+    return candidate;
+  });
+}
+
 function defaultRow(providers: Provider[], effort: Effort): Row {
   const provider = providers[0];
   const model = provider?.models[0] ?? "";
@@ -193,10 +242,11 @@ export function DiscussionPanel({
       onError("请先添加参与讨论的模型");
       return;
     }
-    const participants: DiscussionParticipant[] = rows.map((row) => {
+    const names = participantNames(rows.map((row) => row.model));
+    const participants: DiscussionParticipant[] = rows.map((row, index) => {
       const provider = providers.find((item) => item.id === row.providerId);
       return {
-        name: row.model,
+        name: names[index] ?? row.model,
         providerId: row.providerId,
         providerName: provider?.name ?? "已删除的接口",
         model: row.model,

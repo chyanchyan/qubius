@@ -206,7 +206,13 @@ function restoreFromBackup(file: string, backupFile: string): boolean {
   }
 }
 
-/** 读取单个设置文件；JSON 解析或字段校验失败都返回 undefined，交给调用方降级。 */
+/**
+ * 读取单个设置文件。
+ *
+ * 只有 JSON 语法损坏才返回 undefined（交给调用方改用备份/隔离）；
+ * 单个字段或单个接口配置不合法时在 parseStored 里按字段/按接口降级，
+ * 不能因为一个坏数字就把整份 secrets.json 改名隔离、丢掉所有密钥。
+ */
 function decodeSettingsFile(
   file: string,
   defaults: ResolvedSettings,
@@ -217,12 +223,8 @@ function decodeSettingsFile(
   } catch {
     return undefined;
   }
-  if (!parsed || typeof parsed !== "object") return undefined;
-  try {
-    return parseStored(parsed as Record<string, unknown>, defaults);
-  } catch {
-    return undefined;
-  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  return parseStored(parsed as Record<string, unknown>, defaults);
 }
 
 export function saveSettings(dataDir: string, stored: StoredSettings): void {
@@ -363,18 +365,27 @@ function parseStored(
   const effort = isEffort(record.effort) ? record.effort : defaults.effort;
   // 老文件没有这些字段：按调用方给的初始默认值加载，不会因为缺字段而报错。
   // 旧版的 agentLimit 已并入 maxConcurrent，读取时直接忽略。
+  // 单个字段不合法时只回退这一项并告警，不能隔离整份设置（否则所有接口和密钥都会消失）。
   const maxConcurrent = record.maxConcurrent === undefined
     ? defaults.maxConcurrent
-    : readMaxConcurrent(record.maxConcurrent);
+    : readOrDefault("maxConcurrent", () => readMaxConcurrent(record.maxConcurrent), defaults.maxConcurrent);
   const approvalTimeoutMinutes = record.approvalTimeoutMinutes === undefined
     ? defaults.approvalTimeoutMinutes
-    : readApprovalTimeout(record.approvalTimeoutMinutes);
+    : readOrDefault(
+      "approvalTimeoutMinutes",
+      () => readApprovalTimeout(record.approvalTimeoutMinutes),
+      defaults.approvalTimeoutMinutes,
+    );
   const limits = record.limits === undefined
     ? { ...defaults.limits }
-    : readLimits(record.limits, defaults.limits);
+    : readLimitsTolerant(record.limits, defaults.limits);
   const archiveRetentionDays = record.archiveRetentionDays === undefined
     ? defaults.archiveRetentionDays
-    : readArchiveRetentionDays(record.archiveRetentionDays);
+    : readOrDefault(
+      "archiveRetentionDays",
+      () => readArchiveRetentionDays(record.archiveRetentionDays),
+      defaults.archiveRetentionDays,
+    );
   // 手改或旧数据里的非布尔值按关闭处理，不让整份设置加载失败。
   const sessionMemory = record.sessionMemory === undefined
     ? defaults.sessionMemory
@@ -390,7 +401,18 @@ function parseStored(
   let providers: ProviderConfig[];
   let migrated = false;
   if (Array.isArray(record.providers)) {
-    providers = record.providers.map(readSavedProvider);
+    providers = [];
+    record.providers.forEach((item, index) => {
+      try {
+        // 价格非法时只丢掉价格，保留这套接口和密钥；其它字段坏了才跳过该接口。
+        providers.push(readSavedProvider(item, true));
+      } catch (error) {
+        warnInvalidSetting(
+          `第 ${index + 1} 个接口配置`,
+          error,
+        );
+      }
+    });
     // 旧版的 proxy / systemProxy 字段直接忽略：代理路由由机器/部署环境统一决定。
   } else {
     const apiKey = typeof record.apiKey === "string" ? record.apiKey : "";
@@ -415,6 +437,47 @@ function parseStored(
     migrated,
     settings: { ...common, ...(roleTeam ? { roleTeam } : {}), providers },
   };
+}
+
+/** 加载时单个字段非法：记录告警并使用默认值，不让整份设置加载失败。 */
+function readOrDefault<T>(label: string, read: () => T, fallback: T): T {
+  try {
+    return read();
+  } catch (error) {
+    warnInvalidSetting(label, error);
+    return fallback;
+  }
+}
+
+function warnInvalidSetting(label: string, error: unknown): void {
+  const detail = error instanceof Error ? error.message : String(error);
+  console.warn(`设置文件里的 ${label} 无效，已忽略该项：${detail}`);
+}
+
+/**
+ * 加载时的 limits：逐个字段校验，非法字段保留当前默认值，合法字段照常生效。
+ * 设置页提交（applySettingsPatch）仍然走严格的 readLimits，非法值直接 400。
+ */
+function readLimitsTolerant(value: unknown, base: LimitsConfig): LimitsConfig {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    warnInvalidSetting("limits", new Error("limits 必须是对象"));
+    return { ...base };
+  }
+  const record = value as Record<string, unknown>;
+  const result = { ...base };
+  for (const rule of LIMIT_RULES) {
+    const raw = record[rule.key];
+    if (raw === undefined) continue;
+    if (typeof raw !== "number" || !Number.isInteger(raw) || raw < rule.min || raw > rule.max) {
+      warnInvalidSetting(
+        `limits.${rule.key}`,
+        new Error(`必须是 ${rule.min} 到 ${rule.max} 的整数${rule.unit ? `（${rule.unit}）` : ""}`),
+      );
+      continue;
+    }
+    result[rule.key] = raw;
+  }
+  return result;
 }
 
 /** 技能角色团队字段的展示名与顺序；与 prl-role 的四个角色一一对应。 */
@@ -533,7 +596,7 @@ function readArchiveRetentionDays(value: unknown): number {
   return value;
 }
 
-function readSavedProvider(value: unknown): ProviderConfig {
+function readSavedProvider(value: unknown, tolerantPricing = false): ProviderConfig {
   if (!value || typeof value !== "object") throw new Error("接口配置格式不对");
   const record = value as Record<string, unknown>;
   if (typeof record.id !== "string" || !record.id.trim()) throw new Error("接口配置缺少 id");
@@ -548,7 +611,18 @@ function readSavedProvider(value: unknown): ProviderConfig {
     if (typeof model !== "string" || !model.trim()) throw new Error("接口配置里的模型名称无效");
     return model.trim();
   });
-  const pricing = readPricing(record.pricing);
+  let pricing: ProviderPricing | undefined;
+  if (tolerantPricing) {
+    // 加载旧文件时价格只是可选统计字段：坏了就丢掉这一项，不能连接口和密钥一起丢。
+    try {
+      pricing = readPricing(record.pricing);
+    } catch (error) {
+      warnInvalidSetting(`接口「${record.name}」的价格`, error);
+      pricing = undefined;
+    }
+  } else {
+    pricing = readPricing(record.pricing);
+  }
   return {
     id: record.id.trim(),
     name: record.name.trim(),

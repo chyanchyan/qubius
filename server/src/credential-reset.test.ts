@@ -9,7 +9,7 @@ import {
   resetLanPassword,
   type AuthTokenState,
 } from "./credential-reset.js";
-import type { AppConfig } from "./config.js";
+import { loadConfig, type AppConfig } from "./config.js";
 
 function tmp(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "qubius-credential-reset-"));
@@ -167,4 +167,122 @@ test("重置 API 令牌：QUBIUS_ENV 指向不存在的文件时拒绝", () => {
     }),
     /QUBIUS_ENV/,
   );
+});
+
+/** 从部署 env 文件里读出令牌，模拟重启时进程环境由 env 文件恢复。 */
+function tokenFromEnvFile(file: string): string | undefined {
+  const match = fs.readFileSync(file, "utf8").match(/^QUBIUS_AUTH_TOKEN=(.*)$/m);
+  return match?.[1]?.trim() || undefined;
+}
+
+test("重置 API 令牌：--config 自定义路径时改写真实配置文件", () => {
+  const base = tmp();
+  const config = configAt(base);
+  const customFile = path.join(base, "custom", "my-config.yaml");
+  fs.mkdirSync(path.dirname(customFile), { recursive: true });
+  fs.writeFileSync(customFile, [
+    "listen: 127.0.0.1:8787",
+    "auth: true",
+    "authToken: old-custom-token-0123456789",
+    "",
+  ].join("\n"));
+  const state: AuthTokenState = {
+    current: "old-custom-token-0123456789",
+    source: "config",
+  };
+  const result = resetAuthToken({
+    config,
+    configDir: base,
+    repoRoot: base,
+    env: {},
+    state,
+    configFile: customFile,
+  });
+  // 真实配置文件被改写；按 configDir 猜出来的 config.yaml 不应被创建或改写。
+  assert.match(
+    fs.readFileSync(customFile, "utf8"),
+    new RegExp(`^authToken: "${result.token}"$`, "m"),
+  );
+  assert.equal(fs.existsSync(path.join(base, "config.yaml")), false);
+});
+
+test("重置 API 令牌：来源是 auth-token 文件时也同步配置文件里的 authToken", () => {
+  const base = tmp();
+  const config = configAt(base);
+  const tokenFile = path.join(config.dataDir, "auth-token");
+  fs.writeFileSync(tokenFile, "old-file-token-0123456789\n");
+  const configFile = path.join(base, "config.yaml");
+  fs.writeFileSync(configFile, [
+    "listen: 127.0.0.1:8787",
+    "authToken: old-config-token-0123456789",
+    "",
+  ].join("\n"));
+  // 正常启动时 config.yaml 优先，不会出现这种组合；这里验证防御性同步：
+  // 只要配置文件里还有 authToken，就不能因为 source=file 而留下旧令牌。
+  const state: AuthTokenState = {
+    current: "old-file-token-0123456789",
+    source: "file",
+    file: tokenFile,
+  };
+  const result = resetAuthToken({ config, configDir: base, repoRoot: base, env: {}, state });
+  assert.equal(fs.readFileSync(tokenFile, "utf8"), result.token);
+  assert.match(fs.readFileSync(configFile, "utf8"), new RegExp(`^authToken: "${result.token}"$`, "m"));
+});
+
+test("连续两次重置后重启只认最新令牌：初始来源 config.yaml", () => {
+  const base = tmp();
+  const config = configAt(base);
+  const configFile = path.join(base, "config.yaml");
+  fs.writeFileSync(configFile, [
+    "listen: 127.0.0.1:8787",
+    "auth: true",
+    "authToken: old-config-token-0123456789",
+    "",
+  ].join("\n"));
+  const initial = loadConfig(configFile, {});
+  assert.equal(initial.authTokenSource, "config");
+
+  const state: AuthTokenState = { current: initial.authToken, source: "config" };
+  const first = resetAuthToken({ config, configDir: base, repoRoot: base, env: {}, state });
+  const second = resetAuthToken({ config, configDir: base, repoRoot: base, env: {}, state });
+  assert.notEqual(first.token, second.token);
+
+  // 第一次重置后 state.source 变成 env，但配置文件里的旧令牌必须继续同步，
+  // 否则重启时 config.yaml 优先，第二次的新令牌会被拒。
+  const configText = fs.readFileSync(configFile, "utf8");
+  assert.match(configText, new RegExp(`^authToken: "${second.token}"$`, "m"));
+  assert.equal(configText.includes(first.token), false);
+
+  // 重启：进程环境从写好的 env 文件恢复，只有最新令牌可用。
+  const restarted = loadConfig(configFile, {
+    QUBIUS_AUTH_TOKEN: tokenFromEnvFile(path.join(base, "env")),
+  });
+  assert.equal(restarted.authToken, second.token);
+  assert.equal(restarted.authTokenSource, "config");
+  assert.notEqual(restarted.authToken, first.token);
+});
+
+test("连续两次重置后重启只认最新令牌：初始来源 env", () => {
+  const base = tmp();
+  const config = configAt(base);
+  const configFile = path.join(base, "config.yaml");
+  fs.writeFileSync(configFile, "listen: 127.0.0.1:8787\nauth: true\n");
+  const initialEnv = { QUBIUS_AUTH_TOKEN: "old-env-token-0123456789" };
+  const initial = loadConfig(configFile, initialEnv);
+  assert.equal(initial.authTokenSource, "env");
+
+  const state: AuthTokenState = { current: initial.authToken, source: "env" };
+  const first = resetAuthToken({ config, configDir: base, repoRoot: base, env: {}, state });
+  const second = resetAuthToken({ config, configDir: base, repoRoot: base, env: {}, state });
+  assert.notEqual(first.token, second.token);
+
+  // 初始来源是 env 时不能往 config.yaml 里补 authToken（否则它会重新获得更高优先级）。
+  assert.doesNotMatch(fs.readFileSync(configFile, "utf8"), /^authToken\s*:/m);
+
+  const restarted = loadConfig(configFile, {
+    QUBIUS_AUTH_TOKEN: tokenFromEnvFile(path.join(base, "env")),
+  });
+  assert.equal(restarted.authToken, second.token);
+  assert.equal(restarted.authTokenSource, "env");
+  assert.notEqual(restarted.authToken, first.token);
 });

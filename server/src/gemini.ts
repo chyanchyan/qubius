@@ -349,20 +349,38 @@ const SCHEMA_KEYS = new Set([
   "maxProperties",
 ]);
 
-function sanitizeSchema(value: unknown): Record<string, unknown> {
-  if (!isObject(value)) return { type: "string" };
+/** 工具 schema 的递归深度和总节点数上限；异常输入直接降级成 string。 */
+const MAX_SCHEMA_DEPTH = 32;
+const MAX_SCHEMA_NODES = 2_000;
+
+interface SchemaBudget {
+  nodes: number;
+}
+
+function sanitizeSchema(
+  value: unknown,
+  depth = 0,
+  budget: SchemaBudget = { nodes: 0 },
+): Record<string, unknown> {
+  budget.nodes += 1;
+  // 超深或超量时返回最宽松的 string，避免递归失控或恶意 schema 撑爆调用栈。
+  if (!isObject(value) || depth > MAX_SCHEMA_DEPTH || budget.nodes > MAX_SCHEMA_NODES) {
+    return { type: "string" };
+  }
   const out: Record<string, unknown> = {};
   for (const [key, raw] of Object.entries(value)) {
     if (key === "const") {
       out.enum = [raw];
     } else if (key === "properties" && isObject(raw)) {
       const properties: Record<string, unknown> = {};
-      for (const [name, schema] of Object.entries(raw)) properties[name] = sanitizeSchema(schema);
+      for (const [name, schema] of Object.entries(raw)) {
+        properties[name] = sanitizeSchema(schema, depth + 1, budget);
+      }
       out.properties = properties;
     } else if (key === "items") {
-      out.items = sanitizeSchema(raw);
+      out.items = sanitizeSchema(raw, depth + 1, budget);
     } else if (key === "anyOf" && Array.isArray(raw)) {
-      out.anyOf = raw.map((item) => sanitizeSchema(item));
+      out.anyOf = raw.map((item) => sanitizeSchema(item, depth + 1, budget));
     } else if (key === "required" && Array.isArray(raw)) {
       const required = raw.filter((item) => typeof item === "string");
       if (required.length > 0) out.required = required;

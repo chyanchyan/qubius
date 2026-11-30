@@ -6,12 +6,16 @@ import {
   DEFAULT_MAX_CONCURRENT,
   ensureApiTokenCookie,
   getTaskOutput,
+  needsFullHistory,
   parseMaxConcurrentInput,
+  parseSessionEvent,
+  recheckArchiveTargets,
   request,
   saveMaxConcurrent,
   stopBackgroundTask,
   UNAUTHORIZED_EVENT,
   writeApiToken,
+  type Session,
 } from "./api";
 
 /**
@@ -331,4 +335,92 @@ test("任务接口非 2xx 沿用 request 的错误语义", async () => {
     assert.equal((error as { status?: number }).status, 404);
     return true;
   });
+});
+
+test("parseSessionEvent 解析正常帧，畸形帧返回 null", () => {
+  const frame = { id: "sess-1", projectId: "chat", phase: "running" };
+  assert.deepEqual(parseSessionEvent(JSON.stringify(frame)), frame);
+
+  // 代理错误页/连接中断留下的半截 JSON：跳过这一帧，不能让 handler 抛错。
+  assert.equal(parseSessionEvent("{"), null);
+  assert.equal(parseSessionEvent(""), null);
+  assert.equal(parseSessionEvent("null"), null);
+  assert.equal(parseSessionEvent("[1,2]"), null);
+  assert.equal(parseSessionEvent(JSON.stringify({ projectId: "chat" })), null);
+  assert.equal(parseSessionEvent(JSON.stringify({ id: "" })), null);
+});
+
+function archiveSession(id: string, phase: Session["phase"], title = id): Session {
+  return {
+    id,
+    projectId: "chat",
+    title,
+    providerId: "provider",
+    providerName: "Provider",
+    model: "model",
+    effort: "high",
+    phase,
+    summary: "",
+    git: false,
+    cwd: "/tmp/work",
+    isolated: false,
+    subagentDone: 0,
+    subagentTotal: 0,
+    subagents: [],
+    pending: null,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  };
+}
+
+test("recheckArchiveTargets 跳过运行中的目标并改用最新对象", () => {
+  const targets = [
+    archiveSession("running", "completed", "旧标题"),
+    archiveSession("done", "completed", "已完成"),
+    archiveSession("gone", "completed", "已被别的端归档"),
+  ];
+  const latest = [
+    archiveSession("running", "running", "正在跑"),
+    archiveSession("done", "completed", "已完成（新标题）"),
+  ];
+
+  const check = recheckArchiveTargets(targets, latest);
+
+  assert.deepEqual(check.running.map((item) => item.id), ["running"]);
+  assert.deepEqual(check.ready.map((item) => item.id), ["done"]);
+  // 删除时用最新对象，标题/phase 不会停留在确认弹窗时的快照。
+  assert.equal(check.ready[0]?.title, "已完成（新标题）");
+  // 最新列表里已经不存在（别的端先归档）的目标不重复删除。
+  assert.equal(check.ready.some((item) => item.id === "gone"), false);
+});
+
+test("Overview 单条归档：确认后会话已重新运行时跳过", () => {
+  // OverviewPage 点归档时拿到的是 completed 快照；确认弹窗期间别的端
+  // 让它重新跑起来，复查必须按最新列表的 running 跳过。
+  const clicked = archiveSession("s1", "completed", "旧标题");
+  const latest = [archiveSession("s1", "running", "重新跑起来了")];
+
+  const check = recheckArchiveTargets([clicked], latest);
+
+  assert.equal(check.ready.length, 0);
+  assert.deepEqual(check.running.map((item) => item.id), ["s1"]);
+  assert.equal(check.running[0]?.title, "重新跑起来了");
+});
+
+test("needsFullHistory：窗口化、分页和摘要帧都需要拉全量", () => {
+  const base = archiveSession("s1", "completed");
+  const message = { id: "m0", role: "assistant" as const, text: "历史" };
+
+  // 列表摘要/元数据帧：没有 messages。
+  assert.equal(needsFullHistory(base), true);
+  // HTTP 快照窗口化：messages 非空但总数更大。
+  assert.equal(needsFullHistory({ ...base, messageCount: 3000, historyStart: 2800, messages: [message] }), true);
+  // 分页加载：总数大于本地条数。
+  assert.equal(needsFullHistory({ ...base, messageCount: 10, messages: [message] }), true);
+  // 旧服务端只给 historyStart。
+  assert.equal(needsFullHistory({ ...base, historyStart: 8, messages: [message] }), true);
+  // 本地完整：条数等于总数（含翻到最老一页 historyStart=0）。
+  assert.equal(needsFullHistory({ ...base, messageCount: 1, historyStart: 0, messages: [message] }), false);
+  // 没有 messageCount 的旧数据，messages 存在时按完整记录处理。
+  assert.equal(needsFullHistory({ ...base, messages: [message] }), false);
 });

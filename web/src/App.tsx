@@ -131,11 +131,13 @@ import {
   MAX_CONCURRENT_MIN,
   mergeSessionFrame,
   parseMaxConcurrentInput,
+  parseSessionEvent,
   PERMISSION_LABEL,
   prependHistoryPage,
   PERMISSIONS,
   PHASE_LABEL,
   readApiToken,
+  recheckArchiveTargets,
   restoreArchivedSession,
   saveMaxConcurrent,
   saveProjectPermission,
@@ -146,6 +148,7 @@ import {
   startRoleRun,
   stopSession,
   UNAUTHORIZED_EVENT,
+  windowSessionSnapshot,
   writeApiToken,
   type ArchiveStatus,
   type ArchivedSession,
@@ -1715,32 +1718,48 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     }
   }
 
-  /* 依次归档一组会话：单项失败不阻断其余项，成功的立刻从列表和选中集合里移除。 */
+  /* 依次归档一组会话：单项失败不阻断其余项，成功的立刻从列表和选中集合里移除。
+     每次删除前都按最新列表复查 phase：确认弹窗之后、逐个删除的几十秒里，
+     会话可能已经在别的标签页或手机上重新运行，直接删会停掉这一轮并丢掉
+     worktree/分支里未提交的改动。 */
   async function archiveSessions(
     targets: Session[],
-  ): Promise<{ failed: string[]; archived: number }> {
+  ): Promise<{ failed: string[]; archived: number; running: string[]; missing: number }> {
     const failed: string[] = [];
+    const running: string[] = [];
+    let missing = 0;
     let archived = 0;
     for (const target of targets) {
       // 单独删除或已经在别的流程里删除的，不重复处理。
       if (deletingIdsRef.current.has(target.id) || removedIds.current.has(target.id)) continue;
+      const check = recheckArchiveTargets([target], sessionsRef.current);
+      if (check.running.length > 0) {
+        running.push(check.running[0].title || target.title);
+        continue;
+      }
+      // 最新列表里已经不存在：别的端先归档了，不重复删除。
+      const current = check.ready[0];
+      if (!current) {
+        missing += 1;
+        continue;
+      }
       try {
-        await deleteSession(target.id);
-        removedIds.current.set(target.id, Date.now());
-        setSessions((current) => current.filter((item) => item.id !== target.id));
-        setSelectedIds((current) => {
-          if (!current.has(target.id)) return current;
-          const next = new Set(current);
-          next.delete(target.id);
+        await deleteSession(current.id);
+        removedIds.current.set(current.id, Date.now());
+        setSessions((list) => list.filter((item) => item.id !== current.id));
+        setSelectedIds((selected) => {
+          if (!selected.has(current.id)) return selected;
+          const next = new Set(selected);
+          next.delete(current.id);
           return next;
         });
-        setSwipeOpenId((current) => (current === target.id ? "" : current));
+        setSwipeOpenId((open) => (open === current.id ? "" : open));
         archived += 1;
       } catch {
-        failed.push(target.title);
+        failed.push(current.title || target.title);
       }
     }
-    return { failed, archived };
+    return { failed, archived, running, missing };
   }
 
   async function onClearAll() {
@@ -1787,16 +1806,32 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
       danger: true,
     });
     if (!choice.confirmed) return;
-    const targets = pickArchiveTargets(sessions, canFilter && choice.checked, mergedBranches, dirtyBranches);
+    // 弹窗期间列表可能已刷新（SSE 推来新的运行状态/新会话）：按最新列表
+    // 重算目标，不能继续用点击时闭包里的旧快照。
+    const targets = pickArchiveTargets(
+      sessionsRef.current,
+      canFilter && choice.checked,
+      mergedBranches,
+      dirtyBranches,
+    );
     if (targets.length === 0) {
-      reportActionError(`没有已合入 ${base || "main"} 的对话可归档`);
+      reportActionError(
+        canFilter && choice.checked
+          ? `没有已合入 ${base || "main"} 的对话可归档`
+          : "没有可归档的对话：运行中的会话会保留",
+      );
       return;
     }
     clearingRef.current = true;
     setClearing(true);
     setError("");
     setArchiveNotice("");
-    let result: { failed: string[]; archived: number } = { failed: [], archived: 0 };
+    let result: { failed: string[]; archived: number; running: string[]; missing: number } = {
+      failed: [],
+      archived: 0,
+      running: [],
+      missing: 0,
+    };
     try {
       result = await archiveSessions(targets);
     } finally {
@@ -1804,9 +1839,21 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
       setClearing(false);
     }
     void refreshArchive();
-    if (result.archived > 0) setArchiveNotice(`已归档 ${result.archived} 个对话`);
+    const skipped = result.running.length > 0 ? `，${result.running.length} 个正在运行已跳过` : "";
+    // skipped 只在一处提示：归档成功时跟随成功提示，什么都没归档时才进错误。
+    if (result.archived > 0) setArchiveNotice(`已归档 ${result.archived} 个对话${skipped}`);
     if (result.failed.length > 0) {
-      reportActionError(`${result.failed.length} 个对话没有归档：${result.failed.join("、")}`);
+      const tail = result.archived === 0 ? skipped : "";
+      reportActionError(`${result.failed.length} 个对话没有归档：${result.failed.join("、")}${tail}`);
+      return;
+    }
+    if (result.archived === 0 && skipped) {
+      reportActionError(`没有归档：${result.running.length} 个对话正在运行，已跳过`);
+    } else if (result.archived === 0 && result.missing > 0) {
+      reportActionError("没有归档：对话已不在列表里");
+    } else if (result.archived === 0) {
+      // 目标都在别的流程里处理中（deletingIds/removedIds 跳过）：至少给个反馈。
+      reportActionError("没有可归档的对话");
     }
   }
 
@@ -1823,23 +1870,49 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
       danger: true,
     });
     if (!confirmed) return;
+    // 确认期间列表可能已刷新（会话在别的端重新运行）：按最新列表重算目标。
+    const latestTargets = pickSelected(selectedIds, sessionsRef.current);
+    if (latestTargets.length === 0) {
+      reportActionError("选中的对话已不在列表里");
+      setSelectMode(false);
+      return;
+    }
     clearingRef.current = true;
     setClearing(true);
     setError("");
     setArchiveNotice("");
-    let result: { failed: string[]; archived: number } = { failed: [], archived: 0 };
+    let result: { failed: string[]; archived: number; running: string[]; missing: number } = {
+      failed: [],
+      archived: 0,
+      running: [],
+      missing: 0,
+    };
     try {
-      result = await archiveSessions(targets);
+      result = await archiveSessions(latestTargets);
     } finally {
       clearingRef.current = false;
       setClearing(false);
     }
     void refreshArchive();
-    if (result.archived > 0) setArchiveNotice(`已归档 ${result.archived} 个对话`);
+    const skipped = result.running.length > 0 ? `，${result.running.length} 个正在运行已跳过` : "";
+    // skipped 只在一处提示：归档成功时跟随成功提示，什么都没归档时才进错误。
+    if (result.archived > 0) setArchiveNotice(`已归档 ${result.archived} 个对话${skipped}`);
     if (result.failed.length > 0) {
       // 失败项仍在选中集合里，方便直接重试；保持选择模式。
-      reportActionError(`${result.failed.length} 个对话没有归档：${result.failed.join("、")}`);
+      const tail = result.archived === 0 ? skipped : "";
+      reportActionError(`${result.failed.length} 个对话没有归档：${result.failed.join("、")}${tail}`);
       return;
+    }
+    if (result.running.length > 0) {
+      // 运行中的目标仍在列表和选中集合里：保留选择模式，等它结束后可以直接重试。
+      if (result.archived === 0) {
+        reportActionError(`没有归档：${result.running.length} 个对话正在运行，已跳过`);
+      }
+      return;
+    }
+    if (result.archived === 0) {
+      // 目标都已不存在（别的端先归档）或没有可归档项：反馈一次并退出选择模式。
+      reportActionError(result.missing > 0 ? "没有归档：选中的对话已不在列表里" : "没有可归档的对话");
     }
     setSelectMode(false);
   }
@@ -1859,9 +1932,10 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
       const next = target.phase === "failed" && shouldRetryFailure(target.lastError)
         ? await sendRetry(target)
         : await sendContinue(target);
-      /* 本地写入结果，不必等下一次整表刷新；SSE 帧之后会覆盖同一会话。 */
+      /* 本地写入结果，不必等下一次整表刷新；SSE 帧之后会覆盖同一会话。
+         HTTP 快照带完整 messages，先窗口化再进列表，避免长会话全量数组驻留。 */
       sseTouchedAt.current.set(next.id, Date.now());
-      setSessions((current) => upsertSession(current, next));
+      setSessions((current) => upsertSession(current, windowSessionSnapshot(next)));
     } catch (reason) {
       reportActionError(reason instanceof Error ? reason.message : "继续对话失败");
     } finally {
@@ -1890,7 +1964,8 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         answerBody(target.pending, behavior, answers, remember, approvedFull),
       );
       sseTouchedAt.current.set(data.session.id, Date.now());
-      setSessions((current) => upsertSession(current, data.session));
+      // 同 onContinueSession：列表只展示摘要，窗口化后再存，避免全量 messages 常驻。
+      setSessions((current) => upsertSession(current, windowSessionSnapshot(data.session)));
     } catch (reason) {
       reportActionError(reason instanceof Error ? reason.message : "提交回答失败");
     } finally {
@@ -1908,6 +1983,13 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
       danger: true,
     });
     if (!confirmed) return;
+    // 确认期间可能已在别的标签页/手机上重新运行；显式归档也先复查 phase，
+    // 运行中就跳过并提示，避免停掉当前轮、连 worktree/分支一起删掉。
+    const latest = sessionsRef.current.find((item) => item.id === target.id);
+    if (latest && isActivePhase(latest.phase)) {
+      reportActionError(`「${latest.title || target.title}」正在运行，等结束后再归档`);
+      return;
+    }
     deletingIdsRef.current.add(target.id);
     setDeletingIds(new Set(deletingIdsRef.current));
     setError("");
@@ -1993,7 +2075,10 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     },
     handlers: {
       session: (event) => {
-        const data = JSON.parse(event.data) as Session;
+        // 畸形帧（代理错误页、连接中断留下的半截 JSON）直接跳过，不能让
+        // handler 抛错；后续正常帧还要继续更新列表。
+        const data = parseSessionEvent(event.data);
+        if (!data) return;
         if (data.removed) {
           removedIds.current.set(data.id, Date.now());
           setSessions((current) => current.filter((item) => item.id !== data.id));
@@ -2108,7 +2193,8 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
       setPendingSessions((current) => current.filter((item) => item.id !== createdPending.id));
       /* 本地刚创建的会话与 GET 期间新增的会话同理：记录时间戳，避免在途的旧列表快照把它丢掉。 */
       sseTouchedAt.current.set(created.session.id, Date.now());
-      setSessions((current) => upsertSession(current, created.session));
+      // 创建响应同样是完整快照；列表不需要 messages，窗口化后驻留内存有界。
+      setSessions((current) => upsertSession(current, windowSessionSnapshot(created.session)));
       /* prl-role / discuss 等需要先在详情页配置参与模型的会话，创建后直接进入详情页弹窗/面板。 */
       if (created.session.phase === "setup") {
         go(`/sessions/${created.session.id}`);
@@ -2911,7 +2997,11 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
   const draft = useDraftPersistence(sessionDraftKey(sessionId), attachments.texts, attachments.restoreTexts);
   const prompt = draft.prompt;
   const setPrompt = draft.setPrompt;
-  const handleSessionChange = useCallback((next: Session) => setSession(next), []);
+  /* HTTP 快照（GET/POST 的 summary(id,true)）带完整 messages，但没有
+     historyStart；统一按最近一页窗口化，避免下一帧增量把历史起点重置成 0、
+     把整段历史重新挂回页面。SSE 帧仍走 mergeSessionFrame。 */
+  const applySnapshot = useCallback((next: Session) => setSession(windowSessionSnapshot(next)), []);
+  const handleSessionChange = applySnapshot;
   const actions = useSessionActions(session, handleSessionChange, setError, setWorkflowMode);
   /* 讨论会话重新打开时，发送区默认继续留在对应模式（discuss 或 dis-prl），
      用户接着发消息就能用同一批参与模型再讨论一轮。 */
@@ -2981,7 +3071,7 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
         initialLoadDone.current = true;
         clearFallbackTimer();
         // 完整 GET 可能比在途发送旧：仍在发送中的消息要继续显示。
-        setSession(reconcileOptimistic(data.session, optimisticRef.current));
+        setSession(reconcileOptimistic(windowSessionSnapshot(data.session), optimisticRef.current));
         return data.session;
       } catch (reason) {
         // 被更新的 GET/SSE 取代或页面卸载时，错误也不应写到当前页面。
@@ -3123,7 +3213,9 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
     },
     handlers: {
       session: (event) => {
-        const frame = JSON.parse(event.data) as Session;
+        // 和列表连接一样：畸形帧跳过，避免 handler 抛错后这一条会话停止更新。
+        const frame = parseSessionEvent(event.data);
+        if (!frame) return;
         if (frame.id !== sessionId) return;
         if (frame.removed) {
           go("/");
@@ -3403,9 +3495,14 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
         interject,
       );
       optimisticRef.current = null;
-      setSession(data.session);
-      attachments.clear();
-      draft.clearDraft();
+      applySnapshot(data.session);
+      // 发送前已有会话时输入区已经清过一次；这里再清会覆盖等待 POST
+      // （图片上传最长 180 秒）期间用户新输入的内容。只有会话尚未建立、
+      // 发送前那次清理被跳过时才补清。
+      if (!current) {
+        attachments.clear();
+        draft.clearDraft();
+      }
     } catch (reason) {
       // 失败：撤掉临时条目并把内容放回输入区（若服务端其实已落库，SSE 会带来真实条目）。
       if (optimistic) {
@@ -3424,7 +3521,7 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
       operationBusyRef.current = false;
       setSending(false);
     }
-  }, [attachments, draft.clearDraft, prompt, sessionId, setPrompt, workflowMode]);
+  }, [applySnapshot, attachments, draft.clearDraft, prompt, sessionId, setPrompt, workflowMode]);
 
   /* 用户消息的回滚 / 编辑重发 / 分叉共用 busy：同步 ref 挡重复点击，
      state 让菜单项和编辑器按钮一起禁用。 */
@@ -3447,7 +3544,7 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
     if (!sessionRef.current || !beginMessageAction()) return;
     try {
       const result = await rewindSession(sessionId, item.id, files);
-      setSession(result.session);
+      applySnapshot(result.session);
       /* 不覆盖用户已经输入的草稿；纯回滚只回填文本，不挂载服务端图片。 */
       setPrompt((value) => rewindComposerRefill(value, result.prompt.text) ?? value);
       setMessageNotice("已回滚到这条消息之前");
@@ -3456,7 +3553,7 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
     } finally {
       endMessageAction();
     }
-  }, [beginMessageAction, endMessageAction, sessionId, setPrompt]);
+  }, [applySnapshot, beginMessageAction, endMessageAction, sessionId, setPrompt]);
 
   const onEditMessage = useCallback(async (
     item: Transcript,
@@ -3492,7 +3589,7 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
         return true;
       }
       const result = await rewindSession(sessionId, item.id, choice.files, options);
-      setSession(result.session);
+      applySnapshot(result.session);
       return true;
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "重新发送失败");
@@ -3500,7 +3597,7 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
     } finally {
       endMessageAction();
     }
-  }, [beginMessageAction, endMessageAction, go, sessionId]);
+  }, [applySnapshot, beginMessageAction, endMessageAction, go, sessionId]);
 
   const onForkMessage = useCallback(async (item: Transcript) => {
     if (!beginMessageAction()) return;
@@ -3546,14 +3643,14 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
     maxRounds: number,
   ) => {
     const data = await startDiscussion(sessionId, participants, skill, maxRounds);
-    setSession(data.session);
-  }, [sessionId]);
+    applySnapshot(data.session);
+  }, [applySnapshot, sessionId]);
 
   /* prl-role：提交四角色团队并开始运行；进度仍通过 SSE 推送。 */
   const onStartRoleRun = useCallback(async (team: RoleTeam) => {
     const data = await startRoleRun(sessionId, team);
-    setSession(data.session);
-  }, [sessionId]);
+    applySnapshot(data.session);
+  }, [applySnapshot, sessionId]);
 
   async function onAnswer(
     behavior: "allow" | "deny",
@@ -3570,7 +3667,7 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
         sessionId,
         answerBody(session.pending, behavior, answers, remember, approvedFull),
       );
-      setSession(data.session);
+      applySnapshot(data.session);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "提交失败");
     } finally {
@@ -3586,14 +3683,14 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
     setError("");
     try {
       const data = await stopSession(sessionId);
-      setSession(data.session);
+      applySnapshot(data.session);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "停止失败");
     } finally {
       stoppingRef.current = false;
       setStopping(false);
     }
-  }, [sessionId]);
+  }, [applySnapshot, sessionId]);
 
   function jumpToBottom() {
     stickToBottom.current = true;
@@ -3604,31 +3701,31 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
   const onConfigChange = useCallback(async (patch: { providerId?: string; model?: string; effort?: Effort }) => {
     try {
       const data = await patchSession(sessionId, patch);
-      setSession(data.session);
+      applySnapshot(data.session);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "无法切换配置");
     }
-  }, [sessionId]);
+  }, [applySnapshot, sessionId]);
 
   /* 执行模型只影响下一轮：服务端在轮间发现配置变化后会重启 query。 */
   const onExecutorChange = useCallback(async (executor: { providerId: string; model: string } | null) => {
     try {
       const data = await patchSession(sessionId, { executor });
-      setSession(data.session);
+      applySnapshot(data.session);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "无法切换执行模型");
     }
-  }, [sessionId]);
+  }, [applySnapshot, sessionId]);
 
   /* 评审级别由 hook 实时读取，改完立即对之后的动作生效。 */
   const onReviewLevelChange = useCallback(async (reviewLevel: ReviewLevel) => {
     try {
       const data = await patchSession(sessionId, { reviewLevel });
-      setSession(data.session);
+      applySnapshot(data.session);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "无法切换主模型评审");
     }
-  }, [sessionId]);
+  }, [applySnapshot, sessionId]);
 
   /* 一轮结束后重新允许失败提示；运行中/完成时不显示。 */
   useEffect(() => {
@@ -3875,6 +3972,13 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
       danger: true,
     });
     if (!confirmed) return;
+    // 确认期间这一轮可能已经开始（例如在另一个标签页点了继续）；服务端删除
+    // 不做 phase 保护，会直接停掉当前轮并删掉 worktree/分支。运行中就跳过。
+    const latest = sessionRef.current;
+    if (latest && isActivePhase(latest.phase)) {
+      setError("这个对话正在运行，等结束后再归档");
+      return;
+    }
     setDeleting(true);
     setError("");
     try {

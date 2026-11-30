@@ -2086,6 +2086,9 @@ async function runApplyJob(tracker: JobTracker): Promise<string> {
       );
     }
     if (after.sha === plan.remoteRawSha) {
+      // 远端分毫未动：与 native / validate 失败分支一致，回滚本地注册表，
+      // 避免唯一事实来源停留在未生效的候选内容上。
+      rollbackRegistry();
       if (tracker.lastFailure) tracker.lastFailure.remoteSha = after.sha;
       throw new EdgeError(
         `edgectl apply-vps 失败（exit ${applied.code ?? "?"}）；远端未发生变化，保持原状。` +

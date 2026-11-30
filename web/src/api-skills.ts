@@ -55,16 +55,61 @@ export function getSkill(domain: string, dir: string, signal?: AbortSignal): Pro
   return request(skillUrl(domain, dir), undefined, signal);
 }
 
+export interface SaveSkillOptions {
+  /**
+   * 打开/读取详情时看到的 updatedAt。带上它保存时，服务端发现文件已被其它
+   * 会话修改会返回 409，避免静默覆盖；覆盖保存时省略该字段。
+   */
+  expectedUpdatedAt?: string;
+  signal?: AbortSignal;
+}
+
 export function saveSkill(
   domain: string,
   dir: string,
   content: string,
-  signal?: AbortSignal,
+  options: SaveSkillOptions = {},
 ): Promise<{ skill: SkillSummary }> {
+  const body: { content: string; expectedUpdatedAt?: string } = { content };
+  if (options.expectedUpdatedAt) body.expectedUpdatedAt = options.expectedUpdatedAt;
   return request(skillUrl(domain, dir), {
     method: "PUT",
-    body: JSON.stringify({ content }),
-  }, signal);
+    body: JSON.stringify(body),
+  }, options.signal);
+}
+
+/** 保存技能时的版本冲突：服务端在 expectedUpdatedAt 不一致时返回 409。 */
+export function isSkillConflict(reason: unknown): boolean {
+  return typeof reason === "object"
+    && reason !== null
+    && (reason as { status?: unknown }).status === 409;
+}
+
+export interface SkillSaveRequest {
+  /** false 表示当前状态下不允许普通保存（必须显式覆盖）。 */
+  allowed: boolean;
+  /** 普通保存携带的乐观锁基线；覆盖保存省略。 */
+  expectedUpdatedAt?: string;
+}
+
+/**
+ * 决定一次保存请求怎么带版本基线。
+ *
+ * - 已处于冲突提示中：普通保存一律拦截，避免刷新详情后误把基线当成最新版本
+ *   从而绕过“覆盖保存”的显式确认；
+ * - 用户点“覆盖保存”：省略 expectedUpdatedAt，无条件写入；
+ * - 正常保存：始终使用编辑器实际加载/确认过的基线（详情里的 updatedAt），
+ *   不用列表里可能过期的 skill.updatedAt。
+ */
+export function skillSaveRequest(
+  baseUpdatedAt: string | undefined,
+  options: { force?: boolean; conflict?: boolean } = {},
+): SkillSaveRequest {
+  if (options.force) return { allowed: true };
+  if (options.conflict) return { allowed: false };
+  return baseUpdatedAt
+    ? { allowed: true, expectedUpdatedAt: baseUpdatedAt }
+    : { allowed: true };
 }
 
 export function createSkill(

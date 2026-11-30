@@ -5,7 +5,7 @@ import {
 } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import { clip } from "./status.js";
-import type { Store } from "./store.js";
+import { toLowerText, type Store } from "./store.js";
 import type { SessionCore, TranscriptItem } from "./types.js";
 
 /**
@@ -180,7 +180,7 @@ function entryLine(entry: SessionMemoryEntry): string {
  */
 export function formatMemoryIndex(
   entries: SessionMemoryEntry[],
-  maxChars = SESSION_MEMORY_DEFAULTS.indexChars,
+  maxChars: number = SESSION_MEMORY_DEFAULTS.indexChars,
 ): string | undefined {
   if (entries.length === 0) return undefined;
   const header = [
@@ -244,9 +244,18 @@ export function memoryTerms(query: string): string[] {
   return [...terms].filter((term) => term.length >= 2).slice(0, 40);
 }
 
-function occurrences(text: string, term: string, cap = 4): number {
-  if (!text) return 0;
-  const lower = text.toLowerCase();
+/**
+ * 单次搜索最多同步扫描的正文大小（字符数）。
+ *
+ * 搜索在主线程上跑：上百会话、几十 MB 正文时，每个词都扫一遍会阻塞所有 SSE。
+ * 因此按更新时间倒序（collectSessions 已排好）扫描，预算用完后只按标题/摘要/
+ * 最后答复评分；最近会话的正文仍能命中，最坏延迟有界。
+ */
+export const SESSION_MEMORY_SCAN_CHARS = 4_000_000;
+
+/** term 必须已经小写；lower 是正文小写一次后的结果，避免每个词重复 toLowerCase。 */
+function occurrences(lower: string, term: string, cap = 4): number {
+  if (!lower) return 0;
   let count = 0;
   let from = 0;
   while (count < cap) {
@@ -258,8 +267,8 @@ function occurrences(text: string, term: string, cap = 4): number {
   return count;
 }
 
-function snippetOf(text: string, terms: string[], max = 180): string {
-  const lower = text.toLowerCase();
+/** lower 必须与 text 对应，避免为同一个片段再小写一次。 */
+function snippetOf(text: string, lower: string, terms: string[], max = 180): string {
   let at = -1;
   for (const term of terms) {
     const index = lower.indexOf(term);
@@ -287,23 +296,42 @@ export function searchSessionMemory(
     return sessions.slice(0, limit).map((item) => ({ entry: item.entry, score: 0, snippet: "" }));
   }
   const hits: SessionMemorySearchHit[] = [];
+  // 标题/摘要/最后答复各只小写一次；正文复用 store 的消息级小写缓存。
+  let bodyBudget = SESSION_MEMORY_SCAN_CHARS;
   for (const { entry, messages } of sessions) {
+    const title = entry.title.toLowerCase();
+    const summary = entry.summary.toLowerCase();
+    const lastReply = entry.lastReply.toLowerCase();
     let score = 0;
     for (const term of terms) {
-      score += 8 * occurrences(entry.title, term);
-      score += 5 * occurrences(entry.summary, term);
-      score += 4 * occurrences(entry.lastReply, term);
-      let bodyHits = 0;
-      for (const message of messages) bodyHits += occurrences(message.text, term, 3);
-      score += Math.min(bodyHits, 6);
+      score += 8 * occurrences(title, term);
+      score += 5 * occurrences(summary, term);
+      score += 4 * occurrences(lastReply, term);
     }
+    // 每个词在正文里最多贡献 6 分（与原算法一致）；全部词都封顶后提前结束扫描。
+    const bodyHits = new Array<number>(terms.length).fill(0);
+    let snippetSource: { text: string; lower: string } | undefined;
+    for (const message of messages) {
+      if (bodyBudget <= 0 || bodyHits.every((count) => count >= 6)) break;
+      const lower = toLowerText(message);
+      bodyBudget -= lower.length;
+      for (let termIndex = 0; termIndex < terms.length; termIndex += 1) {
+        if (bodyHits[termIndex]! >= 6) continue;
+        const count = occurrences(lower, terms[termIndex]!, 3);
+        if (count === 0) continue;
+        bodyHits[termIndex] = Math.min(6, bodyHits[termIndex]! + count);
+        if (!snippetSource) snippetSource = { text: message.text, lower };
+      }
+    }
+    for (const hits of bodyHits) score += hits;
     if (score <= 0) continue;
-    const snippetSource = messages.find((message) =>
-      terms.some((term) => message.text.toLowerCase().includes(term)));
+    const source = snippetSource;
+    const fallbackText = entry.lastReply || entry.summary;
+    const fallbackLower = entry.lastReply ? lastReply : summary;
     hits.push({
       entry,
       score,
-      snippet: snippetOf(snippetSource?.text ?? (entry.lastReply || entry.summary), terms),
+      snippet: snippetOf(source?.text ?? fallbackText, source?.lower ?? fallbackLower, terms),
     });
   }
   hits.sort((a, b) => {
@@ -357,7 +385,7 @@ export function readSessionMemory(
 
 export function formatReadResult(
   result: SessionMemoryReadResult,
-  maxChars = SESSION_MEMORY_DEFAULTS.readChars,
+  maxChars: number = SESSION_MEMORY_DEFAULTS.readChars,
 ): string {
   const header = [
     `会话：${clip(result.entry.projectName, 60)} · ${clip(result.entry.title, 200)}`,

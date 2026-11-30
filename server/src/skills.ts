@@ -160,12 +160,18 @@ export function readSkill(options: SkillOptions, domainId: string, dir: string):
   return { skill, content };
 }
 
-/** 覆盖已有技能的 SKILL.md。 */
+/**
+ * 覆盖已有技能的 SKILL.md。
+ *
+ * `expectedUpdatedAt` 是页面读取时的 `updatedAt`（mtime ISO 串），用于防止
+ * 两个会话同时编辑时后保存的悄悄覆盖先保存的。省略时不检查，保持旧调用兼容。
+ */
 export function writeSkill(
   options: SkillOptions,
   domainId: string,
   dir: string,
   content: string,
+  expectedUpdatedAt?: string,
 ): SkillSummary {
   const configDir = options.configDir ?? defaultSdkConfigDir();
   const disabled = options.disabled ?? new Set<string>();
@@ -174,6 +180,17 @@ export function writeSkill(
   if (!domain) throw new SkillError(404, "没有这个技能来源域");
   if (!domain.writable) throw new SkillError(403, "插件技能是只读的，请到插件里修改");
   const file = skillFile(domain, dir);
+  if (expectedUpdatedAt !== undefined) {
+    let actual: string | undefined;
+    try {
+      actual = fs.statSync(file).mtime.toISOString();
+    } catch {
+      throw new SkillError(404, "没有这个技能");
+    }
+    if (actual !== expectedUpdatedAt) {
+      throw new SkillError(409, "技能文件已被其他会话修改，请刷新后再保存");
+    }
+  }
   validateSkillContent(content);
   atomicWrite(file, content);
   return describeSkill(domain, dir, file, content, disabled);

@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import type { AppConfig } from "./config.js";
+import type { AuthTokenState } from "./credential-reset.js";
 import { createAppServer } from "./http.js";
 import { Runtime } from "./runtime.js";
 import type { StoredSettings } from "./settings.js";
@@ -20,6 +21,7 @@ interface Harness {
 async function startHarness(
   options: {
     authToken?: string;
+    authTokenState?: AuthTokenState;
     allowedHosts?: string[];
     config?: Partial<AppConfig>;
     shutdownToken?: string;
@@ -65,6 +67,7 @@ async function startHarness(
     permissions: { current: {} },
     repoRoot: base,
     authToken: options.authToken,
+    ...(options.authTokenState ? { authTokenState: options.authTokenState } : {}),
     ...(options.shutdownToken ? { shutdownToken: options.shutdownToken } : {}),
     ...(options.shutdown ? { shutdown: options.shutdown } : {}),
   });
@@ -196,6 +199,96 @@ test("启用令牌后 API 需要令牌，健康检查豁免", async () => {
     const health = await call(harness.port, "/api/health");
     assert.equal(health.status, 200);
     assert.equal(health.data.ok, true);
+  } finally {
+    await harness.close();
+  }
+});
+
+function request(
+  port: number,
+  method: string,
+  pathname: string,
+  headers: Record<string, string> = {},
+  body?: unknown,
+): Promise<{ status: number; data: Record<string, unknown> }> {
+  return new Promise((resolve, reject) => {
+    const payload = body === undefined ? undefined : JSON.stringify(body);
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port,
+        path: pathname,
+        method,
+        headers: {
+          ...headers,
+          ...(payload === undefined
+            ? {}
+            : { "content-type": "application/json", "content-length": Buffer.byteLength(payload) }),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          resolve({
+            status: res.statusCode ?? 0,
+            data: text ? JSON.parse(text) as Record<string, unknown> : {},
+          });
+        });
+      },
+    );
+    req.on("error", reject);
+    req.end(payload);
+  });
+}
+
+test("令牌重置宽限期只放行不敏感的只读请求", async () => {
+  const current = "current-token-0123456789abcdef";
+  const previous = "previous-token-0123456789abcd";
+  const state: AuthTokenState = {
+    current,
+    previous,
+    previousUntil: Date.now() + 60_000,
+    source: "env",
+  };
+  const harness = await startHarness({ authTokenState: state });
+  try {
+    const old = { "x-qubius-token": previous };
+    // 普通只读接口在宽限期内仍接受旧令牌，避免页面自动刷新立刻 401。
+    const projects = await request(harness.port, "GET", "/api/projects", old);
+    assert.equal(projects.status, 200);
+    const sessions = await request(harness.port, "GET", "/api/sessions", old);
+    assert.equal(sessions.status, 200);
+
+    // 敏感接口不认旧令牌：令牌明文、设置（含 API key）、部署、终端、实例详情
+    // （secondary.logTail 可能含部署输出/仓库地址）。
+    for (const [method, pathname] of [
+      ["GET", "/api/config/token"],
+      ["GET", "/api/settings"],
+      ["GET", "/api/deploy/status"],
+      ["GET", "/api/terminal"],
+      ["GET", "/api/terminal/t1/stream"],
+      ["GET", "/api/instance"],
+      ["PUT", "/api/settings"],
+    ] as const) {
+      const result = await request(harness.port, method, pathname, old, method === "PUT" ? {} : undefined);
+      assert.equal(result.status, 401, `${method} ${pathname} 不应接受旧令牌`);
+    }
+    // 写操作同样只认当前令牌。
+    const create = await request(harness.port, "POST", "/api/projects", old, {});
+    assert.equal(create.status, 401);
+
+    const tokenWithNew = await request(harness.port, "GET", "/api/config/token", {
+      "x-qubius-token": current,
+    });
+    assert.equal(tokenWithNew.status, 200);
+    assert.equal(tokenWithNew.data.token, current);
+
+    // 宽限期结束后旧令牌连只读接口也不能用。
+    state.previousUntil = Date.now() - 1;
+    const expired = await request(harness.port, "GET", "/api/projects", old);
+    assert.equal(expired.status, 401);
   } finally {
     await harness.close();
   }

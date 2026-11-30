@@ -175,22 +175,39 @@ export const DEFAULT_TRANSCRIPT_LIMITS: TranscriptLimits = {
 };
 
 let limits: TranscriptLimits = { ...DEFAULT_TRANSCRIPT_LIMITS };
+/** 上限版本：每次 configureLimits 递增，用来让按数组缓存的裁剪结果失效。 */
+let limitsVersion = 0;
 
 /**
  * 注入当前生效的上限。不传的字段回到默认值，方便测试在结束后恢复默认行为。
  * 只接受 transcript 的三项；必须在加载会话之前调用，加载/恢复过程也会用新上限。
  */
 export function configureLimits(next?: Partial<TranscriptLimits>): void {
+  const previous = limits;
   limits = {
     transcriptBytes: next?.transcriptBytes ?? DEFAULT_TRANSCRIPT_LIMITS.transcriptBytes,
     transcriptMessages: next?.transcriptMessages ?? DEFAULT_TRANSCRIPT_LIMITS.transcriptMessages,
     messageText: next?.messageText ?? DEFAULT_TRANSCRIPT_LIMITS.messageText,
   };
+  // 按数组缓存的裁剪结果绑定的是旧上限；只有上限真的变化时才让缓存失效，
+  // 重复注入相同配置（例如启动时各模块各调一次）不用重建。
+  if (
+    limits.transcriptBytes !== previous.transcriptBytes
+    || limits.transcriptMessages !== previous.transcriptMessages
+    || limits.messageText !== previous.messageText
+  ) {
+    limitsVersion += 1;
+  }
 }
 
 /** 当前生效的上限（只读快照，测试和观测用）。 */
 export function currentLimits(): TranscriptLimits {
   return { ...limits };
+}
+
+/** 当前上限版本；上限变化时递增，供缓存失效逻辑和测试观察。 */
+export function currentLimitsVersion(): number {
+  return limitsVersion;
 }
 
 /** 持久化的 seen 数组上限，与旧格式保持一致。 */
@@ -220,7 +237,7 @@ export function capMessageText(text: string, max = limits.messageText): string {
 const itemByteSizes = new WeakMap<TranscriptItem, number>();
 
 /** 已经完成裁剪、且处于上限内的数组：重复调用直接复用，不再全量扫描。 */
-const compactedArrays = new WeakMap<TranscriptItem[], number>();
+const compactedArrays = new WeakMap<TranscriptItem[], { length: number; version: number }>();
 
 function itemBytes(item: TranscriptItem): number {
   const cached = itemByteSizes.get(item);
@@ -243,8 +260,12 @@ function itemBytes(item: TranscriptItem): number {
  */
 export function limitTranscript(messages: TranscriptItem[]): TranscriptItem[] {
   if (messages.length === 0) return messages;
-  // 这个数组已经裁剪过且在上限内，内容不可变，直接复用。
-  if (compactedArrays.get(messages) === messages.length) return messages;
+  // 这个数组已经按当前上限裁剪过且在上限内，内容不可变，直接复用。
+  // 上限版本必须一致：运行期调小上限后旧缓存不再成立，要重新裁剪。
+  const compacted = compactedArrays.get(messages);
+  if (compacted && compacted.version === limitsVersion && compacted.length === messages.length) {
+    return messages;
+  }
 
   let changed = false;
   let capped: TranscriptItem[] | undefined;
@@ -270,7 +291,7 @@ export function limitTranscript(messages: TranscriptItem[]): TranscriptItem[] {
 
   if (count <= limits.transcriptMessages && bytes <= limits.transcriptBytes) {
     const result = changed ? items : messages;
-    compactedArrays.set(result, result.length);
+    compactedArrays.set(result, { length: result.length, version: limitsVersion });
     return result;
   }
 
@@ -296,11 +317,11 @@ export function limitTranscript(messages: TranscriptItem[]): TranscriptItem[] {
     }
   }
   if (dropped.size === 0) {
-    compactedArrays.set(items, items.length);
+    compactedArrays.set(items, { length: items.length, version: limitsVersion });
     return items;
   }
   const result = items.filter((_, itemIndex) => !dropped.has(itemIndex));
-  compactedArrays.set(result, result.length);
+  compactedArrays.set(result, { length: result.length, version: limitsVersion });
   return result;
 }
 

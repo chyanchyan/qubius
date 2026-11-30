@@ -11,6 +11,7 @@ import {
   type PushSessionEvent,
   type PushSubscriptionInput,
   vapidSubject,
+  warnDefaultVapidSubject,
 } from "./push.js";
 import type { PendingRequest, Phase } from "./types.js";
 
@@ -93,6 +94,20 @@ test("VAPID subject 默认是占位邮箱，可由 env 覆盖", () => {
     vapidSubject({ QUBIUS_VAPID_SUBJECT: "  https://example.com/push  " }),
     "https://example.com/push",
   );
+});
+
+test("未配置 VAPID subject 时启动告警一次，配置后不告警", () => {
+  const warnings: string[] = [];
+  warnDefaultVapidSubject({}, (message) => warnings.push(message));
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0]!, /QUBIUS_VAPID_SUBJECT/);
+  assert.match(warnings[0]!, /admin@example\.com/);
+
+  warnings.length = 0;
+  warnDefaultVapidSubject({ QUBIUS_VAPID_SUBJECT: "mailto:ops@example.com" }, (message) => warnings.push(message));
+  assert.deepEqual(warnings, []);
+  // 默认值行为不变：vapidSubject 仍返回占位邮箱，不会因为告警改成空值。
+  assert.equal(vapidSubject({}), "mailto:admin@example.com");
 });
 
 test("VAPID subject 非法时抛错，构造 PushService 也会失败", () => {

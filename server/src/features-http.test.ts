@@ -702,6 +702,100 @@ test("PUT /api/settings 保存确认超时、限制和归档保留天数，非�
   }
 });
 
+test("PUT /api/settings 写盘失败时不改内存设置", async () => {
+  const harness = await startHarness();
+  try {
+    // 用目录占住 secrets.json，让原子写入的 rename 失败。
+    fs.mkdirSync(path.join(harness.dataDir, "secrets.json"));
+    const failed = await call<{ error: string }>(harness, "PUT", "/api/settings", { maxConcurrent: 9 });
+    assert.equal(failed.status, 500);
+    // 内存和对外视图都必须还是旧值，不能出现“响应失败但设置已生效”。
+    assert.equal(harness.settings.current.maxConcurrent, 4);
+    const after = await call<{ maxConcurrent: number }>(harness, "GET", "/api/settings");
+    assert.equal(after.status, 200);
+    assert.equal(after.data.maxConcurrent, 4);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("新增项目时展开 ~ 路径，不把 ~ 当成配置目录下的名字", async () => {
+  const harness = await startHarness();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "rc-project-home-"));
+  const repo = path.join(home, "code", "app");
+  fs.mkdirSync(repo, { recursive: true });
+  await exec("git", ["-C", repo, "init", "-q"]);
+  const previousHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const created = await call<{ project: { path: string } }>(harness, "POST", "/api/projects", {
+      id: "tilde-project",
+      name: "波浪号项目",
+      path: "~/code/app",
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.data.project.path, repo);
+    // 不能顺着字面量建出 <configDir>/~/code/app。
+    assert.equal(fs.existsSync(path.join(harness.base, "~")), false);
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    fs.rmSync(home, { recursive: true, force: true });
+    await harness.close();
+  }
+});
+
+test("新增项目/新建仓库拒绝 ~user 写法，不会建出字面量目录", async () => {
+  const harness = await startHarness();
+  try {
+    const rejected = await call(harness, "POST", "/api/projects", {
+      id: "tilde-user",
+      name: "波浪号用户",
+      path: "~other/repo",
+    });
+    assert.equal(rejected.status, 400);
+    assert.match(String(rejected.data.error), /~user/);
+
+    const parentRejected = await call(harness, "POST", "/api/projects/new", {
+      name: "tilde",
+      parent: "~other/repos",
+    });
+    assert.equal(parentRejected.status, 400);
+    assert.match(String(parentRejected.data.error), /~user/);
+    assert.equal(fs.existsSync(path.join(harness.base, "~other")), false);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("新建仓库的母目录支持 ~ 展开", async () => {
+  await withGitIdentity(async () => {
+    const harness = await startHarness();
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "rc-newrepo-home-"));
+    const previousHome = process.env.HOME;
+    process.env.HOME = home;
+    // 新建仓库要求母目录已存在（与 resolveNewRepoPath 的约束一致）。
+    fs.mkdirSync(path.join(home, "repos"));
+    try {
+      const created = await call<{ project: { path: string } }>(
+        harness,
+        "POST",
+        "/api/projects/new",
+        { name: "Tilde Repo", parent: "~/repos" },
+      );
+      assert.equal(created.status, 201);
+      assert.equal(created.data.project.path, path.join(home, "repos", "Tilde Repo"));
+      assert.ok(fs.existsSync(path.join(home, "repos", "Tilde Repo", ".git")));
+      assert.equal(fs.existsSync(path.join(harness.base, "~")), false);
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      fs.rmSync(home, { recursive: true, force: true });
+      await harness.close();
+    }
+  });
+});
+
 test("requestBodyBytes 配置生效：超过上限的 JSON 请求返回 413", async () => {
   const harness = await startHarness({
     limits: { ...DEFAULT_LIMITS, requestBodyBytes: 512 },

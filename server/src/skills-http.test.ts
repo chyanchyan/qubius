@@ -126,18 +126,53 @@ test("技能列表按来源域返回，可读取和编辑", async () => {
     assert.equal(list.data.skills[2]?.sdkName, "my-plugin:deploy");
     assert.equal(list.data.skills[2]?.writable, false);
 
-    const detail = await call<{ skill: { name: string }; content: string }>(harness, "GET", "/api/skills/user/prl");
+    const detail = await call<{ skill: { name: string; updatedAt?: string }; content: string }>(
+      harness,
+      "GET",
+      "/api/skills/user/prl",
+    );
     assert.equal(detail.status, 200);
     assert.match(detail.data.content, /name: prl/);
+    assert.ok(detail.data.skill.updatedAt);
 
+    // expectedUpdatedAt 存在但类型不对时明确 400，不能静默当“未提供”让乐观锁失效。
+    const badExpected = await call(harness, "PUT", "/api/skills/user/prl", {
+      content: "---\nname: prl\ndescription: 类型错误\n---\n",
+      expectedUpdatedAt: 123,
+    });
+    assert.equal(badExpected.status, 400);
+    assert.match(String(badExpected.data.error), /expectedUpdatedAt/);
+
+    // 带过期 updatedAt 的保存被拒绝，避免覆盖其他会话的修改。
+    const stale = await call(harness, "PUT", "/api/skills/user/prl", {
+      content: "---\nname: prl\ndescription: 过期覆盖\n---\n",
+      expectedUpdatedAt: "2000-01-01T00:00:00.000Z",
+    });
+    assert.equal(stale.status, 409);
+    assert.match(String(stale.data.error), /已被其他会话修改/);
+
+    // 版本匹配时正常保存。
     const saved = await call<{ skill: { description: string } }>(
       harness,
       "PUT",
       "/api/skills/user/prl",
-      { content: "---\nname: prl\ndescription: 更新后的描述\n---\n" },
+      {
+        content: "---\nname: prl\ndescription: 更新后的描述\n---\n",
+        expectedUpdatedAt: detail.data.skill.updatedAt,
+      },
     );
     assert.equal(saved.status, 200);
     assert.equal(saved.data.skill.description, "更新后的描述");
+
+    // 不带 expectedUpdatedAt 的旧客户端仍然兼容。
+    const compatible = await call<{ skill: { description: string } }>(
+      harness,
+      "PUT",
+      "/api/skills/user/prl",
+      { content: "---\nname: prl\ndescription: 旧客户端\n---\n" },
+    );
+    assert.equal(compatible.status, 200);
+    assert.equal(compatible.data.skill.description, "旧客户端");
 
     const invalid = await call(harness, "PUT", "/api/skills/user/prl", { content: "没有 frontmatter" });
     assert.equal(invalid.status, 400);

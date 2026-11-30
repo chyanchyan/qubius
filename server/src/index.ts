@@ -18,7 +18,7 @@ import { deployConfigDir, parseEnvFile } from "./deploy.js";
 import { scanLegacyConfigs } from "./legacy-config.js";
 import { createAppServer, createSession } from "./http.js";
 import { loadProjectPermissions, resolvePermission } from "./project-permissions.js";
-import { PushService } from "./push.js";
+import { PushService, warnDefaultVapidSubject } from "./push.js";
 import { mergeProjectLists, readProjectsFile } from "./project-source.js";
 import type { AuthTokenState } from "./credential-reset.js";
 import { ArchiveSweeper } from "./retention.js";
@@ -63,9 +63,9 @@ if (!process.env.QUBIUS_ENV) {
   }
 }
 
-// Node 的内置 fetch 默认不读代理环境变量；打开这个开关后，服务端请求（Gemini
-// 适配层、测试、余额）才跟随机器/部署环境的 HTTP(S)_PROXY，和子进程里的
-// git/curl 保持一致。部署方显式设为 "0" 时不覆盖；Node 22.21 以下会忽略它。
+// Node 的内置 fetch 只在进程启动时读取 NODE_USE_ENV_PROXY，这里再赋值已经
+// 太晚、不会影响本进程；要启用必须由启动脚本/service unit 在进程启动前设置。
+// 保留赋值只为兼容旧的手工启动脚本（子进程会继承这个变量）。
 if (!process.env.NODE_USE_ENV_PROXY) process.env.NODE_USE_ENV_PROXY = "1";
 
 function configPath(): string {
@@ -114,10 +114,11 @@ if (defaultHosts) {
 const authToken = resolveAuthToken(config);
 /** 令牌来源，供 /api/config 和启动日志说明「去哪里看令牌」。 */
 const authTokenSource: "config" | "env" | "file" | undefined = authToken
-  ? config.authToken
+  ? config.authTokenSource === "config"
     ? "config"
-    : envCompat("QUBIUS_AUTH_TOKEN")
+    : config.authTokenSource === "env"
       ? "env"
+      // 没有显式令牌时 resolveAuthToken 是从 dataDir/auth-token 读取或生成的。
       : "file"
   : undefined;
 const authTokenFile = authTokenSource === "file" ? path.join(config.dataDir, AUTH_TOKEN_FILE) : undefined;
@@ -226,6 +227,8 @@ setInterval(() => {
 // 由 HTTP 路由回退到 503「推送未配置」。
 let push: PushService | undefined;
 try {
+  // 占位 VAPID subject 可能被推送服务拒绝；启动时明确提醒一次，不改变默认值。
+  warnDefaultVapidSubject();
   push = new PushService(config.dataDir);
 } catch (error) {
   console.error("[push] 初始化推送服务失败，推送通知不可用:", error);

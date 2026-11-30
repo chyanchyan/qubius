@@ -81,6 +81,20 @@ export function appendDictation(current: string, text: string): string {
 }
 
 /**
+ * 取走缓冲区里尚未提交的听写并清空；开始新一段听写前先调用，
+ * 避免上一次 end() 的 onend/兜底提交还没完成时快速重按把旧内容丢掉。
+ */
+export function flushPendingDictation(
+  buffer: { final: string; interim: string },
+  emit: (text: string) => void,
+): void {
+  const text = `${buffer.final}${buffer.interim}`.trim();
+  buffer.final = "";
+  buffer.interim = "";
+  if (text) emit(text);
+}
+
+/**
  * 按住录音、松开出字的按钮。
  *
  * 用的是系统语音识别（iOS Safari 的 webkitSpeechRecognition），
@@ -105,8 +119,7 @@ export function VoiceButton({
   const [recording, setRecording] = useState(false);
   const [supported] = useState(() => Boolean(recognitionCtor()));
   const heldRef = useRef(false);
-  const finalRef = useRef("");
-  const interimRef = useRef("");
+  const bufferRef = useRef({ final: "", interim: "" });
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const restartTimerRef = useRef<number | undefined>(undefined);
   const commitTimerRef = useRef<number | undefined>(undefined);
@@ -138,10 +151,7 @@ export function VoiceButton({
 
   function commit() {
     window.clearTimeout(commitTimerRef.current);
-    const text = `${finalRef.current}${interimRef.current}`.trim();
-    finalRef.current = "";
-    interimRef.current = "";
-    if (text) onTextRef.current(text);
+    flushPendingDictation(bufferRef.current, onTextRef.current);
   }
 
   function listen(Recognition: SpeechRecognitionCtor) {
@@ -153,6 +163,8 @@ export function VoiceButton({
     let finalized = 0;
 
     recognition.onresult = (event) => {
+      // 上一段被快速重新开始时，旧 recognition 的迟到结果不能混进新一段。
+      if (recognitionRef.current !== recognition) return;
       let finalText = "";
       let interimText = "";
       // Web Speech 保证 resultIndex 之前的结果已经是 final；只从变化的位置开始，
@@ -172,11 +184,13 @@ export function VoiceButton({
           interimText += transcript;
         }
       }
-      if (finalText) finalRef.current += finalText;
-      interimRef.current = interimText;
+      if (finalText) bufferRef.current.final += finalText;
+      bufferRef.current.interim = interimText;
     };
 
     recognition.onerror = (event) => {
+      // 与 onresult 一致：上一段听写的迟到错误不能打断新一段。
+      if (recognitionRef.current !== recognition) return;
       const message = errorText(event.error);
       if (message) onErrorRef.current?.(message);
       if (event.error === "not-allowed" || event.error === "service-not-allowed" || event.error === "audio-capture") {
@@ -191,9 +205,9 @@ export function VoiceButton({
       // iOS 在停顿后可能自己结束；手指还没松开就重新开始。
       if (heldRef.current) {
         // 结束前最后一段可能只有临时结果，先当作最终结果留下来。
-        if (interimRef.current) {
-          finalRef.current += interimRef.current;
-          interimRef.current = "";
+        if (bufferRef.current.interim) {
+          bufferRef.current.final += bufferRef.current.interim;
+          bufferRef.current.interim = "";
         }
         restartTimerRef.current = window.setTimeout(() => {
           if (!heldRef.current) return;
@@ -233,11 +247,11 @@ export function VoiceButton({
       onErrorRef.current?.(UNSUPPORTED_MESSAGE);
       return;
     }
-    window.clearTimeout(commitTimerRef.current);
+    /* 上一次 end() 之后 onend/3 秒兜底可能还没提交（例如快速重按），
+       先把缓冲区里已经听到的内容写进输入框，再开始新一段。 */
+    commit();
     window.clearTimeout(restartTimerRef.current);
     heldRef.current = true;
-    finalRef.current = "";
-    interimRef.current = "";
     onErrorRef.current?.("");
     setRecording(true);
     listen(Recognition);

@@ -78,6 +78,58 @@ function formatCost(cost: number | undefined): string {
   return `$${cost.toFixed(4)}`;
 }
 
+const STAT_SECTION_LABELS = new Set(["已暂存", "未暂存", "未跟踪"]);
+
+/**
+ * 从服务端 `getDiff().stat` 里挑出真正的统计汇总行。
+ *
+ * 服务端按 `已暂存\n<diff --stat>\n\n未暂存\n...\n\n未跟踪\n...` 拼接，
+ * 第一行非空内容往往是分段标题；这里按分段取汇总行（优先英文
+ * `N file(s) changed`，兼容本地化文案），只有未跟踪文件时显示文件数。
+ */
+export function diffStatLabel(stat: string): string {
+  const lines = stat.split("\n").map((line) => line.trim()).filter(Boolean);
+  if (lines.length === 0) return "无改动";
+
+  const summaries: string[] = [];
+  let untrackedFiles = 0;
+  let header = "";
+  let body: string[] = [];
+  const flush = () => {
+    if (body.length === 0) return;
+    if (header === "未跟踪") {
+      for (const line of body) {
+        // 服务端最多列 200 项，末尾的“… 还有 N 项”要计入总数。
+        const more = /^… 还有 (\d+) 项$/.exec(line);
+        if (more) {
+          untrackedFiles += Number(more[1]);
+        } else if (!line.startsWith("…")) {
+          untrackedFiles += 1;
+        }
+      }
+    } else {
+      const english = body.find((line) => /^\d+ files? changed\b/.test(line));
+      // git 的汇总行是每段最后一行；英文匹配不到时回退到这里，兼容本地化文案。
+      const summary = english ?? body[body.length - 1];
+      if (summary) summaries.push(summary);
+    }
+    body = [];
+  };
+  for (const line of lines) {
+    if (STAT_SECTION_LABELS.has(line)) {
+      flush();
+      header = line;
+      continue;
+    }
+    body.push(line);
+  }
+  flush();
+
+  if (summaries[0]) return summaries[0];
+  if (untrackedFiles > 0) return `${untrackedFiles} 个未跟踪文件`;
+  return lines[0] ?? "有改动";
+}
+
 function phaseText(status: GroupMemberStatus, loaded: boolean): string {
   if (status.phase !== "unknown") return PHASE_LABEL[status.phase];
   return loaded ? "已删除" : "未刷新";
@@ -416,8 +468,7 @@ export function MultiModelRun({
     try {
       const { stat } = await getDiff(sessionId);
       if (!mountedRef.current) return;
-      const firstLine = stat.split("\n").map((line) => line.trim()).find(Boolean) ?? "";
-      setDiffStats((state) => ({ ...state, [sessionId]: firstLine || "无改动" }));
+      setDiffStats((state) => ({ ...state, [sessionId]: diffStatLabel(stat) }));
       setDiffState((state) => {
         const next = { ...state };
         delete next[sessionId];

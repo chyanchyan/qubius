@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import {
   APPROVAL_TIMEOUT_MAX,
   APPROVAL_TIMEOUT_MIN,
@@ -93,6 +93,8 @@ interface EditableProvider {
   apiKey: string;
   hasApiKey: boolean;
   models: string[];
+  /** 和 models 一一对应的本地 id：删除中间模型时保持输入框身份，避免焦点错位。 */
+  modelKeys: string[];
   pricing: EditablePricing;
 }
 
@@ -141,23 +143,28 @@ function blankProvider(): EditableProvider {
     apiKey: "",
     hasApiKey: false,
     models: [""],
+    modelKeys: [localId("model")],
     pricing: emptyPricing(),
   };
 }
 
 function fromSettings(data: SettingsWithPricing): EditableProvider[] {
-  return data.providers.map((provider) => ({
-    key: provider.id,
-    id: provider.id,
-    name: provider.name,
-    kind: provider.kind ?? "anthropic",
-    baseUrl: provider.baseUrl,
-    // 设置页可以查看已保存密钥的原文，眼睛按钮切换明文。
-    apiKey: provider.apiKey ?? "",
-    hasApiKey: provider.hasApiKey,
-    models: provider.models.length > 0 ? [...provider.models] : [""],
-    pricing: pricingToDraft(provider.pricing),
-  }));
+  return data.providers.map((provider) => {
+    const models = provider.models.length > 0 ? [...provider.models] : [""];
+    return {
+      key: provider.id,
+      id: provider.id,
+      name: provider.name,
+      kind: provider.kind ?? "anthropic",
+      baseUrl: provider.baseUrl,
+      // 设置页可以查看已保存密钥的原文，眼睛按钮切换明文。
+      apiKey: provider.apiKey ?? "",
+      hasApiKey: provider.hasApiKey,
+      models,
+      modelKeys: models.map(() => localId("model")),
+      pricing: pricingToDraft(provider.pricing),
+    };
+  });
 }
 
 /* 浏览器 fetch 失败时往往只给出英文 TypeError（Chrome: Failed to fetch，
@@ -311,6 +318,16 @@ function roleTeamSignature(team: RoleTeam | null): string {
     .join(";");
 }
 
+export type SettingsLoadState = "loading" | "ready" | "error";
+
+/**
+ * 保存是否可用：读取设置成功前（包括失败后）一律禁止，避免用默认值覆盖
+ * 服务端已保存的配置；保存在途时也禁止，防止连点重复提交。
+ */
+export function settingsCanSave(loadState: SettingsLoadState, saving: boolean): boolean {
+  return loadState === "ready" && !saving;
+}
+
 export function SettingsPage() {
   const dialogs = useDialogs();
   /** 当前分类标签；页面里所有表单都保持挂载，只切换显示，保存时仍然一次提交。 */
@@ -344,6 +361,13 @@ export function SettingsPage() {
   const [tokenMessage, setTokenMessage] = useState("");
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  /** 初次读取设置的状态；加载成功前禁止保存，避免用默认值覆盖已保存配置。 */
+  const [loadState, setLoadState] = useState<SettingsLoadState>("loading");
+  const [loadError, setLoadError] = useState("");
+  /** 保存在途时禁止重复提交：慢网络下连点会重复创建接口或覆盖后续编辑。 */
+  const [saving, setSaving] = useState(false);
+  /* 状态更新要等一次渲染，连续触发的提交事件用 ref 立即挡住。 */
+  const savingRef = useRef(false);
   const [dirty, setDirty] = useState(false);
   const [testingKey, setTestingKey] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; detail: string }>>({});
@@ -420,8 +444,11 @@ export function SettingsPage() {
     };
   }, [cursorLogin]);
 
-  useEffect(() => {
-    getSettings().then((data) => {
+  const loadSettings = useCallback(async () => {
+    setLoadState("loading");
+    setLoadError("");
+    try {
+      const data = await getSettings();
       if (!mounted.current) return;
       const editableProviders = fromSettings(data);
       setProviders(editableProviders);
@@ -439,10 +466,17 @@ export function SettingsPage() {
       setRoleEdited(false);
       setRoleError("");
       setDirty(false);
-    }).catch((reason: unknown) => {
-      if (mounted.current) setError(readableError(reason, "读取设置失败"));
-    });
+      setLoadState("ready");
+    } catch (reason) {
+      if (!mounted.current) return;
+      setLoadState("error");
+      setLoadError(readableError(reason, "读取设置失败"));
+    }
   }, []);
+
+  useEffect(() => {
+    void loadSettings();
+  }, [loadSettings]);
 
   /* Warn before a reload/closing the tab would discard unsaved edits. In-app
      navigation is intentionally not intercepted. */
@@ -590,6 +624,14 @@ export function SettingsPage() {
 
   async function onSave(event: FormEvent) {
     event.preventDefault();
+    // 和保存按钮共用同一个判定，避免按钮状态与提交拦截规则漂移。
+    if (!settingsCanSave(loadState, savingRef.current)) {
+      if (loadState !== "ready") {
+        // 读取失败时表单只是默认值，提交会把已保存的接口配置清空。
+        setError("设置还没有加载成功，请先重试加载，再保存修改。");
+      }
+      return;
+    }
     setError("");
     setMessage("");
     // 不用原生 required：折叠卡片里的控件虽然还在 DOM 中，但原生校验失败时
@@ -668,6 +710,8 @@ export function SettingsPage() {
         return;
       }
     }
+    savingRef.current = true;
+    setSaving(true);
     try {
       const previousProviders = providers;
       const body: ProviderDraftWithPricing[] = providers.map((provider) => {
@@ -736,6 +780,9 @@ export function SettingsPage() {
       setMessage("已保存。");
     } catch (reason) {
       if (mounted.current) setError(readableError(reason, "保存失败"));
+    } finally {
+      savingRef.current = false;
+      if (mounted.current) setSaving(false);
     }
   }
 
@@ -1087,7 +1134,10 @@ export function SettingsPage() {
             <div className="stack">
               <span className="muted">模型</span>
               {provider.models.map((model, modelIndex) => (
-                <div className="model-row" key={`${provider.key}-${modelIndex}`}>
+                <div
+                  className="model-row"
+                  key={provider.modelKeys[modelIndex] ?? `${provider.key}-${modelIndex}`}
+                >
                   <input
                     value={model}
                     aria-label={`模型 ${modelIndex + 1}`}
@@ -1102,14 +1152,25 @@ export function SettingsPage() {
                     className="btn"
                     onClick={() => {
                       const models = provider.models.filter((_, item) => item !== modelIndex);
-                      update(provider.key, { models: models.length > 0 ? models : [""] });
+                      const modelKeys = provider.modelKeys.filter((_, item) => item !== modelIndex);
+                      update(provider.key, models.length > 0
+                        ? { models, modelKeys }
+                        // 至少保留一行空模型；新行换一个新 key，避免和已删除行复用状态。
+                        : { models: [""], modelKeys: [localId("model")] });
                     }}
                   >
                     移除
                   </button>
                 </div>
               ))}
-              <button type="button" className="btn" onClick={() => update(provider.key, { models: [...provider.models, ""] })}>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => update(provider.key, {
+                  models: [...provider.models, ""],
+                  modelKeys: [...provider.modelKeys, localId("model")],
+                })}
+              >
                 添加模型
               </button>
               <p className="muted">
@@ -1594,6 +1655,17 @@ export function SettingsPage() {
         </div>
       {/* 底部 sticky 保存栏同时承载保存反馈；整个页面滚到哪都能保存。 */}
       <div className="settings-savebar settings-savebar-bottom">
+        {loadState === "loading" && (
+          <Notice tone="info">正在读取设置，加载完成前不能保存。</Notice>
+        )}
+        {loadState === "error" && (
+          <Notice
+            tone="error"
+            action={{ label: "重试加载", onClick: () => void loadSettings() }}
+          >
+            读取设置失败：{loadError}。加载成功前不能保存，以免用页面默认值覆盖已保存的接口配置。
+          </Notice>
+        )}
         {error && <Notice tone="error" onDismiss={() => setError("")}>{error}</Notice>}
         {message && (
           <Notice
@@ -1605,13 +1677,24 @@ export function SettingsPage() {
         )}
         <div className="settings-savebar-row">
           <span className="settings-savebar-status">
-            {dirty
-              ? "有未保存的修改"
-              : roleEdited
-                ? "角色团队已修改，需点「设为默认」才会保存"
-                : "没有未保存的修改"}
+            {loadState === "loading"
+              ? "正在加载设置…"
+              : loadState === "error"
+                ? "设置加载失败，保存已禁用"
+                : dirty
+                  ? "有未保存的修改"
+                  : roleEdited
+                    ? "角色团队已修改，需点「设为默认」才会保存"
+                    : "没有未保存的修改"}
           </span>
-          <button type="submit" form="settings-form" className="btn-primary">保存</button>
+          <button
+            type="submit"
+            form="settings-form"
+            className="btn-primary"
+            disabled={!settingsCanSave(loadState, saving)}
+          >
+            {saving ? "保存中…" : "保存"}
+          </button>
         </div>
       </div>
       </form>
