@@ -52,6 +52,15 @@ const PATH_FIELDS = ["file_path", "path", "notebook_path", "target_file"];
  */
 const SESSION_MEMORY_TOOL_PREFIX = "mcp__qubius-memory__";
 
+/**
+ * prl 主模型协作工具（mcp__qubius-primary__consult_primary）。它只调用主模型做
+ * 拆解/评审，不读写工作区，和会话记忆一样在所有权限级别下直接放行；否则 prl
+ * 每次协作都要弹确认、plan 模式下直接不可用。
+ * 完整工具名契约见 prl-consult.ts 的 PRIMARY_CONSULT_SERVER_NAME /
+ * PRIMARY_CONSULT_TOOL_NAME；同名服务器下的其它工具不能借用这个放行。
+ */
+const PRIMARY_CONSULT_TOOL = "mcp__qubius-primary__consult_primary";
+
 export function isPermission(value: unknown): value is PermissionLevel {
   return typeof value === "string" && (PERMISSIONS as readonly string[]).includes(value);
 }
@@ -72,6 +81,13 @@ export function decideTool(options: {
   // 必须确认来源是 SDK：项目配置里的同名 MCP server 不能借这个前缀自动放行。
   if (
     options.toolName.startsWith(SESSION_MEMORY_TOOL_PREFIX)
+    && options.mcpServer?.source === "sdk"
+  ) {
+    return "allow";
+  }
+  // 主模型协作工具同理：只调用主模型，不碰工作区；同样必须确认来源是 SDK。
+  if (
+    options.toolName === PRIMARY_CONSULT_TOOL
     && options.mcpServer?.source === "sdk"
   ) {
     return "allow";

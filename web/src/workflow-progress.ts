@@ -192,6 +192,19 @@ export function deriveWorkflow(session: Session, now: number): WorkflowView | nu
     unitTotal = units.length;
   }
 
+  // prl 主模型协作时单元评审由 consult_primary 完成，不再有 review 子任务。
+  // 除了当前配置了执行模型，本轮已出现带 verdict 的单元评审也说明是协作轮次：
+  // 会话跑完后用户关闭执行模型，历史进度仍要按 done 收敛。
+  const consultReviews = workflow.skill === "prl"
+    ? collectConsultReviews(session, workflow.startedAt)
+    : undefined;
+  const consultMode = consultReviews !== undefined
+    && (Boolean(session.executor) || consultReviews.size > 0);
+  // 提前算会话状态：本轮已完成时，本地消息窗口可能缺少早期 PASS 评审，
+  // 需要按终态强制收敛单元。
+  const state = workflowState(session);
+  if (consultMode && consultReviews) applyConsultReviews(units, consultReviews, state === "done");
+
   const numericUnits = units.filter((unit) => unit.unit !== "final");
   const doneUnits = numericUnits.filter((unit) => unit.state === "done").length;
   const failedUnits = numericUnits.filter((unit) => unit.state === "failed").length;
@@ -209,15 +222,21 @@ export function deriveWorkflow(session: Session, now: number): WorkflowView | nu
         continue;
       }
       stepsTotal += 2;
-      if (unit.dev?.status === "completed") stepsDone += 1;
-      if (unit.review?.status === "completed") stepsDone += 1;
+      if (consultMode) {
+        // consult 模式没有 review 子任务：steps 直接跟单元最终状态对齐，
+        // 避免评审消息被裁剪后 stepsDone 和 doneUnits 打架。
+        if (unit.state === "done") stepsDone += 2;
+        else if (unit.dev?.status === "completed") stepsDone += 1;
+      } else {
+        if (unit.dev?.status === "completed") stepsDone += 1;
+        if (unit.review?.status === "completed") stepsDone += 1;
+      }
     }
   } else {
     stepsTotal = units.length;
     stepsDone = units.filter((unit) => unit.agent?.status === "completed").length;
   }
 
-  const state = workflowState(session);
   const percent = state === "done"
     ? 100
     : stepsTotal === 0
@@ -226,7 +245,11 @@ export function deriveWorkflow(session: Session, now: number): WorkflowView | nu
 
   const fixing = units.find((unit) => unit.state === "fixing");
   const devRunning = numericUnits.some((unit) => unit.state === "dev-running" || unit.state === "fixing");
-  const reviewRunning = numericUnits.some((unit) => unit.state === "review-running");
+  // consult 模式里开发完成后没有 review 子任务在跑，主模型评审期间也要显示“并行评审”。
+  const consultReviewing = consultMode
+    && numericUnits.some((unit) => unit.dev?.status === "completed" && unit.state !== "done");
+  const reviewRunning = consultReviewing
+    || numericUnits.some((unit) => unit.state === "review-running");
   const focusUnit = numericUnits.find((unit) => unit.state !== "done")
     ?? units[units.length - 1];
   const focusIndex = typeof focusUnit?.unit === "number" ? focusUnit.unit : undefined;
@@ -412,7 +435,8 @@ export function unitStages(unit: WorkflowUnit, skill: WorkflowSkill): UnitStage[
 
   if (unit.state === "dev-running" || unit.state === "fixing") {
     markLast("dev", "running");
-  } else if (unit.state === "review-running") {
+  } else if (unit.state === "review-running" && unit.review?.status === "running") {
+    // consult 模式没有 review 子任务；等主模型评审时不要把评审胶囊标成进行中。
     markLast("review", "running");
   } else if (unit.state === "failed" || unit.state === "stopped") {
     if (unit.review && (unit.review.status === "failed" || unit.review.status === "stopped")) {
@@ -481,6 +505,87 @@ function parseTime(value?: string): number | undefined {
   if (!value) return undefined;
   const time = Date.parse(value);
   return Number.isFinite(time) ? time : undefined;
+}
+
+/** 本轮 prl 主模型协作的一条单元评审消息。 */
+interface ConsultReview {
+  atMs: number;
+  round?: number;
+  verdict: "pass" | "changes" | "unknown";
+  unit: { index: number; title: string };
+}
+
+/**
+ * 收集本轮 prl 主模型协作的单元评审：单元序号 → 该单元最新一条评审。
+ *
+ * 只认带了 verdict 且带 unit 的 review（普通动作评审和集成评审不参与）；
+ * 按最新时间覆盖，同一时间再比轮次，不依赖 messages 数组顺序。
+ * startedAt 无法解析时不做时间过滤，避免整轮评审被丢弃。
+ */
+function collectConsultReviews(session: Session, startedAt: string): Map<number, ConsultReview> {
+  const byUnit = new Map<number, ConsultReview>();
+  const startedMs = parseTime(startedAt);
+  for (const message of session.messages ?? []) {
+    const meta = message.review;
+    if (message.kind !== "review" || !meta || meta.verdict === undefined) continue;
+    const unit = meta.unit;
+    if (!unit) continue;
+    const atMs = parseTime(message.at);
+    if (atMs === undefined) continue;
+    if (startedMs !== undefined && atMs < startedMs) continue;
+    const review: ConsultReview = { atMs, round: meta.round, verdict: meta.verdict, unit };
+    const previous = byUnit.get(unit.index);
+    const newer = !previous
+      || atMs > previous.atMs
+      || (atMs === previous.atMs && (review.round ?? 1) >= (previous.round ?? 1));
+    if (newer) byUnit.set(unit.index, review);
+  }
+  return byUnit;
+}
+
+/** 把最新评审应用到数字单元：补齐轮次、推进 done / fixing，本轮完成时收敛。 */
+function applyConsultReviews(
+  units: WorkflowUnit[],
+  byUnit: Map<number, ConsultReview>,
+  finished: boolean,
+): void {
+  for (const unit of units) {
+    if (typeof unit.unit !== "number") continue;
+    const review = byUnit.get(unit.unit);
+    if (review) {
+      unit.reviewRuns = Math.max(unit.reviewRuns, review.round ?? 1);
+      unit.runs = Math.max(unit.runs, unit.reviewRuns);
+      const dev = unit.dev;
+      if (dev?.status === "completed") {
+        if (review.verdict === "pass" && reviewIsFresh(dev.endedAt, review.atMs)) {
+          unit.state = "done";
+        }
+      } else if (
+        dev?.status === "running"
+        && ((review.round ?? 1) > 1 || unit.runs > 1 || review.verdict !== "pass")
+      ) {
+        // 评审退回后开发重新跑起来：round / 累计 runs / 非 PASS 结论任一都能说明在返工。
+        unit.state = "fixing";
+      }
+    }
+    // 本轮已经完成：消息窗口可能缺少早期的 PASS 评审，非失败单元按终态收敛为 done。
+    if (finished && unit.state !== "failed" && unit.state !== "stopped") {
+      unit.state = "done";
+    }
+  }
+}
+
+/**
+ * 评审时间不早于 dev 的结束时间。
+ *
+ * endedAt 缺失时视为新鲜（子任务还没走过能裁剪消息的结束流程）；
+ * endedAt 存在但无法解析时按不新鲜处理，避免把日期异常当成通过依据。
+ */
+function reviewIsFresh(devEndedAt: string | undefined, reviewAtMs: number): boolean {
+  if (!devEndedAt) return true;
+  const endedMs = parseTime(devEndedAt);
+  if (endedMs === undefined) return false;
+  return reviewAtMs >= endedMs;
 }
 
 function makeUnit(
@@ -585,6 +690,8 @@ function currentText(units: WorkflowUnit[], scoped: Subagent[], session: Session
   if (session.pending) return `等待确认 · ${session.pending.toolName}`;
   if (scoped.some((item) => item.status === "running")) return "等待结果";
   const tool = lastMainTool(session);
+  // consult_primary 是内部 MCP 工具名，直接展示太生硬。
+  if (tool?.includes("consult_primary")) return "主模型协作中";
   return tool ? `主会话 · ${tool}` : session.phase === "running" ? "等待结果" : "";
 }
 

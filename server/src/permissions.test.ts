@@ -5,6 +5,10 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { decideTool, isInside } from "./permissions.js";
+import {
+  PRIMARY_CONSULT_SERVER_NAME,
+  PRIMARY_CONSULT_TOOL_NAME,
+} from "./prl-consult.js";
 
 const root = path.resolve("session-worktree");
 
@@ -46,6 +50,54 @@ test("会话记忆工具只读，在所有权限级别都直接通过", () => {
       mcpServer: { name: "qubius-memory", source: "project" },
     }),
     "deny",
+  );
+  // 其它 MCP 工具仍按原规则走（acceptEdits 下需要确认）。
+  assert.equal(
+    decideTool({ toolName: "mcp__other__do_thing", input: {}, cwd: root }),
+    "ask",
+  );
+});
+
+test("prl 主模型协作工具只调用主模型，在所有权限级别都直接通过", () => {
+  // 前缀必须和 prl-consult.ts 里的服务器名/工具名保持一致；改名时这里会失败，
+  // 而不是权限悄悄失效。
+  const toolName = `mcp__${PRIMARY_CONSULT_SERVER_NAME}__${PRIMARY_CONSULT_TOOL_NAME}`;
+  const mcpServer = { name: PRIMARY_CONSULT_SERVER_NAME, source: "sdk" };
+  for (const permission of ["default", "acceptEdits", "auto", "plan", "bypassPermissions"] as const) {
+    assert.equal(
+      decideTool({ toolName, input: { kind: "decompose", context: "探索简报" }, cwd: root, permission, mcpServer }),
+      "allow",
+    );
+  }
+  // 项目/用户配置里的同名 MCP server 不能借用前缀自动放行：按原规则处理。
+  assert.equal(
+    decideTool({
+      toolName,
+      input: { kind: "decompose", context: "探索简报" },
+      cwd: root,
+      mcpServer: { name: PRIMARY_CONSULT_SERVER_NAME, source: "project" },
+    }),
+    "ask",
+  );
+  assert.equal(
+    decideTool({
+      toolName,
+      input: { kind: "decompose", context: "探索简报" },
+      cwd: root,
+      permission: "plan",
+      mcpServer: { name: PRIMARY_CONSULT_SERVER_NAME, source: "project" },
+    }),
+    "deny",
+  );
+  // 同服务器下的其它工具不能借用完整工具名的放行。
+  assert.equal(
+    decideTool({
+      toolName: `mcp__${PRIMARY_CONSULT_SERVER_NAME}__other_tool`,
+      input: {},
+      cwd: root,
+      mcpServer,
+    }),
+    "ask",
   );
   // 其它 MCP 工具仍按原规则走（acceptEdits 下需要确认）。
   assert.equal(

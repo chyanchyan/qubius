@@ -27,7 +27,8 @@ import {
 import { PROVISIONAL_TITLE, type TitleSummarizer, type TitleSummaryInput } from "./session-title.js";
 import { ROOT_FORK_POINT } from "./session-rewind.js";
 import { Store, type CreateSessionInput } from "./store.js";
-import type { ReviewLevel } from "./types.js";
+import type { ReviewLevel, WorkflowSkill } from "./types.js";
+import type { PrimaryConsultDeps } from "./prl-consult.js";
 
 /**
  * canSubmit 是纯同步的状态检查：用临时 Store + fake 模式覆盖空会话/正常会话，
@@ -406,14 +407,14 @@ test("PromptQueue：prepare 返回空时不插入额外正文", async () => {
 function preparePromptOf(runtime: Runtime): (
   id: string,
   item: unknown,
-  skill: undefined,
+  skill: WorkflowSkill | undefined,
   signal: AbortSignal,
 ) => Promise<string | undefined> {
   return (runtime as unknown as {
     preparePrompt: (
       id: string,
       item: unknown,
-      skill: undefined,
+      skill: WorkflowSkill | undefined,
       signal: AbortSignal,
     ) => Promise<string | undefined>;
   }).preparePrompt.bind(runtime);
@@ -581,7 +582,168 @@ test("preparePrompt：没有可用执行模型时不规划", async () => {
   }
 });
 
-/** 测试里直接调用私有的动作评审步骤。 */
+test("preparePrompt：prl + 执行模型跳过盲规划，注入主模型协作说明", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    let called = false;
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: (providerId) => providerId === "exec1",
+      planner: async () => {
+        called = true;
+        return "计划";
+      },
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    // 生产路径里 onConsume 先 setWorkflow 再 preparePrompt。
+    store.setWorkflow("s1", "prl");
+    const prepared = await preparePromptOf(runtime)("s1", {
+      id: "p1",
+      createdAt: new Date().toISOString(),
+      text: "改一下登录",
+      images: [],
+    }, "prl", new AbortController().signal);
+
+    assert.equal(called, false);
+    assert.match(prepared ?? "", /主模型协作/);
+    assert.match(prepared ?? "", /consult_primary/);
+    assert.match(prepared ?? "", /decompose/);
+    assert.equal(store.require("s1").messages.some((item) => item.kind === "plan"), false);
+    assert.equal(store.summary("s1").planning, undefined);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("preparePrompt：prl 运行中插话（不带 prl token）仍沿用协作说明", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    let called = false;
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: (providerId) => providerId === "exec1",
+      planner: async () => {
+        called = true;
+        return "计划";
+      },
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    store.setWorkflow("s1", "prl");
+
+    // 插话消息不带 prl token，preparePrompt 收到的 skill 是 undefined。
+    const prepared = await preparePromptOf(runtime)("s1", {
+      id: "p2",
+      createdAt: new Date().toISOString(),
+      text: "顺手把日志也加上",
+      images: [],
+    }, undefined, new AbortController().signal);
+
+    assert.equal(called, false);
+    assert.match(prepared ?? "", /主模型协作/);
+    assert.match(prepared ?? "", /consult_primary/);
+    assert.equal(store.require("s1").messages.some((item) => item.kind === "plan"), false);
+    assert.equal(store.summary("s1").planning, undefined);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("preparePrompt：prl 运行中显式选择其它工作流时不注入 prl 协作说明", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    let called = false;
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: (providerId) => providerId === "exec1",
+      planner: async () => {
+        called = true;
+        return "ser 的正常计划。";
+      },
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    store.setWorkflow("s1", "prl");
+
+    const prepared = await preparePromptOf(runtime)("s1", {
+      id: "p3",
+      createdAt: new Date().toISOString(),
+      text: "换成 ser 跑",
+      images: [],
+    }, "ser", new AbortController().signal);
+
+    // 显式选了 ser，应走正常规划路径，不能同时注入 prl 协作说明。
+    assert.equal(called, true);
+    assert.doesNotMatch(prepared ?? "", /主模型协作/);
+    assert.equal(store.require("s1").messages.some((item) => item.kind === "plan"), true);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("preparePrompt：其它 workflow 运行中显式选 prl（被 defer）时不注入协作说明", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    let called = false;
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: (providerId) => providerId === "exec1",
+      planner: async () => {
+        called = true;
+        return "ser 还在跑，先按普通计划。";
+      },
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    // ser 正在运行；此时显式选 prl 会被 setWorkflow 推迟，当前 workflow 仍是 ser。
+    store.setWorkflow("s1", "ser");
+    store.setWorkflow("s1", "prl");
+    assert.equal(store.require("s1").workflow?.skill, "ser");
+
+    const prepared = await preparePromptOf(runtime)("s1", {
+      id: "p4",
+      createdAt: new Date().toISOString(),
+      text: "顺便用 prl 拆一下",
+      images: [],
+    }, "prl", new AbortController().signal);
+
+    // consult_primary 此时不可用，不能注入协作说明，走正常规划。
+    assert.equal(called, true);
+    assert.doesNotMatch(prepared ?? "", /主模型协作/);
+    assert.equal(store.require("s1").messages.some((item) => item.kind === "plan"), true);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
 function runReviewOf(runtime: Runtime): (
   id: string,
   info: {
@@ -731,6 +893,401 @@ test("runReview：all 级别评审读工具；失败时写失败评审但不阻�
     assert.match(reviews[1]?.text ?? "", /主模型评审失败/);
     assert.doesNotMatch(reviews[1]?.text ?? "", /sk-secret/);
     assert.equal(reviews[1]?.review?.failed, true);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("runReview：prl 工作流跳过逐工具评审", async () => {
+  const dataDir = tempDir();
+  try {
+    let called = false;
+    const { store, runtime } = reviewRuntime(dataDir, {
+      reviewLevel: "all",
+      reviewer: async () => {
+        called = true;
+        return "评审建议";
+      },
+    });
+    store.setWorkflow("s1", "prl");
+
+    const skipped = await runReviewOf(runtime)("s1", {
+      phase: "before",
+      toolName: "Edit",
+      toolInput: { file_path: "a.ts" },
+    }, new AbortController().signal);
+    assert.equal(skipped, undefined);
+    assert.equal(called, false);
+    assert.equal(store.require("s1").messages.some((item) => item.kind === "review"), false);
+
+    // 对照：另一个没有工作流的会话，同样的工具仍会走逐工具评审。
+    store.create({
+      ...createInput("s2", "改一下登录"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+      reviewLevel: "all",
+    });
+    const reviewed = await runReviewOf(runtime)("s2", {
+      phase: "before",
+      toolName: "Edit",
+      toolInput: { file_path: "a.ts" },
+    }, new AbortController().signal);
+    assert.match(reviewed ?? "", /主模型评审·执行前·Edit/);
+    assert.equal(called, true);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+/** 测试里直接调用私有的主模型协作依赖构造。 */
+function primaryConsultDepsOf(runtime: Runtime): (
+  id: string,
+  signal: AbortSignal,
+) => PrimaryConsultDeps {
+  return (runtime as unknown as {
+    primaryConsultDeps: (id: string, signal: AbortSignal) => PrimaryConsultDeps;
+  }).primaryConsultDeps.bind(runtime);
+}
+
+test("primaryConsultDeps：快照缺失时回退最近用户消息", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
+
+    assert.equal(deps.active(), false);
+    store.setWorkflow("s1", "prl");
+    assert.equal(deps.active(), true);
+
+    // 没经过 preparePrompt 写入快照时走兜底路径：回退最近用户消息，不是主路径。
+    assert.equal(deps.request(), "你好");
+    store.addUserMessage("s1", "最近一句");
+    assert.equal(deps.request(), "最近一句");
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：prl 记录触发消息，插话不覆盖，新一轮覆盖", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
+
+    // workflow.startedAt 先于触发消息被消费写入（preview/排队时的实际时序）。
+    store.setWorkflow("s1", "prl");
+    assert.equal(store.require("s1").workflow?.skill, "prl");
+    const prepared = await preparePromptOf(runtime)("s1", {
+      id: "p1",
+      createdAt: new Date().toISOString(),
+      text: "原始触发消息",
+      images: [],
+    }, "prl", new AbortController().signal);
+    assert.match(prepared ?? "", /主模型协作/);
+
+    // 插话（不带 prl token，同一 startedAt）也注入协作说明，但不覆盖触发消息。
+    store.addUserMessage("s1", "插话：顺手加日志");
+    const interjection = await preparePromptOf(runtime)("s1", {
+      id: "p2",
+      createdAt: new Date().toISOString(),
+      text: "插话：顺手加日志",
+      images: [],
+    }, undefined, new AbortController().signal);
+    assert.match(interjection ?? "", /主模型协作/);
+    assert.equal(deps.request(), "原始触发消息");
+
+    // 新一轮 prl：startedAt 变化，记录新的触发消息。
+    const internal = (store as unknown as {
+      sessions: Map<string, {
+        workflow?: { skill: string; startedAt: string; endedAt?: string };
+      }>;
+    }).sessions.get("s1")!;
+    internal.workflow = {
+      skill: "prl",
+      startedAt: new Date(Date.now() + 1_000).toISOString(),
+    };
+    await preparePromptOf(runtime)("s1", {
+      id: "p3",
+      createdAt: new Date().toISOString(),
+      text: "新一轮触发",
+      images: [],
+    }, "prl", new AbortController().signal);
+    assert.equal(deps.request(), "新一轮触发");
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：workflow.startedAt 远早于触发消息时仍返回触发消息", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
+
+    store.setWorkflow("s1", "prl");
+    // previewWorkflow 可能提前 10s 写 startedAt，消息并发排队很久后才被消费；
+    // 旧的时间窗实现会把窗口外的消息当成原始请求，快照方案不受影响。
+    const internal = (store as unknown as {
+      sessions: Map<string, {
+        workflow?: { skill: string; startedAt: string; endedAt?: string };
+      }>;
+    }).sessions.get("s1")!;
+    internal.workflow = {
+      skill: "prl",
+      startedAt: new Date(Date.now() - 10_000).toISOString(),
+    };
+
+    await preparePromptOf(runtime)("s1", {
+      id: "p1",
+      createdAt: new Date().toISOString(),
+      text: "排队后消费的触发消息",
+      images: [],
+    }, "prl", new AbortController().signal);
+    assert.equal(deps.request(), "排队后消费的触发消息");
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：快照 startedAt 与当前 workflow 不一致时回退最近用户消息", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
+
+    store.setWorkflow("s1", "prl");
+    await preparePromptOf(runtime)("s1", {
+      id: "p1",
+      createdAt: new Date().toISOString(),
+      text: "原始触发消息",
+      images: [],
+    }, "prl", new AbortController().signal);
+    assert.equal(deps.request(), "原始触发消息");
+
+    store.addUserMessage("s1", "插话：顺手加日志");
+    // workflow 重新开始，startedAt 变化后旧快照不再匹配，回退最近用户消息。
+    const internal = (store as unknown as {
+      sessions: Map<string, {
+        workflow?: { skill: string; startedAt: string; endedAt?: string };
+      }>;
+    }).sessions.get("s1")!;
+    internal.workflow = {
+      skill: "prl",
+      startedAt: new Date(Date.now() + 1_000).toISOString(),
+    };
+    assert.equal(deps.request(), "插话：顺手加日志");
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：noteOutput 计入速度计，redact 去掉密钥", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => ["sk-secret"],
+      providerExists: () => true,
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
+
+    // 非流式输出按耗时均摊进速度计。
+    deps.noteOutput("一段输出", Date.now() - 1000);
+    assert.ok((store.summary("s1").tokensPerSecond ?? 0) > 0);
+
+    const redacted = deps.redact?.("sk-secret 内容") ?? "";
+    assert.doesNotMatch(redacted, /sk-secret/);
+    assert.match(redacted, /\[redacted\]/);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：consult 透传 kind，字符串结果归一化为 {text}", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    let seen:
+      | { sessionId: string; kind: string; systemPrompt: string; prompt: string }
+      | undefined;
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+      consultant: async (input) => {
+        seen = {
+          sessionId: input.session.id,
+          kind: input.kind,
+          systemPrompt: input.systemPrompt,
+          prompt: input.prompt,
+        };
+        return "评审文本";
+      },
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
+
+    const result = await deps.consult({
+      kind: "review_unit",
+      systemPrompt: "系统提示",
+      prompt: "评审正文",
+      signal: new AbortController().signal,
+    });
+
+    assert.deepEqual(result, { text: "评审文本" });
+    assert.deepEqual(seen, {
+      sessionId: "s1",
+      kind: "review_unit",
+      systemPrompt: "系统提示",
+      prompt: "评审正文",
+    });
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：recordPlan/recordReview/recordFailure 写入正确记录", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => ["sk-secret"],
+      providerExists: () => true,
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
+    const usage = { input: 10, output: 20, cacheRead: 0, cacheWrite: 0 };
+    const lastOf = (kind: string) =>
+      store.require("s1").messages.filter((item) => item.kind === kind).at(-1);
+
+    deps.recordPlan({ text: "计划内容", usage });
+    const plan = lastOf("plan");
+    assert.ok(plan);
+    assert.equal(plan.text, "计划内容");
+    assert.equal(plan.model, "model-x");
+    assert.equal(plan.providerId, "prov1");
+    assert.equal(plan.providerName, "服务商");
+    assert.deepEqual(plan.usage, usage);
+
+    deps.recordReview({
+      text: "评审内容",
+      toolName: "单元 1 · 登录",
+      unit: { index: 1, title: "登录" },
+      round: 2,
+      verdict: "pass",
+      usage,
+    });
+    const review = lastOf("review");
+    assert.ok(review);
+    assert.equal(review.text, "评审内容");
+    assert.equal(review.model, "model-x");
+    assert.deepEqual(review.usage, usage);
+    assert.equal(review.review?.phase, "after");
+    assert.equal(review.review?.toolName, "单元 1 · 登录");
+    assert.deepEqual(review.review?.unit, { index: 1, title: "登录" });
+    assert.equal(review.review?.integration, undefined);
+    assert.equal(review.review?.round, 2);
+    assert.equal(review.review?.verdict, "pass");
+    assert.equal(review.review?.failed, undefined);
+
+    // 集成评审透传 integration；普通动作评审不带 verdict 等字段。
+    deps.recordReview({
+      text: "集成评审内容",
+      toolName: "集成 diff",
+      integration: true,
+      round: 1,
+      verdict: "changes",
+    });
+    const integration = lastOf("review");
+    assert.ok(integration);
+    assert.equal(integration.review?.integration, true);
+    assert.equal(integration.review?.unit, undefined);
+    assert.equal(integration.review?.round, 1);
+    assert.equal(integration.review?.verdict, "changes");
+
+    // 拆解失败写计划，评审失败写失败的评审；错误信息已由 prl-consult 脱敏后传入。
+    deps.recordFailure({ kind: "decompose", text: "拆解失败" });
+    assert.equal(lastOf("plan")?.text, "拆解失败");
+
+    deps.recordFailure({ kind: "review_unit", text: "评审失败" });
+    const failed = lastOf("review");
+    assert.ok(failed);
+    assert.equal(failed.text, "评审失败");
+    assert.equal(failed.review?.toolName, "consult_primary");
+    assert.equal(failed.review?.failed, true);
+
+    // 全 0 usage 在这一层直接透传；过滤占位 usage 是 prl-consult 的 runPrimaryConsult 负责。
+    const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    deps.recordPlan({ text: "零用量计划", usage: zero });
+    assert.deepEqual(lastOf("plan")?.usage, zero);
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
@@ -2577,6 +3134,38 @@ test("repairForkPoints：打开会话时的读失败不挡住轮次结束后的�
     await runtime.repairForkPoints("s1", { force: true });
     assert.equal(store.require("s1").messages[0]?.forkPoint, ROOT_FORK_POINT);
     await store.flush();
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：rememberUnits 记住单元文件，filesForUnit 按序号取用", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    store.setWorkflow("s1", "prl");
+    const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
+
+    deps.rememberUnits?.([
+      { index: 1, title: "登录", files: ["src/login.ts", "src/login.test.ts"] },
+      { index: 2, title: "没有文件", files: [] },
+    ]);
+    assert.deepEqual(deps.filesForUnit?.(1), ["src/login.ts", "src/login.test.ts"]);
+    // 空文件清单不记，避免用空路径过滤出「没有改动」。
+    assert.equal(deps.filesForUnit?.(2), undefined);
+    assert.equal(deps.filesForUnit?.(9), undefined);
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }

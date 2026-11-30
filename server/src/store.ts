@@ -588,6 +588,14 @@ export class Store {
       phase: "before" | "after";
       toolName?: string;
       failed?: boolean;
+      /** prl 主模型协作的单元评审：单元序号和标题。 */
+      unit?: { index: number; title: string };
+      /** prl 主模型协作的集成评审。 */
+      integration?: boolean;
+      /** prl 主模型协作的审核轮次，从 1 开始。 */
+      round?: number;
+      /** prl 主模型协作的审核结论；缺省表示普通动作评审。 */
+      verdict?: "pass" | "changes" | "unknown";
       providerId: string;
       providerName: string;
       model: string;
@@ -612,6 +620,10 @@ export class Store {
         phase: input.phase,
         ...(input.toolName ? { toolName: input.toolName } : {}),
         ...(input.failed ? { failed: true } : {}),
+        ...(input.unit ? { unit: input.unit } : {}),
+        ...(input.integration ? { integration: true } : {}),
+        ...(input.round !== undefined ? { round: input.round } : {}),
+        ...(input.verdict ? { verdict: input.verdict } : {}),
       },
     };
     return this.commit({

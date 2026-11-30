@@ -383,16 +383,22 @@ export async function removeWorktree(
   }
 }
 
-export async function diffSummary(cwd: string, git: boolean): Promise<{ stat: string; patch: string }> {
+export async function diffSummary(
+  cwd: string,
+  git: boolean,
+  paths?: string[],
+): Promise<{ stat: string; patch: string }> {
   if (!git) return { stat: "这个目录不是 git 仓库，没有 diff。", patch: "" };
+  // 可选 pathspec：prl 单元评审只读该单元负责的文件，避免并行单元互相污染。
+  const pathArgs = paths && paths.length > 0 ? ["--", ...paths] : [];
   const [unstagedStat, stagedStat, unstaged, staged, status] = await Promise.all([
-    gitText(cwd, ["diff", "--stat"]),
-    gitText(cwd, ["diff", "--cached", "--stat"]),
-    gitText(cwd, ["diff"]),
-    gitText(cwd, ["diff", "--cached"]),
+    gitText(cwd, ["diff", "--stat", ...pathArgs]),
+    gitText(cwd, ["diff", "--cached", "--stat", ...pathArgs]),
+    gitText(cwd, ["diff", ...pathArgs]),
+    gitText(cwd, ["diff", "--cached", ...pathArgs]),
     // 只读查询，不会改动 index；-z 避免文件名里的空格/引号被转义。
     // normal 会把未跟踪目录折叠成一项，避免 node_modules 之类撑爆输出。
-    gitText(cwd, ["status", "--porcelain", "-z", "--untracked-files=normal"]),
+    gitText(cwd, ["status", "--porcelain", "-z", "--untracked-files=normal", ...pathArgs]),
   ]);
   const untracked = untrackedFiles(status);
   const shown = untracked.slice(0, MAX_UNTRACKED_SHOWN);
@@ -447,9 +453,11 @@ export async function untrackedText(
   cwd: string,
   git: boolean,
   maxChars = MAX_UNTRACKED_TEXT_CHARS,
+  paths?: string[],
 ): Promise<string> {
   if (!git) return "";
-  const list = await gitText(cwd, ["ls-files", "--others", "--exclude-standard", "-z"]);
+  const pathArgs = paths && paths.length > 0 ? ["--", ...paths] : [];
+  const list = await gitText(cwd, ["ls-files", "--others", "--exclude-standard", "-z", ...pathArgs]);
   const files = list.split("\0").filter(Boolean).slice(0, MAX_UNTRACKED_SHOWN);
   const chunks: string[] = [];
   let used = 0;
@@ -458,7 +466,8 @@ export async function untrackedText(
     const full = path.join(cwd, file);
     let stat: fs.Stats;
     try {
-      stat = await fs.promises.stat(full);
+      // 用 lstat：未跟踪的符号链接可能指向仓库外的凭据文件，不能跟随读取。
+      stat = await fs.promises.lstat(full);
     } catch {
       continue;
     }

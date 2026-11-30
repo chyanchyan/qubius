@@ -8,6 +8,7 @@ import test from "node:test";
 import {
   commitAndPush,
   createWorktree,
+  diffSummary,
   dirtySessionBranches,
   gitStatus,
   isGitRepo,
@@ -47,6 +48,38 @@ test("untrackedText 把未跟踪文本文件拼成伪 diff，并跳过二进制"
     assert.match(text, /\+export const x = 1;/);
     assert.match(text, /blob\.bin（二进制/);
     assert.equal(await untrackedText(work, false), "");
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("diffSummary / untrackedText 支持按 paths 过滤，且不展开符号链接", async () => {
+  const { base, work } = setupRepo();
+  try {
+    fs.writeFileSync(path.join(work, "a.txt"), "two\n");
+    fs.writeFileSync(path.join(work, "new.ts"), "export const y = 2;\n");
+    const secret = path.join(base, "secret.txt");
+    fs.writeFileSync(secret, "SECRET-CONTENT\n");
+    const link = path.join(work, "leak.txt");
+    let linked = false;
+    try {
+      fs.symlinkSync(secret, link);
+      linked = true;
+    } catch {
+      // 没有创建符号链接的权限时跳过这一项断言。
+    }
+
+    // 只读 a.txt：未跟踪的 new.ts 不应出现在 stat/patch 里。
+    const onlyA = await diffSummary(work, true, ["a.txt"]);
+    assert.match(onlyA.patch, /a\.txt/);
+    assert.doesNotMatch(onlyA.patch, /new\.ts/);
+    assert.equal(await untrackedText(work, true, 10_000, ["a.txt"]), "");
+    assert.match(await untrackedText(work, true, 10_000, ["new.ts"]), /new\.ts/);
+
+    // 未跟踪的符号链接不能跟随读取仓库外内容。
+    const all = await untrackedText(work, true, 10_000);
+    assert.doesNotMatch(all, /SECRET-CONTENT/);
+    if (linked) assert.doesNotMatch(all, /leak\.txt/);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }

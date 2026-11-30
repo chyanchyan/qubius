@@ -70,6 +70,13 @@ import {
   titleInput,
   type TitleSummarizer,
 } from "./session-title.js";
+import {
+  createPrimaryConsultServer,
+  PRIMARY_CONSULT_SERVER_NAME,
+  prlPrimaryCollabInstruction,
+  type PrlConsultKind,
+  type PrimaryConsultDeps,
+} from "./prl-consult.js";
 import { SESSION_MEMORY_SERVER_NAME } from "./session-memory.js";
 import { entriesFromSdkMessages, recoverForkPoints } from "./session-rewind.js";
 import { capMessageText, clip, detectWorkflowSkill, isActivePhase, isAgentActive, type SdkMessage } from "./status.js";
@@ -648,6 +655,13 @@ export class Runtime {
   private shutdownPromise: Promise<void> | null = null;
   /** 当前生效的确认超时（毫秒）；设置页保存后由 setApprovalTimeoutMinutes 即时更新。 */
   private approvalTimeoutMs: number;
+  /** prl 轮次的触发消息；按 workflow.startedAt 区分，插话不覆盖。 */
+  private prlRequests = new Map<string, { startedAt: string; text: string }>();
+  /** 本轮 prl 拆解出的单元文件归属；按 workflow.startedAt 区分，供单元评审过滤 diff。 */
+  private prlUnitFiles = new Map<
+    string,
+    { startedAt: string; units: Map<number, string[]> }
+  >();
   /** 当前生效的并发对话上限；设置页保存后由 setMaxConcurrent 即时更新。 */
   private maxConcurrent: number;
 
@@ -709,6 +723,14 @@ export class Runtime {
         toolResult?: unknown;
         error?: string;
         subagent?: boolean;
+        signal: AbortSignal;
+      }) => Promise<string | PlannerConsultResult>;
+      /** prl 主模型节点协作的底层调用；缺省按会话主模型走纯文本调用。 */
+      consultant?: (input: {
+        session: SessionCore;
+        kind: PrlConsultKind;
+        systemPrompt: string;
+        prompt: string;
         signal: AbortSignal;
       }) => Promise<string | PlannerConsultResult>;
       /** 按 providerId 查接口类型；agy / cursor 绑定的只读角色审核 prompt 不承诺工具。 */
@@ -1974,9 +1996,11 @@ export class Runtime {
     if (session && isActivePhase(session.phase)) this.store.stop(id, "已停止");
   }
 
-  /** 删除会话时清掉它记住的放行，避免同 id 复用后继承旧授权。 */
+  /** 删除会话时清掉它记住的放行、prl 原始请求快照和单元文件归属。 */
   forgetApprovals(id: string): void {
     clearRemembered(this.remembered, id);
+    this.prlRequests.delete(id);
+    this.prlUnitFiles.delete(id);
   }
 
   /** 收到退出信号后立即停止接收新工作，具体清理由 shutdown() 完成。 */
@@ -2185,6 +2209,25 @@ export class Runtime {
       providerName: session.providerName || session.providerId,
       model: session.model,
     };
+    // prl 不再盲规划：执行模型先探索，再通过 consult_primary 请主模型拆分。
+    // 只有当前实际 workflow 仍是 prl 时才注入协作说明，和 consult_primary 的
+    // active() 口径一致；用户在别的 workflow 进行中显式选 prl 时 setWorkflow
+    // 会 defer，当前 workflow 仍是别的，此时不注入（consult_primary 也不可用）。
+    const prlActive = (skill === "prl" || skill === undefined)
+      && session.workflow?.skill === "prl"
+      && !session.workflow.endedAt;
+    if (prlActive) {
+      // 真正触发本轮的 prl 消息在消费时写入；prl 运行中的插话（skill undefined，
+      // 同一 startedAt）不覆盖它。新一轮 prl 的 startedAt 变化时才覆盖。
+      const startedAt = session.workflow?.startedAt ?? "";
+      const existing = this.prlRequests.get(id);
+      if (!existing || existing.startedAt !== startedAt) {
+        this.prlRequests.set(id, { startedAt, text: item.text });
+        // 新一轮 prl 重新拆解，清掉上一轮记住的单元文件归属。
+        this.prlUnitFiles.delete(id);
+      }
+      return prlPrimaryCollabInstruction(planner);
+    }
     const context = plannerContext(session.messages, item.transcriptId);
     const request = [
       skill ? `本次消息选择了 ${skill} 工作流。` : undefined,
@@ -2264,6 +2307,8 @@ export class Runtime {
   ): Promise<string | undefined> {
     const session = this.store.get(id);
     if (!session || !this.executorUsable(session.executor?.providerId)) return undefined;
+    // prl 的评审改由 consult_primary 在单元/集成节点触发；逐工具评审会拖慢并行子 agent。
+    if (session.workflow?.skill === "prl") return undefined;
     if (!shouldReviewAction(session.reviewLevel ?? "off", info.toolName)) return undefined;
     const planner = {
       providerId: session.providerId,
@@ -2346,6 +2391,136 @@ export class Runtime {
     }
   }
 
+  /**
+   * prl 主模型协作工具的依赖。抽成单独方法便于测试：工具本身（MCP 包装）在
+   * prl-consult.ts，这里只负责把会话、工作区 diff 和记录写入接到运行时。
+   */
+  private primaryConsultDeps(id: string, signal: AbortSignal): PrimaryConsultDeps {
+    return {
+      active: () => {
+        const current = this.store.get(id);
+        return current?.workflow?.skill === "prl" && !current.workflow.endedAt;
+      },
+      request: () => {
+        const current = this.store.get(id);
+        if (!current) return undefined;
+        const stored = this.prlRequests.get(id);
+        if (stored && stored.startedAt === (current.workflow?.startedAt ?? "")) return stored.text;
+        return latestUserRequest(current.messages);
+      },
+      diff: async (files) => {
+        const current = this.store.get(id);
+        if (!current) return "";
+        const base = formatRoleDiff(await diffSummary(current.cwd, current.git, files));
+        const untracked = await untrackedText(current.cwd, current.git, 15_000, files);
+        // 分别限预算：base 单独裁剪，避免它吃满上限后把新增文件内容整段截掉。
+        return [capMessageText(base, 45_000), untracked].filter(Boolean).join("\n\n");
+      },
+      rememberUnits: (units) => {
+        const current = this.store.get(id);
+        if (!current) return;
+        const unitFiles = new Map<number, string[]>();
+        for (const unit of units) {
+          if (unit.files.length > 0) unitFiles.set(unit.index, unit.files);
+        }
+        this.prlUnitFiles.set(id, {
+          startedAt: current.workflow?.startedAt ?? "",
+          units: unitFiles,
+        });
+      },
+      filesForUnit: (index) => {
+        const current = this.store.get(id);
+        const stored = this.prlUnitFiles.get(id);
+        if (!stored || stored.startedAt !== (current?.workflow?.startedAt ?? "")) {
+          return undefined;
+        }
+        return stored.units.get(index);
+      },
+      consult: async (input) => {
+        const current = this.store.get(id);
+        if (!current) throw new Error("会话已结束");
+        if (this.deps.consultant) {
+          const result = await this.deps.consultant({
+            session: current,
+            kind: input.kind,
+            systemPrompt: input.systemPrompt,
+            prompt: input.prompt,
+            signal: input.signal,
+          });
+          return typeof result === "string" ? { text: result } : result;
+        }
+        const planner = {
+          providerId: current.providerId,
+          providerName: current.providerName || current.providerId,
+          model: current.model,
+        };
+        return createPlannerConsult({
+          providerId: planner.providerId,
+          providerName: planner.providerName,
+          model: planner.model,
+          effort: current.effort,
+          cwd: current.cwd,
+          providerKindOf: this.deps.providerKindOf,
+          credential: this.deps.credential,
+          apiKey: this.deps.providerApiKey?.(planner.providerId),
+        })({ systemPrompt: input.systemPrompt, prompt: input.prompt, signal: input.signal });
+      },
+      recordPlan: ({ text, usage }) => {
+        const current = this.store.get(id);
+        if (!current) return;
+        this.store.appendPlanMessage(id, {
+          text,
+          providerId: current.providerId,
+          providerName: current.providerName || current.providerId,
+          model: current.model,
+          ...(usage ? { usage } : {}),
+        });
+      },
+      recordReview: ({ text, toolName, unit, integration, round, verdict, usage }) => {
+        const current = this.store.get(id);
+        if (!current) return;
+        this.store.appendReviewMessage(id, {
+          text,
+          phase: "after",
+          toolName,
+          ...(unit ? { unit } : {}),
+          ...(integration ? { integration: true } : {}),
+          ...(round !== undefined ? { round } : {}),
+          verdict,
+          providerId: current.providerId,
+          providerName: current.providerName || current.providerId,
+          model: current.model,
+          ...(usage ? { usage } : {}),
+        });
+      },
+      recordFailure: ({ kind, text }) => {
+        const current = this.store.get(id);
+        if (!current) return;
+        const planner = {
+          providerId: current.providerId,
+          providerName: current.providerName || current.providerId,
+          model: current.model,
+        };
+        if (kind === "decompose") {
+          this.store.appendPlanMessage(id, { text, ...planner });
+        } else {
+          this.store.appendReviewMessage(id, {
+            text,
+            phase: "after",
+            toolName: "consult_primary",
+            failed: true,
+            ...planner,
+          });
+        }
+      },
+      noteOutput: (text, startedAt) => {
+        if (this.store.get(id)) this.store.notePlanOutput(id, text, startedAt);
+      },
+      signal,
+      redact: (text) => redact(text, this.deps.secrets()),
+    };
+  }
+
   private async runSdk(id: string, queue: PromptQueue, signal: AbortSignal): Promise<void> {
     const session = this.store.require(id);
     // 这一轮实际运行工具循环的模型在启动时绑定；中途改会话配置只影响下一轮。
@@ -2369,6 +2544,13 @@ export class Runtime {
     ].filter(Boolean).join("\n\n");
     const mcpServers: Record<string, McpSdkServerConfigWithInstance> = {};
     if (sessionMemory) mcpServers[SESSION_MEMORY_SERVER_NAME] = sessionMemory.server(session);
+    // 执行模型可用就挂载主模型协作工具；是否真的允许调用由工具内部的 active() 决定
+    // （workflow 在启动 query 时可能还没设置，非 prl 时工具会直接返回错误）。
+    if (executorActive) {
+      mcpServers[PRIMARY_CONSULT_SERVER_NAME] = createPrimaryConsultServer(
+        this.primaryConsultDeps(id, abortController.signal),
+      );
+    }
     // 评审 hook 始终注册；是否真的调用主模型由当前 reviewLevel 和一个可用的
     // 执行模型决定，所以切换级别能立即对之后的动作生效，不需要重启 query。
     const reviewHookTimeout = Math.ceil(REVIEW_TIMEOUT_MS / 1000) + 30;

@@ -117,6 +117,14 @@ export interface ReviewMeta {
   toolName?: string;
   /** 动作失败时为 true；只用于执行后评审。 */
   failed?: boolean;
+  /** prl 主模型协作的单元评审：单元序号和标题。 */
+  unit?: { index: number; title: string };
+  /** prl 主模型协作的集成评审。 */
+  integration?: boolean;
+  /** prl 主模型协作的审核轮次，从 1 开始。 */
+  round?: number;
+  /** prl 主模型协作的审核结论；缺省表示普通动作评审。 */
+  verdict?: "pass" | "changes" | "unknown";
 }
 
 export interface TranscriptItem {

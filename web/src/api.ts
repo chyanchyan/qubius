@@ -342,7 +342,19 @@ export interface Transcript {
   providerId?: string;
   providerName?: string;
   /** 主模型评审的阶段和工具；普通回答/计划没有。 */
-  review?: { phase: "before" | "after"; toolName?: string; failed?: boolean };
+  review?: {
+    phase: "before" | "after";
+    toolName?: string;
+    failed?: boolean;
+    /** prl 主模型协作的单元评审：单元序号和标题。 */
+    unit?: { index: number; title: string };
+    /** prl 主模型协作的集成评审。 */
+    integration?: boolean;
+    /** 审核轮次，从 1 开始。 */
+    round?: number;
+    /** 审核结论；缺省表示普通动作评审。 */
+    verdict?: "pass" | "changes" | "unknown";
+  };
 }
 
 /** 一条已经提交、尚未被 agent 取走的排队消息。 */
