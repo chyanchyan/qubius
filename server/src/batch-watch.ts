@@ -1063,7 +1063,7 @@ export async function handleBatchWatchRoutes(ctx: FeatureContext): Promise<Featu
         if (!provider) throw new BatchWatchError(400, "先选择一套审核模型的接口配置");
         // 监听的整合审核会新建普通对话；纯文本接口不能作为这里的审核模型。
         if (isTextOnlyProviderKind(providerKind(provider))) {
-          throw new BatchWatchError(400, "监听的整合审核需要能调用工具的接口；agy / cursor 等纯文本接口不能作为审核模型");
+          throw new BatchWatchError(400, "监听的整合审核需要能调用工具的接口；agy 等纯文本接口不能作为审核模型");
         }
         const model = typeof body.model === "string" ? body.model.trim() : "";
         if (!provider.models.includes(model)) throw new BatchWatchError(400, "审核模型不在这套配置里");

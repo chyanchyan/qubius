@@ -5,6 +5,7 @@ import { writeFileAtomic } from "./atomic-file.js";
 import { DEFAULT_LIMITS, LIMIT_RULES, type LimitsConfig } from "./config.js";
 import {
   isEffort,
+  isLocalCliProviderKind,
   isProviderKind,
   isTextOnlyProviderKind,
   type Effort,
@@ -516,7 +517,7 @@ export function readRoleTeam(value: unknown, providers: ProviderConfig[]): RoleT
     const provider = providers.find((item) => item.id === providerId);
     if (!provider) throw new Error(`${field.label}的接口不存在：${providerId}`);
     if (field.key === "executor" && isTextOnlyProviderKind(providerKind(provider))) {
-      throw new Error("执行模型暂不支持纯文本接口（agy / cursor），请换成其它接口");
+      throw new Error("执行模型暂不支持纯文本接口（agy），请换成其它接口");
     }
     const model = typeof binding.model === "string" ? binding.model.trim() : "";
     if (!model || !provider.models.includes(model)) {
@@ -602,7 +603,7 @@ function readSavedProvider(value: unknown, tolerantPricing = false): ProviderCon
   if (typeof record.id !== "string" || !record.id.trim()) throw new Error("接口配置缺少 id");
   if (typeof record.name !== "string" || !record.name.trim()) throw new Error("接口配置缺少名称");
   const kind = readProviderKind(record.kind);
-  if (typeof record.baseUrl !== "string" || (!record.baseUrl.trim() && !isTextOnlyProviderKind(kind))) {
+  if (typeof record.baseUrl !== "string" || (!record.baseUrl.trim() && !isLocalCliProviderKind(kind))) {
     throw new Error("接口配置缺少地址");
   }
   if (typeof record.apiKey !== "string" && kind !== "cursor") throw new Error("接口配置缺少密钥");
@@ -627,7 +628,7 @@ function readSavedProvider(value: unknown, tolerantPricing = false): ProviderCon
     id: record.id.trim(),
     name: record.name.trim(),
     kind,
-    baseUrl: isTextOnlyProviderKind(kind) ? "" : record.baseUrl.trim(),
+    baseUrl: isLocalCliProviderKind(kind) ? "" : record.baseUrl.trim(),
     apiKey: kind === "agy"
       ? ""
       : kind === "cursor"
@@ -658,7 +659,7 @@ function readProviderList(value: unknown, current: ProviderConfig[]): ProviderCo
     names.add(name);
     const kind = readProviderKind(record.kind);
     // agy 不需要地址和密钥；cursor 不需要地址、密钥可选。模型 ID 仍手填。
-    const baseUrl = isTextOnlyProviderKind(kind) ? "" : normalizeBaseUrl(record.baseUrl);
+    const baseUrl = isLocalCliProviderKind(kind) ? "" : normalizeBaseUrl(record.baseUrl);
     const models = readModels(record.models);
     const requestedId = typeof record.id === "string" ? record.id.trim() : "";
     const existing = requestedId ? current.find((provider) => provider.id === requestedId) : undefined;

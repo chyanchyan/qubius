@@ -2309,9 +2309,12 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
        下面「主模型评审」的逐动作级别不生效，需要在这里提示，避免误导。
        工作流按实际生效的取值判断：正文末尾的 token 优先于下拉。 */
     const effectiveWorkflow = detectWorkflowSkill(prompt) ?? workflowMode;
+    // cursor 执行模型没有 consult_primary，prl 会退化为普通计划 + 执行，
+    // 不能再按「主模型节点评审」提示。
     const prlConsult = effectiveWorkflow === "prl" && Boolean(
       executorProvider
       && !isTextOnlyProviderKind(executorProvider.kind)
+      && executorProvider.kind !== "cursor"
       && executorModel,
     );
     return (
@@ -2372,15 +2375,17 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
               onChange={setExecutorModel}
             />
           )}
-          <ChipSelect
-            ariaLabel="主模型评审"
-            title={prlConsult
-              ? "prl 模式下由主模型按单元和集成节点评审，这里的逐动作评审不生效"
-              : "主模型在执行过程中评审动作；只给建议，不会阻止工具执行（需要执行模型）"}
-            value={reviewLevel}
-            options={REVIEW_OPTIONS}
-            onChange={(next) => setReviewLevel(next as ReviewLevel)}
-          />
+          {executorProvider?.kind !== "cursor" && (
+            <ChipSelect
+              ariaLabel="主模型评审"
+              title={prlConsult
+                ? "prl 模式下由主模型按单元和集成节点评审，这里的逐动作评审不生效"
+                : "主模型在执行过程中评审动作；只给建议，不会阻止工具执行（需要执行模型）"}
+              value={reviewLevel}
+              options={REVIEW_OPTIONS}
+              onChange={(next) => setReviewLevel(next as ReviewLevel)}
+            />
+          )}
           {mainNeedsExecutor && !executorReady && (
             <span className="config-warning" role="status">主模型是纯文本问答模型，必须选择执行模型</span>
           )}
@@ -2416,15 +2421,15 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
                 disabled: !executorProviderId,
                 onChange: setExecutorModel,
               },
-              {
+              ...(executorProvider?.kind === "cursor" ? [] : [{
                 label: "主模型评审",
                 value: reviewLevel,
                 options: REVIEW_OPTIONS,
                 hint: prlConsult
                   ? "prl 模式下由主模型按单元和集成节点评审，这里的逐动作评审不生效"
                   : undefined,
-                onChange: (next) => setReviewLevel(next as ReviewLevel),
-              },
+                onChange: (next: string) => setReviewLevel(next as ReviewLevel),
+              }]),
               {
                 label: "授权",
                 value: project?.permission ?? "",
@@ -3771,10 +3776,12 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
       && !workflowMode
       && session.workflow?.skill === "prl"
       && !session.workflow.endedAt;
+    // cursor 执行模型没有 consult_primary，prl 会退化为普通计划 + 执行。
     const prlConsult = (effectiveWorkflow === "prl" || runningPrl) && Boolean(
       executor
       && executorProvider
-      && !isTextOnlyProviderKind(executorProvider.kind),
+      && !isTextOnlyProviderKind(executorProvider.kind)
+      && executorProvider.kind !== "cursor",
     );
     const executorProviderOptions: Array<{ value: string; label: string }> = [
       { value: "", label: "无（主模型执行）" },
@@ -3878,15 +3885,17 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
               onChange={changeExecutorModel}
             />
           )}
-          <ChipSelect
-            ariaLabel="主模型评审"
-            title={prlConsult
-              ? "prl 模式下由主模型按单元和集成节点评审，这里的逐动作评审不生效"
-              : "主模型在执行过程中评审动作；只给建议，不会阻止工具执行（需要执行模型）"}
-            value={session.reviewLevel ?? "off"}
-            options={REVIEW_OPTIONS}
-            onChange={(next) => void onReviewLevelChange(next as ReviewLevel)}
-          />
+          {executorProvider?.kind !== "cursor" && (
+            <ChipSelect
+              ariaLabel="主模型评审"
+              title={prlConsult
+                ? "prl 模式下由主模型按单元和集成节点评审，这里的逐动作评审不生效"
+                : "主模型在执行过程中评审动作；只给建议，不会阻止工具执行（需要执行模型）"}
+              value={session.reviewLevel ?? "off"}
+              options={REVIEW_OPTIONS}
+              onChange={(next) => void onReviewLevelChange(next as ReviewLevel)}
+            />
+          )}
           {!executorReady && (
             <span className="config-warning" role="status">主模型是纯文本问答模型，必须选择执行模型</span>
           )}
@@ -3921,15 +3930,15 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
                 disabled: !executor,
                 onChange: changeExecutorModel,
               },
-              {
+              ...(executorProvider?.kind === "cursor" ? [] : [{
                 label: "主模型评审",
                 value: session.reviewLevel ?? "off",
                 options: REVIEW_OPTIONS,
                 hint: prlConsult
                   ? "prl 模式下由主模型按单元和集成节点评审，这里的逐动作评审不生效"
                   : undefined,
-                onChange: (next) => void onReviewLevelChange(next as ReviewLevel),
-              },
+                onChange: (next: string) => void onReviewLevelChange(next as ReviewLevel),
+              }]),
               {
                 label: "授权",
                 value: permission || "",

@@ -2536,6 +2536,23 @@ test("derivePhase：角色团队配置阶段返回 setup", () => {
   assert.equal(derivePhase(state), "running");
 });
 
+test("cursor_usage：无正文的 cursor 回合把用量补到最近一条助手正文", () => {
+  let state = blank();
+  state = applySdkMessage(state, {
+    type: "assistant",
+    uuid: "a1",
+    timestamp: "2026-01-01T00:00:00.000Z",
+    message: { role: "assistant", content: [{ type: "text", text: "改完了" }] },
+  });
+  state = applySdkMessage(state, {
+    type: "system",
+    subtype: "cursor_usage",
+    usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 2, cache_creation_input_tokens: 0 },
+  });
+  const assistant = state.messages.find((item) => item.role === "assistant");
+  assert.deepEqual(assistant?.usage, { input: 10, output: 5, cacheRead: 2, cacheWrite: 0 });
+});
+
 test("detectWorkflowSkill：识别 prl-role，且优先于 prl", () => {
   assert.equal(detectWorkflowSkill("用角色团队 prl-role"), "prl-role");
   assert.equal(detectWorkflowSkill("用角色团队 PRL-ROLE。"), "prl-role");

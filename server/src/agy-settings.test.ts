@@ -107,10 +107,9 @@ test("readRoleTeam：executor 绑定纯文本接口报错，另外三个角色�
     }), providers),
     /执行模型暂不支持纯文本接口/,
   );
-  assert.throws(
-    () => readRoleTeam(team({
-      executor: { providerId: "cursor1", providerName: "Cursor", model: "gpt-5", effort: "high" },
-    }), providers),
-    /执行模型暂不支持纯文本接口/,
-  );
+  // cursor 可以像普通模型一样作为执行角色。
+  const cursorExecutor = readRoleTeam(team({
+    executor: { providerId: "cursor1", providerName: "Cursor", model: "gpt-5", effort: "high" },
+  }), providers);
+  assert.equal(cursorExecutor.executor.providerId, "cursor1");
 });

@@ -15,6 +15,7 @@ import {
   EFFORTS,
   getCursorLoginStatus,
   getSettings,
+  isLocalCliProviderKind,
   isTextOnlyProviderKind,
   LIMIT_RANGES,
   MAX_CONCURRENT_MAX,
@@ -54,7 +55,7 @@ type SettingsTab = "models" | "login" | "other";
 
 const SETTINGS_TABS: Array<{ id: SettingsTab; label: string }> = [
   { id: "models", label: "模型配置" },
-  { id: "login", label: "问答模型登录" },
+  { id: "login", label: "本机 CLI 登录" },
   { id: "other", label: "其他" },
 ];
 
@@ -234,7 +235,7 @@ function roleProviderOptions(
     options.unshift({
       id: current.providerId,
       label: textOnlyExecutor
-        ? "agy / cursor 不支持执行角色（不可用）"
+        ? "agy 不支持执行角色（不可用）"
         : `${current.providerName.trim() || "已删除的接口"}（不可用）`,
       models: current.model ? [current.model] : [],
     });
@@ -298,7 +299,7 @@ function validateRoleTeam(team: RoleTeam, providers: EditableProvider[]): string
       return `${field.label}的模型「${model}」不在「${provider.name.trim() || "未命名配置"}」里，请重新选择。`;
     }
     if (field.key === "executor" && isTextOnlyProviderKind(provider.kind)) {
-      return "执行模型暂不支持纯文本接口（agy / cursor），请换成其它接口。";
+      return "执行模型暂不支持纯文本接口（agy），请换成其它接口。";
     }
     if (!EFFORTS.includes(binding.effort)) {
       return `${field.label}的 effort 无效，请重新选择。`;
@@ -638,7 +639,7 @@ export function SettingsPage() {
     // 浏览器无法聚焦隐藏控件，只会静默中止提交。这里显式校验并展开卡片。
     const invalidIndex = providers.findIndex(
       (provider) => !provider.name.trim()
-        || (!isTextOnlyProviderKind(provider.kind) && !provider.baseUrl.trim()),
+        || (!isLocalCliProviderKind(provider.kind) && !provider.baseUrl.trim()),
     );
     if (invalidIndex !== -1) {
       const provider = providers[invalidIndex];
@@ -1058,7 +1059,7 @@ export function SettingsPage() {
                 <option value="cursor">Cursor（cursor-agent）</option>
               </select>
             </label>
-            {!isTextOnlyProviderKind(provider.kind) && (
+            {!isLocalCliProviderKind(provider.kind) && (
               <>
                 <label className="field">
                   地址
@@ -1179,7 +1180,7 @@ export function SettingsPage() {
                   : provider.kind === "agy"
                     ? "先在下方「Antigravity（agy）登录」里登录；模型 ID 以 agy 中可用的为准。agy 可作为普通对话的主模型（此时必须再选一个执行模型），也可用于 prl-role 只读角色和多模型讨论；它本身不能调用工具，不能作为执行模型。"
                     : provider.kind === "cursor"
-                      ? "本机 cursor-agent 的模型 ID。可以在下方「Cursor 登录」里登录，或填 Cursor API key（这里或服务环境变量 CURSOR_API_KEY）；cursor 可作为普通对话的主模型（此时必须再选一个执行模型），也可用于 prl-role 只读角色和多模型讨论；它本身不能调用工具，不能作为执行模型。"
+                      ? "本机 cursor-agent 的模型 ID。可以在下方「Cursor 登录」里登录，或填 Cursor API key（这里或服务环境变量 CURSOR_API_KEY）；cursor 可以像普通模型一样作为主模型或执行模型，在自己的会话工作区里读写文件、执行命令，也可用于 prl-role 只读角色和多模型讨论。"
                       : "模型名会原样传给接口。"}
               </p>
             </div>
@@ -1206,7 +1207,7 @@ export function SettingsPage() {
               </div>
             </div>
             <div className="actions settings-provider-actions">
-              {!isTextOnlyProviderKind(provider.kind) && (
+              {!isLocalCliProviderKind(provider.kind) && (
                 <>
                   <button
                     type="button"
@@ -1234,7 +1235,7 @@ export function SettingsPage() {
                 删除
               </button>
             </div>
-            {!isTextOnlyProviderKind(provider.kind) && (
+            {!isLocalCliProviderKind(provider.kind) && (
               <p className="muted">
                 「查询余额」目前支持 DeepSeek，使用的是已保存的密钥；Gemini 没有余额查询接口，账单请到 Google AI Studio 或 Google Cloud 控制台查看。
               </p>

@@ -61,13 +61,23 @@ async function startHarness(): Promise<Harness> {
   const settings = {
     current: {
       effort: "high" as Effort,
-      providers: [{
-        id: "prov1",
-        name: "测试接口",
-        baseUrl: "http://127.0.0.1:9",
-        apiKey: "sk-rewind-secret",
-        models: ["model-x"],
-      }],
+      providers: [
+        {
+          id: "prov1",
+          name: "测试接口",
+          baseUrl: "http://127.0.0.1:9",
+          apiKey: "sk-rewind-secret",
+          models: ["model-x"],
+        },
+        {
+          id: "cursor1",
+          name: "Cursor",
+          kind: "cursor" as const,
+          baseUrl: "",
+          apiKey: "",
+          models: ["gpt-5"],
+        },
+      ],
       maxConcurrent: 4,
     } satisfies StoredSettings,
   };
@@ -145,12 +155,14 @@ async function createSession(
   projectId: string,
   prompt: string,
   images?: Array<Record<string, unknown>>,
+  providerId = "prov1",
 ): Promise<SessionView> {
+  const model = providerId === "cursor1" ? "gpt-5" : "model-x";
   const { status, data } = await call<{ session: SessionView }>(
     harness,
     "POST",
     `/api/projects/${projectId}/sessions`,
-    { prompt, providerId: "prov1", model: "model-x", effort: "high", ...(images ? { images } : {}) },
+    { prompt, providerId, model, effort: "high", ...(images ? { images } : {}) },
   );
   assert.equal(status, 201);
   return data.session;
@@ -225,6 +237,41 @@ test("GET 标记可回滚消息；回滚第二条只保留第一轮", async () =
     assert.equal(rewind.data.session.phase, "completed");
     assert.deepEqual(userMessages(rewind.data.session).map((item) => item.text), ["第一条"]);
     assert.equal(userMessages(rewind.data.session)[0]?.rewindable, true);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("cursor 会话回滚只截断对话，分叉不依赖 SDK transcript", async () => {
+  const harness = await startHarness();
+  try {
+    const created = await createSession(harness, "p1", "第一条", undefined, "cursor1");
+    const id = created.id;
+    await waitSettled(harness, id);
+    const sent = await call(harness, "POST", `/api/sessions/${id}/messages`, { prompt: "第二条" });
+    assert.equal(sent.status, 200);
+    const settled = await waitSettled(harness, id);
+    const users = userMessages(settled);
+    assert.deepEqual(users.map((item) => item.text), ["第一条", "第二条"]);
+
+    const rewind = await call<{ session: SessionView }>(
+      harness,
+      "POST",
+      `/api/sessions/${id}/rewind`,
+      { messageId: users[1]?.id },
+    );
+    assert.equal(rewind.status, 200);
+    assert.deepEqual(userMessages(rewind.data.session).map((item) => item.text), ["第一条"]);
+
+    const first = userMessages(rewind.data.session)[0]!;
+    const fork = await call<{ session: SessionView }>(
+      harness,
+      "POST",
+      `/api/sessions/${id}/fork`,
+      { messageId: first.id },
+    );
+    assert.equal(fork.status, 201);
+    assert.deepEqual(userMessages(fork.data.session).map((item) => item.text), ["第一条"]);
   } finally {
     await harness.close();
   }

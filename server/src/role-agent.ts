@@ -7,6 +7,7 @@ import {
 } from "@anthropic-ai/claude-agent-sdk";
 import { callAgyText, type AgyTextDeps } from "./agy.js";
 import { callCursorText, type CursorTextDeps } from "./cursor.js";
+import { runCursorAgentTurn, type CursorAgentDeps } from "./cursor-agent.js";
 import { claudeConnection, claudeEnv } from "./endpoint.js";
 import type { PermissionLevel } from "./permissions.js";
 import { resultText } from "./session-title.js";
@@ -23,7 +24,7 @@ import type { ProviderKind, RoleBinding, RoleKind, TokenUsage } from "./types.js
 export interface RoleAgentProgress {
   /** 最近一次工具调用名；用于界面显示「执行中 · Edit」。 */
   toolName?: string;
-  /** 无工具实现（agy / cursor）的进行中说明，例如「调用 agy 中」。 */
+  /** 无工具实现（agy / cursor 只读角色）的进行中说明，例如「调用 agy 中」。 */
   message?: string;
 }
 
@@ -274,7 +275,7 @@ export function createSdkRoleAgent(deps: RoleAgentDeps): RoleAgent {
 
 /**
  * 用本机 agy 完成一次只读角色调用：只支持编排、子审核、集成审核三个纯文本
- * 角色。执行者要改文件和跑命令，本版不接 agy / cursor，由分派器在更早的入口拒绝。
+ * 角色。执行者要改文件和跑命令，本版不接 agy，由分派器在更早的入口拒绝。
  */
 export function createAgyRoleAgent(deps: AgyTextDeps = {}): RoleAgent {
   return async (request) => {
@@ -294,9 +295,49 @@ export function createAgyRoleAgent(deps: AgyTextDeps = {}): RoleAgent {
   };
 }
 
-/** 用本机 Cursor CLI 完成一次只读角色调用；执行角色同样不接。 */
-export function createCursorRoleAgent(deps: CursorTextDeps = {}): RoleAgent {
+/**
+ * 用本机 Cursor CLI 完成一次角色调用。
+ *
+ * 编排/审核是只读角色，沿用纯文本的 callCursorText；执行角色需要在工作区里
+ * 真正改文件、跑命令，走 cursor-agent 的 agent 模式（runCursorAgentTurn）。
+ */
+export function createCursorRoleAgent(
+  deps: CursorTextDeps = {},
+  agentDeps: CursorAgentDeps = {},
+  apiKey?: string,
+): RoleAgent {
   return async (request) => {
+    if (request.role === "executor") {
+      request.onProgress?.({ message: "调用 cursor-agent 执行中" });
+      const prompt = request.systemPrompt.trim()
+        ? `${request.systemPrompt.trim()}\n\n${request.prompt}`
+        : request.prompt;
+      const tools: string[] = [];
+      const result = await runCursorAgentTurn(agentDeps, {
+        cwd: request.cwd,
+        model: request.binding.model,
+        prompt,
+        ...(apiKey !== undefined ? { apiKey } : {}),
+        force: request.permissionMode === "bypassPermissions" || request.permissionMode === "auto",
+        plan: request.permissionMode === "plan",
+        timeoutMs: request.timeoutMs ?? ROLE_AGENT_TIMEOUT_MS,
+        signal: request.signal,
+        onEvent: (event) => {
+          if (event.kind === "tool-start") {
+            if (!tools.includes(event.name)) tools.push(event.name);
+            request.onProgress?.({ toolName: event.name });
+          }
+        },
+      });
+      if (result.aborted) throw new Error("已停止");
+      if (result.error) throw new Error(`cursor-agent 调用失败：${result.error}`);
+      return {
+        // 只改了文件、没有输出总结时不要让 prl-role 把整个单元判成失败。
+        text: result.text.trim() || "（cursor-agent 已完成本单元，未输出文字总结。）",
+        tools: tools.length > 0 ? tools : result.toolNames,
+        ...(result.usage ? { usage: result.usage } : {}),
+      };
+    }
     request.onProgress?.({ message: "调用 cursor-agent 中" });
     const result = await callCursorText(deps, {
       model: request.binding.model,
@@ -304,6 +345,7 @@ export function createCursorRoleAgent(deps: CursorTextDeps = {}): RoleAgent {
       prompt: request.prompt,
       timeoutMs: request.timeoutMs ?? ROLE_AGENT_TIMEOUT_MS,
       signal: request.signal,
+      ...(apiKey !== undefined ? { apiKey } : {}),
     });
     return {
       text: result.text,
@@ -321,11 +363,16 @@ export interface RoleAgentDispatcherDeps {
   agy?: AgyTextDeps;
   /** 便于测试注入假 runner/findCursor；缺省用真实 Cursor CLI。 */
   cursor?: CursorTextDeps;
+  /** cursor 执行角色的 agent runner；缺省用真实 cursor-agent。 */
+  cursorAgent?: CursorAgentDeps;
+  /** 接口保存的 API key；cursor 作为只读/执行角色时使用（空串表示走本机登录）。 */
+  providerApiKey?: (providerId: string) => string | undefined;
 }
 
 /**
  * prl-role 角色调用的分派器：按 binding.providerId 的 provider kind 选择实现。
- * agy / cursor 走 CLI；其它 provider 走现有 Claude Agent SDK 实现。
+ * agy 走纯文本 CLI；cursor 的只读角色走纯文本 CLI、执行角色走 agent 模式；
+ * 其它 provider 走现有 Claude Agent SDK 实现。
  */
 export function createRoleAgentDispatcher(deps: RoleAgentDispatcherDeps): RoleAgent {
   return async (request) => {
@@ -336,8 +383,11 @@ export function createRoleAgentDispatcher(deps: RoleAgentDispatcherDeps): RoleAg
       return createAgyRoleAgent(deps.agy ?? {})(request);
     }
     if ((provider.kind ?? "anthropic") === "cursor") {
-      if (request.role === "executor") throw new Error("执行角色暂不支持 cursor 接口");
-      return createCursorRoleAgent(deps.cursor ?? {})(request);
+      return createCursorRoleAgent(
+        deps.cursor ?? {},
+        deps.cursorAgent ?? {},
+        deps.providerApiKey?.(request.binding.providerId),
+      )(request);
     }
     return createSdkRoleAgent({ credential: deps.credential })(request);
   };

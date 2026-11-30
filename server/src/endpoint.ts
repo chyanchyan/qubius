@@ -93,17 +93,26 @@ function isSecretEnv(name: string, value: string): boolean {
   return CREDENTIAL_URL.test(value);
 }
 
-export function claudeEnv(
-  base: NodeJS.ProcessEnv,
-  apiKey: string,
-  connection: ClaudeConnection,
-): NodeJS.ProcessEnv {
+/**
+ * 过滤子进程环境里的密钥类变量（和 Claude Agent SDK 子进程同一套规则）。
+ * 用于会把环境继承给模型驱动的 shell 命令的本机 CLI 进程。
+ */
+export function sanitizeChildEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const filtered: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(base)) {
     if (value === undefined) continue;
     if (isSecretEnv(name, value)) continue;
     filtered[name] = value;
   }
+  return filtered;
+}
+
+export function claudeEnv(
+  base: NodeJS.ProcessEnv,
+  apiKey: string,
+  connection: ClaudeConnection,
+): NodeJS.ProcessEnv {
+  const filtered = sanitizeChildEnv(base);
   // 代理变量原样继承：出站路由由机器/部署环境统一决定（例如 HTTPS_PROXY 指向
   // 本机的代理路由），qubius 不按接口、白名单或会话进程改写。
   return {

@@ -1,4 +1,6 @@
 import { query, type Options, type Query } from "@anthropic-ai/claude-agent-sdk";
+import { callAgyText, type AgyTextDeps } from "./agy.js";
+import { callCursorText, type CursorTextDeps } from "./cursor.js";
 import { claudeConnection, claudeEnv } from "./endpoint.js";
 import { clip } from "./status.js";
 import { isTextOnlyProviderKind, type ProviderKind, type SessionCore } from "./types.js";
@@ -150,13 +152,51 @@ export function resultText(message: {
 }
 
 /**
- * 用 SDK 起一个一次性 agent 来总结标题：和主对话走同一套接口配置/鉴权，
- * 但不加载项目设置、不启用内置工具、不落盘 session。
+ * 起一个一次性调用来总结标题：和主对话走同一套接口配置/鉴权。
+ * anthropic / gemini 用 SDK（不加载项目设置、不启用内置工具、不落盘 session）；
+ * agy / cursor 走本机 CLI 的纯文本调用，避免 cursor 执行会话没有密钥时总结失败。
  */
 export function createSdkTitleSummarizer(deps: {
   credential: (providerId: string) => { apiKey: string; baseUrl: string };
+  providerKindOf?: (providerId: string) => ProviderKind;
+  cursorApiKey?: (providerId: string) => string | undefined;
+  agy?: AgyTextDeps;
+  cursor?: CursorTextDeps;
 }): TitleSummarizer {
   return async (input) => {
+    const kind = deps.providerKindOf?.(input.providerId);
+    if (kind === "agy" || kind === "cursor") {
+      const abort = new AbortController();
+      const timer = setTimeout(() => abort.abort(), TITLE_TIMEOUT_MS);
+      timer.unref();
+      const onAbort = () => abort.abort();
+      if (input.signal) {
+        if (input.signal.aborted) abort.abort();
+        else input.signal.addEventListener("abort", onAbort, { once: true });
+      }
+      try {
+        const result = kind === "agy"
+          ? await callAgyText(deps.agy ?? {}, {
+            model: input.model,
+            systemPrompt: TITLE_SYSTEM_PROMPT,
+            prompt: titlePrompt(input),
+            timeoutMs: TITLE_TIMEOUT_MS,
+            signal: abort.signal,
+          })
+          : await callCursorText(deps.cursor ?? {}, {
+            model: input.model,
+            systemPrompt: TITLE_SYSTEM_PROMPT,
+            prompt: titlePrompt(input),
+            timeoutMs: TITLE_TIMEOUT_MS,
+            signal: abort.signal,
+            ...(deps.cursorApiKey ? { apiKey: deps.cursorApiKey(input.providerId) ?? "" } : {}),
+          });
+        return result.text;
+      } finally {
+        clearTimeout(timer);
+        input.signal?.removeEventListener("abort", onAbort);
+      }
+    }
     const { apiKey, baseUrl } = deps.credential(input.providerId);
     const connection = claudeConnection(baseUrl, input.model);
     const abort = new AbortController();

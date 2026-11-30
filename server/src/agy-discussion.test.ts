@@ -7,6 +7,7 @@ import {
   DISCUSSION_KIND_LABEL,
   type DiscussantRequest,
 } from "./discussion.js";
+import type { CursorRunInput, CursorRunResult } from "./cursor.js";
 import type { DiscussionKind, DiscussionParticipant, ProviderKind } from "./types.js";
 
 function participant(providerId: string, model: string, overrides: Partial<DiscussionParticipant> = {}): DiscussionParticipant {
@@ -61,14 +62,40 @@ function providerById(kind: ProviderKind) {
 function dispatcher(overrides: {
   kind?: ProviderKind;
   runner?: AgyRunner;
+  cursorRunner?: (input: CursorRunInput) => Promise<CursorRunResult>;
+  providerApiKey?: (providerId: string) => string | undefined;
   credential?: () => { apiKey: string; baseUrl: string };
 } = {}) {
   return createDiscussantDispatcher({
     providerById: providerById(overrides.kind ?? "agy"),
     credential: overrides.credential ?? (() => ({ apiKey: "sk", baseUrl: "https://example.test" })),
+    ...(overrides.providerApiKey ? { providerApiKey: overrides.providerApiKey } : {}),
     ...(overrides.runner ? { agy: { runner: overrides.runner, findAgy: () => "/opt/agy" } } : {}),
+    ...(overrides.cursorRunner
+      ? { cursor: { findCursor: () => "/usr/bin/cursor-agent", runner: overrides.cursorRunner } }
+      : {}),
   });
 }
+
+test("分派器：cursor 参与者使用设置里保存的 API key", async () => {
+  let env: NodeJS.ProcessEnv | undefined;
+  const agent = dispatcher({
+    kind: "cursor",
+    providerApiKey: () => "saved-cursor-key",
+    cursorRunner: async (input) => {
+      env = input.env;
+      return {
+        stdout: `${JSON.stringify({ type: "result", result: "回答" })}\n`,
+        stderr: "",
+        exitCode: 0,
+        timedOut: false,
+        aborted: false,
+      };
+    },
+  });
+  assert.equal(await agent(request()), "回答");
+  assert.equal(env?.CURSOR_API_KEY, "saved-cursor-key");
+});
 
 test("分派器：agy 参与者走 CLI，非 agy 参与者走 SDK", async () => {
   let captured: AgyRunInput | undefined;

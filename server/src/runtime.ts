@@ -50,6 +50,12 @@ import {
   shouldReviewAction,
 } from "./review.js";
 import { claudeConnection, claudeEnv } from "./endpoint.js";
+import {
+  runCursorAgentTurn,
+  type CursorAgentDeps,
+  type CursorAgentEvent,
+  type CursorAgentTurnResult,
+} from "./cursor-agent.js";
 import { decideTool, denyMessage, type PermissionLevel } from "./permissions.js";
 import {
   formatRoleDiff,
@@ -86,6 +92,7 @@ import { entriesFromSdkMessages, recoverForkPoints } from "./session-rewind.js";
 import { capMessageText, clip, detectWorkflowSkill, isActivePhase, isAgentActive, type SdkMessage } from "./status.js";
 import type { Store } from "./store.js";
 import {
+  isLocalCliProviderKind,
   isTextOnlyProviderKind,
   type DiscussionKind,
   type DiscussionParticipant,
@@ -100,6 +107,7 @@ import {
   type RoleBinding,
   type RoleTeam,
   type SessionCore,
+  type TokenUsage,
   type TranscriptItem,
   type WorkflowSkill,
 } from "./types.js";
@@ -438,6 +446,38 @@ function plannerContext(
     && Boolean(item.text.trim())
   ));
   return discussionContext(eligible);
+}
+
+/** 取出队列消息里的文本块；图片只留一句说明（cursor-agent 的 -p 只收文本）。 */
+function cursorPromptText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const block of content) {
+    if (!block || typeof block !== "object") continue;
+    const item = block as { type?: unknown; text?: unknown };
+    if (item.type === "text" && typeof item.text === "string") {
+      parts.push(item.text);
+    } else if (item.type === "image") {
+      parts.push("（用户随消息附带了图片；cursor-agent 无头模式无法读取图片，请按文字说明处理。）");
+    }
+  }
+  return parts.filter(Boolean).join("\n\n");
+}
+
+/** TokenUsage 转成对话记录里的 snake_case 用量。 */
+function cursorRawUsage(usage: TokenUsage): {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_input_tokens: number;
+  cache_creation_input_tokens: number;
+} {
+  return {
+    input_tokens: usage.input,
+    output_tokens: usage.output,
+    cache_read_input_tokens: usage.cacheRead,
+    cache_creation_input_tokens: usage.cacheWrite,
+  };
 }
 
 /** 只读角色（探索、子审核、集成审核）的工具授权：沿用 plan 级别的判断。 */
@@ -860,8 +900,10 @@ export class Runtime {
       providerKindOf?: (providerId: string) => ProviderKind;
       /** 接口配置是否仍然存在；执行模型接口被删除后下一轮要重启 query。 */
       providerExists?: (providerId: string) => boolean;
-      /** 接口保存的 API key（可能为空）；cursor 主模型规划使用。 */
+      /** 接口保存的 API key（可能为空）；cursor 主模型规划和 cursor 执行使用。 */
       providerApiKey?: (providerId: string) => string | undefined;
+      /** cursor 执行模型的 runner/查找函数；测试可注入假实现，缺省用真实 CLI。 */
+      cursorAgent?: CursorAgentDeps;
     },
   ) {
     const minutes = deps.approvalTimeoutMinutes ?? DEFAULT_APPROVAL_TIMEOUT_MINUTES;
@@ -894,6 +936,12 @@ export class Runtime {
   private executorUsable(providerId: string | undefined): boolean {
     if (!providerId || !this.deps.providerExists?.(providerId)) return false;
     return !isTextOnlyProviderKind(this.deps.providerKindOf?.(providerId));
+  }
+
+  /** 这一轮实际执行工具循环的接口类型；cursor 需要单独的执行后端。 */
+  private executionKind(session: SessionCore): ProviderKind | undefined {
+    const execution = executionBinding(session, (providerId) => this.executorUsable(providerId));
+    return this.deps.providerKindOf?.(execution.providerId);
   }
 
   /** 当前 query 启动时的配置是否已经过期（模型/技能/记忆开关/执行模型可用性）。 */
@@ -1335,7 +1383,9 @@ export class Runtime {
 
           // 子审核：只读工具，审核当前工作区的改动。
           const subReviewerBinding = roleBindingFor(team, "sub-reviewer");
-          const subReviewerTextOnly = isTextOnlyProviderKind(
+          // cursor 的只读角色同样走空临时目录的纯文本调用（没有 Read/Grep/Glob），
+          // 所以这里把 agy / cursor 都按「无工具审核者」处理。
+          const subReviewerTextOnly = isLocalCliProviderKind(
             this.deps.providerKindOf?.(subReviewerBinding.providerId),
           );
           const baseDiff = formatRoleDiff(await diffSummary(session.cwd, session.git));
@@ -1424,7 +1474,7 @@ export class Runtime {
         verdict: item.verdict,
       }));
       const integrationBinding = roleBindingFor(team, "integration-reviewer");
-      const integrationTextOnly = isTextOnlyProviderKind(
+      const integrationTextOnly = isLocalCliProviderKind(
         this.deps.providerKindOf?.(integrationBinding.providerId),
       );
       const baseIntegrationDiff = formatRoleDiff(await diffSummary(session.cwd, session.git));
@@ -2347,6 +2397,8 @@ export class Runtime {
     try {
       if (!this.store.require(id).pending) this.store.beginTurn(id);
       if (this.deps.fake) await this.runFake(id, queue, abort.signal);
+      // cursor 执行模型走本机 cursor-agent 的 agent 模式，不走 Claude Agent SDK。
+      else if (this.executionKind(this.store.require(id)) === "cursor") await this.runCursor(id, queue, abort.signal);
       else await this.runSdk(id, queue, abort.signal);
       const session = this.store.get(id);
       if (abort.signal.aborted) this.markStopped(id);
@@ -2424,9 +2476,12 @@ export class Runtime {
     // 只有当前实际 workflow 仍是 prl 时才注入协作说明，和 consult_primary 的
     // active() 口径一致；用户在别的 workflow 进行中显式选 prl 时 setWorkflow
     // 会 defer，当前 workflow 仍是别的，此时不注入（consult_primary 也不可用）。
+    // cursor 执行模型没有 consult_primary 这个 MCP 工具，prl 的逐步咨询会落空；
+    // 这种情况下按普通执行处理，plan 仍由主模型给出。
     const prlActive = (skill === "prl" || skill === undefined)
       && session.workflow?.skill === "prl"
-      && !session.workflow.endedAt;
+      && !session.workflow.endedAt
+      && this.executionKind(session) !== "cursor";
     if (prlActive) {
       // 真正触发本轮的 prl 消息在消费时写入；prl 运行中的插话（skill undefined，
       // 同一 startedAt）不覆盖它，而是作为「同一轮补充要求」追加，让后续主模型
@@ -2834,6 +2889,203 @@ export class Runtime {
       signal,
       redact: (text) => redact(text, this.deps.secrets()),
     };
+  }
+
+  /**
+   * cursor 执行模型的一轮：逐条消费队列消息，在会话自己的工作目录里跑
+   * cursor-agent 的 agent 模式，把正文流、工具调用和最终结果翻译成对话记录。
+   *
+   * cursor 自己维护工具上下文和文件状态，qubius 只把这一轮的用户请求（含
+   * 主模型计划、工作流说明）连同此前的对话正文交给它，因此回滚/分叉后重开
+   * 的新一轮不会带着旧 cursor 会话的上下文。SDK 专属能力（确认面板、hooks
+   * 评审、文件检查点、会话记忆、consult_primary）不适用于 cursor 自己的
+   * 工具循环；项目权限只用于决定 --force / --mode plan。
+   */
+  private async runCursor(id: string, queue: PromptQueue, signal: AbortSignal): Promise<void> {
+    const session = this.store.require(id);
+    // 这一轮实际运行工具循环的模型在启动时绑定；中途改会话配置只影响下一轮。
+    const execution = executionBinding(session, (providerId) => this.executorUsable(providerId));
+    const runModel = execution.model;
+    const permission = this.deps.permission(session.projectId);
+    const apiKey = this.deps.providerApiKey?.(execution.providerId);
+    const abort = new AbortController();
+    const onAbort = () => abort.abort();
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+    const stamp = (): string => new Date().toISOString();
+    const apply = (message: SdkMessage): void => {
+      if (this.store.get(id)) this.store.apply(id, message, runModel, execution);
+    };
+    try {
+      for await (const message of queue.messages()) {
+        if (signal.aborted || this.releasing.has(id)) break;
+        const current = this.store.get(id);
+        if (!current) break;
+        // 插话/「现在发送」的消息不走 releaseNext，从这里补上本轮状态，
+        // 否则界面会在两条 cursor 调用之间闪一下「已完成」。
+        if (!current.turnActive) this.store.beginTurn(id);
+        const uuid = message.uuid;
+        // 用户回显写进 SDK 记录链，回滚/分叉依赖它；正文已由 recordPrompt 落库。
+        if (uuid) {
+          apply({
+            type: "user",
+            uuid,
+            parent_tool_use_id: null,
+            message: { role: "user", content: [{ type: "text", text: "" }] },
+          });
+        }
+        const latest = this.store.get(id);
+        if (!latest) break;
+        const transcriptId = uuid
+          ? latest.messages.find((item) => item.role === "user" && item.sdkUuid === uuid)?.id
+          : undefined;
+        const body = cursorPromptText(message.message.content).trim();
+        // 本轮主模型计划已经作为【主模型执行计划】拼在 body 里，历史上下文里
+        // 再带一遍会重复；只保留普通对话正文。
+        const context = plannerContext(
+          latest.messages.filter((item) => item.kind !== "plan"),
+          transcriptId,
+        );
+        const prompt = context ? `${context}\n\n---\n\n${body}` : body;
+
+        // 本轮已产生、还没写进对话记录的正文。工具调用前先落定，保证记录顺序是
+        // 正文 → 工具 → 正文；最后一截带上本轮的 token 用量。
+        let pendingText = "";
+        // 这一轮流式收到的全部正文（未 trim）；用来和 result 的完整回答对齐。
+        let streamedText = "";
+        let sawText = false;
+        const flushText = (usage?: TokenUsage): boolean => {
+          const text = pendingText.trim();
+          pendingText = "";
+          if (!text) return false;
+          apply({
+            type: "assistant",
+            uuid: randomUUID(),
+            timestamp: stamp(),
+            parent_tool_use_id: null,
+            message: {
+              role: "assistant",
+              content: [{ type: "text", text }],
+              ...(usage ? { usage: cursorRawUsage(usage) } : {}),
+            },
+          });
+          return true;
+        };
+        const onEvent = (event: CursorAgentEvent): void => {
+          if (event.kind === "text") {
+            if (!event.text) return;
+            sawText = true;
+            pendingText += event.text;
+            streamedText += event.text;
+            apply({
+              type: "stream_event",
+              parent_tool_use_id: null,
+              event: { type: "content_block_delta", delta: { type: "text_delta", text: event.text } },
+            });
+            return;
+          }
+          if (event.kind === "thinking") {
+            if (!event.text) return;
+            apply({
+              type: "stream_event",
+              parent_tool_use_id: null,
+              event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: event.text } },
+            });
+            return;
+          }
+          if (event.kind === "thinking-done") {
+            apply({ type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_stop" } });
+            return;
+          }
+          if (event.kind === "tool-start") {
+            flushText();
+            apply({
+              type: "assistant",
+              uuid: randomUUID(),
+              timestamp: stamp(),
+              parent_tool_use_id: null,
+              message: {
+                role: "assistant",
+                content: [{ type: "tool_use", id: event.id, name: event.name, input: event.input ?? {} }],
+              },
+            });
+            return;
+          }
+          // tool-end：把结果回填到对应的工具行。
+          apply({
+            type: "user",
+            timestamp: stamp(),
+            parent_tool_use_id: null,
+            message: {
+              role: "user",
+              content: [{
+                type: "tool_result",
+                tool_use_id: event.id,
+                content: event.output,
+                ...(event.ok ? {} : { is_error: true }),
+              }],
+            },
+          });
+        };
+
+        let result: CursorAgentTurnResult;
+        try {
+          result = await runCursorAgentTurn(this.deps.cursorAgent ?? {}, {
+            cwd: latest.cwd,
+            model: runModel,
+            prompt,
+            ...(apiKey !== undefined ? { apiKey } : {}),
+            force: permission === "bypassPermissions" || permission === "auto",
+            plan: permission === "plan",
+            signal: abort.signal,
+            onEvent,
+          });
+        } catch (error) {
+          // 已经有部分正文时先落定，别让停止/超时把已经显示的内容一起丢掉。
+          flushText();
+          throw error;
+        }
+        if (result.aborted || abort.signal.aborted) {
+          flushText();
+          throw new Error("已停止");
+        }
+        // 没有任何正文事件（例如旧版 CLI 不下发增量）时用 result 里的完整回答兜底；
+        // 流式内容只收到前半段时，把 result 里缺失的尾部补进最后一截正文。
+        const complete = result.text.trim();
+        const streamed = streamedText.trim();
+        if (!sawText) {
+          if (complete) pendingText = result.text;
+        } else if (
+          complete
+          && streamed
+          && complete.length > streamed.length
+          && complete.startsWith(streamed)
+        ) {
+          pendingText += complete.slice(streamed.length);
+        }
+        const flushed = flushText(result.usage);
+        if (result.usage && !flushed) {
+          // 这一轮以工具调用收尾、没有正文可挂用量：单独把用量补到最近一条
+          // 助手正文上，别让顶栏/统计漏算。
+          apply({ type: "system", subtype: "cursor_usage", usage: cursorRawUsage(result.usage) });
+        }
+        const resultMessage: SdkMessage = {
+          type: "result",
+          subtype: result.error ? "error" : "success",
+          ...(result.error ? { is_error: true, errors: [result.error] } : {}),
+          uuid: randomUUID(),
+          timestamp: stamp(),
+          parent_tool_use_id: null,
+        };
+        const applied = this.store.apply(id, resultMessage, runModel, execution);
+        const finished = applied && resultMessage.type === "result";
+        if (finished) this.maybeSummarizeTitle(id);
+        if (finished && queue.releaseNext() && this.store.get(id)) this.store.beginTurn(id);
+        this.releaseIdle();
+      }
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
   }
 
   private async runSdk(id: string, queue: PromptQueue, signal: AbortSignal): Promise<void> {

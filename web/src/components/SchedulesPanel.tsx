@@ -103,7 +103,7 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
       setSchedules(scheduleData.schedules);
       setSettings(settingsData);
       setForm((current) => {
-        // 定时任务建的是普通会话，不接纯文本接口（agy / cursor）。
+        // 定时任务建的是普通会话，不接纯文本接口（agy）。
         const available = settingsData.providers.filter((item) => !isTextOnlyProviderKind(item.kind));
         const provider = available.find((item) => item.id === current.providerId) ?? available[0];
         if (!provider) return current;

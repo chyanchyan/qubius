@@ -8,8 +8,9 @@ export type Effort = (typeof EFFORTS)[number];
 /**
  * 接口配置的协议类型：anthropic 是兼容 Anthropic Messages 的地址，
  * gemini 走服务内置的 Gemini 适配层，agy 走本机 Antigravity CLI 的无头模式，
- * cursor 走本机 Cursor CLI 的无头模式。agy / cursor 都只用于纯文本调用
- * （prl-role 只读角色、多模型讨论和普通对话主模型）。
+ * cursor 走本机 Cursor CLI 的无头模式。agy 只能做纯文本调用（prl-role
+ * 只读角色、多模型讨论、普通对话主模型规划）；cursor 既能在这些只读场景做
+ * 纯文本调用，也能作为普通模型在会话工作区里以 agent 模式读写文件和执行命令。
  * 老设置文件没有这个字段，按 anthropic 处理。
  */
 export const PROVIDER_KINDS = ["anthropic", "gemini", "agy", "cursor"] as const;
@@ -20,8 +21,16 @@ export function isProviderKind(value: unknown): value is ProviderKind {
   return typeof value === "string" && (PROVIDER_KINDS as readonly string[]).includes(value);
 }
 
-/** 只能做纯文本问答的接口类型（agy / cursor），不能当执行模型。 */
+/** 只能做纯文本问答的接口类型（agy），不能当执行模型。 */
 export function isTextOnlyProviderKind(kind: ProviderKind | undefined): boolean {
+  return kind === "agy";
+}
+
+/**
+ * 走本机 CLI、不需要地址（可选 API key）的接口类型（agy / cursor）。
+ * 用于设置页的地址/密钥校验，和执行能力无关。
+ */
+export function isLocalCliProviderKind(kind: ProviderKind | undefined): boolean {
   return kind === "agy" || kind === "cursor";
 }
 
@@ -438,9 +447,10 @@ export interface PendingRequest {
 }
 
 /**
- * 普通对话里的「执行模型」：主模型负责思考并给出计划，执行模型运行 SDK
- * 工具循环、调用工具、修改文件和执行命令。必须是能调用工具的接口；
- * agy / cursor 等纯文本接口只能当主模型，不能当执行模型。
+ * 普通对话里的「执行模型」：主模型负责思考并给出计划，执行模型运行工具
+ * 循环、调用工具、修改文件和执行命令。必须是能调用工具的接口；
+ * agy 等纯文本接口只能当主模型，不能当执行模型。cursor 走本机
+ * cursor-agent 的 agent 模式，可以正常执行。
  */
 export interface Executor {
   providerId: string;
@@ -489,8 +499,9 @@ export interface SessionCore {
   model: string;
   effort: Effort;
   /**
-   * 可选的执行模型；设置后由它运行 SDK 工具循环，主模型只负责规划。
-   * 主模型是纯文本接口（agy / cursor）时必填。
+   * 可选的执行模型；设置后由它运行工具循环，主模型只负责规划。
+   * 主模型是纯文本接口（agy）时必填。执行模型可以是 Anthropic 兼容 /
+   * Gemini 接口，也可以是本机 cursor-agent。
    */
   executor?: Executor;
   /** 主模型正在规划当前消息；规划结束后清除。 */

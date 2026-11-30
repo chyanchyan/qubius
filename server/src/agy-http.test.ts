@@ -220,24 +220,38 @@ test("createSession：agy 作为主模型时必须搭配执行模型", async () 
   }
 });
 
-test("createSession：cursor 作为主模型时必须搭配执行模型", async () => {
+test("createSession：cursor 作为普通模型不强制搭配执行模型", async () => {
   const harness = await startHarness();
   try {
-    const rejected = await post(`${harness.url}/api/projects/p1/sessions`, {
+    const accepted = await post(`${harness.url}/api/projects/p1/sessions`, {
       prompt: "你好",
       providerId: "cursor1",
       model: "gpt-5",
     });
-    assert.equal(rejected.status, 400);
-    assert.match(await rejected.text(), /必须选择一个执行模型|请先选择一个执行模型/);
+    assert.equal(accepted.status, 201);
+    const { session } = await accepted.json() as {
+      session: { providerId: string; executor?: { providerId: string } };
+    };
+    assert.equal(session.providerId, "cursor1");
+    assert.equal(session.executor, undefined);
 
-    const accepted = await post(`${harness.url}/api/projects/p1/sessions`, {
+    // 也可以显式选一个执行模型（包括 cursor 自己以外的接口）。
+    const withExecutor = await post(`${harness.url}/api/projects/p1/sessions`, {
       prompt: "你好",
       providerId: "cursor1",
       model: "gpt-5",
       executor: { providerId: "anthropic1", model: "sonnet" },
     });
-    assert.equal(accepted.status, 201);
+    assert.equal(withExecutor.status, 201);
+
+    // cursor 没有 API key（走本机登录）也能当执行模型。
+    const cursorExecutor = await post(`${harness.url}/api/projects/p1/sessions`, {
+      prompt: "你好",
+      providerId: "anthropic1",
+      model: "sonnet",
+      executor: { providerId: "cursor1", model: "gpt-5" },
+    });
+    assert.equal(cursorExecutor.status, 201);
   } finally {
     await harness.close();
   }
@@ -283,6 +297,45 @@ test("定时任务：provider 为 agy 被拒绝", async () => {
     });
     assert.equal(response.status, 400);
     assert.match(await response.text(), /需要能调用工具的接口/);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("定时任务：provider 为 cursor 可以创建", async () => {
+  const harness = await startHarness();
+  try {
+    const response = await post(`${harness.url}/api/projects/p1/schedules`, {
+      prompt: "每天运行",
+      providerId: "cursor1",
+      model: "gpt-5",
+      effort: "high",
+      intervalMinutes: 60,
+    });
+    assert.equal(response.status, 201);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("批量监听：审核模型为 cursor 可以创建", async () => {
+  const harness = await startHarness();
+  try {
+    const created = await post(`${harness.url}/api/projects/p1/sessions`, {
+      prompt: "待监听会话",
+      providerId: "anthropic1",
+      model: "sonnet",
+    });
+    assert.equal(created.status, 201);
+    const { session } = await created.json() as { session: { id: string } };
+    const response = await post(`${harness.url}/api/projects/p1/batch-watches`, {
+      sessionIds: [session.id],
+      providerId: "cursor1",
+      model: "gpt-5",
+      effort: "high",
+      actions: { commit: false, mergeMode: "none", push: false, deploy: false },
+    });
+    assert.equal(response.status, 201);
   } finally {
     await harness.close();
   }

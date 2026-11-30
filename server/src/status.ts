@@ -411,6 +411,7 @@ export function applySdkMessage(
       message.type === "stream_event"
       || message.type === "assistant"
       || (message.type === "user" && toolResults.length > 0)
+      || (message.type === "system" && message.subtype === "cursor_usage")
     ));
   // 命中的是后台 shell 任务而不是子 agent：task_started 靠 task_type 判定，
   // task_updated / task_notification 没有 task_type，只能看 taskId 是否已被跟踪。
@@ -508,6 +509,8 @@ export function applySdkMessage(
     else noteSubagentPatch(state, message);
   } else if (message.type === "system" && message.subtype === "background_tasks_changed") {
     noteBackgroundTasksChanged(state, message);
+  } else if (message.type === "system" && message.subtype === "cursor_usage") {
+    noteCursorUsage(state, message);
   } else if (message.type === "stream_event") {
     noteStream(state, message, runModel);
   } else if (message.type === "assistant") {
@@ -924,6 +927,23 @@ function noteBackgroundTasksChanged(state: SessionCore, message: SdkMessage): vo
       isBackgrounded: true,
       startedAt,
     });
+  }
+}
+
+/**
+ * cursor 执行模型以工具调用收尾时没有正文可挂 token 用量；runtime 会单独发一条
+ * cursor_usage 事件，把这一轮的用量补到最近一条助手正文上。
+ */
+function noteCursorUsage(state: SessionCore, message: SdkMessage): void {
+  const usage = parseUsage(message.usage);
+  if (!usage) return;
+  for (let index = state.messages.length - 1; index >= 0; index -= 1) {
+    const item = state.messages[index]!;
+    if (item.role !== "assistant") continue;
+    if (item.kind === "thinking" || item.kind === "plan" || item.kind === "review") continue;
+    if (item.usage) return;
+    state.messages[index] = { ...item, usage };
+    return;
   }
 }
 

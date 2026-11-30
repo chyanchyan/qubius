@@ -670,11 +670,17 @@ export interface ArchiveStatus {
 /**
  * anthropic：兼容 Anthropic Messages 的地址；gemini：走服务端内置适配层；
  * agy：本机 Antigravity CLI 无头模式；cursor：本机 Cursor CLI 无头模式。
- * agy / cursor 只能做纯文本调用，不能作为执行模型；作为普通对话主模型时必须搭配执行模型。
+ * agy 只能做纯文本调用，不能作为执行模型；cursor 可以作为普通模型在会话里
+ * 执行任务，也可以做纯文本角色。
  */
 export type ProviderKind = "anthropic" | "gemini" | "agy" | "cursor";
 
 export function isTextOnlyProviderKind(kind: ProviderKind | undefined): boolean {
+  return kind === "agy";
+}
+
+/** 走本机 CLI、不需要地址的接口类型（agy / cursor）。 */
+export function isLocalCliProviderKind(kind: ProviderKind | undefined): boolean {
   return kind === "agy" || kind === "cursor";
 }
 

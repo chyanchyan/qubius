@@ -1486,7 +1486,7 @@ export function createAppServer(options: {
         const provider = findProvider(ctx.settings.current, providerId);
         if (!provider) throw new HttpError(400, "先选择一套接口配置");
         if (isTextOnlyProviderKind(providerKind(provider))) {
-          throw new HttpError(400, "定时任务需要能调用工具的接口；agy / cursor 等纯文本接口只能作为普通对话的主模型或只读角色");
+          throw new HttpError(400, "定时任务需要能调用工具的接口；agy 等纯文本接口只能作为普通对话的主模型或只读角色");
         }
         const model = typeof body.model === "string" ? body.model.trim() : "";
         if (!provider.models.includes(model)) throw new HttpError(400, "模型不在这套配置里");
@@ -2230,9 +2230,22 @@ export async function createSession(
   const executionProvider = executor
     ? findProvider(ctx.settings.current, executor.providerId)
     : provider;
-  if (!fake && !executionProvider?.apiKey.trim()) throw new HttpError(400, "这套配置还没有 API key");
+  // cursor 走本机 CLI 登录，API key 可选；其它接口仍然要求密钥。
+  if (
+    !fake
+    && executionProvider !== undefined
+    && providerKind(executionProvider) !== "cursor"
+    && !executionProvider.apiKey.trim()
+  ) {
+    throw new HttpError(400, "这套配置还没有 API key");
+  }
   // 主模型如果不是纯文本接口，规划也要走它自己的接口，同样需要 API key。
-  if (!fake && !isTextOnlyProviderKind(providerKind(provider)) && !provider.apiKey.trim()) {
+  if (
+    !fake
+    && providerKind(provider) !== "cursor"
+    && !isTextOnlyProviderKind(providerKind(provider))
+    && !provider.apiKey.trim()
+  ) {
     throw new HttpError(400, "主模型这套配置还没有 API key");
   }
   // 隔离项目每个对话有独立目录，多个对话可以同时进行。
@@ -2550,6 +2563,27 @@ function resolveKeepImages(
   return out;
 }
 
+/** 这个会话当前是否由本机 cursor-agent 执行（没有 SDK transcript，也不能 fork SDK 会话）。 */
+function sessionExecutesViaCursor(
+  session: Pick<SessionCore, "providerId" | "executor">,
+  settings: StoredSettings,
+): boolean {
+  const executor = session.executor
+    ? findProvider(settings, session.executor.providerId)
+    : undefined;
+  const provider = executor ?? findProvider(settings, session.providerId);
+  return provider !== undefined && providerKind(provider) === "cursor";
+}
+
+/** cursor 会话没有 SDK chain，回滚/分叉后把指针落到最后一条助手正文所在的本地 id。 */
+function lastAssistantPointer(messages: TranscriptItem[]): string | undefined {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const item = messages[index]!;
+    if (item.role === "assistant" && item.id) return item.id;
+  }
+  return undefined;
+}
+
 /** 去掉本地消息上指向旧 SDK transcript 的指针；重映射失败时使用。 */
 function clearSdkPointers(messages: TranscriptItem[]): TranscriptItem[] {
   return messages.map((item) => {
@@ -2586,7 +2620,7 @@ async function remapViaSdk(
 async function rewindSession(
   id: string,
   body: Record<string, unknown>,
-  ctx: { config: AppConfig; store: Store; runtime: Runtime },
+  ctx: { config: AppConfig; store: Store; runtime: Runtime; settings: { current: StoredSettings } },
 ): Promise<{ prompt: { text: string; images: ImageRef[] } }> {
   const request = readRewindRequest(body);
   if (!tryLockSession(id)) throw new HttpError(409, "对话正在归档或清理，请稍后再试");
@@ -2607,6 +2641,9 @@ async function rewindSession(
     if (!target.sdkUuid || !target.forkPoint) {
       throw new HttpError(409, "这条消息不支持回滚（旧消息缺少 SDK 标记）");
     }
+    // cursor 执行过的会话没有 SDK transcript：回滚只截断对话，不 fork SDK 会话，
+    // 也不能恢复文件检查点。下一轮 cursor 会按截断后的对话正文重新带上下文。
+    const cursorSession = sessionExecutesViaCursor(latest, ctx.settings.current);
     // 讨论/角色团队的触发消息不经过 SDK transcript，没有对应的文件检查点。
     if (request.files && target.local) {
       throw new HttpError(409, "这条消息不经过代码检查点，只能回滚对话");
@@ -2644,7 +2681,10 @@ async function rewindSession(
     // forkPoint 指向目标消息之前的最后一条 chain 条目；root 表示全新会话。
     let newSdkId: string;
     let newSdkSession = false;
-    if (target.forkPoint === ROOT_FORK_POINT) {
+    if (cursorSession) {
+      newSdkId = randomUUID();
+      newSdkSession = true;
+    } else if (target.forkPoint === ROOT_FORK_POINT) {
       newSdkId = randomUUID();
       newSdkSession = true;
     } else {
@@ -2690,7 +2730,10 @@ async function rewindSession(
     const kept = sliceBefore(latest.messages, index);
     let messages: TranscriptItem[];
     let lastSdkUuid: string | undefined;
-    if (ctx.runtime.isFake()) {
+    if (cursorSession) {
+      messages = kept;
+      lastSdkUuid = lastAssistantPointer(kept);
+    } else if (ctx.runtime.isFake()) {
       // 假运行没有真实 transcript，无法精确推算 chain uuid，保留本地指针即可。
       messages = kept;
       lastSdkUuid = latest.lastSdkUuid;
@@ -2764,7 +2807,7 @@ function collectImageRefs(messages: TranscriptItem[]): ImageRef[] {
 async function forkSession(
   id: string,
   body: Record<string, unknown>,
-  ctx: { config: AppConfig; store: Store; runtime: Runtime },
+  ctx: { config: AppConfig; store: Store; runtime: Runtime; settings: { current: StoredSettings } },
 ): Promise<string> {
   const messageId = typeof body.messageId === "string" ? body.messageId : "";
   if (!messageId) throw new HttpError(400, "缺少 messageId");
@@ -2797,8 +2840,10 @@ async function forkSession(
     if (!project) throw new HttpError(409, "项目已不在配置里");
     const info = await describeProject(project);
     if (!info.available) throw new HttpError(409, "项目目录不存在");
+    // cursor 执行过的会话没有 SDK transcript，只复制对话前缀，不 fork SDK 会话。
+    const cursorSession = sessionExecutesViaCursor(latest, ctx.settings.current);
     // 真实模式必须有可以 fork 的源 transcript；假模式忽略 SDK 参数。
-    if (!ctx.runtime.isFake() && !latest.claudeSessionId) {
+    if (!ctx.runtime.isFake() && !latest.claudeSessionId && !cursorSession) {
       throw new HttpError(409, "这个对话没有 SDK 上下文，无法分叉");
     }
 
@@ -2832,35 +2877,41 @@ async function forkSession(
         workspaceCreated = true;
       }
 
-      newSdkId = await ctx.runtime.forkSdkSession(
-        latest.claudeSessionId ?? "",
-        target.sdkUuid,
-        latest.cwd,
-        title,
-      );
-      if (!newSdkId) throw new Error("无法创建 SDK 分叉");
+      if (!cursorSession) {
+        newSdkId = await ctx.runtime.forkSdkSession(
+          latest.claudeSessionId ?? "",
+          target.sdkUuid,
+          latest.cwd,
+          title,
+        );
+        if (!newSdkId) throw new Error("无法创建 SDK 分叉");
 
-      if (!ctx.runtime.isFake() && path.resolve(cwd) !== path.resolve(latest.cwd)) {
-        // 路径 slug 超过 SDK 的 200 字符上限时无法推算目标目录，这是确定性失败：
-        // 让外层清理 worktree/图片/fork 文件并返回 500，不能静默返回一个不可
-        // resume 的会话。
-        sdkProjectSlug(cwd);
-        // 其他搬运失败（权限/磁盘等）仍可回退到源目录读取 transcript。
-        try {
-          await relocateSdkSession(newSdkId, cwd);
-        } catch (error) {
-          console.warn("[fork] 无法移动 SDK 会话文件，后续从源目录读取:", error);
+        if (!ctx.runtime.isFake() && path.resolve(cwd) !== path.resolve(latest.cwd)) {
+          // 路径 slug 超过 SDK 的 200 字符上限时无法推算目标目录，这是确定性失败：
+          // 让外层清理 worktree/图片/fork 文件并返回 500，不能静默返回一个不可
+          // resume 的会话。
+          sdkProjectSlug(cwd);
+          // 其他搬运失败（权限/磁盘等）仍可回退到源目录读取 transcript。
+          try {
+            await relocateSdkSession(newSdkId, cwd);
+          } catch (error) {
+            console.warn("[fork] 无法移动 SDK 会话文件，后续从源目录读取:", error);
+          }
         }
       }
 
       const kept = sliceThrough(latest.messages, index);
       let messages: TranscriptItem[];
       let lastSdkUuid: string | undefined;
-      if (ctx.runtime.isFake()) {
+      if (cursorSession) {
+        messages = kept;
+        lastSdkUuid = lastAssistantPointer(kept);
+      } else if (ctx.runtime.isFake()) {
         // 假运行无法精确推算 chain uuid，沿用父会话的本地指针。
         messages = kept;
         lastSdkUuid = latest.lastSdkUuid;
       } else {
+        if (!newSdkId) throw new Error("无法创建 SDK 分叉");
         const dirs = path.resolve(cwd) === path.resolve(latest.cwd) ? [cwd] : [cwd, latest.cwd];
         let remapped: { messages: TranscriptItem[]; lastSdkUuid?: string } | undefined;
         for (const dir of dirs) {
@@ -2902,8 +2953,8 @@ async function forkSession(
         branch,
         git: info.git,
         messages,
-        claudeSessionId: newSdkId,
-        lastSdkUuid,
+        ...(cursorSession ? {} : { claudeSessionId: newSdkId as string }),
+        ...(lastSdkUuid ? { lastSdkUuid } : {}),
         summary,
       });
       return newId;
@@ -3050,9 +3101,10 @@ function readExecutor(
   const provider = findProvider(settings, providerId);
   if (!provider) throw new HttpError(400, "执行接口配置不存在");
   if (isTextOnlyProviderKind(providerKind(provider))) {
-    throw new HttpError(400, "执行模型必须使用支持工具的接口；agy / cursor 只能作为主模型或只读角色");
+    throw new HttpError(400, "执行模型必须使用支持工具的接口；agy 只能作为主模型或只读角色");
   }
-  if (requireApiKey && !provider.apiKey.trim()) {
+  // cursor 走本机 CLI 登录，API key 可选。
+  if (requireApiKey && providerKind(provider) !== "cursor" && !provider.apiKey.trim()) {
     throw new HttpError(400, "执行接口还没有 API key");
   }
   const model = typeof record.model === "string" ? record.model.trim() : "";

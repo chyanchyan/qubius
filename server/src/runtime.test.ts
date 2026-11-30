@@ -126,6 +126,113 @@ function makeRuntime(
   return { store, runtime };
 }
 
+test("cursor 主模型：直接走 cursor-agent，不经过 SDK", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    const runtimeStore = new Store(dataDir);
+    store = runtimeStore;
+    const calls: Array<{ argv: string[]; cwd: string; env: NodeJS.ProcessEnv }> = [];
+    const runtime = new Runtime(runtimeStore, {
+      maxConcurrent: 1,
+      fake: false,
+      // 走到 SDK 会立刻抛错；这个用例必须完全由 cursor 后端完成。
+      credential: () => {
+        throw new Error("不应调用 SDK 凭据");
+      },
+      permission: () => "default",
+      secrets: () => [],
+      providerKindOf: () => "cursor",
+      providerExists: () => true,
+      providerApiKey: () => "",
+      cursorAgent: {
+        findCursor: () => "/usr/bin/cursor-agent",
+        runner: async (input) => {
+          calls.push({ argv: input.argv, cwd: input.cwd, env: input.env });
+          input.onLine?.(JSON.stringify({ type: "system", subtype: "init", session_id: "c1" }));
+          input.onLine?.(JSON.stringify({
+            type: "assistant",
+            timestamp_ms: 1,
+            message: { role: "assistant", content: [{ type: "text", text: "先看看" }] },
+          }));
+          input.onLine?.(JSON.stringify({
+            type: "tool_call",
+            subtype: "started",
+            call_id: "t1",
+            tool_call: { readToolCall: { toolCallId: "t1", args: { path: "a.txt" } } },
+          }));
+          input.onLine?.(JSON.stringify({
+            type: "tool_call",
+            subtype: "completed",
+            call_id: "t1",
+            tool_call: {
+              readToolCall: {
+                toolCallId: "t1",
+                args: { path: "a.txt" },
+                result: { success: { content: "hello" } },
+              },
+            },
+          }));
+          input.onLine?.(JSON.stringify({
+            type: "assistant",
+            timestamp_ms: 2,
+            message: { role: "assistant", content: [{ type: "text", text: "读完了" }] },
+          }));
+          input.onLine?.(JSON.stringify({
+            type: "result",
+            subtype: "success",
+            is_error: false,
+            result: "先看看读完了。补充说明",
+            usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          }));
+          return { stdout: "", stderr: "", exitCode: 0, timedOut: false, aborted: false };
+        },
+      },
+    });
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "qubius-cursor-cwd-"));
+    try {
+      runtimeStore.create({ ...createInput("s1"), cwd, projectPath: cwd });
+      runtime.submit("s1", { text: "看 a.txt", images: [] });
+      await waitUntil(() => runtimeStore.get("s1")?.phase === "completed");
+
+      const session = runtimeStore.get("s1")!;
+      assert.equal(calls.length, 1);
+      // agent 模式：不能带 --mode ask，必须信任工作区并指定模型。
+      assert.ok(calls[0]!.argv.includes("--trust"));
+      assert.ok(!calls[0]!.argv.includes("ask"));
+      assert.ok(calls[0]!.argv.includes("--model"));
+      assert.match(calls[0]!.argv.at(-1) ?? "", /看 a\.txt/);
+      assert.equal(calls[0]!.cwd, cwd);
+
+      const tool = session.messages.find((item) => item.role === "tool");
+      assert.equal(tool?.toolName, "Read");
+      assert.equal(tool?.result, "hello");
+      assert.equal(tool?.toolStatus, "ok");
+      const texts = session.messages
+        .filter((item) => item.role === "assistant")
+        .map((item) => item.text)
+        .join("\n");
+      assert.match(texts, /先看看/);
+      assert.match(texts, /读完了/);
+      // result 里多出来的尾部会补进最后一截正文，不会丢。
+      assert.equal((texts.match(/补充说明/g) ?? []).length, 1);
+      // 用量挂在最后一截助手正文上。
+      assert.deepEqual(
+        session.messages.find((item) => item.role === "assistant" && item.usage)?.usage,
+        { input: 10, output: 5, cacheRead: 0, cacheWrite: 0 },
+      );
+      assert.equal(session.lastResult, "success");
+
+      await runtime.stop("s1");
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("canSubmit：会话不存在时返回 404", async () => {
   const dataDir = tempDir();
   try {

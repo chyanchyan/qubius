@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AgyRunInput, AgyRunResult, AgyRunner } from "./agy.js";
+import type { CursorAgentRunner } from "./cursor-agent.js";
+import type { CursorRunInput, CursorRunResult } from "./cursor.js";
 import { parseRoleVerdict } from "./prl-role.js";
 import {
   createAgyRoleAgent,
@@ -65,12 +67,22 @@ function providerById(kind: ProviderKind) {
 function dispatcher(overrides: {
   kind?: ProviderKind;
   runner?: AgyRunner;
+  cursorRunner?: (input: CursorRunInput) => Promise<CursorRunResult>;
+  cursorAgent?: CursorAgentRunner;
+  providerApiKey?: (providerId: string) => string | undefined;
   credential?: () => { apiKey: string; baseUrl: string };
 } = {}) {
   return createRoleAgentDispatcher({
     providerById: providerById(overrides.kind ?? "agy"),
     credential: overrides.credential ?? (() => ({ apiKey: "sk", baseUrl: "https://example.test" })),
+    ...(overrides.providerApiKey ? { providerApiKey: overrides.providerApiKey } : {}),
     ...(overrides.runner ? { agy: { runner: overrides.runner, findAgy: () => "/opt/agy" } } : {}),
+    ...(overrides.cursorRunner
+      ? { cursor: { findCursor: () => "/usr/bin/cursor-agent", runner: overrides.cursorRunner } }
+      : {}),
+    ...(overrides.cursorAgent
+      ? { cursorAgent: { runner: overrides.cursorAgent, findCursor: () => "/usr/bin/cursor-agent" } }
+      : {}),
   });
 }
 
@@ -111,6 +123,83 @@ test("分派器：agy 走 CLI（argv 带 --model），非 agy 走 SDK（调用 c
     },
   });
   await assert.rejects(sdkAgent(request()), /SDK_CREDENTIAL_CALLED/);
+});
+
+test("分派器：cursor 执行角色走 agent 模式并带回工具名", async () => {
+  const calls: string[][] = [];
+  const events: string[] = [];
+  const agent = dispatcher({
+    kind: "cursor",
+    cursorAgent: async (input) => {
+      calls.push(input.argv);
+      input.onLine?.(JSON.stringify({
+        type: "assistant",
+        timestamp_ms: 1,
+        message: { role: "assistant", content: [{ type: "text", text: "改好了" }] },
+      }));
+      input.onLine?.(JSON.stringify({
+        type: "tool_call",
+        subtype: "started",
+        call_id: "t1",
+        tool_call: { readToolCall: { toolCallId: "t1", args: { path: "a.txt" } } },
+      }));
+      input.onLine?.(JSON.stringify({ type: "result", subtype: "success", result: "改好了" }));
+      return { stdout: "", stderr: "", exitCode: 0, timedOut: false, aborted: false };
+    },
+  });
+  const result = await agent(request({
+    role: "executor",
+    onProgress: (item) => {
+      if (item.toolName) events.push(item.toolName);
+    },
+  }));
+  assert.equal(result.text, "改好了");
+  assert.deepEqual(result.tools, ["Read"]);
+  assert.deepEqual(events, ["Read"]);
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0]!.includes("--trust"));
+  assert.ok(!calls[0]!.includes("ask"));
+  assert.equal(calls[0]!.at(-1), "你是子审核者\n\n请审核改动");
+});
+
+test("分派器：cursor 角色使用设置里保存的 API key，空正文执行不判失败", async () => {
+  let textEnv: NodeJS.ProcessEnv | undefined;
+  let execEnv: NodeJS.ProcessEnv | undefined;
+  const agent = createRoleAgentDispatcher({
+    providerById: providerById("cursor"),
+    credential: () => ({ apiKey: "sk", baseUrl: "https://example.test" }),
+    providerApiKey: () => "saved-cursor-key",
+    cursor: {
+      findCursor: () => "/usr/bin/cursor-agent",
+      runner: async (input) => {
+        textEnv = input.env;
+        return {
+          stdout: `${JSON.stringify({ type: "result", result: "结论：PASS" })}\n`,
+          stderr: "",
+          exitCode: 0,
+          timedOut: false,
+          aborted: false,
+        };
+      },
+    },
+    cursorAgent: {
+      findCursor: () => "/usr/bin/cursor-agent",
+      runner: async (input) => {
+        execEnv = input.env;
+        // 只调工具、没有任何正文的成功结果。
+        input.onLine?.(JSON.stringify({ type: "result", subtype: "success", result: "" }));
+        return { stdout: "", stderr: "", exitCode: 0, timedOut: false, aborted: false };
+      },
+    },
+  });
+
+  const review = await agent(request({ role: "sub-reviewer" }));
+  assert.equal(review.text, "结论：PASS");
+  assert.equal(textEnv?.CURSOR_API_KEY, "saved-cursor-key");
+
+  const executed = await agent(request({ role: "executor" }));
+  assert.equal(execEnv?.CURSOR_API_KEY, "saved-cursor-key");
+  assert.match(executed.text, /未输出文字总结/);
 });
 
 test("分派器：接口已删除时给出可定位错误", async () => {

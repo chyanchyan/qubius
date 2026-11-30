@@ -106,8 +106,8 @@ export interface CreateBranchInput {
   branch?: string;
   git: boolean;
   messages: TranscriptItem[];
-  /** forkSession 返回的新 SDK session id。 */
-  claudeSessionId: string;
+  /** forkSession 返回的新 SDK session id；cursor 执行过的会话没有 SDK 上下文时省略。 */
+  claudeSessionId?: string;
   lastSdkUuid?: string;
   summary: string;
 }
@@ -996,7 +996,7 @@ export class Store {
       branch: input.branch,
       git: input.git,
       summary: input.summary,
-      claudeSessionId: input.claudeSessionId,
+      ...(input.claudeSessionId ? { claudeSessionId: input.claudeSessionId } : {}),
       phase: "completed",
       turnActive: false,
       queued: false,

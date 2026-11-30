@@ -353,7 +353,7 @@ export function createAgyDiscussant(deps: AgyTextDeps = {}): Discussant {
 }
 
 /** 用本机 Cursor CLI 完成一次讨论发言：严格纯文本，空临时目录。 */
-export function createCursorDiscussant(deps: CursorTextDeps = {}): Discussant {
+export function createCursorDiscussant(deps: CursorTextDeps = {}, apiKey?: string): Discussant {
   return async (input) => {
     const result = await callCursorText(deps, {
       model: input.participant.model,
@@ -361,6 +361,7 @@ export function createCursorDiscussant(deps: CursorTextDeps = {}): Discussant {
       prompt: input.prompt,
       timeoutMs: DISCUSSION_CALL_TIMEOUT_MS,
       signal: input.signal,
+      ...(apiKey !== undefined ? { apiKey } : {}),
     });
     return result.text;
   };
@@ -374,6 +375,8 @@ export interface DiscussantDispatcherDeps {
   agy?: AgyTextDeps;
   /** 便于测试注入假 runner/findCursor；缺省用真实 Cursor CLI。 */
   cursor?: CursorTextDeps;
+  /** 接口保存的 API key；cursor 发言使用（空串表示走本机登录）。 */
+  providerApiKey?: (providerId: string) => string | undefined;
 }
 
 /**
@@ -388,7 +391,10 @@ export function createDiscussantDispatcher(deps: DiscussantDispatcherDeps): Disc
       return createAgyDiscussant(deps.agy ?? {})(input);
     }
     if ((provider.kind ?? "anthropic") === "cursor") {
-      return createCursorDiscussant(deps.cursor ?? {})(input);
+      return createCursorDiscussant(
+        deps.cursor ?? {},
+        deps.providerApiKey?.(input.participant.providerId),
+      )(input);
     }
     return createSdkDiscussant({ credential: deps.credential })(input);
   };

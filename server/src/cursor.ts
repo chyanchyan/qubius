@@ -5,10 +5,12 @@ import path from "node:path";
 import type { TokenUsage } from "./types.js";
 
 /**
- * Cursor CLI（cursor-agent）无头调用。
+ * Cursor CLI（cursor-agent）的只读文本调用。
  *
- * Cursor 没有像 agy 那样的“全量禁用工具”开关，所以这里用三层限制把它压成
- * 纯文本问答：
+ * 普通执行模型（在会话工作区里读写文件、跑命令）走 cursor-agent.ts 的
+ * runCursorAgentTurn；本文件只负责规划、只读角色、讨论发言和标题总结这类
+ * 不需要工作区的调用。Cursor 没有像 agy 那样的“全量禁用工具”开关，所以
+ * 这里用三层限制把它压成纯文本问答：
  * 1. 每次调用都在空临时目录里，并写一个隔离的 CURSOR_CONFIG_DIR：
  *    permissions.deny 拒绝读/写/命令/网络/MCP，approvalMode=allowlist 且
  *    允许列表为空；print 模式遇到需要授权的操作会直接拒绝。
@@ -319,14 +321,14 @@ function isAuthText(text: string): boolean {
   return /auth|login|api[ _-]?key|unauthorized|not logged in|invalid key|401/i.test(text);
 }
 
-const LOGIN_HINT = "请在设置页的「问答模型登录」里登录 Cursor，或给 Cursor 接口填 API key / 设置 CURSOR_API_KEY";
+const LOGIN_HINT = "请在设置页的「本机 CLI 登录」里登录 Cursor，或给 Cursor 接口填 API key / 设置 CURSOR_API_KEY";
 
 function authNote(text: string): string {
   return isAuthText(text) ? `（未登录或 API key 无效：${LOGIN_HINT}）` : "";
 }
 
 /** 控制提示词长度：Windows 命令行约 32k 字符；Unix 单个 argv 约 128KB。 */
-function clipPrompt(text: string): string {
+export function clipPrompt(text: string): string {
   const max = process.platform === "win32" ? 20_000 : 100_000;
   const size = process.platform === "win32" ? text.length : Buffer.byteLength(text, "utf8");
   if (size <= max) return text;

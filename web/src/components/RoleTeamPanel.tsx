@@ -28,7 +28,7 @@ import "./RoleTeamPanel.css";
  */
 
 /** 某一行可选的接口配置：设置还没加载时提示加载中，确实找不到时才标已删除。
-  执行者要改文件、跑命令，本版不接 agy / cursor，所以执行角色不提供纯文本接口。 */
+  执行者要改文件、跑命令，本版不接 agy，所以执行角色不提供纯文本接口。 */
 function providerOptions(
   binding: RoleBinding,
   providers: Provider[],
@@ -54,7 +54,7 @@ function providerOptions(
       label: providers.length === 0
         ? "接口配置加载中"
         : textOnlyExecutor
-          ? "agy / cursor 不支持执行角色"
+          ? "agy 不支持执行角色"
           : "已删除的接口",
       models: [binding.model],
     });

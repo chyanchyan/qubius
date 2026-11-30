@@ -297,11 +297,21 @@ const runtime = new Runtime(store, {
   },
   credential,
   // 假运行没有真实模型，标题保持占位；真实模式在首个成功轮次后总结标题。
-  ...(fake ? {} : { titleSummarizer: createSdkTitleSummarizer({ credential }) }),
+  ...(fake ? {} : {
+    titleSummarizer: createSdkTitleSummarizer({
+      credential,
+      providerKindOf,
+      cursorApiKey: providerApiKey,
+    }),
+  }),
   // 多模型讨论的每次发言都是一次独立模型调用；假运行使用运行时内置的假实现。
-  ...(fake ? {} : { discussant: createDiscussantDispatcher({ providerById, credential }) }),
+  ...(fake ? {} : {
+    discussant: createDiscussantDispatcher({ providerById, credential, providerApiKey }),
+  }),
   // prl-role 的每次角色调用同样是独立模型调用；假运行使用运行时内置的假实现。
-  ...(fake ? {} : { roleAgent: createRoleAgentDispatcher({ providerById, credential }) }),
+  ...(fake ? {} : {
+    roleAgent: createRoleAgentDispatcher({ providerById, credential, providerApiKey }),
+  }),
   providerKindOf,
   providerExists,
   providerApiKey,
