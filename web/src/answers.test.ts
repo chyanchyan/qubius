@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { answerBody, mergeAnswers } from "./answers";
+import { answerBody, enterAction, isImeEnter, mergeAnswers } from "./answers";
 
 const questions = [
   { question: "用哪个数据库？", options: [{ label: "Postgres" }, { label: "SQLite" }], multiSelect: false },
@@ -38,6 +38,20 @@ test("只收集当前问题，丢弃遗留答案", () => {
 
 test("没有问题时返回空对象", () => {
   assert.deepEqual(mergeAnswers(undefined, { a: "b" }, { a: "c" }), {});
+});
+
+test("自定义答复按回车：前面几题跳到下一题，最后一题提交", () => {
+  assert.equal(enterAction(0, 3), "next");
+  assert.equal(enterAction(1, 3), "next");
+  assert.equal(enterAction(2, 3), "submit");
+  // 只有一题时直接提交。
+  assert.equal(enterAction(0, 1), "submit");
+});
+
+test("输入法选词中的回车不当作确认，keyCode 229 也能兜底", () => {
+  assert.equal(isImeEnter(true, 13), true);
+  assert.equal(isImeEnter(false, 229), true);
+  assert.equal(isImeEnter(false, 13), false);
 });
 
 test("问题允许时带上答案，不发送 remember", () => {

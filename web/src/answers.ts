@@ -19,6 +19,23 @@ export function mergeAnswers(
   return result;
 }
 
+/**
+ * 自定义答复输入框按回车时的动作：不是最后一题就跳到下一题，
+ * 已经是最后一题（或只有一题）则提交整份回答。
+ */
+export function enterAction(index: number, total: number): "next" | "submit" {
+  return index < total - 1 ? "next" : "submit";
+}
+
+/**
+ * 输入法正在选词时的回车只用来上屏，不能当作确认。
+ * 部分浏览器（如 Safari）的 compositionend 早于 keydown，此时 isComposing 已经
+ * 是 false，只能用 keyCode 229 兜底。
+ */
+export function isImeEnter(isComposing: boolean, keyCode: number): boolean {
+  return isComposing || keyCode === 229;
+}
+
 /** POST /api/sessions/:id/answer 的请求体。 */
 export interface AnswerBody {
   requestId: string;

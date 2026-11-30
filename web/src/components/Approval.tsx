@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { Pending } from "../api";
 import { canRememberTool } from "../api";
-import { mergeAnswers } from "../answers";
+import { enterAction, isImeEnter, mergeAnswers } from "../answers";
 import { formatCountdown } from "../format";
 import { useNow } from "../useNow";
 
@@ -34,6 +34,8 @@ export function Approval({ pending, busy, variant = "detail", onAnswer }: Approv
   const titleId = useId();
   const inputId = useId();
   const headingRef = useRef<HTMLHeadingElement>(null);
+  /* 逐题的自定义答复输入框，回车跳下一题时用来移动焦点。 */
+  const customInputs = useRef<Array<HTMLInputElement | null>>([]);
   const inline = variant === "inline";
 
   /* 新请求到达时把焦点移到标题，读屏和键盘用户不用在一堆消息里找确认框。
@@ -53,6 +55,7 @@ export function Approval({ pending, busy, variant = "detail", onAnswer }: Approv
 
   const now = useNow(1_000);
   const permission = pending.kind === "permission";
+  const questions = pending.kind === "question" ? pending.questions ?? [] : [];
   const inputText = pending.inputText ?? pending.inputPreview;
   const requiresExpand = permission && pending.requiresExpand === true;
   const truncated = permission && pending.inputTruncated === true;
@@ -97,7 +100,7 @@ export function Approval({ pending, busy, variant = "detail", onAnswer }: Approv
           {remaining > 0 ? `自动拒绝倒计时 ${formatCountdown(remaining)}` : "已超时，等待服务端处理"}
         </p>
       )}
-      {pending.kind === "question" && pending.questions?.map((question) => (
+      {pending.kind === "question" && questions.map((question, index) => (
         <fieldset key={question.question}>
           <legend>{question.header || question.question}</legend>
           {question.header && <p>{question.question}</p>}
@@ -130,6 +133,9 @@ export function Approval({ pending, busy, variant = "detail", onAnswer }: Approv
           <label className="custom-answer">
             <span>{question.options.length ? "其他（自定义答复）" : "自定义答复"}</span>
             <input
+              ref={(element) => {
+                customInputs.current[index] = element;
+              }}
               value={customAnswers[question.question] || ""}
               placeholder={question.options.length ? "不在选项里？直接输入" : "输入你的答复"}
               onChange={(event) => {
@@ -138,6 +144,18 @@ export function Approval({ pending, busy, variant = "detail", onAnswer }: Approv
                 if (answers[question.question]) {
                   setAnswers({ ...answers, [question.question]: "" });
                 }
+              }}
+              onKeyDown={(event) => {
+                if (event.key !== "Enter") return;
+                // 输入法正在选词时的回车只用来上屏，不当作确认。
+                if (isImeEnter(event.nativeEvent.isComposing, event.nativeEvent.keyCode)) return;
+                event.preventDefault();
+                if (enterAction(index, questions.length) === "next") {
+                  customInputs.current[index + 1]?.focus();
+                  return;
+                }
+                /* 最后一题：回车直接提交整份回答，等同于点「提交回答」。 */
+                submit("allow");
               }}
             />
           </label>
