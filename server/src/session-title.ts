@@ -1,7 +1,7 @@
 import { query, type Options, type Query } from "@anthropic-ai/claude-agent-sdk";
 import { claudeConnection, claudeEnv } from "./endpoint.js";
 import { clip } from "./status.js";
-import type { SessionCore } from "./types.js";
+import { isTextOnlyProviderKind, type ProviderKind, type SessionCore } from "./types.js";
 
 /**
  * 会话标题。
@@ -67,17 +67,31 @@ export type TitleSummarizer = (input: TitleSummaryInput) => Promise<string | und
  * 从会话记录里挑出发给标题模型的材料：首条用户请求和本轮最后的助手正文。
  * 思考片段、工具调用和流式残片都不算助手回复。
  */
-export function titleInput(session: SessionCore): Omit<TitleSummaryInput, "signal"> | undefined {
+export function titleInput(
+  session: SessionCore,
+  providerExists?: (providerId: string) => boolean,
+  providerKindOf?: (providerId: string) => ProviderKind,
+): Omit<TitleSummaryInput, "signal"> | undefined {
   const request = session.messages.find((item) => item.role === "user" && item.text.trim());
   const reply = [...session.messages]
     .reverse()
-    .find((item) => item.role === "assistant" && item.kind !== "thinking" && !item.partial && item.text.trim());
+    .find((item) => item.role === "assistant" && item.kind !== "thinking" && item.kind !== "plan" && !item.partial && item.text.trim());
   if (!request && !reply) return undefined;
+  // 主模型可能是纯文本接口，不能走 SDK；有可用的执行模型时用执行模型的接口/模型
+  // 生成标题，没有时沿用主模型。执行模型被删除/改成纯文本、主模型也是纯文本时
+  // 没有能跑 SDK 的模型，直接跳过总结，保持占位标题。
+  const executor = session.executor
+    && (!providerExists || providerExists(session.executor.providerId))
+    && !isTextOnlyProviderKind(providerKindOf?.(session.executor.providerId))
+    ? session.executor
+    : undefined;
+  if (!executor && isTextOnlyProviderKind(providerKindOf?.(session.providerId))) return undefined;
+  const modelSource = executor ?? session;
   return {
     request: clip(request?.text ?? "", REQUEST_CHARS),
     reply: clip(reply?.text ?? "", REPLY_CHARS),
-    providerId: session.providerId,
-    model: session.model,
+    providerId: modelSource.providerId,
+    model: modelSource.model,
     cwd: session.cwd,
   };
 }

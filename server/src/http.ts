@@ -127,9 +127,9 @@ import type { TerminalController } from "./terminal-http.js";
 import {
   isEffort,
   isTextOnlyProviderKind,
-  type Advisor,
   type DiscussionParticipant,
   type Effort,
+  type Executor,
   type ImageMediaType,
   type ImageRef,
   type ProjectInfo,
@@ -1378,7 +1378,7 @@ export function createAppServer(options: {
         const provider = findProvider(ctx.settings.current, providerId);
         if (!provider) throw new HttpError(400, "先选择一套接口配置");
         if (isTextOnlyProviderKind(providerKind(provider))) {
-          throw new HttpError(400, "agy / cursor 接口只能用于 prl-role 角色、多模型讨论和普通对话的参谋，不能作为对话主接口");
+          throw new HttpError(400, "定时任务需要能调用工具的接口；agy / cursor 等纯文本接口只能作为普通对话的主模型或只读角色");
         }
         const model = typeof body.model === "string" ? body.model.trim() : "";
         if (!provider.models.includes(model)) throw new HttpError(400, "模型不在这套配置里");
@@ -1896,9 +1896,6 @@ export function createAppServer(options: {
             if (typeof providerId !== "string") throw new HttpError(400, "providerId 必须是字符串");
             const provider = findProvider(ctx.settings.current, providerId);
             if (!provider) throw new HttpError(400, "接口配置不存在");
-            if (isTextOnlyProviderKind(providerKind(provider))) {
-              throw new HttpError(400, "agy / cursor 接口只能用于 prl-role 角色、多模型讨论和普通对话的参谋，不能作为对话主接口");
-            }
             const model = body.model === undefined ? session.model : body.model;
             if (typeof model !== "string" || !provider.models.includes(model)) {
               throw new HttpError(400, "模型不在这套配置里");
@@ -1908,11 +1905,13 @@ export function createAppServer(options: {
             runConfig = { providerId: provider.id, providerName: provider.name, model, effort };
           }
 
-          // 兼容 0.40 的 agyAdvisor 字段；新字段统一叫 advisor。
-          const advisorInput = body.advisor !== undefined ? body.advisor : body.agyAdvisor;
-          const advisor = advisorInput === undefined
-            ? undefined
-            : readAdvisor(advisorInput, ctx.settings.current);
+          // 执行模型：null 表示清除，省略表示不变。允许暂时不满足「纯文本主模型
+          // 必须有执行模型」——配置切换是分步的，真正发消息时再校验。
+          const executor = readExecutor(
+            body.executor,
+            ctx.settings.current,
+            !envFlag("QUBIUS_FAKE_AGENT"),
+          );
 
           // 校验通过后再提交；store 的更新方法本身也会再校验一次。
           let updated = session;
@@ -1923,7 +1922,7 @@ export function createAppServer(options: {
             });
           }
           if (runConfig) updated = store.updateRunConfig(id, runConfig);
-          if (advisor !== undefined) updated = store.updateAdvisor(id, advisor);
+          if (executor !== undefined) updated = store.updateExecutor(id, executor);
           if (updated === session) throw new HttpError(400, "没有可更新的字段");
           sendJson(res, 200, { session: withQueue(store.summary(id, true)) });
           return;
@@ -2004,6 +2003,17 @@ export function createAppServer(options: {
         // 先检查上限再写用户消息；否则消息进了对话却排不到执行。
         const check = runtime.canSubmit(id);
         if (!check.ok) throw new HttpError(check.status, check.error);
+        // 纯文本主模型必须搭配一个仍可用的执行模型，否则没有模型能调用工具。
+        const current = store.require(id);
+        const mainProvider = findProvider(ctx.settings.current, current.providerId);
+        if (mainProvider && isTextOnlyProviderKind(providerKind(mainProvider))) {
+          const executorProvider = current.executor
+            ? findProvider(ctx.settings.current, current.executor.providerId)
+            : undefined;
+          if (!executorProvider || isTextOnlyProviderKind(providerKind(executorProvider))) {
+            throw new HttpError(400, "主模型是纯文本问答模型，请先选择一个执行模型");
+          }
+        }
         const images = saveImages(config.dataDir, id, input.images);
         // 每条用户消息都带一个 uuid：SDK 会把它作为 transcript 的 chain uuid，
         // 回滚/分叉依赖它。
@@ -2095,15 +2105,25 @@ export async function createSession(
   if (!provider) throw new HttpError(400, "先选择一套接口配置");
   const model = typeof record.model === "string" ? record.model.trim() : "";
   if (!provider.models.includes(model)) throw new HttpError(400, "模型不在这套配置里");
-  // agy 只能用于 prl-role 只读角色、多模型讨论和普通对话参谋，不能作为对话主接口。
-  if (isTextOnlyProviderKind(providerKind(provider))) {
-    throw new HttpError(400, "agy / cursor 接口只能用于 prl-role 角色、多模型讨论和普通对话的参谋，不能作为对话主接口");
+  // 主模型可以是纯文本问答接口；此时必须再选一个能调用工具的执行模型。
+  const executor = readExecutor(
+    record.executor,
+    ctx.settings.current,
+    !envFlag("QUBIUS_FAKE_AGENT"),
+  );
+  if (isTextOnlyProviderKind(providerKind(provider)) && !executor) {
+    throw new HttpError(400, "主模型是纯文本问答模型，请先选择一个执行模型");
   }
-  // 首轮就可以带参谋；null 与省略都表示不启用。兼容 0.40 的 agyAdvisor 字段。
-  const advisorInput = record.advisor !== undefined ? record.advisor : record.agyAdvisor;
-  const advisor = readAdvisor(advisorInput, ctx.settings.current);
   const fake = envFlag("QUBIUS_FAKE_AGENT");
-  if (!fake && !provider.apiKey.trim()) throw new HttpError(400, "这套配置还没有 API key");
+  // 实际运行工具循环的是执行模型；主模型只做纯文本规划时，不要求它有 API key。
+  const executionProvider = executor
+    ? findProvider(ctx.settings.current, executor.providerId)
+    : provider;
+  if (!fake && !executionProvider?.apiKey.trim()) throw new HttpError(400, "这套配置还没有 API key");
+  // 主模型如果不是纯文本接口，规划也要走它自己的接口，同样需要 API key。
+  if (!fake && !isTextOnlyProviderKind(providerKind(provider)) && !provider.apiKey.trim()) {
+    throw new HttpError(400, "主模型这套配置还没有 API key");
+  }
   // 隔离项目每个对话有独立目录，多个对话可以同时进行。
   if (!info.git && !info.isolated) {
     const busy = ctx.store.list(project.id).some((session) =>
@@ -2189,7 +2209,7 @@ export async function createSession(
     providerName: provider.name,
     model,
     effort,
-    ...(advisor ? { advisor } : {}),
+    ...(executor ? { executor } : {}),
     cwd,
     branch,
     git: info.git,
@@ -2764,7 +2784,7 @@ async function forkSession(
         providerName: latest.providerName,
         model: latest.model,
         effort: latest.effort,
-        ...(latest.advisor ? { advisor: latest.advisor } : {}),
+        ...(latest.executor ? { executor: latest.executor } : {}),
         cwd,
         branch,
         git: info.git,
@@ -2899,25 +2919,32 @@ function readPrompt(body: unknown): PromptInput {
 }
 
 /**
- * 读取并校验参谋：缺省返回 undefined，显式 null 表示关闭。
- * 参谋可以是任意接口，模型必须在该配置的模型列表里。
+ * 读取并校验执行模型：缺省返回 undefined，显式 null 表示关闭。
+ * 执行模型必须使用能调用工具的接口，模型必须在该配置的模型列表里。
  */
-function readAdvisor(
+function readExecutor(
   value: unknown,
   settings: StoredSettings,
-): Advisor | null | undefined {
+  requireApiKey = false,
+): Executor | null | undefined {
   if (value === undefined) return undefined;
   if (value === null) return null;
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new HttpError(400, "参谋配置必须是对象或 null");
+    throw new HttpError(400, "执行模型配置必须是对象或 null");
   }
   const record = value as Record<string, unknown>;
   const providerId = typeof record.providerId === "string" ? record.providerId.trim() : "";
   const provider = findProvider(settings, providerId);
-  if (!provider) throw new HttpError(400, "参谋接口配置不存在");
+  if (!provider) throw new HttpError(400, "执行接口配置不存在");
+  if (isTextOnlyProviderKind(providerKind(provider))) {
+    throw new HttpError(400, "执行模型必须使用支持工具的接口；agy / cursor 只能作为主模型或只读角色");
+  }
+  if (requireApiKey && !provider.apiKey.trim()) {
+    throw new HttpError(400, "执行接口还没有 API key");
+  }
   const model = typeof record.model === "string" ? record.model.trim() : "";
   if (!model || !provider.models.includes(model)) {
-    throw new HttpError(400, "参谋模型不在这套配置里");
+    throw new HttpError(400, "执行模型不在这套配置里");
   }
   return { providerId: provider.id, providerName: provider.name, model };
 }

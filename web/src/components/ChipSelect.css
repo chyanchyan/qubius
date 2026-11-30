@@ -350,6 +350,14 @@ button.chip:disabled {
   font-weight: 600;
 }
 
+.chip-config-hint {
+  margin: 0;
+  padding: 0 calc(4px * var(--control-scale));
+  color: var(--orange, #d97706);
+  font-size: var(--fs-11);
+  line-height: 1.4;
+}
+
 .chip-config-options {
   display: flex;
   flex-direction: column;

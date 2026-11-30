@@ -198,7 +198,7 @@ test("全局列表、改名置顶、搜索和非法输入", async () => {
   }
 });
 
-test("会话可以设置/清除参谋，参谋可以是任意接口", async () => {
+test("会话可以设置/清除执行模型，纯文本接口不能当执行模型", async () => {
   const harness = await startHarness();
   try {
     harness.settings.current.providers.push({
@@ -209,36 +209,41 @@ test("会话可以设置/清除参谋，参谋可以是任意接口", async () =
       apiKey: "",
       models: ["gemini-4-neon-high"],
     });
-    // 新建会话时就可以带参谋，第一轮直接挂载 advisor_consult。
-    // 普通接口也能当参谋：运行时用一次无工具的 SDK 调用。
+    // 新建会话时就可以带执行模型；读取时服务端补全接口名称。
     const created = await call<{
-      session: { advisor?: { providerId: string; providerName: string; model: string } };
+      session: { executor?: { providerId: string; providerName: string; model: string } };
     }>(harness, "POST", "/api/projects/p1/sessions", {
-      prompt: "首轮带参谋",
+      prompt: "首轮带执行模型",
       providerId: "prov1",
       model: "model-x",
       effort: "high",
-      advisor: { providerId: "prov1", model: "model-y" },
+      executor: { providerId: "prov1", model: "model-y" },
     });
     assert.equal(created.status, 201);
-    assert.deepEqual(created.data.session.advisor, {
+    assert.deepEqual(created.data.session.executor, {
       providerId: "prov1",
       providerName: "测试接口",
       model: "model-y",
     });
 
-    const id = await createSession(harness, "p1", "需要参谋");
+    const id = await createSession(harness, "p1", "需要执行模型");
+
+    // 纯文本接口不能调用工具，不能作为执行模型。
+    const textOnly = await call(harness, "PATCH", `/api/sessions/${id}`, {
+      executor: { providerId: "agy1", model: "gemini-4-neon-high" },
+    });
+    assert.equal(textOnly.status, 400);
 
     const set = await call<{
-      session: { advisor?: { providerId: string; providerName: string; model: string } };
+      session: { executor?: { providerId: string; providerName: string; model: string } };
     }>(harness, "PATCH", `/api/sessions/${id}`, {
-      advisor: { providerId: "agy1", model: "gemini-4-neon-high" },
+      executor: { providerId: "prov1", model: "model-y" },
     });
     assert.equal(set.status, 200);
-    assert.deepEqual(set.data.session.advisor, {
-      providerId: "agy1",
-      providerName: "Antigravity",
-      model: "gemini-4-neon-high",
+    assert.deepEqual(set.data.session.executor, {
+      providerId: "prov1",
+      providerName: "测试接口",
+      model: "model-y",
     });
 
     // 组合请求里任一字段非法时整单拒绝，不能留下半截更新。
@@ -247,7 +252,7 @@ test("会话可以设置/清除参谋，参谋可以是任意接口", async () =
     )).data.session.title;
     const partial = await call(harness, "PATCH", `/api/sessions/${id}`, {
       title: "不应保存的标题",
-      advisor: { providerId: "missing", model: "model-x" },
+      executor: { providerId: "missing", model: "model-x" },
     });
     assert.equal(partial.status, 400);
     const afterTitle = (await call<{ session: { title: string } }>(
@@ -257,25 +262,25 @@ test("会话可以设置/清除参谋，参谋可以是任意接口", async () =
 
     // 接口必须存在。
     const badProvider = await call(harness, "PATCH", `/api/sessions/${id}`, {
-      advisor: { providerId: "missing", model: "model-x" },
+      executor: { providerId: "missing", model: "model-x" },
     });
     assert.equal(badProvider.status, 400);
     // 模型必须在所选接口的模型列表里。
     const badModel = await call(harness, "PATCH", `/api/sessions/${id}`, {
-      advisor: { providerId: "agy1", model: "not-a-model" },
+      executor: { providerId: "prov1", model: "not-a-model" },
     });
     assert.equal(badModel.status, 400);
-    // 校验失败不覆盖已设置的参谋。
-    const stillSet = await call<{ session: { advisor?: { model: string } } }>(
+    // 校验失败不覆盖已设置的执行模型。
+    const stillSet = await call<{ session: { executor?: { model: string } } }>(
       harness, "GET", `/api/sessions/${id}`,
     );
-    assert.equal(stillSet.data.session.advisor?.model, "gemini-4-neon-high");
+    assert.equal(stillSet.data.session.executor?.model, "model-y");
 
-    const cleared = await call<{ session: { advisor?: unknown } }>(
-      harness, "PATCH", `/api/sessions/${id}`, { advisor: null },
+    const cleared = await call<{ session: { executor?: unknown } }>(
+      harness, "PATCH", `/api/sessions/${id}`, { executor: null },
     );
     assert.equal(cleared.status, 200);
-    assert.equal(cleared.data.session.advisor, undefined);
+    assert.equal(cleared.data.session.executor, undefined);
   } finally {
     await harness.close();
   }

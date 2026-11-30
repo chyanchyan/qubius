@@ -325,7 +325,7 @@ export interface Transcript {
   /** 只在本端乐观渲染时出现：尚未上传的图片，直接用 data URL 预览。 */
   pendingImages?: OutgoingImage[];
   partial?: boolean;
-  kind?: "thinking";
+  kind?: "thinking" | "plan";
   /** 多模型讨论里的发言者显示名；普通对话省略。 */
   speaker?: string;
   /** 多模型讨论发言的阶段和轮次；普通对话省略。 */
@@ -338,6 +338,9 @@ export interface Transcript {
   usage?: TokenUsage;
   /** 产生这条 assistant 正文的那一轮实际使用的模型；旧消息没有。 */
   model?: string;
+  /** 产生这条内容的那次调用实际使用的接口；旧消息没有。 */
+  providerId?: string;
+  providerName?: string;
 }
 
 /** 一条已经提交、尚未被 agent 取走的排队消息。 */
@@ -350,8 +353,8 @@ export interface QueueEntry {
   interjecting?: boolean;
 }
 
-/** 普通对话的参谋模型；可以绑定任意接口。旧版服务端没有这个字段。 */
-export interface Advisor {
+/** 普通对话的执行模型；必须是能调用工具的接口。旧版服务端没有这个字段。 */
+export interface Executor {
   providerId: string;
   providerName: string;
   model: string;
@@ -365,8 +368,8 @@ export interface Session {
   providerName: string;
   model: string;
   effort: Effort;
-  /** 可选的参谋；设置后主模型可以调用 advisor_consult 获取纯文本分析。 */
-  advisor?: Advisor;
+  /** 可选的执行模型；主模型是纯文本接口时必填。 */
+  executor?: Executor;
   phase: Phase;
   summary: string;
   lastError?: string;
@@ -441,8 +444,8 @@ export function mergeSessionFrame(prev: Session | null, frame: Session): Session
   // 服务端用“没有 workflow（或为 undefined）”表示普通对话。可选字段在展开
   // 合并时会保留本地旧值，必须显式删掉，否则普通回合会继续显示上一轮工作流。
   if (!frame.workflow) delete merged.workflow;
-  // 关闭参谋后服务端不再下发该字段；显式删掉，否则本地会一直显示旧参谋。
-  if (!frame.advisor) delete merged.advisor;
+  // 关闭执行模型后服务端不再下发该字段；显式删掉，否则本地会一直显示旧执行模型。
+  if (!frame.executor) delete merged.executor;
   const historyStart = prev?.historyStart ?? 0;
   if (messages) {
     if (reset) {
@@ -516,7 +519,7 @@ export interface ArchiveStatus {
 /**
  * anthropic：兼容 Anthropic Messages 的地址；gemini：走服务端内置适配层；
  * agy：本机 Antigravity CLI 无头模式；cursor：本机 Cursor CLI 无头模式。
- * agy / cursor 只能做纯文本调用，不能作为对话主接口或执行角色。
+ * agy / cursor 只能做纯文本调用，不能作为执行模型；作为普通对话主模型时必须搭配执行模型。
  */
 export type ProviderKind = "anthropic" | "gemini" | "agy" | "cursor";
 
@@ -1051,8 +1054,8 @@ export function createSession(projectId: string, body: {
   workflow?: WorkflowSkill;
   /** 显式标题；多模型对比等批量创建时用来区分同一批会话。 */
   title?: string;
-  /** 首轮就启用的参谋；缺省表示不启用。providerName 由服务端补全。 */
-  advisor?: { providerId: string; model: string };
+  /** 首轮就启用的执行模型；主模型是纯文本接口时必填。providerName 由服务端补全。 */
+  executor?: { providerId: string; model: string };
 }, signal?: AbortSignal): Promise<{ session: Session }> {
   return request(`/api/projects/${projectId}/sessions`, { method: "POST", body: JSON.stringify(body) }, signal, UPLOAD_TIMEOUT_MS);
 }

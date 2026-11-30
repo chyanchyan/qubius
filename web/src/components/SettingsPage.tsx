@@ -1045,9 +1045,9 @@ export function SettingsPage() {
                 {provider.kind === "gemini"
                   ? "例如 gemini-2.5-pro、gemini-2.5-flash。"
                   : provider.kind === "agy"
-                    ? "先在下方「Antigravity（agy）登录」里登录；模型 ID 以 agy 中可用的为准。agy 只能用于 prl-role 只读角色、多模型讨论和普通对话里的只读参谋，不能作为对话主接口。"
+                    ? "先在下方「Antigravity（agy）登录」里登录；模型 ID 以 agy 中可用的为准。agy 可作为普通对话的主模型（此时必须再选一个执行模型），也可用于 prl-role 只读角色和多模型讨论；它本身不能调用工具，不能作为执行模型。"
                     : provider.kind === "cursor"
-                      ? "本机 cursor-agent 的模型 ID。需要 Cursor API key（填在这里或服务环境变量 CURSOR_API_KEY）；cursor 只能用于 prl-role 只读角色、多模型讨论和普通对话参谋，不能作为对话主接口。"
+                      ? "本机 cursor-agent 的模型 ID。需要 Cursor API key（填在这里或服务环境变量 CURSOR_API_KEY）；cursor 可作为普通对话的主模型（此时必须再选一个执行模型），也可用于 prl-role 只读角色和多模型讨论；它本身不能调用工具，不能作为执行模型。"
                       : "模型名会原样传给接口。"}
               </p>
             </div>

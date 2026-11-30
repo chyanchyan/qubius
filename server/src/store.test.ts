@@ -1002,40 +1002,40 @@ test("updateRunConfig 改 provider/model/effort 后 summary 与落盘都更新",
   }
 });
 
-test("updateAdvisor 设置/清除参谋后 summary 与落盘都更新", async () => {
+test("updateExecutor 设置/清除执行模型后 summary 与落盘都更新", async () => {
   const dataDir = tempDir();
   let store: Store | undefined;
   try {
     store = new Store(dataDir);
     store.create(createInput("s1", "跑起来"));
 
-    const updated = store.updateAdvisor("s1", {
-      providerId: "agy1",
-      providerName: "Antigravity",
-      model: "gemini-4-neon-high",
+    const updated = store.updateExecutor("s1", {
+      providerId: "prov1",
+      providerName: "服务商",
+      model: "model-y",
     });
-    assert.deepEqual(updated.advisor, {
-      providerId: "agy1",
-      providerName: "Antigravity",
-      model: "gemini-4-neon-high",
+    assert.deepEqual(updated.executor, {
+      providerId: "prov1",
+      providerName: "服务商",
+      model: "model-y",
     });
-    assert.deepEqual(store.summary("s1").advisor, updated.advisor);
+    assert.deepEqual(store.summary("s1").executor, updated.executor);
 
     await store.flush();
-    assert.deepEqual(readSession(dataDir, "s1").advisor, updated.advisor);
+    assert.deepEqual(readSession(dataDir, "s1").executor, updated.executor);
 
     // 重新加载后仍保留；然后清除。
     const reloaded = new Store(dataDir);
-    assert.deepEqual(reloaded.require("s1").advisor, updated.advisor);
-    reloaded.updateAdvisor("s1", null);
-    assert.equal(reloaded.summary("s1").advisor, undefined);
+    assert.deepEqual(reloaded.require("s1").executor, updated.executor);
+    reloaded.updateExecutor("s1", null);
+    assert.equal(reloaded.summary("s1").executor, undefined);
 
     assert.throws(
-      () => reloaded.updateAdvisor("s1", { providerId: "agy1", providerName: "Antigravity", model: "  " }),
-      /参谋模型不能为空/,
+      () => reloaded.updateExecutor("s1", { providerId: "prov1", providerName: "服务商", model: "  " }),
+      /执行模型不能为空/,
     );
-    // 校验失败不落半截改动（此时参谋已经被清除）。
-    assert.equal(reloaded.require("s1").advisor, undefined);
+    // 校验失败不落半截改动（此时执行模型已经被清除）。
+    assert.equal(reloaded.require("s1").executor, undefined);
     await reloaded.flush();
   } finally {
     await store?.flush().catch(() => undefined);
@@ -2026,7 +2026,7 @@ test("createBranch 建立不排队的分叉会话并立即落盘广播", async (
       providerName: "服务商",
       model: "model-x",
       effort: "high",
-      advisor: { providerId: "agy1", providerName: "Antigravity", model: "gemini-4-neon-high" },
+      executor: { providerId: "prov1", providerName: "服务商", model: "model-y" },
       cwd: "/tmp/project",
       git: false,
       messages,
@@ -2052,17 +2052,17 @@ test("createBranch 建立不排队的分叉会话并立即落盘广播", async (
     assert.equal(branch.runEndedAt, undefined);
     assert.deepEqual(branch.messages, messages);
     assert.equal(branch.summary, "分叉对话");
-    assert.deepEqual(branch.advisor, {
-      providerId: "agy1",
-      providerName: "Antigravity",
-      model: "gemini-4-neon-high",
+    assert.deepEqual(branch.executor, {
+      providerId: "prov1",
+      providerName: "服务商",
+      model: "model-y",
     });
     assert.equal(events.some((event) => event.id === "f1"), true);
 
     await store.flush();
     const saved = readSession(dataDir, "f1");
     assert.equal(saved.messages.length, 2);
-    assert.deepEqual(saved.advisor, branch.advisor);
+    assert.deepEqual(saved.executor, branch.executor);
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }

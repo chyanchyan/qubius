@@ -49,9 +49,9 @@ curl -H "X-Qubius-Token: $(cat .qubius/data/auth-token)" http://127.0.0.1:8787/a
 
 接口类型有四种。**Anthropic 兼容**（默认）：地址作为 `ANTHROPIC_BASE_URL` 传给 Agent SDK。**Gemini**：只填 Gemini API key 和模型名；服务端在本机回环地址起一个适配服务，把 Anthropic Messages 请求翻译成 Gemini 原生 `generateContent`（含流式响应、工具调用、图片和 token 用量），再把结果翻译回 Anthropic 格式。Gemini 地址会自动补 `/v1beta`，一般保持默认的 `https://generativelanguage.googleapis.com`。修改接口类型或地址时，留空的密钥会沿用原来的值，不需要重新填写。agy 不使用地址和密钥，切到 agy 时这两项会被清空；cursor 不使用地址、API key 可选；从这两种切回其它类型需要重新填写地址和密钥。
 
-**Antigravity（agy）**：走本机安装的 Antigravity CLI 无头模式（`agy --input-format stream-json --output-format stream-json --model <id>`），不需要填地址或 API key，只填模型 ID（以 `agy` 中可用的为准）。首次使用前在设置页的「Antigravity（agy）登录」里完成 Google 登录（也可以直接在终端运行一次 `agy`）；服务进程会按 `AGY_BIN` → `PATH` → `~/.local/bin/agy` 的顺序查找二进制。agy 接口目前只支持**纯文本只读**的调用：prl-role 的编排、子审核、集成审核三个角色、多模型讨论（discuss / dis-prl）的所有发言，以及普通对话的参谋。每次调用都在空临时目录里运行，并禁用 slash/skill 展开；审核拿到的 diff 里会额外附上未跟踪文件的内容（有大小上限）。agy 被严格限制为纯文本问答：除了继续传 plan 模式，还会用会话级 `--settings` 拒绝文件读写、命令、网络和 MCP 权限，并在临时工作区写入一个匹配所有工具的 `PreToolUse` hook，对任何工具调用直接返回 deny。因此即使 agy 在 `--disable-slash-commands` 下不再受 plan 模式约束，或者将来新增了权限命名空间之外的工具，也无法读写文件、执行命令或访问网络。执行角色、定时任务和多模型对比需要改文件或走 SDK，本版不接 agy / cursor；两者也不能作为对话主接口，但可以在普通对话里作为参谋（参谋可选任意接口，见下）。注意：如果你使用的是面向个人消费者的 Antigravity 套餐，把 agy 包装进第三方应用（如 qubius）属于服务条款的灰色地带，请自行评估合规性后再使用。
+**Antigravity（agy）**：走本机安装的 Antigravity CLI 无头模式（`agy --input-format stream-json --output-format stream-json --model <id>`），不需要填地址或 API key，只填模型 ID（以 `agy` 中可用的为准）。首次使用前在设置页的「Antigravity（agy）登录」里完成 Google 登录（也可以直接在终端运行一次 `agy`）；服务进程会按 `AGY_BIN` → `PATH` → `~/.local/bin/agy` 的顺序查找二进制。agy 接口只支持**纯文本只读**的调用：prl-role 的编排、子审核、集成审核三个角色、多模型讨论（discuss / dis-prl）的所有发言、普通对话主模型的规划，以及主模型本身。每次调用都在空临时目录里运行，并禁用 slash/skill 展开；审核拿到的 diff 里会额外附上未跟踪文件的内容（有大小上限）。agy 被严格限制为纯文本问答：除了继续传 plan 模式，还会用会话级 `--settings` 拒绝文件读写、命令、网络和 MCP 权限，并在临时工作区写入一个匹配所有工具的 `PreToolUse` hook，对任何工具调用直接返回 deny。因此即使 agy 在 `--disable-slash-commands` 下不再受 plan 模式约束，或者将来新增了权限命名空间之外的工具，也无法读写文件、执行命令或访问网络。执行角色、定时任务和多模型对比需要改文件或走 SDK，本版不接 agy / cursor；两者也不能作为执行模型，但可以作为普通对话的主模型——此时必须再选一个执行模型来调用工具（见「执行模型」）。注意：如果你使用的是面向个人消费者的 Antigravity 套餐，把 agy 包装进第三方应用（如 qubius）属于服务条款的灰色地带，请自行评估合规性后再使用。
 
-**Cursor（cursor-agent）**：走本机安装的 Cursor CLI 无头模式（`cursor-agent -p <prompt> --mode ask --output-format stream-json --trust --model <id>`），不需要地址；API key 可选，填在配置里或在服务进程环境里设置 `CURSOR_API_KEY`。服务进程会按 `CURSOR_BIN` → `PATH` 里的 `cursor-agent` / `agent` → `~/.local/bin` 的顺序查找二进制。每次调用都在空临时目录里，并使用隔离的 `CURSOR_CONFIG_DIR`：`permissions.deny` 拒绝读、写、命令、网络和 MCP，`approvalMode` 为 `allowlist` 且允许列表为空，同时以 `--mode ask` 只读问答运行，因此不会读写工作区、执行命令或访问网络。cursor 接口只支持 prl-role 的编排、子审核、集成审核、多模型讨论和普通对话参谋，不能作为对话主接口或执行角色。注意：Cursor 没有像 agy 那样硬性的“禁用全部工具”开关，qubius 用上述权限和模式组合把它压成纯文本问答；由于使用隔离的配置目录，`cursor-agent login` 的交互登录状态不会被读取，请使用配置里的 API key 或 `CURSOR_API_KEY`。另外，Cursor 的提示词通过命令行参数传入，超长内容会在 Windows 约 2 万字符、Unix 约 10 万字节处截断中间部分。
+**Cursor（cursor-agent）**：走本机安装的 Cursor CLI 无头模式（`cursor-agent -p <prompt> --mode ask --output-format stream-json --trust --model <id>`），不需要地址；API key 可选，填在配置里或在服务进程环境里设置 `CURSOR_API_KEY`。服务进程会按 `CURSOR_BIN` → `PATH` 里的 `cursor-agent` / `agent` → `~/.local/bin` 的顺序查找二进制。每次调用都在空临时目录里，并使用隔离的 `CURSOR_CONFIG_DIR`：`permissions.deny` 拒绝读、写、命令、网络和 MCP，`approvalMode` 为 `allowlist` 且允许列表为空，同时以 `--mode ask` 只读问答运行，因此不会读写工作区、执行命令或访问网络。cursor 接口只支持 prl-role 的编排、子审核、集成审核、多模型讨论、普通对话主模型的规划，不能作为执行模型；作为普通对话主模型时必须搭配执行模型。注意：Cursor 没有像 agy 那样硬性的“禁用全部工具”开关，qubius 用上述权限和模式组合把它压成纯文本问答；由于使用隔离的配置目录，`cursor-agent login` 的交互登录状态不会被读取，请使用配置里的 API key 或 `CURSOR_API_KEY`。另外，Cursor 的提示词通过命令行参数传入，超长内容会在 Windows 约 2 万字符、Unix 约 10 万字节处截断中间部分。
 
 qubius 不维护自己的代理设置：服务端和 Agent SDK 子进程都原样继承服务进程的 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` 等环境变量。Node 22.21+ 下服务端内置 `fetch` 靠 `NODE_USE_ENV_PROXY` 开关生效，qubius 启动时如果没设置会自动补成 `1`（显式设为 `0` 可让服务端请求忽略代理环境变量）。出站路由完全由机器或部署环境决定，需要按目标域名分流时由本机/内网的代理路由统一处理；没有配置代理时直接连接。Gemini 适配层、「测试」和「查询余额」的服务端请求也遵循同一套环境变量。旧设置文件里的 `proxy` 字段和每套接口的 `systemProxy` 字段会被忽略，下次保存设置时清除。
 
@@ -91,17 +91,20 @@ git 项目每次新建对话会执行 `git worktree add`，目录固定为 `<dat
 
 同一对话可随时切换接口、模型和 effort，下一轮生效，上下文保留；只改变之后的模型调用，不改历史。运行时在轮间检测配置变化并重启底层 query（`resume` 接上上下文）。只改同一套 Anthropic 兼容接口的地址或 key 不会重启已有对话，需要新开对话、重启服务，或换到另一套再切回；Gemini 接口由本机适配层在每次请求时读取最新配置，改完立即生效。
 
-### 参谋（普通对话与工作流）
+### 执行模型（普通对话）
 
-会话的配置 chips 里可以启用「参谋」：先选接口，再从该接口的模型列表里选模型，和主模型的选择方式一致；在项目页新建对话时也可以直接选，首轮就生效。参谋可以是任意接口，不限于 agy。设置后，主模型（当前接口/模型）仍然负责工具调用、文件修改和命令执行，并额外获得一个只读的 `advisor_consult` 工具：需要复杂推演、第二意见或大段审阅时，主模型把问题连同必要的代码/diff/背景交给参谋，拿回纯文本结论。
+普通对话的「主模型」负责思考并给出执行计划；「执行模型」负责实际调用工具、修改文件和执行命令。会话的配置 chips 里可以先选执行接口，再从该接口的模型列表里选执行模型；在项目页新建对话时也可以直接选，首轮就生效。执行模型只接受能调用工具的接口（agy / cursor 等纯文本接口不能作为执行模型）。
 
-参谋看不到工作区，也不会修改任何东西：agy / cursor 接口走严格纯文本的 CLI 调用；其他接口走一次无工具的 SDK 调用（和讨论发言相同，`tools: []`、`maxTurns: 1`、不落盘）。参谋调用在所有权限级别下直接放行，不需要逐次确认。切换参谋在下一轮生效；参谋接口被删除后自动失效，不阻断主对话。
+主模型可以是纯文本问答接口（agy / cursor）。这时没有模型能直接调用工具，**必须选择执行模型**；界面会在执行接口旁提示，未选择时发送按钮不可用，服务端也会拒绝发送。主模型本身能调用工具且没有选择执行模型时，仍由主模型自己完成工具调用和文件修改（原有行为）。
 
-启用参谋后，工作流里的节点也会带上参谋：
+每条用户消息的流程：
 
-- `prl` / `ser` / `plan` 由主 agent 派生的每个子 agent 会收到参谋使用说明（通过 SDK 的 `SubagentStart` hook 注入），并继承会话级的 `advisor_consult` 工具；子 agent 自己的工具白名单不包含该工具时不会看到它。
-- `prl-role` 的编排、执行、子审核、集成审核四个角色各自挂载参谋，并在系统提示里追加使用说明；纯文本角色（agy / cursor）本身不能调用工具，跳过参谋。
-- `discuss` / `dis-prl` 的讨论发言不挂参谋，仍按各自的参与模型独立发言。
+- 主模型先做一次纯文本规划。agy / cursor 接口走严格纯文本的 CLI 调用；其他接口走一次无工具的 SDK 调用（和讨论发言相同，`tools: []`、`maxTurns: 1`、不落盘）。主模型看不到工作区，规划时只能依据对话上下文。
+- 规划结果作为一条「主模型计划」写入对话记录，并标注主模型的接口/模型；随后执行模型收到隐藏的【主模型执行计划】和用户原文，按计划调用工具。
+- 规划失败不会阻断执行：记录里会写明失败原因，执行模型直接按用户请求处理。
+- 每条思考、回答和计划都会标注实际产出它的模型；执行模型输出的思考/回答标注执行模型，主模型计划标注主模型。
+
+切换执行模型在下一轮生效；执行模型接口被删除后自动失效，主模型不是纯文本时回退为主模型自己执行，主模型是纯文本时会提示必须重新选择执行模型。定时任务和批量监听的审核模型需要能直接调用工具，因此仍不接受纯文本接口。
 
 ### 普通对话的会话记忆
 
@@ -136,7 +139,7 @@ agent 用 Bash 的 `run_in_background` 启动下载、安装等耗时命令后�
 会话相关接口：
 
 - `GET /api/sessions?q=<关键词>`：全部项目的会话；搜索标题、摘要和正文。
-- `PATCH /api/sessions/<id>`：改名、置顶，或改 `providerId` / `model` / `effort`；`advisor: { providerId, model }` 设置参谋（任意接口，模型必须在配置里），`advisor: null` 关闭。新建会话的 `POST /api/projects/<id>/sessions` 也接受同名字段。
+- `PATCH /api/sessions/<id>`：改名、置顶，或改 `providerId` / `model` / `effort`；`executor: { providerId, model }` 设置执行模型（必须是支持工具的接口，模型必须在配置里），`executor: null` 关闭。新建会话的 `POST /api/projects/<id>/sessions` 也接受同名字段；主模型是纯文本接口时必须提供 `executor`。
 - `POST /api/sessions/<id>/messages`：body `{ prompt, images?, workflow?, interject? }`。`interject: true` 是插话，立即交给正在跑的 agent；缺省是排队，当前轮结束后再执行。
 - `GET /api/sessions/<id>/queue/<promptId>`：读取未被取走的排队消息完整正文，用于编辑。
 - `PATCH /api/sessions/<id>/queue/<promptId>`：body `{ text }`，改写排队消息正文（消息还没写进对话记录）。

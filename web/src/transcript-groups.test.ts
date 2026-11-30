@@ -136,23 +136,21 @@ test("空输入返回空数组，纯活动输入返回单个组", () => {
   assert.equal((groups[0] as ActivityGroup).thinkingCount, 1);
 });
 
-test("每条用户消息后的第一条带模型的回答才标记模型", () => {
+test("assistant 正文各自成组并保留自己的模型", () => {
   const groups = groupTranscript([
     user("u1"),
     tool("t1", "Bash"),
     assistant("a1", "第一段", { model: "model-a" }),
-    assistant("a2", "同一轮的补充", { model: "model-a" }),
+    assistant("a2", "同一轮的补充", { model: "model-b" }),
     user("u2"),
-    // 旧数据没有 model：跳过它，等本轮第一条可标模型的正文。
     assistant("a3", "旧回答"),
-    assistant("a4", "新回答", { model: "model-b" }),
   ]);
 
-  const flags = groups.flatMap((group) => group.kind === "assistant" ? [group.showModel] : []);
-  assert.deepEqual(flags, [true, false, false, true]);
+  const items = groups.flatMap((group) => group.kind === "assistant" ? [group.item] : []);
+  assert.deepEqual(items.map((item) => item.model), ["model-a", "model-b", undefined]);
 });
 
-test("活动组不打断本轮模型标记的等待", () => {
+test("活动组不打断正文分组", () => {
   const groups = groupTranscript([
     user("u1"),
     thinking("th1", "先想想"),
@@ -162,10 +160,10 @@ test("活动组不打断本轮模型标记的等待", () => {
 
   const assistantGroup = groups.find((group) => group.kind === "assistant");
   assert.equal(assistantGroup?.kind, "assistant");
-  assert.equal(assistantGroup?.showModel, true);
+  assert.equal(assistantGroup?.kind === "assistant" ? assistantGroup.item.model : undefined, "model-a");
 });
 
-test("可见窗口从一轮中间开始时也标出模型", () => {
+test("可见窗口从一轮中间开始时分组的模型不丢失", () => {
   // 历史分页/手机重连只加载最近一页：用户消息在窗口之外，开头就是工具和思考。
   const groups = groupTranscript([
     tool("t1", "Bash"),
@@ -174,8 +172,8 @@ test("可见窗口从一轮中间开始时也标出模型", () => {
     assistant("a2", "同一轮的补充", { model: "model-a" }),
   ]);
 
-  const flags = groups.flatMap((group) => group.kind === "assistant" ? [group.showModel] : []);
-  assert.deepEqual(flags, [true, false]);
+  const models = groups.flatMap((group) => group.kind === "assistant" ? [group.item.model] : []);
+  assert.deepEqual(models, ["model-a", "model-a"]);
 });
 
 test("summarizeActivity：工具优先标题，计数降序、同数按名称升序", () => {

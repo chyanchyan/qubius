@@ -23,7 +23,7 @@ import { DEFAULT_DISCUSSION_ROUNDS, MAX_DISCUSSION_ROUNDS } from "./discussion.j
 import { MAX_ROLE_ROUNDS } from "./prl-role.js";
 import {
   isEffort,
-  type Advisor,
+  type Executor,
   type BackgroundTask,
   type DiscussionKind,
   type DiscussionParticipant,
@@ -67,8 +67,8 @@ export interface CreateSessionInput {
   providerName: string;
   model: string;
   effort: Effort;
-  /** 可选的参谋；首轮就挂载 advisor_consult。 */
-  advisor?: Advisor;
+  /** 可选的执行模型；主模型是纯文本接口时必填。 */
+  executor?: Executor;
   cwd: string;
   branch?: string;
   git: boolean;
@@ -92,8 +92,8 @@ export interface CreateBranchInput {
   providerName: string;
   model: string;
   effort: Effort;
-  /** 分叉时继承父会话的参谋配置。 */
-  advisor?: Advisor;
+  /** 分叉时继承父会话的执行模型配置。 */
+  executor?: Executor;
   cwd: string;
   branch?: string;
   git: boolean;
@@ -539,19 +539,19 @@ export class Store {
   }
 
   /**
-   * 设置或清除普通对话的参谋。和模型配置一样，改完后当前这一轮继续用旧
-   * query，下一轮由 runtime 重启 query 时生效。传 null 表示关闭参谋。
+   * 设置或清除普通对话的执行模型。和模型配置一样，改完后当前这一轮继续用旧
+   * query，下一轮由 runtime 重启 query 时生效。传 null 表示关闭执行模型。
    */
-  updateAdvisor(id: string, advisor: Advisor | null): SessionCore {
+  updateExecutor(id: string, executor: Executor | null): SessionCore {
     const current = this.require(id);
     const next: SessionCore = { ...current, updatedAt: new Date().toISOString() };
-    if (advisor) {
-      const providerId = requireNonEmpty(advisor.providerId, "参谋接口不能为空");
-      const providerName = requireNonEmpty(advisor.providerName, "参谋接口名称不能为空");
-      const model = requireNonEmpty(advisor.model, "参谋模型不能为空");
-      next.advisor = { providerId, providerName, model };
+    if (executor) {
+      const providerId = requireNonEmpty(executor.providerId, "执行接口不能为空");
+      const providerName = requireNonEmpty(executor.providerName, "执行接口名称不能为空");
+      const model = requireNonEmpty(executor.model, "执行模型不能为空");
+      next.executor = { providerId, providerName, model };
     } else {
-      delete next.advisor;
+      delete next.executor;
     }
     return this.commit(next);
   }
@@ -577,7 +577,7 @@ export class Store {
       providerName: input.providerName,
       model: input.model,
       effort: input.effort,
-      ...(input.advisor ? { advisor: input.advisor } : {}),
+      ...(input.executor ? { executor: input.executor } : {}),
       cwd: input.cwd,
       branch: input.branch,
       git: input.git,
@@ -872,7 +872,7 @@ export class Store {
       providerName: input.providerName,
       model: input.model,
       effort: input.effort,
-      ...(input.advisor ? { advisor: input.advisor } : {}),
+      ...(input.executor ? { executor: input.executor } : {}),
       cwd: input.cwd,
       branch: input.branch,
       git: input.git,
@@ -1063,7 +1063,7 @@ export class Store {
     this.commit({ ...current, discussion, updatedAt: new Date().toISOString() });
   }
 
-  /** 追加一条讨论发言；role 固定为 assistant，前端靠 speaker/discussion 标注身份。 */
+  /** 追加一条讨论发言；role 固定为 assistant，前端靠 speaker/discussion/model 标注身份。 */
   appendDiscussionMessage(
     id: string,
     input: {
@@ -1073,6 +1073,9 @@ export class Store {
       kind: DiscussionKind;
       subtask?: { index: number; title: string };
       integration?: boolean;
+      providerId?: string;
+      providerName?: string;
+      model?: string;
     },
   ): SessionCore {
     const current = this.require(id);
@@ -1083,12 +1086,43 @@ export class Store {
       text: capMessageText(input.text),
       at: now,
       speaker: input.speaker,
+      ...(input.model ? { model: input.model } : {}),
+      ...(input.providerId ? { providerId: input.providerId } : {}),
+      ...(input.providerName ? { providerName: input.providerName } : {}),
       discussion: {
         round: input.round,
         kind: input.kind,
         ...(input.subtask ? { subtask: input.subtask } : {}),
         ...(input.integration ? { integration: true } : {}),
       },
+    };
+    return this.commit({
+      ...current,
+      messages: limitTranscript([...current.messages, item]),
+      updatedAt: now,
+    });
+  }
+
+  /**
+   * 追加一条主模型计划：执行模型开始动手前，把主模型的规划写进对话记录，
+   * 前端按 model 标出它由主模型生成。
+   */
+  appendPlanMessage(
+    id: string,
+    input: { text: string; providerId: string; providerName: string; model: string },
+  ): SessionCore {
+    const current = this.require(id);
+    const now = new Date().toISOString();
+    const item: TranscriptItem = {
+      id: randomId(),
+      role: "assistant",
+      kind: "plan",
+      text: capMessageText(input.text),
+      at: now,
+      speaker: "主模型",
+      model: input.model,
+      providerId: input.providerId,
+      providerName: input.providerName,
     };
     return this.commit({
       ...current,
@@ -1315,6 +1349,9 @@ export class Store {
       text: capMessageText(input.text),
       at: now,
       speaker: input.speaker,
+      ...(input.model ? { model: input.model } : {}),
+      ...(input.providerId ? { providerId: input.providerId } : {}),
+      ...(input.providerName ? { providerName: input.providerName } : {}),
       ...(input.usage ? { usage: input.usage } : {}),
       roleRun: {
         kind: input.role,
@@ -1362,7 +1399,7 @@ export class Store {
       ? { ...current.workflow, endedAt: now }
       : current.workflow;
     const lastReply = [...current.messages].reverse()
-      .find((item) => item.role === "assistant" && item.text.trim());
+      .find((item) => item.role === "assistant" && item.kind !== "plan" && item.text.trim());
     const failureSummary = input.error ?? (input.result === "stopped" ? "角色团队已停止" : "角色团队运行失败");
     const summary = input.result === "success"
       ? (lastReply ? clip(lastReply.text, 160) : (input.agreed === false ? "运行完成 · 集成审核未通过" : "角色团队运行完成"))
@@ -1595,9 +1632,14 @@ export class Store {
    * runModel 是这一轮启动时绑定的模型，写进本轮 assistant 回答，供前端按轮展示；
    * 中途切换模型只影响下一轮，不能在这里读当前会话配置。
    */
-  apply(id: string, message: SdkMessage, runModel?: string): boolean {
+  apply(
+    id: string,
+    message: SdkMessage,
+    runModel?: string,
+    runOrigin?: { providerId: string; providerName: string },
+  ): boolean {
     const current = this.require(id);
-    const next = applySdkMessage(current, message, this.seenSet(id), runModel);
+    const next = applySdkMessage(current, message, this.seenSet(id), runModel, runOrigin);
     // 去重命中（next === current）时这条消息没有生效，不能再计一次速度。
     if (next !== current) this.noteOutputTokens(id, message);
     this.commit(next);
@@ -2134,8 +2176,8 @@ function remapProjectCwd(session: SessionCore, nextProjectPath: string): string 
   return path.join(nextProjectPath, relative);
 }
 
-/** 从磁盘恢复参谋；缺少接口 id 或模型时整段丢弃。 */
-function validAdvisor(value: unknown): Advisor | undefined {
+/** 从磁盘恢复执行模型；缺少接口 id 或模型时整段丢弃。 */
+function validExecutor(value: unknown): Executor | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const record = value as Record<string, unknown>;
   const providerId = typeof record.providerId === "string" ? record.providerId.trim() : "";
@@ -2173,11 +2215,12 @@ function recover(session: SessionCore): SessionCore {
     // 旧数据可能缺 pinned 或存了非布尔值；统一收敛成布尔，toSummary 再兜底。
     pinned: session.pinned === true,
   };
-  // 参谋来自旧版本或手改数据：兼容 0.40 的 agyAdvisor 字段，不合法就整段丢弃。
-  const legacyAdvisor = (session as { agyAdvisor?: unknown }).agyAdvisor;
-  const advisor = validAdvisor(session.advisor ?? legacyAdvisor);
-  if (advisor) normalized.advisor = advisor;
-  else delete normalized.advisor;
+  // 执行模型来自旧版本或手改数据：不合法就整段丢弃。旧版的 advisor / agyAdvisor
+  // 属于已移除的参谋模式，直接忽略。
+  const executor = validExecutor(session.executor);
+  if (executor) normalized.executor = executor;
+  else delete normalized.executor;
+  delete (normalized as { advisor?: unknown }).advisor;
   delete (normalized as { agyAdvisor?: unknown }).agyAdvisor;
   // 回滚/分叉字段可能来自旧版本或手改损坏数据：逐项归一化，避免 sessionSdkIds
   // 迭代到非数组/非字符串，让 DELETE/归档/retention 直接 500。
@@ -2231,7 +2274,7 @@ function recover(session: SessionCore): SessionCore {
       && Date.parse(settled.updatedAt) - Date.parse(settled.runEndedAt) > COMPLETED_STOP_GAP_MS
     ) {
       const lastReply = [...settled.messages].reverse()
-        .find((item) => item.role === "assistant" && item.text.trim());
+        .find((item) => item.role === "assistant" && item.kind !== "plan" && item.text.trim());
       const lastAt = [...settled.messages].reverse()
         .find((item) => typeof item.at === "string" && Number.isFinite(Date.parse(item.at)))?.at;
       settled.lastResult = "success";
@@ -2653,7 +2696,7 @@ export function toSummary(session: SessionCore, detail: boolean): SessionSummary
     providerName: session.providerName,
     model: session.model,
     effort: session.effort,
-    ...(session.advisor ? { advisor: session.advisor } : {}),
+    ...(session.executor ? { executor: session.executor } : {}),
     phase: session.phase,
     summary: session.summary,
     lastError: session.lastError,

@@ -525,15 +525,17 @@ test("思考增量在完整消息到达后保留下来", () => {
     uuid: "t1",
     parent_tool_use_id: null,
     event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "先看结构，" } },
-  });
+  }, undefined, "model-t");
   state = applySdkMessage(state, {
     type: "stream_event",
     uuid: "t2",
     parent_tool_use_id: null,
     event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "再动手。" } },
-  });
+  }, undefined, "model-t");
   assert.equal(state.messages[0]?.kind, "thinking");
   assert.equal(state.messages[0]?.partial, true);
+  // 思考片段同样按实际运行的模型标注，展开后能看出是谁在思考。
+  assert.equal(state.messages[0]?.model, "model-t");
   state = applySdkMessage(state, {
     type: "assistant",
     uuid: "a1",
@@ -544,13 +546,15 @@ test("思考增量在完整消息到达后保留下来", () => {
         { type: "text", text: "开始修改。" },
       ],
     },
-  });
+  }, undefined, "model-t");
   const thinking = state.messages.filter((item) => item.kind === "thinking");
   // 完整消息里的思考块复用流式片段，不重复、不残留“进行中”。
   assert.equal(thinking.length, 1);
   assert.equal(thinking[0]?.text, "先看结构，再动手。");
   assert.equal(thinking[0]?.partial, undefined);
+  assert.equal(thinking[0]?.model, "model-t");
   assert.equal(state.messages.at(-1)?.text, "开始修改。");
+  assert.equal(state.messages.at(-1)?.model, "model-t");
 });
 
 test("按轮记录回答模型：流式片段、完整消息和 result 兜底都带上本轮模型", () => {
@@ -592,6 +596,29 @@ test("按轮记录回答模型：流式片段、完整消息和 result 兜底都
   }, undefined, "model-c");
   assert.equal(state.messages.at(-1)?.text, "第三轮回答。");
   assert.equal(state.messages.at(-1)?.model, "model-c");
+});
+
+test("按轮记录回答接口：完整消息和 result 兜底都带上实际接口", () => {
+  let state = blank();
+  state = applySdkMessage(state, {
+    type: "assistant",
+    uuid: "a1",
+    parent_tool_use_id: null,
+    message: { content: [{ type: "text", text: "第一轮回答。" }] },
+  }, undefined, "model-a", { providerId: "prov-a", providerName: "接口 A" });
+  assert.equal(state.messages[0]?.providerId, "prov-a");
+  assert.equal(state.messages[0]?.providerName, "接口 A");
+
+  state = applySdkMessage(state, {
+    type: "result",
+    subtype: "success",
+    uuid: "r1",
+    result: "第三轮回答。",
+    is_error: false,
+  }, undefined, "model-b", { providerId: "prov-b", providerName: "接口 B" });
+  assert.equal(state.messages.at(-1)?.text, "第三轮回答。");
+  assert.equal(state.messages.at(-1)?.providerId, "prov-b");
+  assert.equal(state.messages.at(-1)?.providerName, "接口 B");
 });
 
 test("思考块结束时记录耗时，供简要档显示「思考了 N 秒」", () => {

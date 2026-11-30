@@ -92,8 +92,8 @@ export function summarizeMessages(messages: TranscriptItem[]): UsageTotals {
 }
 
 /**
- * 按实际调用的接口拆分汇总消息用量：prl-role 的条目在 roleRun 上记着真实
- * providerId/providerName，其余条目归到会话默认接口。
+ * 按实际调用的接口拆分汇总消息用量：普通对话的执行模型、prl-role 的条目
+ * 都带有真实 providerId/providerName；没有时归到会话默认接口。
  */
 export function summarizeMessagesByProvider(
   messages: TranscriptItem[],
@@ -103,12 +103,16 @@ export function summarizeMessagesByProvider(
   const buckets = new Map<string, ProviderUsageBucket>();
   for (const item of messages) {
     if (item.role !== "assistant" || !item.usage) continue;
+    const itemProviderId = typeof item.providerId === "string" ? item.providerId.trim() : "";
+    const itemProviderName = typeof item.providerName === "string" ? item.providerName.trim() : "";
     const roleProviderId = typeof item.roleRun?.providerId === "string" ? item.roleRun.providerId.trim() : "";
     const roleProviderName = typeof item.roleRun?.providerName === "string" ? item.roleRun.providerName.trim() : "";
-    const providerId = roleProviderId || fallbackProviderId;
-    const providerName = roleProviderId
-      ? (roleProviderName || roleProviderId)
-      : (fallbackProviderName || fallbackProviderId);
+    const providerId = itemProviderId || roleProviderId || fallbackProviderId;
+    const providerName = itemProviderId
+      ? (itemProviderName || itemProviderId)
+      : roleProviderId
+        ? (roleProviderName || roleProviderId)
+        : (fallbackProviderName || fallbackProviderId);
     let bucket = buckets.get(providerId);
     if (!bucket) {
       bucket = { providerId, providerName, totals: emptyTotals() };

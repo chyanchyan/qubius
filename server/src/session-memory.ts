@@ -135,6 +135,7 @@ function visibleMessages(session: SessionCore): TranscriptItem[] {
   return session.messages.filter((item) =>
     (item.role === "user" || item.role === "assistant")
     && item.kind !== "thinking"
+    && item.kind !== "plan"
     && item.partial !== true
     && item.queued !== true
     && item.text.trim() !== "");
@@ -144,6 +145,7 @@ function lastAssistantText(session: SessionCore): string {
   const message = [...session.messages].reverse().find((item) =>
     item.role === "assistant"
     && item.kind !== "thinking"
+    && item.kind !== "plan"
     && item.partial !== true
     && item.text.trim() !== "");
   return message ? clip(message.text, 200) : "";

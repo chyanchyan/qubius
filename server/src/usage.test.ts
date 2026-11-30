@@ -137,6 +137,44 @@ test("usageReport 按接口和会话汇总，并列出没有用量的接口", ()
   );
 });
 
+test("普通对话的执行模型用量按条目里的实际接口归账", () => {
+  const report = usageReport(
+    [
+      {
+        id: "s-exec",
+        title: "主模型 agy + 执行模型 anthropic",
+        projectId: "p1",
+        providerId: "agy",
+        providerName: "Antigravity",
+        messages: [
+          {
+            id: "m1",
+            role: "assistant",
+            text: "执行结果",
+            usage: { input: 1_000_000, output: 1_000_000, cacheRead: 0, cacheWrite: 0 },
+            providerId: "anthropic",
+            providerName: "Anthropic",
+          },
+        ],
+      },
+    ],
+    [
+      { id: "agy", name: "Antigravity" },
+      { id: "anthropic", name: "Anthropic", pricing: { input: 3, output: 15 } },
+    ],
+  );
+
+  // token 实际花在执行模型上，不能算到没有价格的 agy 名下。
+  assert.ok(Math.abs(report.cost - 18) < 1e-9);
+  assert.deepEqual(
+    report.byProvider.map((group) => [group.providerId, group.totals.calls, group.cost]),
+    [
+      ["agy", 0, 0],
+      ["anthropic", 1, 18],
+    ],
+  );
+});
+
 test("没有消息或会话时报告为零", () => {
   const report = usageReport([], [{ id: "a", name: "接口 A", pricing: { input: 1 } }]);
   assert.deepEqual(report.totals, emptyTotals());

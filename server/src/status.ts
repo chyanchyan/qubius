@@ -360,6 +360,7 @@ export function applySdkMessage(
   message: SdkMessage,
   seenLookup?: Set<string>,
   runModel?: string,
+  runOrigin?: { providerId: string; providerName: string },
 ): SessionCore {
   // seen 仍按数组持久化；传入 Set 时用 Set 做 O(1) 去重查询，并在追加时同步裁剪。
   const lookup = seenLookup ?? new Set(prev.seen);
@@ -488,11 +489,11 @@ export function applySdkMessage(
   } else if (message.type === "stream_event") {
     noteStream(state, message, runModel);
   } else if (message.type === "assistant") {
-    noteAssistant(state, message, runModel);
+    noteAssistant(state, message, runModel, runOrigin);
   } else if (message.type === "user") {
     if (!isSubagentScoped) noteToolResults(state, toolResults, message);
   } else if (message.type === "result") {
-    noteResult(state, message, runModel);
+    noteResult(state, message, runModel, runOrigin);
   }
 
   // 只有消息条数变化时才做全量上限检查：流式增量已逐条截断，避免每个 delta 都扫描整段对话。
@@ -930,7 +931,7 @@ function noteStream(state: SessionCore, message: SdkMessage, runModel?: string):
       current = { ...state.messages[index] };
       state.messages[index] = current;
     } else {
-      current = pushPartial(state, "thinking");
+      current = pushPartial(state, "thinking", runModel);
     }
     current.text = capMessageText(current.text + event.delta.thinking);
     return;
@@ -975,7 +976,21 @@ function parseUsage(raw: RawUsage | undefined): TokenUsage | undefined {
   return { input, output, cacheRead, cacheWrite };
 }
 
-function noteAssistant(state: SessionCore, message: SdkMessage, runModel?: string): void {
+/** 记录产生这条内容的接口；旧版本/假运行没有时保持缺省。 */
+function originFields(
+  runOrigin?: { providerId: string; providerName: string },
+): { providerId?: string; providerName?: string } {
+  return runOrigin
+    ? { providerId: runOrigin.providerId, providerName: runOrigin.providerName }
+    : {};
+}
+
+function noteAssistant(
+  state: SessionCore,
+  message: SdkMessage,
+  runModel?: string,
+  runOrigin?: { providerId: string; providerName: string },
+): void {
   if (message.parent_tool_use_id || message.agent_id) return;
   const blocks = contentBlocks(message.message?.content);
   // 这条完整消息新建的每种条目都记录产生时间；用量只属于 assistant 正文。
@@ -1022,6 +1037,8 @@ function noteAssistant(state: SessionCore, message: SdkMessage, runModel?: strin
           kind: "thinking",
           text: capMessageText(block.thinking),
           at,
+          ...(runModel ? { model: runModel } : {}),
+          ...originFields(runOrigin),
         });
       }
       continue;
@@ -1036,6 +1053,8 @@ function noteAssistant(state: SessionCore, message: SdkMessage, runModel?: strin
         // 工具输入可能是多行正文，保留换行和空白。
         text: capMessageText(previewInput(block.input), 8000),
         at,
+        ...(runModel ? { model: runModel } : {}),
+        ...originFields(runOrigin),
       });
     }
   }
@@ -1044,6 +1063,7 @@ function noteAssistant(state: SessionCore, message: SdkMessage, runModel?: strin
   const item: TranscriptItem = { id: message.uuid || randomId(), role: "assistant", text, at };
   if (usage) item.usage = usage;
   if (runModel) item.model = runModel;
+  Object.assign(item, originFields(runOrigin));
   state.messages.push(item);
   state.summary = clip(text, 160);
 }
@@ -1110,7 +1130,12 @@ function finishThinking(state: SessionCore): void {
   };
 }
 
-function noteResult(state: SessionCore, message: SdkMessage, runModel?: string): void {
+function noteResult(
+  state: SessionCore,
+  message: SdkMessage,
+  runModel?: string,
+  runOrigin?: { providerId: string; providerName: string },
+): void {
   state.turnActive = false;
   state.queued = false;
   // 一轮结束：残留的流式片段不再显示“进行中”，也不能被下一轮当成自己的片段。
@@ -1147,6 +1172,7 @@ function noteResult(state: SessionCore, message: SdkMessage, runModel?: string):
       const usage = parseUsage(message.usage);
       if (usage) item.usage = usage;
       if (runModel) item.model = runModel;
+      Object.assign(item, originFields(runOrigin));
       state.messages.push(item);
     }
   }
@@ -1290,8 +1316,8 @@ function pushPartial(state: SessionCore, kind: "text" | "thinking", runModel?: s
     // 流式片段也可能因失败/停止残留，先记下它的产生时间。
     at: new Date().toISOString(),
   };
-  // 正文片段从一开始就带上本轮模型，流式过程中也能显示在回答开头。
-  if (kind === "text" && runModel) item.model = runModel;
+  // 正文和思考片段从一开始就带上本轮实际运行的模型，流式过程中也能显示在开头。
+  if (runModel) item.model = runModel;
   state.messages.push(item);
   return item;
 }

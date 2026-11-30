@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   query,
-  type McpSdkServerConfigWithInstance,
   type Options,
   type PermissionUpdate,
   type Query,
@@ -140,48 +139,6 @@ function request(overrides: Partial<RoleAgentRequest> = {}): RoleAgentRequest {
     ...overrides,
   };
 }
-
-test("参谋：挂载 advisor server、追加提示并把工具加入白名单", async () => {
-  let params: QueryParams | undefined;
-  const advisorServer = {
-    type: "sdk",
-    name: "qubius-advisor",
-    instance: {},
-  } as unknown as McpSdkServerConfigWithInstance;
-  const agent = createSdkRoleAgent({
-    credential,
-    queryFn: fakeQuery([resultSuccess("结论：PASS")], (value) => {
-      params = value;
-    }),
-  });
-
-  await agent(request({
-    role: "sub-reviewer",
-    preset: false,
-    systemPrompt: "你是子审核",
-    tools: ["Read", "Grep"],
-    advisorServer,
-    advisorHint: "可以咨询参谋",
-  }));
-
-  assert.ok(params);
-  const options = params.options;
-  assert.ok(options);
-  assert.equal(options.mcpServers?.["qubius-advisor"], advisorServer);
-  assert.deepEqual(options.tools, ["Read", "Grep", "mcp__qubius-advisor__advisor_consult"]);
-  assert.deepEqual(options.systemPrompt, {
-    type: "custom",
-    prompt: "你是子审核\n\n可以咨询参谋",
-  });
-
-  // preset 形式同样把说明追加到 claude_code 预设后面。
-  await agent(request({ advisorServer, advisorHint: "可以咨询参谋" }));
-  assert.deepEqual(params?.options?.systemPrompt, {
-    type: "preset",
-    preset: "claude_code",
-    append: "你是执行者\n\n可以咨询参谋",
-  });
-});
 
 test("执行者请求：preset system prompt、未设置 settingSources、透传 projectConfigRoot", async () => {
   let params: QueryParams | undefined;

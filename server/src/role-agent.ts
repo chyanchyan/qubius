@@ -1,12 +1,10 @@
 import {
   query,
-  type McpSdkServerConfigWithInstance,
   type Options,
   type Query,
   type SDKMessage,
   type SDKResultMessage,
 } from "@anthropic-ai/claude-agent-sdk";
-import { ADVISOR_SERVER_NAME, ADVISOR_TOOL_REF } from "./advisor.js";
 import { callAgyText, type AgyTextDeps } from "./agy.js";
 import { callCursorText, type CursorTextDeps } from "./cursor.js";
 import { claudeConnection, claudeEnv } from "./endpoint.js";
@@ -32,7 +30,7 @@ export interface RoleAgentProgress {
 export interface RoleAgentToolOptions {
   signal: AbortSignal;
   blockedPath?: string;
-  /** MCP 工具来源；参谋工具靠它识别 sdk 来源并自动放行。 */
+  /** MCP 工具来源；权限层靠它识别 in-process server。 */
   mcpServer?: { name: string; source: string };
 }
 
@@ -70,10 +68,6 @@ export interface RoleAgentRequest {
   signal: AbortSignal;
   /** 单次调用超时；缺省由实现决定。 */
   timeoutMs?: number;
-  /** 参谋 MCP server；设置后这个角色也可以咨询参谋（纯文本角色不设置）。 */
-  advisorServer?: McpSdkServerConfigWithInstance;
-  /** 参谋使用说明；和 advisorServer 一起注入系统提示。 */
-  advisorHint?: string;
   onProgress?: (progress: RoleAgentProgress) => void;
 }
 
@@ -192,28 +186,16 @@ export function createSdkRoleAgent(deps: RoleAgentDeps): RoleAgent {
           ? {
             type: "preset",
             preset: "claude_code",
-            append: request.advisorHint
-              ? `${request.systemPrompt}\n\n${request.advisorHint}`
-              : request.systemPrompt,
+            append: request.systemPrompt,
           }
           : {
             type: "custom",
-            prompt: request.advisorHint
-              ? `${request.systemPrompt}\n\n${request.advisorHint}`
-              : request.systemPrompt,
+            prompt: request.systemPrompt,
           },
-        ...(request.advisorServer
-          ? { mcpServers: { [ADVISOR_SERVER_NAME]: request.advisorServer } }
-          : {}),
       };
       // 执行者沿用 SDK 默认设置源，才能读到项目 CLAUDE.md；只读角色完全隔离。
       if (!request.preset) options.settingSources = [];
-      if (request.tools !== undefined) {
-        // 只读角色原本只有 Read/Grep/Glob/LS；挂参谋时把工具一起放进去。
-        options.tools = request.advisorServer
-          ? [...new Set([...request.tools, ADVISOR_TOOL_REF])]
-          : request.tools;
-      }
+      if (request.tools !== undefined) options.tools = request.tools;
       if (request.projectConfigRoot) options.projectConfigRoot = request.projectConfigRoot;
       if (request.allowDangerouslySkipPermissions !== undefined) {
         options.allowDangerouslySkipPermissions = request.allowDangerouslySkipPermissions;

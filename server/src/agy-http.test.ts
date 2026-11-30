@@ -138,37 +138,58 @@ test("agy 登录接口：start/complete/cancel 路由", async () => {
   }
 });
 
-test("createSession：agy 作为对话主接口被拒绝", async () => {
+test("createSession：agy 作为主模型时必须搭配执行模型", async () => {
   const harness = await startHarness();
   try {
-    const response = await post(`${harness.url}/api/projects/p1/sessions`, {
+    const rejected = await post(`${harness.url}/api/projects/p1/sessions`, {
       prompt: "你好",
       providerId: "agy1",
       model: "antigravity-pro",
     });
-    assert.equal(response.status, 400);
-    assert.match(await response.text(), /不能作为对话主接口/);
+    assert.equal(rejected.status, 400);
+    assert.match(await rejected.text(), /必须选择一个执行模型|请先选择一个执行模型/);
+
+    const accepted = await post(`${harness.url}/api/projects/p1/sessions`, {
+      prompt: "你好",
+      providerId: "agy1",
+      model: "antigravity-pro",
+      executor: { providerId: "anthropic1", model: "sonnet" },
+    });
+    assert.equal(accepted.status, 201);
+    const { session } = await accepted.json() as {
+      session: { model: string; executor?: { providerId: string; model: string } };
+    };
+    assert.equal(session.model, "antigravity-pro");
+    assert.equal(session.executor?.model, "sonnet");
   } finally {
     await harness.close();
   }
 });
 
-test("createSession：cursor 作为对话主接口被拒绝", async () => {
+test("createSession：cursor 作为主模型时必须搭配执行模型", async () => {
   const harness = await startHarness();
   try {
-    const response = await post(`${harness.url}/api/projects/p1/sessions`, {
+    const rejected = await post(`${harness.url}/api/projects/p1/sessions`, {
       prompt: "你好",
       providerId: "cursor1",
       model: "gpt-5",
     });
-    assert.equal(response.status, 400);
-    assert.match(await response.text(), /不能作为对话主接口/);
+    assert.equal(rejected.status, 400);
+    assert.match(await rejected.text(), /必须选择一个执行模型|请先选择一个执行模型/);
+
+    const accepted = await post(`${harness.url}/api/projects/p1/sessions`, {
+      prompt: "你好",
+      providerId: "cursor1",
+      model: "gpt-5",
+      executor: { providerId: "anthropic1", model: "sonnet" },
+    });
+    assert.equal(accepted.status, 201);
   } finally {
     await harness.close();
   }
 });
 
-test("PATCH：把对话主接口切到 agy 被拒绝", async () => {
+test("PATCH 可以临时切到纯文本主模型，但发消息前必须选执行模型", async () => {
   const harness = await startHarness();
   try {
     const created = await post(`${harness.url}/api/projects/p1/sessions`, {
@@ -184,8 +205,13 @@ test("PATCH：把对话主接口切到 agy 被拒绝", async () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ providerId: "agy1", model: "antigravity-pro" }),
     });
-    assert.equal(patched.status, 400);
-    assert.match(await patched.text(), /不能作为对话主接口/);
+    assert.equal(patched.status, 200);
+
+    const send = await post(`${harness.url}/api/sessions/${session.id}/messages`, {
+      prompt: "现在开始",
+    });
+    assert.equal(send.status, 400);
+    assert.match(await send.text(), /请先选择一个执行模型/);
   } finally {
     await harness.close();
   }
@@ -202,7 +228,7 @@ test("定时任务：provider 为 agy 被拒绝", async () => {
       intervalMinutes: 60,
     });
     assert.equal(response.status, 400);
-    assert.match(await response.text(), /不能作为对话主接口/);
+    assert.match(await response.text(), /需要能调用工具的接口/);
   } finally {
     await harness.close();
   }

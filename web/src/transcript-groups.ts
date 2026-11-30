@@ -22,13 +22,7 @@ export interface ActivityGroup {
 
 export type TranscriptGroup =
   | { kind: "user"; key: string; item: Transcript }
-  | {
-    kind: "assistant";
-    key: string;
-    item: Transcript;
-    /** 本轮第一条可标模型的回答：在回答开头显示这一轮使用的模型。 */
-    showModel: boolean;
-  }
+  | { kind: "assistant"; key: string; item: Transcript }
   | ActivityGroup;
 
 /**
@@ -89,11 +83,6 @@ export function summarizeActivity(group: ActivityGroup): ActivitySummary {
 export function groupTranscript(items: Transcript[]): TranscriptGroup[] {
   const groups: TranscriptGroup[] = [];
   let run: Transcript[] = [];
-  // 每条用户消息开启新一轮；本轮第一条带 model 的 assistant 正文负责显示模型，
-  // 后面的正文（工具调用之间的补充说明）不重复占位。活动组不打断这个等待。
-  // 初始就视为等待：历史分页/手机重连后可见窗口常常从一轮中间开始，用户消息
-  // 已经翻到窗口之外，第一段正文仍要标出模型，否则长回合里永远看不到模型名。
-  let awaitingTurnModel = true;
   const flush = () => {
     if (run.length > 0) groups.push(activityGroup(run));
     run = [];
@@ -107,12 +96,9 @@ export function groupTranscript(items: Transcript[]): TranscriptGroup[] {
     flush();
     if (item.role === "user") {
       groups.push({ kind: "user", key: item.id, item });
-      awaitingTurnModel = true;
       continue;
     }
-    const showModel = awaitingTurnModel && Boolean(item.model);
-    if (showModel) awaitingTurnModel = false;
-    groups.push({ kind: "assistant", key: item.id, item, showModel });
+    groups.push({ kind: "assistant", key: item.id, item });
   }
   flush();
   return groups;

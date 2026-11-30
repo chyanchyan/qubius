@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { query } from "@anthropic-ai/claude-agent-sdk";
 import {
-  ADVISOR_SERVER_NAME,
-  ADVISOR_SYSTEM_PROMPT,
-  advisorErrorMessage,
-  advisorPrompt,
-  createAdvisorConsult,
-  createAdvisorServer,
-} from "./advisor.js";
+  createPlannerConsult,
+  executorPlanFailureInstruction,
+  executorPlanInstruction,
+  plannerErrorMessage,
+  plannerPrompt,
+  PLANNER_SYSTEM_PROMPT,
+} from "./planner.js";
 import type { AgyRunInput, AgyRunResult, AgyRunner } from "./agy.js";
 import type { CursorRunInput } from "./cursor.js";
 
@@ -52,17 +52,26 @@ function fakeQuery(
   }) as unknown as typeof query;
 }
 
-test("advisorPrompt：有背景时拼接背景和问题", () => {
-  assert.equal(advisorPrompt("怎么改？"), "怎么改？");
+test("plannerPrompt：拼接上下文和当前请求", () => {
   assert.equal(
-    advisorPrompt("怎么改？", "  相关代码……  "),
-    "背景：\n相关代码……\n\n问题：\n怎么改？",
+    plannerPrompt("怎么改？"),
+    "当前用户请求：\n怎么改？\n\n请给出执行计划。",
   );
+  assert.equal(
+    plannerPrompt("怎么改？", "  用户：上次的方案  "),
+    [
+      "以下是此前的对话记录（可能省略了更早的部分）：",
+      "用户：上次的方案",
+      "当前用户请求：\n怎么改？",
+      "请给出执行计划。",
+    ].join("\n\n"),
+  );
+  assert.match(plannerPrompt("", "用户：你好"), /用户只发送了图片/);
 });
 
-test("createAdvisorConsult：agy 接口走严格纯文本 CLI", async () => {
+test("createPlannerConsult：agy 接口走严格纯文本 CLI", async () => {
   let captured: AgyRunInput | undefined;
-  const consult = createAdvisorConsult({
+  const consult = createPlannerConsult({
     providerId: "agy1",
     providerName: "Antigravity",
     model: "gemini-4-neon-high",
@@ -73,7 +82,7 @@ test("createAdvisorConsult：agy 接口走严格纯文本 CLI", async () => {
     agy: {
       findAgy: () => "/opt/agy",
       runner: runner({
-        stdout: stdoutOf([{ event: "result", result: { status: "SUCCESS", response: "建议先补测试" } }]),
+        stdout: stdoutOf([{ event: "result", result: { status: "SUCCESS", response: "先补测试再改实现" } }]),
       }, (value) => {
         captured = value;
       }),
@@ -81,21 +90,21 @@ test("createAdvisorConsult：agy 接口走严格纯文本 CLI", async () => {
   });
 
   const text = await consult({
-    systemPrompt: ADVISOR_SYSTEM_PROMPT,
+    systemPrompt: PLANNER_SYSTEM_PROMPT,
     prompt: "这个方案有什么风险？",
     signal: signal(),
   });
 
-  assert.equal(text, "建议先补测试");
+  assert.equal(text, "先补测试再改实现");
   assert.ok(captured);
   assert.deepEqual(captured.argv.slice(-2), ["--model", "gemini-4-neon-high"]);
   const payload = JSON.parse(captured.stdin) as { message: { content: string } };
-  assert.equal(payload.message.content, `${ADVISOR_SYSTEM_PROMPT}\n\n这个方案有什么风险？`);
+  assert.equal(payload.message.content, `${PLANNER_SYSTEM_PROMPT}\n\n这个方案有什么风险？`);
 });
 
-test("createAdvisorConsult：cursor 接口走 cursor-agent 纯文本调用", async () => {
+test("createPlannerConsult：cursor 接口走 cursor-agent 纯文本调用", async () => {
   let captured: CursorRunInput | undefined;
-  const consult = createAdvisorConsult({
+  const consult = createPlannerConsult({
     providerId: "cursor1",
     providerName: "Cursor",
     model: "gpt-5",
@@ -112,7 +121,7 @@ test("createAdvisorConsult：cursor 接口走 cursor-agent 纯文本调用", asy
       runner: async (value) => {
         captured = value;
         return {
-          stdout: JSON.stringify({ type: "result", subtype: "success", result: "Cursor 参谋结论" }) + "\n",
+          stdout: JSON.stringify({ type: "result", subtype: "success", result: "Cursor 计划" }) + "\n",
           stderr: "",
           exitCode: 0,
           timedOut: false,
@@ -123,12 +132,12 @@ test("createAdvisorConsult：cursor 接口走 cursor-agent 纯文本调用", asy
   });
 
   const text = await consult({
-    systemPrompt: ADVISOR_SYSTEM_PROMPT,
+    systemPrompt: PLANNER_SYSTEM_PROMPT,
     prompt: "这个方案有什么风险？",
     signal: signal(),
   });
 
-  assert.equal(text, "Cursor 参谋结论");
+  assert.equal(text, "Cursor 计划");
   assert.equal(captured?.env.CURSOR_API_KEY, "cr-secret");
   assert.deepEqual(captured?.argv.slice(1, -1), [
     "-p",
@@ -139,9 +148,9 @@ test("createAdvisorConsult：cursor 接口走 cursor-agent 纯文本调用", asy
   ]);
 });
 
-test("createAdvisorConsult：普通接口走一次无工具的 SDK 调用", async () => {
+test("createPlannerConsult：普通接口走一次无工具的 SDK 调用", async () => {
   let captured: { prompt: unknown; options: Record<string, unknown> } | undefined;
-  const consult = createAdvisorConsult({
+  const consult = createPlannerConsult({
     providerId: "prov1",
     providerName: "服务商",
     model: "model-x",
@@ -149,18 +158,18 @@ test("createAdvisorConsult：普通接口走一次无工具的 SDK 调用", asyn
     cwd: "/tmp/session",
     providerKindOf: () => "anthropic",
     credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
-    queryFn: fakeQuery("SDK 参谋结论", (value) => {
+    queryFn: fakeQuery("SDK 计划", (value) => {
       captured = value;
     }),
   });
 
   const text = await consult({
-    systemPrompt: ADVISOR_SYSTEM_PROMPT,
+    systemPrompt: PLANNER_SYSTEM_PROMPT,
     prompt: "这个方案有什么风险？",
     signal: signal(),
   });
 
-  assert.equal(text, "SDK 参谋结论");
+  assert.equal(text, "SDK 计划");
   assert.ok(captured);
   assert.equal(captured.prompt, "这个方案有什么风险？");
   assert.equal(captured.options.tools !== undefined, true);
@@ -170,8 +179,8 @@ test("createAdvisorConsult：普通接口走一次无工具的 SDK 调用", asyn
   assert.equal(captured.options.model, "model-x");
 });
 
-test("createAdvisorConsult：agy 失败时把错误抛给调用方", async () => {
-  const consult = createAdvisorConsult({
+test("createPlannerConsult：agy 失败时把错误抛给调用方", async () => {
+  const consult = createPlannerConsult({
     providerId: "agy1",
     providerName: "Antigravity",
     model: "gemini-4-neon-high",
@@ -188,15 +197,15 @@ test("createAdvisorConsult：agy 失败时把错误抛给调用方", async () =>
   });
 
   await assert.rejects(
-    consult({ systemPrompt: ADVISOR_SYSTEM_PROMPT, prompt: "分析一下", signal: signal() }),
+    consult({ systemPrompt: PLANNER_SYSTEM_PROMPT, prompt: "分析一下", signal: signal() }),
     /调用失败.*配额用尽/,
   );
 });
 
-test("createAdvisorConsult：已经中止的 signal 不再启动 agy", async () => {
+test("createPlannerConsult：已经中止的 signal 不再启动 agy", async () => {
   const controller = new AbortController();
   controller.abort();
-  const consult = createAdvisorConsult({
+  const consult = createPlannerConsult({
     providerId: "agy1",
     providerName: "Antigravity",
     model: "gemini-4-neon-high",
@@ -208,25 +217,32 @@ test("createAdvisorConsult：已经中止的 signal 不再启动 agy", async () 
   });
 
   await assert.rejects(
-    consult({ systemPrompt: ADVISOR_SYSTEM_PROMPT, prompt: "分析一下", signal: controller.signal }),
+    consult({ systemPrompt: PLANNER_SYSTEM_PROMPT, prompt: "分析一下", signal: controller.signal }),
     /已停止/,
   );
 });
 
-test("advisorErrorMessage：错误信息可脱敏", () => {
+test("plannerErrorMessage：错误信息可脱敏", () => {
   assert.equal(
-    advisorErrorMessage(new Error("请求失败 key=sk-secret-123"), (text) => text.replace("sk-secret-123", "[redacted]")),
-    "参谋调用失败：请求失败 key=[redacted]",
+    plannerErrorMessage(new Error("请求失败 key=sk-secret-123"), (text) => text.replace("sk-secret-123", "[redacted]")),
+    "主模型规划失败：请求失败 key=[redacted]",
   );
   assert.equal(
-    advisorErrorMessage("字符串错误"),
-    "参谋调用失败：字符串错误",
+    plannerErrorMessage("字符串错误"),
+    "主模型规划失败：字符串错误",
   );
 });
 
-test("createAdvisorServer：MCP server 名称固定", () => {
-  const server = createAdvisorServer({
-    consult: async () => "结论",
+test("executorPlanInstruction：标出主模型并给出执行要求", () => {
+  const text = executorPlanInstruction("先读 a.ts，再改 b.ts", {
+    providerName: "Antigravity",
+    model: "gemini-4-neon-high",
   });
-  assert.equal(server.name, ADVISOR_SERVER_NAME);
+  assert.match(text, /主模型执行计划（Antigravity \/ gemini-4-neon-high）/);
+  assert.match(text, /先读 a\.ts，再改 b\.ts/);
+  assert.match(text, /你是执行模型/);
+
+  const failed = executorPlanFailureInstruction("配额用尽");
+  assert.match(failed, /主模型规划失败/);
+  assert.match(failed, /直接按用户请求/);
 });

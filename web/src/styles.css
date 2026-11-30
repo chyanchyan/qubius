@@ -1066,6 +1066,39 @@ button.agent-badge:hover:not(:disabled) { border-color: var(--muted); color: var
   user-select: none;
 }
 
+/* 主模型计划的标题：和执行模型的正文区分开，但不抢内容。 */
+.assistant-plan-label {
+  margin-bottom: calc(2px * var(--control-scale));
+  color: var(--violet);
+  font-size: var(--fs-12);
+  font-weight: 700;
+  line-height: 1.3;
+  user-select: none;
+}
+
+/* 思考行右侧的模型名：说明这段思考由哪个模型产出。 */
+.tool-model {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: var(--fs-11);
+  flex: none;
+  user-select: none;
+}
+
+/* 配置校验提示：例如纯文本主模型没有选择执行模型时，直接显示在 chips 里。 */
+.config-warning {
+  align-self: center;
+  color: var(--orange);
+  font-size: var(--fs-11);
+  line-height: 1.3;
+}
+
+/* 窄屏把行内 chips 收进抽屉，行内提示也随之一并隐藏；这里再补一条可见提示。 */
+.executor-warning-narrow { display: none; }
+@media (max-width: 560px) {
+  .executor-warning-narrow { display: block; padding: 0 calc(8px * var(--control-scale)); }
+}
+
 /* 多模型讨论：每条发言上方标注发言者和阶段。 */
 .discussion-speaker {
   display: flex;

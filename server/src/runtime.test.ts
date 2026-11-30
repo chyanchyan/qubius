@@ -6,7 +6,8 @@ import test from "node:test";
 import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
   approvalInput,
-  advisorMounted,
+  executorMounted,
+  executionBinding,
   approvalRequiresExpand,
   canRemember,
   clearRemembered,
@@ -361,29 +362,210 @@ test("PromptQueue：edit 改写正文，remove 后 promote 失败", async () => 
   assert.equal(queue.promote("p1"), false);
 });
 
-test("runConfigChanged：任一配置字段变化都返回 true", () => {
-  const config: RunConfig = { providerId: "p1", model: "m1", effort: "high" };
+test("PromptQueue：prepare 结果作为隐藏正文排在工作流说明之后、用户原文之前", async () => {
+  const at = new Date().toISOString();
+  const seen: string[] = [];
+  const queue = new PromptQueue(
+    () => false,
+    (item, skill) => seen.push(`consume:${item.text}:${skill ?? ""}`),
+    async (item, skill) => {
+      seen.push(`prepare:${item.text}:${skill ?? ""}`);
+      return "【主模型执行计划】先读文件";
+    },
+  );
+  queue.push({ id: "p1", createdAt: at, text: "改一下登录", images: [], workflow: "prl" });
+  const iterator = queue.messages();
+  const first = await iterator.next();
+  const content = first.value!.message.content as Array<{ type: string; text?: string }>;
+  assert.deepEqual(content.map((block) => block.type), ["text", "text", "text"]);
+  assert.match(content[0]!.text ?? "", /prl/);
+  assert.equal(content[1]!.text, "【主模型执行计划】先读文件");
+  assert.equal(content[2]!.text, "改一下登录");
+  // onConsume 先记录用户消息和工作流，prepare 接着规划。
+  assert.deepEqual(seen, ["consume:改一下登录:prl", "prepare:改一下登录:prl"]);
+  await iterator.return?.(undefined);
+});
+
+test("PromptQueue：prepare 返回空时不插入额外正文", async () => {
+  const at = new Date().toISOString();
+  const queue = new PromptQueue(
+    () => false,
+    undefined,
+    async () => undefined,
+  );
+  queue.push({ id: "p1", createdAt: at, text: "普通消息", images: [] });
+  const iterator = queue.messages();
+  const first = await iterator.next();
+  const content = first.value!.message.content as Array<{ type: string; text?: string }>;
+  assert.deepEqual(content.map((block) => block.text), ["普通消息"]);
+  await iterator.return?.(undefined);
+});
+
+/** 测试里直接调用私有的规划步骤，验证计划如何写进记录、如何交给执行模型。 */
+function preparePromptOf(runtime: Runtime): (
+  id: string,
+  item: unknown,
+  skill: undefined,
+  signal: AbortSignal,
+) => Promise<string | undefined> {
+  return (runtime as unknown as {
+    preparePrompt: (
+      id: string,
+      item: unknown,
+      skill: undefined,
+      signal: AbortSignal,
+    ) => Promise<string | undefined>;
+  }).preparePrompt.bind(runtime);
+}
+
+test("preparePrompt：有执行模型时先写主模型计划，并把它交给执行模型", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    let seen: { prompt: string; context?: string } | undefined;
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: (providerId) => providerId === "exec1",
+      planner: async (input) => {
+        seen = { prompt: input.prompt, ...(input.context ? { context: input.context } : {}) };
+        return "先读 a.ts，再改 b.ts。";
+      },
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    const prepared = await preparePromptOf(runtime)("s1", {
+      id: "p1",
+      createdAt: new Date().toISOString(),
+      text: "改一下登录",
+      images: [],
+    }, undefined, new AbortController().signal);
+
+    assert.equal(seen?.prompt, "改一下登录");
+    assert.match(prepared ?? "", /主模型执行计划（服务商 \/ model-x）/);
+    assert.match(prepared ?? "", /先读 a\.ts，再改 b\.ts/);
+    const plan = store.require("s1").messages.find((item) => item.kind === "plan");
+    assert.ok(plan);
+    // 计划由主模型产出，标注主模型而不是执行模型。
+    assert.equal(plan.model, "model-x");
+    assert.match(plan.text, /先读 a\.ts/);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("preparePrompt：规划失败时仍交给执行模型，并在记录里写明原因", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => ["sk-secret"],
+      providerExists: (providerId) => providerId === "exec1",
+      planner: async () => {
+        throw new Error("配额用尽 sk-secret");
+      },
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    const prepared = await preparePromptOf(runtime)("s1", {
+      id: "p1",
+      createdAt: new Date().toISOString(),
+      text: "改一下登录",
+      images: [],
+    }, undefined, new AbortController().signal);
+
+    assert.match(prepared ?? "", /主模型规划失败/);
+    assert.match(prepared ?? "", /配额用尽/);
+    assert.doesNotMatch(prepared ?? "", /sk-secret/);
+    const plan = store.require("s1").messages.find((item) => item.kind === "plan");
+    assert.ok(plan);
+    assert.match(plan.text, /未能给出计划/);
+    assert.doesNotMatch(plan.text, /sk-secret/);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("preparePrompt：没有可用执行模型时不规划", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    let called = false;
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => false,
+      planner: async () => {
+        called = true;
+        return "计划";
+      },
+    });
+    store.create(createInput("s1"));
+    const prepared = await preparePromptOf(runtime)("s1", {
+      id: "p1",
+      createdAt: new Date().toISOString(),
+      text: "改一下登录",
+      images: [],
+    }, undefined, new AbortController().signal);
+    assert.equal(prepared, undefined);
+    assert.equal(called, false);
+    assert.equal(store.require("s1").messages.some((item) => item.kind === "plan"), false);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("runConfigChanged：任一配置字段变化都返回 true", () => {  const config: RunConfig = { providerId: "p1", model: "m1", effort: "high" };
   assert.equal(runConfigChanged(config, { ...config }), false);
   assert.equal(runConfigChanged(config, { ...config, providerId: "p2" }), true);
   assert.equal(runConfigChanged(config, { ...config, model: "m2" }), true);
   assert.equal(runConfigChanged(config, { ...config, effort: "low" }), true);
 
-  const advisor = { providerId: "prov-advisor", providerName: "参谋接口", model: "model-x" };
-  assert.equal(runConfigChanged(config, { ...config, advisor }), true);
-  const withAdvisor: RunConfig = { ...config, advisorKey: "prov-advisor\u0000model-x" };
-  assert.equal(runConfigChanged(withAdvisor, { ...config, advisor }), false);
+  const executor = { providerId: "prov-executor", providerName: "执行接口", model: "model-x" };
+  assert.equal(runConfigChanged(config, { ...config, executor }), true);
+  const withExecutor: RunConfig = { ...config, executorKey: "prov-executor\u0000model-x" };
+  assert.equal(runConfigChanged(withExecutor, { ...config, executor }), false);
   assert.equal(
-    runConfigChanged(withAdvisor, { ...config, advisor: { ...advisor, model: "model-y" } }),
+    runConfigChanged(withExecutor, { ...config, executor: { ...executor, model: "model-y" } }),
     true,
   );
 });
 
-test("advisorMounted：接口被删除后不再挂载", () => {
-  const advisor = { providerId: "prov-advisor", providerName: "参谋接口", model: "model-x" };
-  assert.equal(advisorMounted(undefined, () => true), false);
-  assert.equal(advisorMounted(advisor, undefined), false);
-  assert.equal(advisorMounted(advisor, () => false), false);
-  assert.equal(advisorMounted(advisor, () => true), true);
+test("executorMounted：接口被删除后不再可用", () => {
+  const executor = { providerId: "prov-executor", providerName: "执行接口", model: "model-x" };
+  assert.equal(executorMounted(undefined, () => true), false);
+  assert.equal(executorMounted(executor, undefined), false);
+  assert.equal(executorMounted(executor, () => false), false);
+  assert.equal(executorMounted(executor, () => true), true);
+});
+
+test("executionBinding：有执行模型时用执行模型，否则由主模型自己执行", () => {
+  const base = { providerId: "p1", providerName: "主接口", model: "m1" };
+  assert.deepEqual(executionBinding(base), base);
+  const withExecutor = {
+    ...base,
+    executor: { providerId: "p2", providerName: "执行接口", model: "m2" },
+  };
+  assert.deepEqual(
+    executionBinding(withExecutor),
+    { providerId: "p2", providerName: "执行接口", model: "m2" },
+  );
+  // 执行接口被删除后退回主模型，避免 SDK 用不存在的接口取凭据。
+  assert.deepEqual(executionBinding(withExecutor, () => false), base);
 });
 
 test("中途改 model/effort 后下一轮用新配置重启，不会误判失败", async () => {

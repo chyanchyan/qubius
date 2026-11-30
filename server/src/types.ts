@@ -9,7 +9,7 @@ export type Effort = (typeof EFFORTS)[number];
  * 接口配置的协议类型：anthropic 是兼容 Anthropic Messages 的地址，
  * gemini 走服务内置的 Gemini 适配层，agy 走本机 Antigravity CLI 的无头模式，
  * cursor 走本机 Cursor CLI 的无头模式。agy / cursor 都只用于纯文本调用
- * （prl-role 只读角色、多模型讨论和普通对话参谋）。
+ * （prl-role 只读角色、多模型讨论和普通对话主模型）。
  * 老设置文件没有这个字段，按 anthropic 处理。
  */
 export const PROVIDER_KINDS = ["anthropic", "gemini", "agy", "cursor"] as const;
@@ -20,7 +20,7 @@ export function isProviderKind(value: unknown): value is ProviderKind {
   return typeof value === "string" && (PROVIDER_KINDS as readonly string[]).includes(value);
 }
 
-/** 只能做纯文本问答的接口类型（agy / cursor），不能当对话主接口或执行角色。 */
+/** 只能做纯文本问答的接口类型（agy / cursor），不能当执行模型。 */
 export function isTextOnlyProviderKind(kind: ProviderKind | undefined): boolean {
   return kind === "agy" || kind === "cursor";
 }
@@ -116,17 +116,23 @@ export interface TranscriptItem {
   partial?: boolean;
   /** 服务端内部标记：由流式增量创建、尚未被完整消息接管；不发给前端。 */
   streaming?: boolean;
-  kind?: "thinking";
+  kind?: "thinking" | "plan";
   /** 这条内容产生的时间，ISO 8601 字符串。 */
   at?: string;
   /** 产生这条 assistant 正文的那次模型调用消耗的 token。 */
   usage?: TokenUsage;
   /**
-   * 产生这条 assistant 正文的那一轮实际使用的模型（本轮启动时绑定的会话模型）。
-   * 用于在每条回答开头标出模型；切换模型只影响下一轮，所以必须按轮记录，
-   * 不能读取当前会话配置。旧消息没有。
+   * 产生这条内容的那次模型调用实际使用的模型。普通对话里思考/回答通常是执行
+   * 模型，主模型计划是主模型；切换到哪个模型只影响之后的调用，所以必须按条
+   * 记录，不能读取当前会话配置。旧消息没有。
    */
   model?: string;
+  /**
+   * 产生这条内容的那次调用实际使用的接口；用于跨接口会话按接口统计用量。
+   * 旧消息没有，此时回退到 roleRun 或会话的默认接口。
+   */
+  providerId?: string;
+  providerName?: string;
   /** 发送这条用户消息时随 SDKUserMessage 发出的 uuid；旧消息没有。 */
   sdkUuid?: string;
   /**
@@ -383,11 +389,11 @@ export interface PendingRequest {
 }
 
 /**
- * 普通对话里的「参谋」：主模型照常调用工具，需要时通过 advisor_consult
- * 工具向这个纯文本模型要分析。可以是任意接口；agy 接口仍由运行时
- * 强制为纯文本问答，其他接口用一次无工具的 SDK 调用。
+ * 普通对话里的「执行模型」：主模型负责思考并给出计划，执行模型运行 SDK
+ * 工具循环、调用工具、修改文件和执行命令。必须是能调用工具的接口；
+ * agy / cursor 等纯文本接口只能当主模型，不能当执行模型。
  */
-export interface Advisor {
+export interface Executor {
   providerId: string;
   providerName: string;
   model: string;
@@ -407,8 +413,11 @@ export interface SessionCore {
   providerName: string;
   model: string;
   effort: Effort;
-  /** 可选的参谋模型；设置后这一轮会挂载只读的 advisor_consult 工具。 */
-  advisor?: Advisor;
+  /**
+   * 可选的执行模型；设置后由它运行 SDK 工具循环，主模型只负责规划。
+   * 主模型是纯文本接口（agy / cursor）时必填。
+   */
+  executor?: Executor;
   cwd: string;
   branch?: string;
   git: boolean;
@@ -506,8 +515,8 @@ export interface SessionSummary {
   providerName: string;
   model: string;
   effort: Effort;
-  /** 可选的参谋模型；旧会话没有这个字段。 */
-  advisor?: Advisor;
+  /** 可选的执行模型；旧会话没有这个字段。 */
+  executor?: Executor;
   phase: Phase;
   summary: string;
   lastError?: string;

@@ -31,12 +31,14 @@ import {
   type Discussant,
 } from "./discussion.js";
 import {
-  ADVISOR_PROMPT_HINT,
-  ADVISOR_SERVER_NAME,
-  ADVISOR_SUBAGENT_HINT,
-  createAdvisorConsult,
-  createAdvisorServer,
-} from "./advisor.js";
+  createPlannerConsult,
+  EXECUTOR_PROMPT_HINT,
+  executorPlanFailureInstruction,
+  executorPlanInstruction,
+  plannerErrorMessage,
+  PLANNER_SYSTEM_PROMPT,
+  plannerPrompt,
+} from "./planner.js";
 import { claudeConnection, claudeEnv } from "./endpoint.js";
 import { decideTool, denyMessage, type PermissionLevel } from "./permissions.js";
 import {
@@ -77,6 +79,7 @@ import {
   type RoleBinding,
   type RoleTeam,
   type SessionCore,
+  type TranscriptItem,
   type WorkflowSkill,
 } from "./types.js";
 import { diffSummary, untrackedText } from "./worktree.js";
@@ -296,37 +299,82 @@ export interface RunConfig {
   skillsVersion?: number;
   /** 本轮 query 启动时是否挂载了会话记忆；开关变化后同样需要重启。 */
   sessionMemoryEnabled?: boolean;
-  /** 本轮 query 启动时绑定的参谋（接口 id + 模型）；变化后需要重启。 */
-  advisorKey?: string;
-  /** 本轮 query 启动时参谋是否真的挂载（接口仍然存在）；变化后需要重启。 */
-  advisorActive?: boolean;
-}
-
-/** 参谋配置的稳定键；没有参谋时为空串。 */
-export function advisorKey(advisor: SessionCore["advisor"]): string {
-  return advisor ? `${advisor.providerId}\u0000${advisor.model}` : "";
+  /** 本轮 query 启动时绑定的执行模型（接口 id + 模型）；变化后需要重启。 */
+  executorKey?: string;
+  /** 本轮 query 启动时执行模型是否真的可用（接口仍然存在）；变化后需要重启。 */
+  executorActive?: boolean;
 }
 
 /**
- * 参谋当前是否真的可用：会话绑定了参谋，并且对应接口仍然存在。
- * 运行时挂载和轮间过期判断都用它，避免设置页删除接口后旧 query 继续挂着参谋。
+ * 普通对话实际运行工具循环的模型：执行模型可用时用执行模型，否则主模型自己
+ * 执行。传入 providerExists 时，已被删除的执行接口会退回主模型。
  */
-export function advisorMounted(
-  advisor: SessionCore["advisor"],
+export function executionBinding(
+  session: Pick<SessionCore, "providerId" | "providerName" | "model" | "executor">,
+  providerExists?: (providerId: string) => boolean,
+): { providerId: string; providerName: string; model: string } {
+  const executor = session.executor
+    && (!providerExists || providerExists(session.executor.providerId))
+    ? session.executor
+    : undefined;
+  return executor ?? {
+    providerId: session.providerId,
+    providerName: session.providerName,
+    model: session.model,
+  };
+}
+
+/** 执行模型配置的稳定键；没有执行模型时为空串。 */
+export function executorKey(executor: SessionCore["executor"]): string {
+  return executor ? `${executor.providerId}\u0000${executor.model}` : "";
+}
+
+/**
+ * 执行模型当前是否真的可用：会话绑定了执行模型，并且对应接口仍然存在。
+ * 接口被删除后自动失效，不阻断主对话；主模型是纯文本接口时由调用方报错。
+ */
+export function executorMounted(
+  executor: SessionCore["executor"],
   providerExists?: (providerId: string) => boolean,
 ): boolean {
-  return Boolean(advisor && providerExists?.(advisor.providerId));
+  return Boolean(executor && providerExists?.(executor.providerId));
+}
+
+/** 主模型是否会以纯文本方式运行；纯文本接口必须搭配执行模型。 */
+export function mainNeedsExecutor(
+  session: Pick<SessionCore, "providerId">,
+  providerKindOf?: (providerId: string) => ProviderKind,
+): boolean {
+  return isTextOnlyProviderKind(providerKindOf?.(session.providerId));
 }
 
 /** 当前 run 的配置与 Store 里的会话配置是否已经不一致。 */
 export function runConfigChanged(
   config: RunConfig,
-  session: Pick<SessionCore, "providerId" | "model" | "effort" | "advisor">,
+  session: Pick<SessionCore, "providerId" | "model" | "effort" | "executor">,
 ): boolean {
   return config.providerId !== session.providerId
     || config.model !== session.model
     || config.effort !== session.effort
-    || (config.advisorKey ?? "") !== advisorKey(session.advisor);
+    || (config.executorKey ?? "") !== executorKey(session.executor);
+}
+
+/**
+ * 主模型规划用的对话上下文：只保留用户和助手正文，跳过工具、思考和流式残片；
+ * 当前这条用户消息由 plannerPrompt 单独拼接，避免重复。
+ */
+function plannerContext(
+  messages: ReadonlyArray<TranscriptItem>,
+  currentId?: string,
+): string | undefined {
+  const eligible = messages.filter((item) => (
+    item.id !== currentId
+    && (item.role === "user" || item.role === "assistant")
+    && item.kind !== "thinking"
+    && item.partial !== true
+    && Boolean(item.text.trim())
+  ));
+  return discussionContext(eligible);
 }
 
 /** 下一次 query 启动方式：新会话（指定 id）或续接已有会话。 */
@@ -375,10 +423,16 @@ export class PromptQueue {
    * shouldRestart 返回 true 时停止消费，让 start() 用新配置重启 query。
    * onConsume 在消息真正被 agent 取走时调用，用来把排队消息的工作流切到当前轮；
    * 第二个参数是解析后的 skill（显式字段或正文末尾 token）。
+   * prepare 在 onConsume 之后、交给 SDK 之前异步执行，用来先让主模型规划；
+   * 返回的文本作为隐藏正文拼在这条用户消息前面，不写进对话记录。
    */
   constructor(
     private readonly shouldRestart?: () => boolean,
     private readonly onConsume?: (item: QueuedPrompt, skill: WorkflowSkill | undefined) => void,
+    private readonly prepare?: (
+      item: QueuedPrompt,
+      skill: WorkflowSkill | undefined,
+    ) => Promise<string | undefined>,
   ) {}
 
   get size(): number {
@@ -475,8 +529,11 @@ export class PromptQueue {
       // 排队期间不能提前生效。
       const skill = item.workflow ?? detectWorkflowSkill(item.text) ?? undefined;
       this.onConsume?.(item, skill);
+      // 有执行模型时先让主模型规划；规划失败也继续把原请求交给执行模型。
+      const prepared = this.prepare ? await this.prepare(item, skill) : undefined;
       const content = [
         ...(skill ? [{ type: "text" as const, text: workflowInstruction(skill) }] : []),
+        ...(prepared ? [{ type: "text" as const, text: prepared }] : []),
         ...item.images.map((image) => ({
           type: "image" as const,
           source: { type: "base64" as const, media_type: image.mediaType, data: image.data },
@@ -583,11 +640,21 @@ export class Runtime {
       discussant?: Discussant;
       /** prl-role 的单次角色调用；缺省时使用假实现（测试/假运行）。 */
       roleAgent?: RoleAgent;
+      /**
+       * 主模型规划调用；配置了执行模型时，每条用户消息交给执行模型前先调用一次。
+       * 缺省按会话主模型做纯文本调用（agy / cursor 走 CLI，其它接口走无工具 SDK）。
+       */
+      planner?: (input: {
+        session: SessionCore;
+        prompt: string;
+        context?: string;
+        signal: AbortSignal;
+      }) => Promise<string>;
       /** 按 providerId 查接口类型；agy / cursor 绑定的只读角色审核 prompt 不承诺工具。 */
       providerKindOf?: (providerId: string) => ProviderKind;
-      /** 接口配置是否仍然存在；参谋接口被删除后下一轮要重启 query。 */
+      /** 接口配置是否仍然存在；执行模型接口被删除后下一轮要重启 query。 */
       providerExists?: (providerId: string) => boolean;
-      /** 接口保存的 API key（可能为空）；cursor 参谋使用。 */
+      /** 接口保存的 API key（可能为空）；cursor 主模型规划使用。 */
       providerApiKey?: (providerId: string) => string | undefined;
     },
   ) {
@@ -616,16 +683,22 @@ export class Runtime {
     this.approvalTimeoutMs = value * 60_000;
   }
 
-  /** 当前 query 启动时的配置是否已经过期（模型/技能/记忆开关/参谋可用性）。 */
+  /** 执行模型接口存在、且不是纯文本接口时才可用。 */
+  private executorUsable(providerId: string | undefined): boolean {
+    if (!providerId || !this.deps.providerExists?.(providerId)) return false;
+    return !isTextOnlyProviderKind(this.deps.providerKindOf?.(providerId));
+  }
+
+  /** 当前 query 启动时的配置是否已经过期（模型/技能/记忆开关/执行模型可用性）。 */
   private runConfigOutdated(config: RunConfig, session: SessionCore): boolean {
     const skillsChanged = this.deps.skills !== undefined
       && config.skillsVersion !== this.deps.skills.version();
     const memoryEnabled = this.deps.sessionMemory?.enabled(session) === true;
-    const advisorReady = advisorMounted(session.advisor, this.deps.providerExists);
+    const executorReady = this.executorUsable(session.executor?.providerId);
     return runConfigChanged(config, session)
       || skillsChanged
       || memoryEnabled !== (config.sessionMemoryEnabled === true)
-      || advisorReady !== (config.advisorActive === true);
+      || executorReady !== (config.executorActive === true);
   }
 
   /** 这个会话是否正在跑一场多模型讨论。 */
@@ -881,12 +954,6 @@ export class Runtime {
     const agent = this.deps.roleAgent ?? fakeRoleAgent;
     const session = this.store.require(id);
     const projectConfigRoot = session.projectPath !== session.cwd ? session.projectPath : undefined;
-    // 每个非纯文本角色都可以咨询参谋；纯文本角色本身不能调用工具，跳过。
-    const roleAdvisor = (binding: RoleBinding) => {
-      if (isTextOnlyProviderKind(this.deps.providerKindOf?.(binding.providerId))) return undefined;
-      const server = this.advisorServerFor(session, signal);
-      return server ? { server, hint: ADVISOR_PROMPT_HINT } : undefined;
-    };
     try {
       // 1. 编排：一次不带工具的调用，拆分工作单元。
       this.store.setRoleRunProgress(id, {
@@ -896,7 +963,6 @@ export class Runtime {
         integrating: false,
       });
       const orchestratorBinding = roleBindingFor(team, "orchestrator");
-      const orchestratorAdvisor = roleAdvisor(orchestratorBinding);
       const decomposed = await agent({
         role: "orchestrator",
         binding: orchestratorBinding,
@@ -906,28 +972,8 @@ export class Runtime {
         systemPrompt: roleSystemPrompt("orchestrator"),
         preset: false,
         tools: [],
-        // 有参谋时给编排一次咨询机会；没有参谋保持原来的一轮。
-        maxTurns: orchestratorAdvisor ? 4 : 1,
+        maxTurns: 1,
         permissionMode: "default",
-        ...(orchestratorAdvisor
-          ? {
-            advisorServer: orchestratorAdvisor.server,
-            advisorHint: orchestratorAdvisor.hint,
-            canUseTool: async (toolName, input, options) => {
-              const decision = decideTool({
-                toolName,
-                input,
-                cwd: session.cwd,
-                blockedPath: options.blockedPath,
-                permission: "plan",
-                ...(options.mcpServer ? { mcpServer: options.mcpServer } : {}),
-              });
-              return decision === "allow"
-                ? { behavior: "allow" as const }
-                : { behavior: "deny" as const, message: denyMessage("plan") };
-            },
-          }
-          : {}),
         signal,
       });
       if (signal.aborted) throw new Error("已停止");
@@ -971,7 +1017,6 @@ export class Runtime {
           // 执行者：完整工具，走现有授权流程。
           const permission = this.deps.permission(session.projectId);
           const executorBinding = roleBindingFor(team, "executor");
-          const executorAdvisor = roleAdvisor(executorBinding);
           const developed = await agent({
             role: "executor",
             binding: executorBinding,
@@ -993,9 +1038,6 @@ export class Runtime {
             onProgress: (progress) => {
               this.store.setRoleRunProgress(id, { activeTool: progress.toolName });
             },
-            ...(executorAdvisor
-              ? { advisorServer: executorAdvisor.server, advisorHint: executorAdvisor.hint }
-              : {}),
             signal,
           });
           if (signal.aborted) throw new Error("已停止");
@@ -1021,7 +1063,6 @@ export class Runtime {
 
           // 子审核：只读工具，审核当前工作区的改动。
           const subReviewerBinding = roleBindingFor(team, "sub-reviewer");
-          const subReviewerAdvisor = roleAdvisor(subReviewerBinding);
           const subReviewerTextOnly = isTextOnlyProviderKind(
             this.deps.providerKindOf?.(subReviewerBinding.providerId),
           );
@@ -1067,9 +1108,6 @@ export class Runtime {
                 ? { behavior: "allow" as const }
                 : { behavior: "deny" as const, message: denyMessage("plan") };
             },
-            ...(subReviewerAdvisor
-              ? { advisorServer: subReviewerAdvisor.server, advisorHint: subReviewerAdvisor.hint }
-              : {}),
             signal,
           });
           if (signal.aborted) throw new Error("已停止");
@@ -1126,7 +1164,6 @@ export class Runtime {
         verdict: item.verdict,
       }));
       const integrationBinding = roleBindingFor(team, "integration-reviewer");
-      const integrationAdvisor = roleAdvisor(integrationBinding);
       const integrationTextOnly = isTextOnlyProviderKind(
         this.deps.providerKindOf?.(integrationBinding.providerId),
       );
@@ -1163,9 +1200,6 @@ export class Runtime {
             ? { behavior: "allow" as const }
             : { behavior: "deny" as const, message: denyMessage("plan") };
         },
-        ...(integrationAdvisor
-          ? { advisorServer: integrationAdvisor.server, advisorHint: integrationAdvisor.hint }
-          : {}),
         signal,
       });
       if (signal.aborted) throw new Error("已停止");
@@ -1274,6 +1308,9 @@ export class Runtime {
       text,
       round,
       kind,
+      providerId: participant.providerId,
+      providerName: participant.providerName,
+      model: participant.model,
       ...(scope.subtask ? { subtask: scope.subtask } : {}),
       ...(scope.integrating ? { integration: true } : {}),
     });
@@ -1971,6 +2008,18 @@ export class Runtime {
     this.active.add(id);
     // 真正新起一次 run：丢弃上一轮 run 里已被消费、但没等到 result 的延迟工作流选择。
     this.store.resetDeferredWorkflows(id);
+    const abort = new AbortController();
+    this.aborters.set(id, abort);
+    // 主模型是纯文本接口时必须搭配一个仍可用的执行模型，否则没有任何模型能调用工具。
+    if (mainNeedsExecutor(starting, this.deps.providerKindOf)
+      && !this.executorUsable(starting.executor?.providerId)) {
+      this.buffered.delete(id);
+      this.store.fail(id, "主模型是纯文本问答模型，请先选择一个执行模型");
+      this.aborters.delete(id);
+      this.active.delete(id);
+      this.schedule();
+      return;
+    }
     // 记下这一轮 query 启动时的配置；轮间配置变化时用它判断是否需要重启。
     this.runConfigs.set(id, {
       providerId: starting.providerId,
@@ -1978,8 +2027,8 @@ export class Runtime {
       effort: starting.effort,
       ...(this.deps.skills ? { skillsVersion: this.deps.skills.version() } : {}),
       sessionMemoryEnabled: this.deps.sessionMemory?.enabled(starting) === true,
-      advisorKey: advisorKey(starting.advisor),
-      advisorActive: advisorMounted(starting.advisor, this.deps.providerExists),
+      executorKey: executorKey(starting.executor),
+      executorActive: this.executorUsable(starting.executor?.providerId),
     });
     const queue = new PromptQueue(() => {
       // 已经被标记为待重启就必须重启：即使用户又把配置改回原值，
@@ -1999,15 +2048,17 @@ export class Runtime {
         this.recordPrompt(id, item);
         this.store.setWorkflow(id, skill);
       }
-    });
+    }, this.deps.fake ? undefined : (item, skill) => (
+      // 有执行模型时，先让主模型规划再交给执行模型；规划结果作为隐藏正文
+      // 拼进这条用户消息，记录里只保留用户原文。
+      this.preparePrompt(id, item, skill, abort.signal)
+    ));
     this.queues.set(id, queue);
     const buffered = this.buffered.get(id) ?? [];
     this.buffered.delete(id);
     // 第一条立即开跑；同一批里后面提交的按排队处理，逐轮放行，避免被 SDK
     // 合并进同一轮。
     buffered.forEach((prompt, index) => queue.push(prompt, index > 0));
-    const abort = new AbortController();
-    this.aborters.set(id, abort);
     try {
       if (!this.store.require(id).pending) this.store.beginTurn(id);
       if (this.deps.fake) await this.runFake(id, queue, abort.signal);
@@ -2056,57 +2107,90 @@ export class Runtime {
     }
   }
 
-  /** 为一个 query / 角色调用创建参谋 MCP server；没有参谋或接口已删除时返回 undefined。 */
-  private advisorServerFor(
-    session: SessionCore,
+  /**
+   * 主模型规划：有可用执行模型时，把当前请求和对话上下文交给主模型，写一条
+   * 计划并返回拼进 SDK 用户消息的隐藏说明。规划失败不阻断执行。
+   */
+  private async preparePrompt(
+    id: string,
+    item: QueuedPrompt,
+    skill: WorkflowSkill | undefined,
     signal: AbortSignal,
-  ): McpSdkServerConfigWithInstance | undefined {
-    const advisor = advisorMounted(session.advisor, this.deps.providerExists)
-      ? session.advisor
-      : undefined;
-    if (!advisor) return undefined;
-    return createAdvisorServer({
-      consult: createAdvisorConsult({
-        providerId: advisor.providerId,
-        providerName: advisor.providerName,
-        model: advisor.model,
-        effort: session.effort,
-        cwd: session.cwd,
-        providerKindOf: this.deps.providerKindOf,
-        credential: this.deps.credential,
-        apiKey: this.deps.providerApiKey?.(advisor.providerId),
-      }),
-      signal,
-      redact: (text) => redact(text, this.deps.secrets()),
-    });
+  ): Promise<string | undefined> {
+    const session = this.store.get(id);
+    if (!session || !this.executorUsable(session.executor?.providerId)) return undefined;
+    const planner = {
+      providerId: session.providerId,
+      providerName: session.providerName || session.providerId,
+      model: session.model,
+    };
+    const context = plannerContext(session.messages, item.transcriptId);
+    const request = [
+      skill ? `本次消息选择了 ${skill} 工作流。` : undefined,
+      item.text.trim(),
+      item.images.length > 0 ? `（用户随消息附带了 ${item.images.length} 张图片；你只能看到文字说明。）` : undefined,
+    ].filter(Boolean).join("\n\n");
+    try {
+      const raw = this.deps.planner
+        ? await this.deps.planner({ session, prompt: request, context, signal })
+        : await createPlannerConsult({
+          providerId: planner.providerId,
+          providerName: planner.providerName,
+          model: planner.model,
+          effort: session.effort,
+          cwd: session.cwd,
+          providerKindOf: this.deps.providerKindOf,
+          credential: this.deps.credential,
+          apiKey: this.deps.providerApiKey?.(planner.providerId),
+        })({
+          systemPrompt: PLANNER_SYSTEM_PROMPT,
+          prompt: plannerPrompt(request, context),
+          signal,
+        });
+      const plan = raw.trim();
+      if (!plan) throw new Error("主模型没有返回计划内容");
+      if (!this.store.get(id)) return undefined;
+      this.store.appendPlanMessage(id, { text: plan, ...planner });
+      return executorPlanInstruction(plan, planner);
+    } catch (error) {
+      // 用户停止时直接让 generator 收尾，不再把消息交给执行模型。
+      if (signal.aborted) throw error;
+      const detail = plannerErrorMessage(error, (text) => redact(text, this.deps.secrets()));
+      if (this.store.get(id)) {
+        this.store.appendPlanMessage(id, {
+          text: `（主模型未能给出计划：${detail}）\n\n执行模型将直接按用户请求处理。`,
+          ...planner,
+        });
+      }
+      return executorPlanFailureInstruction(detail);
+    }
   }
 
   private async runSdk(id: string, queue: PromptQueue, signal: AbortSignal): Promise<void> {
     const session = this.store.require(id);
-    // 这一轮实际使用的模型在启动时绑定；中途改会话配置只影响下一轮。
-    const runModel = session.model;
+    // 这一轮实际运行工具循环的模型在启动时绑定；中途改会话配置只影响下一轮。
+    const execution = executionBinding(session, (providerId) => this.executorUsable(providerId));
+    const runModel = execution.model;
     const permission = this.deps.permission(session.projectId);
     const abortController = new AbortController();
     const sessionMemory = this.deps.sessionMemory?.enabled(session)
       ? this.deps.sessionMemory
       : undefined;
-    // 参谋：只有会话显式绑定、且接口仍然存在时挂载。接口被删除后自动失效，
-    // 不会阻断主对话；agy / cursor 和其它接口分别走纯文本 CLI / 无工具 SDK 调用。
-    const advisorServer = this.advisorServerFor(session, abortController.signal);
+    // 只有配置了可用执行模型时才追加执行模型说明；主模型自己执行时保持原来的提示。
+    const executorActive = this.executorUsable(session.executor?.providerId);
     // 每次启动 query 都带上索引：系统提示不会写进对话记录，query 空闲回收后
     // 重新启动时也能恢复；内容不变时仍能命中 prompt cache。
     const memoryIndex = sessionMemory ? sessionMemory.index(session) : undefined;
     const systemPromptAppend = [
       APPEND_PROMPT,
       sessionMemory ? SESSION_MEMORY_PROMPT_HINT : undefined,
-      advisorServer ? ADVISOR_PROMPT_HINT : undefined,
+      executorActive ? EXECUTOR_PROMPT_HINT : undefined,
       memoryIndex,
     ].filter(Boolean).join("\n\n");
     const mcpServers: Record<string, McpSdkServerConfigWithInstance> = {};
     if (sessionMemory) mcpServers[SESSION_MEMORY_SERVER_NAME] = sessionMemory.server(session);
-    if (advisorServer) mcpServers[ADVISOR_SERVER_NAME] = advisorServer;
-    const { apiKey, baseUrl } = this.deps.credential(session.providerId);
-    const connection = claudeConnection(baseUrl, session.model);
+    const { apiKey, baseUrl } = this.deps.credential(execution.providerId);
+    const connection = claudeConnection(baseUrl, execution.model);
     const onAbort = () => abortController.abort();
     signal.addEventListener("abort", onAbort, { once: true });
     let stderrTail = "";
@@ -2132,23 +2216,8 @@ export class Runtime {
         preset: "claude_code",
         append: systemPromptAppend,
       },
-      // 只读的 in-process 工具：会话记忆和参谋，按开关/会话配置挂载。
+      // 只读的 in-process 工具：会话记忆，按开关挂载。
       ...(Object.keys(mcpServers).length > 0 ? { mcpServers } : {}),
-      // 子 agent 会继承会话级 MCP server；用 SubagentStart 补上参谋使用说明。
-      ...(advisorServer
-        ? {
-          hooks: {
-            SubagentStart: [{
-              hooks: [async () => ({
-                hookSpecificOutput: {
-                  hookEventName: "SubagentStart" as const,
-                  additionalContext: ADVISOR_SUBAGENT_HINT,
-                },
-              })],
-            }],
-          },
-        }
-        : {}),
       abortController,
       env: claudeEnv(process.env, apiKey, connection),
       stderr: (data) => {
@@ -2177,7 +2246,7 @@ export class Runtime {
       this.checkpointed.add(id);
       for await (const message of stream) {
         if (this.releasing.has(id)) break;
-        const applied = this.store.apply(id, message as SdkMessage, runModel);
+        const applied = this.store.apply(id, message as SdkMessage, runModel, execution);
         const finished = applied && (message as SdkMessage).type === "result";
         // 首个成功轮次结束时给会话生成标题；放在放行排队消息之前，
         // 避免 beginTurn 把这一轮的成功状态带进下一轮。
@@ -2220,7 +2289,7 @@ export class Runtime {
     if (!summarize || this.shuttingDown || this.titleJobs.has(id)) return;
     const session = this.store.get(id);
     if (!session || session.titlePending !== true || session.lastResult !== "success") return;
-    const input = titleInput(session);
+    const input = titleInput(session, this.deps.providerExists, this.deps.providerKindOf);
     if (!input) return;
     const abort = new AbortController();
     this.titleAborts.set(id, abort);
@@ -2379,8 +2448,11 @@ export class Runtime {
   }
 
   private async runFake(id: string, queue: PromptQueue, signal: AbortSignal): Promise<void> {
-    // 和真实 run 一样，本轮模型在启动时绑定；假的回答也按轮标注模型。
-    const runModel = this.store.get(id)?.model;
+    // 和真实 run 一样，本轮模型在启动时绑定；假的回答也按轮标注实际运行的模型。
+    const current = this.store.get(id);
+    const runModel = current
+      ? executionBinding(current, (providerId) => this.executorUsable(providerId)).model
+      : undefined;
     for await (const message of queue.messages()) {
       if (signal.aborted || this.releasing.has(id)) return;
       const content = message.message.content;

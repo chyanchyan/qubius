@@ -54,27 +54,6 @@ test("会话记忆工具只读，在所有权限级别都直接通过", () => {
   );
 });
 
-test("参谋工具是只读纯文本调用，在所有权限级别都直接通过", () => {
-  const toolName = "mcp__qubius-advisor__advisor_consult";
-  const mcpServer = { name: "qubius-advisor", source: "sdk" };
-  for (const permission of ["default", "acceptEdits", "auto", "plan", "bypassPermissions"] as const) {
-    assert.equal(
-      decideTool({ toolName, input: { question: "分析这个方案" }, cwd: root, permission, mcpServer }),
-      "allow",
-    );
-  }
-  // 项目配置里的同名 MCP server 不能借用前缀自动放行。
-  assert.equal(
-    decideTool({
-      toolName,
-      input: { question: "分析这个方案" },
-      cwd: root,
-      mcpServer: { name: "qubius-advisor", source: "project" },
-    }),
-    "ask",
-  );
-});
-
 test("工作区外的路径和越界命令需要确认", () => {
   const outside = path.resolve(root, "..", "secret.txt");
   assert.equal(decideTool({ toolName: "Read", input: { file_path: outside }, cwd: root }), "ask");

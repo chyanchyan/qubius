@@ -531,9 +531,7 @@ function sameGroup(a: TranscriptGroup, b: TranscriptGroup): boolean {
     return true;
   }
   if (a.kind === "user" && b.kind === "user") return a.item === b.item;
-  if (a.kind === "assistant" && b.kind === "assistant") {
-    return a.item === b.item && a.showModel === b.showModel;
-  }
+  if (a.kind === "assistant" && b.kind === "assistant") return a.item === b.item;
   return false;
 }
 
@@ -571,7 +569,6 @@ function renderGroup(group: TranscriptGroup, ctx: RowContext): ReactElement {
     <AssistantRow
       key={group.key}
       item={group.item}
-      showModel={group.showModel}
       now={ctx.now}
       scrollRef={ctx.scrollRef}
       stickRef={ctx.stickRef}
@@ -608,6 +605,7 @@ function renderRow(item: Transcript, ctx: RowContext): ReactElement | null {
       <ThinkingRow
         key={item.id}
         text={item.text}
+        model={item.model}
         partial={item.partial}
         durationMs={item.durationMs}
         variant={variant}
@@ -1462,14 +1460,11 @@ const UserRow = memo(function UserRow({
 /** assistant 正文；历史项与 live tail 共用，partial 时走节流后的 Markdown。 */
 const AssistantRow = memo(function AssistantRow({
   item,
-  showModel = false,
   now,
   scrollRef,
   stickRef,
 }: {
   item: Transcript;
-  /** 本轮第一条回答：在正文开头标出这一轮实际使用的模型。 */
-  showModel?: boolean;
   now: number;
   scrollRef: RefObject<HTMLDivElement | null>;
   stickRef?: RefObject<boolean>;
@@ -1477,8 +1472,11 @@ const AssistantRow = memo(function AssistantRow({
   const text = useThrottledText(item.text, Boolean(item.partial));
   return (
     <div className="assistant">
-      {showModel && item.model && (
-        <div className="assistant-model" title="本轮回答使用的模型">{item.model}</div>
+      {item.model && (
+        <div className="assistant-model" title="生成这条内容的模型">{item.model}</div>
+      )}
+      {item.kind === "plan" && (
+        <div className="assistant-plan-label">主模型计划</div>
       )}
       {item.speaker && item.discussion && (
         <div className="discussion-speaker">
@@ -1678,6 +1676,7 @@ function LoadedMarkdown({ text, scrollRef, stickRef }: {
    简要档显示 Cursor 风格的「思考中… N tokens」/「思考了 Ns」。 */
 const ThinkingRow = memo(function ThinkingRow({
   text,
+  model,
   partial,
   durationMs,
   variant,
@@ -1685,6 +1684,7 @@ const ThinkingRow = memo(function ThinkingRow({
   stickRef,
 }: {
   text: string;
+  model?: string;
   partial?: boolean;
   durationMs?: number;
   variant?: "brief";
@@ -1710,6 +1710,7 @@ const ThinkingRow = memo(function ThinkingRow({
       <summary>
         <span className="tool-name tool-badge">思考</span>
         <span className="tool-extra">{extra}</span>
+        {model && <span className="tool-model" title="产出这段思考的模型">{model}</span>}
       </summary>
       {open && (
         <div className="thinking-body" tabIndex={0}>

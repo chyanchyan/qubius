@@ -1397,9 +1397,9 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   const [providerId, setProviderId] = useState("");
   const [model, setModel] = useState("");
   const [effort, setEffort] = useState<Effort>("high");
-  /* 首轮参谋：先选接口，再选该接口的模型；接口为空表示不启用。 */
-  const [advisorProviderId, setAdvisorProviderId] = useState("");
-  const [advisorModel, setAdvisorModel] = useState("");
+  /* 首轮执行模型：先选接口，再选该接口的模型；接口为空表示不启用。 */
+  const [executorProviderId, setExecutorProviderId] = useState("");
+  const [executorModel, setExecutorModel] = useState("");
   /* 发送区选择的工作流；保持粘性，不因发送而重置。 */
   const [workflowMode, setWorkflowMode] = useState<WorkflowSkill | "">("");
   const [error, setError] = useState("");
@@ -2042,10 +2042,20 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   /* Composer 是 memo 组件：回调引用必须稳定，否则列表/会话更新会连带重渲染输入框。 */
   const onCreate = useCallback(async (event: FormEvent) => {
     event.preventDefault();
+    const mainProvider = settings?.providers.find((item) => item.id === providerId);
+    const initialExecutorProvider = settings?.providers.find((item) => item.id === executorProviderId);
+    const executorReady = !isTextOnlyProviderKind(mainProvider?.kind)
+      || Boolean(
+        executorProviderId
+        && executorModel
+        && initialExecutorProvider
+        && !isTextOnlyProviderKind(initialExecutorProvider.kind),
+      );
     if (
       (!prompt.trim() && attachments.images.length === 0 && attachments.texts.length === 0)
       || !providerId
       || !model
+      || !executorReady
       || attachments.busy
     ) return;
     setBusy(true);
@@ -2054,8 +2064,8 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     const draftText = prompt;
     const draftImages = attachments.images;
     const draftTexts = attachments.texts;
-    const advisor = advisorProviderId && advisorModel
-      ? { providerId: advisorProviderId, model: advisorModel }
+    const executor = executorProviderId && executorModel
+      ? { providerId: executorProviderId, model: executorModel }
       : undefined;
     let pending: PendingSession | null = null;
     try {
@@ -2083,7 +2093,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         effort,
         images: draftImages.length > 0 ? draftImages : undefined,
         workflow,
-        ...(advisor ? { advisor } : {}),
+        ...(executor ? { executor } : {}),
       });
       setPendingSessions((current) => current.filter((item) => item.id !== createdPending.id));
       /* 本地刚创建的会话与 GET 期间新增的会话同理：记录时间戳，避免在途的旧列表快照把它丢掉。 */
@@ -2105,7 +2115,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     } finally {
       setBusy(false);
     }
-  }, [advisorModel, advisorProviderId, attachments, draft.clearDraft, effort, go, model, projectId, prompt, providerId, reportActionError, setPrompt, workflowMode]);
+  }, [executorModel, executorProviderId, settings, attachments, draft.clearDraft, effort, go, model, projectId, prompt, providerId, reportActionError, setPrompt, workflowMode]);
 
   /* 多模型对比：同一个 prompt/附件，按用户选的模型各建一个独立会话。
      这里只负责“建一个”，选择、逐个调用和汇总由 MultiModelRun 负责。 */
@@ -2128,10 +2138,20 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   }, [attachments, projectId, prompt, workflowMode]);
 
   const provider = settings?.providers.find((item) => item.id === providerId);
+  /* 主模型是纯文本问答接口时不能调用工具，必须再选一个可用（存在且非纯文本）的执行模型。 */
+  const mainNeedsExecutor = isTextOnlyProviderKind(provider?.kind);
+  const initialExecutorProvider = settings?.providers.find((item) => item.id === executorProviderId);
+  const executorReady = !mainNeedsExecutor || Boolean(
+    executorProviderId
+    && executorModel
+    && initialExecutorProvider
+    && !isTextOnlyProviderKind(initialExecutorProvider.kind),
+  );
   const canSend = Boolean(
     (prompt.trim() || attachments.images.length > 0 || attachments.texts.length > 0)
       && providerId
       && model
+      && executorReady
       && project?.available !== false
       && !busy
       && !attachments.busy,
@@ -2139,7 +2159,6 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
 
   const providerOptions = useMemo(
     () => (settings?.providers ?? [])
-      .filter((item) => !isTextOnlyProviderKind(item.kind))
       .map((item) => ({ value: item.id, label: item.name })),
     [settings],
   );
@@ -2164,29 +2183,31 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         })
         .catch((reason) => reportActionError(reason instanceof Error ? reason.message : "无法保存授权级别"));
     };
-    // 首轮参谋：任意接口，先选接口再选该接口下的模型。
-    const advisorProvider = settings?.providers.find((item) => item.id === advisorProviderId);
-    const advisorProviderOptions: Array<{ value: string; label: string }> = [
-      { value: "", label: "无参谋" },
-      ...(settings?.providers ?? []).map((item) => ({ value: item.id, label: item.name })),
+    // 首轮执行模型：只列能调用工具的接口，先选接口再选该接口下的模型。
+    const executorProvider = settings?.providers.find((item) => item.id === executorProviderId);
+    const executorProviderOptions: Array<{ value: string; label: string }> = [
+      { value: "", label: "无（主模型执行）" },
+      ...(settings?.providers ?? [])
+        .filter((item) => !isTextOnlyProviderKind(item.kind))
+        .map((item) => ({ value: item.id, label: item.name })),
     ];
-    if (advisorProviderId && !advisorProvider) {
-      advisorProviderOptions.push({ value: advisorProviderId, label: "已删除的参谋接口（不可用）" });
+    if (executorProviderId && (!executorProvider || isTextOnlyProviderKind(executorProvider.kind))) {
+      executorProviderOptions.push({ value: executorProviderId, label: "已删除或不可用的执行接口" });
     }
-    const advisorModels = advisorProvider?.models ?? (advisorModel ? [advisorModel] : []);
-    const advisorModelOptions = advisorModels.map((item) => ({ value: item, label: item }));
-    if (advisorModel && !advisorModels.includes(advisorModel)) {
-      advisorModelOptions.push({ value: advisorModel, label: `${advisorModel}（不可用）` });
+    const executorModels = executorProvider?.models ?? (executorModel ? [executorModel] : []);
+    const executorModelOptions = executorModels.map((item) => ({ value: item, label: item }));
+    if (executorModel && !executorModels.includes(executorModel)) {
+      executorModelOptions.push({ value: executorModel, label: `${executorModel}（不可用）` });
     }
-    const changeAdvisorProvider = (providerId: string) => {
+    const changeExecutorProvider = (providerId: string) => {
       if (!providerId) {
-        setAdvisorProviderId("");
-        setAdvisorModel("");
+        setExecutorProviderId("");
+        setExecutorModel("");
         return;
       }
       const next = settings?.providers.find((item) => item.id === providerId);
-      setAdvisorProviderId(providerId);
-      setAdvisorModel(next?.models[0] ?? "");
+      setExecutorProviderId(providerId);
+      setExecutorModel(next?.models[0] ?? "");
     };
     return (
       <>
@@ -2232,19 +2253,22 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
             onChange={changePermission}
           />
           <ChipSelect
-            ariaLabel="参谋接口"
-            title="参谋只做纯文本分析，不调用工具；工具调用和文件修改仍由当前模型完成"
-            value={advisorProviderId}
-            options={advisorProviderOptions}
-            onChange={changeAdvisorProvider}
+            ariaLabel="执行接口"
+            title="执行模型负责调用工具、修改文件和执行命令；主模型只负责思考和给出计划"
+            value={executorProviderId}
+            options={executorProviderOptions}
+            onChange={changeExecutorProvider}
           />
-          {advisorProviderId && (
+          {executorProviderId && (
             <ChipSelect
-              ariaLabel="参谋模型"
-              value={advisorModel}
-              options={advisorModelOptions}
-              onChange={setAdvisorModel}
+              ariaLabel="执行模型"
+              value={executorModel}
+              options={executorModelOptions}
+              onChange={setExecutorModel}
             />
+          )}
+          {mainNeedsExecutor && !executorReady && (
+            <span className="config-warning" role="status">主模型是纯文本问答模型，必须选择执行模型</span>
           )}
         </div>
         <div className="composer-config-drawer">
@@ -2265,17 +2289,18 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
                 onChange: setModel,
               },
               {
-                label: "参谋接口",
-                value: advisorProviderId,
-                options: advisorProviderOptions,
-                onChange: changeAdvisorProvider,
+                label: "执行接口",
+                value: executorProviderId,
+                options: executorProviderOptions,
+                hint: mainNeedsExecutor && !executorReady ? "主模型是纯文本问答模型，必须选择执行模型" : undefined,
+                onChange: changeExecutorProvider,
               },
               {
-                label: "参谋模型",
-                value: advisorModel,
-                options: advisorModelOptions,
-                disabled: !advisorProviderId,
-                onChange: setAdvisorModel,
+                label: "执行模型",
+                value: executorModel,
+                options: executorModelOptions,
+                disabled: !executorProviderId,
+                onChange: setExecutorModel,
               },
               {
                 label: "授权",
@@ -2289,7 +2314,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         </div>
       </>
     );
-  }, [advisorModel, advisorProviderId, providerOptions, modelOptions, providerId, model, effort, project, projectId, reportActionError, settings, workflowMode]);
+  }, [executorModel, executorProviderId, executorReady, providerOptions, modelOptions, providerId, model, effort, mainNeedsExecutor, project, projectId, reportActionError, settings, workflowMode]);
 
   /* 窄屏顶栏只留返回图标，其余入口收进「更多」，避免文字按钮把标题挤没。
      宽屏仍用原来的文字按钮，行为不变。 */
@@ -2769,6 +2794,11 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         <Notice tone="info" className="draft-notice" onDismiss={draft.dismissRestored}>
           已恢复上次未发送的草稿
         </Notice>
+      )}
+      {mainNeedsExecutor && !executorReady && (
+        <div className="executor-warning-narrow">
+          <Notice tone="warn">主模型是纯文本问答模型，必须选择执行模型</Notice>
+        </div>
       )}
       <Composer
         onSubmit={onCreate}
@@ -3543,13 +3573,13 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
     }
   }, [sessionId]);
 
-  /* 参谋只影响下一轮：服务端在轮间发现配置变化后会重启 query。 */
-  const onAdvisorChange = useCallback(async (advisor: { providerId: string; model: string } | null) => {
+  /* 执行模型只影响下一轮：服务端在轮间发现配置变化后会重启 query。 */
+  const onExecutorChange = useCallback(async (executor: { providerId: string; model: string } | null) => {
     try {
-      const data = await patchSession(sessionId, { advisor });
+      const data = await patchSession(sessionId, { executor });
       setSession(data.session);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "无法切换参谋");
+      setError(reason instanceof Error ? reason.message : "无法切换执行模型");
     }
   }, [sessionId]);
 
@@ -3563,17 +3593,14 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
     if (!session) return null;
     const provider = settings?.providers.find((item) => item.id === session.providerId);
     const models = provider && provider.models.length > 0 ? provider.models : [session.model];
+    // 主模型可以是纯文本问答接口；是否必须搭配执行模型由下面的校验提示负责。
     const providerOptions = (settings?.providers ?? [])
-      .filter((item) => !isTextOnlyProviderKind(item.kind))
       .map((item) => ({ value: item.id, label: item.name }));
-    // 会话当前接口可能是已删除的配置，或者被改成了不适合对话的纯文本接口；
-    // 补一项让选择器能显示当前值并提示切换，而不是落回第一个可选项造成错位。
+    // 会话当前接口可能是已删除的配置；补一项让选择器能显示当前值。
     if (!settings || !providerOptions.some((item) => item.value === session.providerId)) {
       providerOptions.unshift({
         value: session.providerId,
-        label: provider && isTextOnlyProviderKind(provider.kind)
-          ? `${provider.name}（纯文本接口，不支持对话，请切换）`
-          : session.providerName || "已删除的接口",
+        label: session.providerName || "已删除的接口",
       });
     }
     const modelOptions = models.map((item) => ({ value: item, label: item }));
@@ -3583,37 +3610,45 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
     };
     const changeModel = (model: string) => void onConfigChange({ model });
     const changeEffort = (effort: string) => void onConfigChange({ effort: effort as Effort });
-    // 参谋：任意接口，先选接口再选该接口下的模型；主模型负责工具和文件修改。
-    const advisor = session.advisor;
-    const advisorProvider = settings?.providers.find((item) => item.id === advisor?.providerId);
-    const advisorProviderOptions: Array<{ value: string; label: string }> = [
-      { value: "", label: "无参谋" },
-      ...(settings?.providers ?? []).map((item) => ({ value: item.id, label: item.name })),
+    // 主模型是纯文本问答接口时必须选择执行模型；执行模型只列能调用工具的接口。
+    const mainProvider = settings?.providers.find((item) => item.id === session.providerId)
+      ?? provider;
+    const mainNeedsExecutor = isTextOnlyProviderKind(mainProvider?.kind);
+    const executor = session.executor;
+    const executorProvider = settings?.providers.find((item) => item.id === executor?.providerId);
+    const executorProviderOptions: Array<{ value: string; label: string }> = [
+      { value: "", label: "无（主模型执行）" },
+      ...(settings?.providers ?? [])
+        .filter((item) => !isTextOnlyProviderKind(item.kind))
+        .map((item) => ({ value: item.id, label: item.name })),
     ];
-    if (advisor && !advisorProvider) {
-      advisorProviderOptions.push({
-        value: advisor.providerId,
-        label: `${advisor.providerName || advisor.providerId}（不可用）`,
+    if (executor && !executorProvider) {
+      executorProviderOptions.push({
+        value: executor.providerId,
+        label: `${executor.providerName || executor.providerId}（不可用）`,
       });
     }
-    const advisorModels = advisorProvider?.models ?? (advisor ? [advisor.model] : []);
-    const advisorModelOptions = advisorModels.map((item) => ({ value: item, label: item }));
-    if (advisor && !advisorModels.includes(advisor.model)) {
-      advisorModelOptions.push({ value: advisor.model, label: `${advisor.model}（不可用）` });
+    const executorModels = executorProvider?.models ?? (executor ? [executor.model] : []);
+    const executorModelOptions = executorModels.map((item) => ({ value: item, label: item }));
+    if (executor && !executorModels.includes(executor.model)) {
+      executorModelOptions.push({ value: executor.model, label: `${executor.model}（不可用）` });
     }
-    const changeAdvisorProvider = (providerId: string) => {
+    const executorReady = !mainNeedsExecutor || Boolean(
+      executor?.model && executorProvider && !isTextOnlyProviderKind(executorProvider.kind),
+    );
+    const changeExecutorProvider = (providerId: string) => {
       if (!providerId) {
-        void onAdvisorChange(null);
+        void onExecutorChange(null);
         return;
       }
       const next = settings?.providers.find((item) => item.id === providerId);
       const model = next?.models[0] ?? "";
       if (!model) return;
-      void onAdvisorChange({ providerId, model });
+      void onExecutorChange({ providerId, model });
     };
-    const changeAdvisorModel = (model: string) => {
-      if (!advisor) return;
-      void onAdvisorChange({ providerId: advisor.providerId, model });
+    const changeExecutorModel = (model: string) => {
+      if (!executor) return;
+      void onExecutorChange({ providerId: executor.providerId, model });
     };
     const changePermission = (next: string) => {
       // 用户手动保存后，丢弃仍在途的项目权限拉取；连续保存只认最新响应。
@@ -3669,19 +3704,22 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
           />
           {/* 和接口/模型/授权一样放在 inline 容器里：窄屏由配置抽屉统一展示。 */}
           <ChipSelect
-            ariaLabel="参谋接口"
-            title="参谋只做纯文本分析，不调用工具；工具调用和文件修改仍由当前模型完成"
-            value={advisor?.providerId ?? ""}
-            options={advisorProviderOptions}
-            onChange={changeAdvisorProvider}
+            ariaLabel="执行接口"
+            title="执行模型负责调用工具、修改文件和执行命令；主模型只负责思考和给出计划"
+            value={executor?.providerId ?? ""}
+            options={executorProviderOptions}
+            onChange={changeExecutorProvider}
           />
-          {advisor && (
+          {executor && (
             <ChipSelect
-              ariaLabel="参谋模型"
-              value={advisor.model}
-              options={advisorModelOptions}
-              onChange={changeAdvisorModel}
+              ariaLabel="执行模型"
+              value={executor.model}
+              options={executorModelOptions}
+              onChange={changeExecutorModel}
             />
+          )}
+          {!executorReady && (
+            <span className="config-warning" role="status">主模型是纯文本问答模型，必须选择执行模型</span>
           )}
         </div>
         <div className="composer-config-drawer">
@@ -3701,17 +3739,18 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
                 onChange: changeModel,
               },
               {
-                label: "参谋接口",
-                value: advisor?.providerId ?? "",
-                options: advisorProviderOptions,
-                onChange: changeAdvisorProvider,
+                label: "执行接口",
+                value: executor?.providerId ?? "",
+                options: executorProviderOptions,
+                hint: !executorReady ? "主模型是纯文本问答模型，必须选择执行模型" : undefined,
+                onChange: changeExecutorProvider,
               },
               {
-                label: "参谋模型",
-                value: advisor?.model ?? "",
-                options: advisorModelOptions,
-                disabled: !advisor,
-                onChange: changeAdvisorModel,
+                label: "执行模型",
+                value: executor?.model ?? "",
+                options: executorModelOptions,
+                disabled: !executor,
+                onChange: changeExecutorModel,
               },
               {
                 label: "授权",
@@ -3731,13 +3770,13 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
     session?.model,
     session?.effort,
     session?.projectId,
-    session?.advisor?.providerId,
-    session?.advisor?.providerName,
-    session?.advisor?.model,
+    session?.executor?.providerId,
+    session?.executor?.providerName,
+    session?.executor?.model,
     settings,
     permission,
     onConfigChange,
-    onAdvisorChange,
+    onExecutorChange,
     workflowMode,
   ]);
 
@@ -3803,8 +3842,20 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
   const discussionRunning = session.discussion?.phase === "running";
   /* prl-role 运行中同样会收到 409，先禁用发送。 */
   const roleRunning = session.roleRun?.phase === "running";
+  /* 主模型是纯文本问答接口时必须先选好可用（存在且非纯文本）的执行模型，否则没有模型能调用工具。 */
+  const sessionMainProvider = settings?.providers.find((item) => item.id === session.providerId);
+  const sessionExecutorProvider = settings?.providers.find(
+    (item) => item.id === session.executor?.providerId,
+  );
+  const executorReady = !isTextOnlyProviderKind(sessionMainProvider?.kind)
+    || Boolean(
+      session.executor?.model
+      && sessionExecutorProvider
+      && !isTextOnlyProviderKind(sessionExecutorProvider.kind),
+    );
   const canSend = Boolean(
     (prompt.trim() || attachments.images.length > 0 || attachments.texts.length > 0)
+      && executorReady
       && !attachments.busy
       && !sending
       /* 回滚/编辑重发/分叉/继续上次进行中不能并发发送。 */
@@ -3962,6 +4013,11 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
         />
       )}
       <QueuePanel session={session} onChange={handleSessionChange} />
+      {!executorReady && (
+        <div className="executor-warning-narrow">
+          <Notice tone="warn">主模型是纯文本问答模型，必须选择执行模型</Notice>
+        </div>
+      )}
       <Composer
         onSubmit={onSend}
         value={prompt}

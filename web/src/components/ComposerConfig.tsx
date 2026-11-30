@@ -26,6 +26,8 @@ export interface ComposerConfigGroup {
   options: ChipSelectOption[];
   onChange: (value: string) => void;
   disabled?: boolean;
+  /** 分组下方的提示或校验错误，例如「必须选择执行模型」。 */
+  hint?: string;
 }
 
 export function ComposerConfig({
@@ -170,6 +172,7 @@ export function ComposerConfig({
                         );
                       })}
                     </div>
+                    {group.hint && <p className="chip-config-hint">{group.hint}</p>}
                   </section>
                 ))}
               </div>
