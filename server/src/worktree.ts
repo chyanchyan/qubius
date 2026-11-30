@@ -631,12 +631,42 @@ async function sessionBranchCreations(projectPath: string): Promise<Map<string, 
 }
 
 /**
+ * 分支 tip 不在基准分支的祖先链上，但领先的每个提交都有补丁等价的提交在
+ * 基准分支上：rebase / cherry-pick 会重写 SHA，内容其实已经合入。
+ *
+ * `git cherry <base> <branch>` 列出分支领先基准的提交，`-` 表示基准分支里
+ * 有补丁等价的提交，`+` 表示没有；合并提交不参与（会被跳过）。全部是 `-`
+ * 才算补丁等价，空输出（没有领先提交）交给祖先判断处理，这里返回 false。
+ */
+async function patchEquivalentMerged(
+  projectPath: string,
+  baseRef: string,
+  branch: string,
+): Promise<boolean> {
+  try {
+    const { stdout } = await exec("git", ["-C", projectPath, "cherry", baseRef, branch], {
+      windowsHide: true,
+      timeout: PROBE_TIMEOUT_MS,
+      maxBuffer: PROBE_MAX_BUFFER,
+      // 只读查询不要刷新 index / 和 agent 的 git 操作抢锁。
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+    });
+    const lines = stdout.split("\n").map((line) => line.trim()).filter(Boolean);
+    return lines.length > 0 && lines.every((line) => line.startsWith("- "));
+  } catch {
+    // 超时、仓库损坏或分支刚好被删除：保守按未合入处理，下一次轮询再试。
+    return false;
+  }
+}
+
+/**
  * 项目里已经合入 main（没有 main 时退回 master / 远端同名分支）的会话分支。
  *
- * 只看分支 tip 是否已包含在基准分支里：「分支的改动是否已经在 main 上体现」
- * 等价于分支没有领先基准的提交。ttb 把 main rebase 到开发分支之后、ttbm 把
- * 开发分支 merge 进 main 之后，会话分支都会成为 main 的祖先，因此这里能覆盖
- * 两种收尾流程。未提交的工作区改动不属于分支提交，不参与判断。
+ * 两种情形都算合入：
+ * 1. 分支 tip 是基准分支的祖先（ttb / ttbm 直接收尾后就是这种）。
+ * 2. 分支领先基准的提交全部有补丁等价提交（先 rebase / cherry-pick 到别的
+ *    分支再合入 main，原分支的 SHA 被重写）。
+ * 未提交的工作区改动不属于分支提交，不参与判断。
  *
  * 另外报告从未提交过代码的分支（untouched）：它们同样以「已合入」出现。
  * 列表据此把没改过代码的分支显示为浅绿灯（做过答复但没有改动）；归档这类
@@ -671,11 +701,24 @@ export async function mergedSessionBranches(projectPath: string): Promise<MergeS
         env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
       },
     );
-    const merged = stdout
+    const ancestorMerged = stdout
       .split("\n")
       .map((line) => line.trim())
-      .filter(hasSessionBranchPrefix)
-      .sort();
+      .filter(hasSessionBranchPrefix);
+    // 剩下的会话分支逐个判断补丁等价；祖先列表之外的才需要探测，避免每次都
+    // 把所有分支扫一遍。并发限制在 4 个，和未提交改动探测保持一致。
+    const known = new Set(ancestorMerged);
+    const queue = [...tips.keys()].filter((branch) => !known.has(branch));
+    const equivalent: string[] = [];
+    const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+      for (;;) {
+        const branch = queue.shift();
+        if (!branch) return;
+        if (await patchEquivalentMerged(projectPath, base.ref, branch)) equivalent.push(branch);
+      }
+    });
+    await Promise.all(workers);
+    const merged = [...ancestorMerged, ...equivalent].sort();
     return { base: base.name, merged, untouched, tipTimes };
   } catch {
     // 仓库还没有提交或基准分支损坏：保守返回空列表，界面按未合入显示。

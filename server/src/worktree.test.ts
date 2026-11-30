@@ -120,6 +120,43 @@ test("mergedSessionBranches 只报告已合入 main 的会话分支", async () =
   }
 });
 
+test("mergedSessionBranches 把 rebase / cherry-pick 后补丁等价的会话分支也算作已合入", async () => {
+  const { base, work } = setupRepo();
+  try {
+    // 提交被 cherry-pick 到 main：内容已在 main，但分支 tip 不再是 main 的祖先。
+    const pickedBranch = `qubius/${randomUUID()}`;
+    git(work, "checkout", "-q", "-b", pickedBranch, "main");
+    fs.writeFileSync(path.join(work, "picked.txt"), "picked\n");
+    git(work, "add", "-A");
+    git(work, "commit", "-qm", "picked");
+    const pickedSha = git(work, "rev-parse", "HEAD");
+    git(work, "checkout", "-q", "main");
+    git(work, "cherry-pick", pickedSha);
+
+    // 只有一部分提交进了 main：还有未合入的提交，不能算已合入。
+    const partialBranch = `qubius/${randomUUID()}`;
+    git(work, "checkout", "-q", "-b", partialBranch, "main");
+    fs.writeFileSync(path.join(work, "partial.txt"), "partial\n");
+    git(work, "add", "-A");
+    git(work, "commit", "-qm", "partial");
+    const partialSha = git(work, "rev-parse", "HEAD");
+    git(work, "checkout", "-q", "main");
+    git(work, "cherry-pick", partialSha);
+    git(work, "checkout", "-q", partialBranch);
+    fs.writeFileSync(path.join(work, "extra.txt"), "extra\n");
+    git(work, "add", "-A");
+    git(work, "commit", "-qm", "extra");
+
+    const status = await mergedSessionBranches(work);
+    assert.equal(status.base, "main");
+    assert.deepEqual(status.merged, [pickedBranch]);
+    // 两个分支都提交过代码，不算「从未改动」。
+    assert.deepEqual(status.untouched, []);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
 test("mergedSessionBranches 没有 main 时退回 master，非仓库返回 null", async () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "rc-git-merge-"));
   const work = path.join(base, "work");
