@@ -181,13 +181,46 @@
 
 .project-manage-item {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  flex-direction: column;
   gap: calc(8px * var(--control-scale));
   padding: calc(10px * var(--control-scale));
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--input);
+}
+
+/* 条目首行：项目信息和操作按钮；上下文编辑展开在它下面。 */
+.project-manage-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(8px * var(--control-scale));
+}
+
+.project-manage-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: calc(10px * var(--control-scale));
+}
+
+.project-context-body {
+  display: flex;
+  flex-direction: column;
+  gap: calc(8px * var(--control-scale));
+  padding-top: calc(8px * var(--control-scale));
+  border-top: 1px solid var(--line);
+}
+
+.project-context-text {
+  width: 100%;
+  resize: vertical;
+}
+
+/* 资料是路径和链接，等宽更好辨认；上下文是正文，保持默认字体。 */
+.project-context-text.mono {
+  font-family: Consolas, "Cascadia Mono", ui-monospace, monospace;
+  font-size: var(--fs-12);
 }
 
 .project-manage-item[data-available="false"] {

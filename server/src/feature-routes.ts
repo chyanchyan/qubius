@@ -5,6 +5,8 @@ import { handleBatchWatchRoutes, type BatchWatchManager } from "./batch-watch.js
 import type { AppConfig } from "./config.js";
 import { handleDiffCommentRoutes } from "./diff-comments.js";
 import { handleMultiModelGroupRoutes } from "./multi-model-groups.js";
+import { handleProjectContextRoutes } from "./project-context-http.js";
+import type { ProjectContextStore } from "./project-context.js";
 import { handlePullRequestRoutes } from "./pull-request.js";
 import type { Runtime } from "./runtime.js";
 import type { StoredSettings } from "./settings.js";
@@ -29,6 +31,7 @@ export interface FeatureContext {
   settings: { current: StoredSettings };
   batchWatches?: BatchWatchManager;
   agents?: AgentStore;
+  projectContexts?: ProjectContextStore;
   readJson: (req: IncomingMessage) => Promise<unknown>;
   sendJson: (res: ServerResponse, status: number, body: unknown) => void;
 }
@@ -46,6 +49,7 @@ const HANDLERS: FeatureHandler[] = [
   handleMultiModelGroupRoutes,
   handleBatchWatchRoutes,
   handleAgentRoutes,
+  handleProjectContextRoutes,
 ];
 
 export async function handleFeatureRoutes(ctx: FeatureContext): Promise<FeatureResult | null> {

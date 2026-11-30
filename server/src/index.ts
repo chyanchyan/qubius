@@ -24,6 +24,7 @@ import type { AuthTokenState } from "./credential-reset.js";
 import { ArchiveSweeper } from "./retention.js";
 import { Runtime } from "./runtime.js";
 import { AgentStore, createAgentPromptContext } from "./agents.js";
+import { createPromptContext, ProjectContextStore } from "./project-context.js";
 import { ScheduleRunner, ScheduleStore } from "./schedules.js";
 import { defaultSdkConfigDir } from "./sdk-files.js";
 import {
@@ -260,6 +261,13 @@ try {
 } catch (error) {
   console.error("[agents] 初始化 agent 档案失败，agent 功能不可用:", error);
 }
+// 项目上下文文件损坏时同样只禁用这一项功能，不拖垮服务。
+let projectContextStore: ProjectContextStore | undefined;
+try {
+  projectContextStore = new ProjectContextStore(config.dataDir);
+} catch (error) {
+  console.error("[project-context] 初始化项目上下文失败，项目上下文不可用:", error);
+}
 // 技能开关与来源域发现共用同一个 store；HTTP 改开关，运行时在下一轮 query 里读过滤列表。
 const skillStore = new SkillSettings(config.dataDir);
 const claudeConfigDir = defaultSdkConfigDir();
@@ -333,8 +341,22 @@ const runtime = new Runtime(store, {
     }),
     version: () => skillStore.version,
   },
-  // agent 档案指令：只有会话选过 agent 且档案仍存在时才注入。
-  ...(agentStore ? { promptContext: createAgentPromptContext(agentStore) } : {}),
+  // 系统提示附加内容：agent 档案指令（选过 agent 且档案仍存在时）加上所在项目的
+  // 持久上下文。两者任一可用就挂钩子，version 取两者之和。
+  ...(agentStore || projectContextStore
+    ? {
+      promptContext: createPromptContext({
+        ...(agentStore
+          ? {
+            agentText: createAgentPromptContext(agentStore).text,
+            agentVersion: () => agentStore!.version(),
+          }
+          : {}),
+        ...(projectContextStore ? { contexts: projectContextStore } : {}),
+        projectName: (projectId) => config.projects.find((item) => item.id === projectId)?.name,
+      }),
+    }
+    : {}),
   // 「普通对话」可以回忆其他未归档会话；默认关闭，设置页开启后下一轮生效。
   sessionMemory: {
     enabled: (session) => settings.current.sessionMemory === true
@@ -458,6 +480,7 @@ const server = createAppServer({
   cursorLogin,
   batchWatches: batchWatchManager,
   ...(agentStore ? { agents: agentStore } : {}),
+  ...(projectContextStore ? { projectContexts: projectContextStore } : {}),
   setupRequired,
   configFile,
   ...(authTokenSource ? { authTokenSource } : {}),

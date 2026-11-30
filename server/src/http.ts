@@ -47,6 +47,7 @@ import type { EdgeActionDeps } from "./edge/actions.js";
 import { handleEdgeRequest } from "./edge/http.js";
 import { envFlag } from "./env.js";
 import type { AgentStore } from "./agents.js";
+import type { ProjectContextStore } from "./project-context.js";
 import { handleFeatureRoutes } from "./feature-routes.js";
 import { GitActionBusyError, withGitAction } from "./git-lock.js";
 import { fetchGithubVersion } from "./github-version.js";
@@ -495,6 +496,8 @@ export function createAppServer(options: {
   batchWatches?: BatchWatchManager;
   /** agent 档案存储；未注入时 /api/agents 返回 503，新建会话也不能选 agent。 */
   agents?: AgentStore;
+  /** 项目上下文存储；未注入时 /api/projects/<id>/context 返回 503。 */
+  projectContexts?: ProjectContextStore;
   /** 配置文件不存在（冷启动）时为 true，部署页据此引导填写。 */
   setupRequired?: boolean;
   /** 公网入口依赖注入（测试）；生产使用默认实现。 */
@@ -2187,6 +2190,7 @@ export function createAppServer(options: {
       settings: ctx.settings,
       batchWatches: ctx.batchWatches,
       agents: ctx.agents,
+      projectContexts: ctx.projectContexts,
       readJson,
       sendJson,
     });

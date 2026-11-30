@@ -7,12 +7,168 @@ import {
   PERMISSION_LABEL,
   type Project,
 } from "../api";
+import {
+  canReplaceProjectContext,
+  getProjectContext,
+  parseResources,
+  PROJECT_CONTEXT_LIMITS,
+  projectContextLimitError,
+  saveProjectContext,
+} from "../api-project-context";
 import { Notice, Skeleton, useDialogs } from "../ui";
 
 const LOAD_ERROR_FALLBACK = "请检查网络或服务器状态";
 
 function errorText(reason: unknown, fallback: string): string {
   return reason instanceof Error && reason.message ? reason.message : fallback;
+}
+
+/**
+ * 单个项目的持久上下文编辑：一段文本加一组资料路径/链接，保存后每次对话自动注入
+ * 系统提示。资料只作为路径提示交给模型，服务端不读取文件内容。
+ */
+function ProjectContextEditor({ projectId }: { projectId: string }) {
+  const [text, setText] = useState("");
+  const [resources, setResources] = useState("");
+  const [updatedAt, setUpdatedAt] = useState("");
+  const [loading, setLoading] = useState(true);
+  // 只有真的读到过服务端记录才允许保存：PUT 是整体替换，拿着一套因为加载失败而
+  // 空着的表单点保存会把已存的上下文和资料覆盖掉，服务端没有备份可恢复。
+  const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const [retryToken, setRetryToken] = useState(0);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    getProjectContext(projectId, controller.signal)
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        setText(data.context.text);
+        setResources(data.context.resources.join("\n"));
+        setUpdatedAt(data.context.updatedAt);
+        setLoadError("");
+        setLoaded(true);
+        setLoading(false);
+      })
+      .catch((reason: unknown) => {
+        if (controller.signal.aborted) return;
+        setLoadError(errorText(reason, LOAD_ERROR_FALLBACK));
+        setLoaded(false);
+        setLoading(false);
+      });
+    return () => controller.abort();
+  }, [projectId, retryToken]);
+
+  async function save(next: { text: string; resources: string[] }) {
+    // 守卫按本次要发送的负载判断：清空发的是空内容，不受当前表单超限影响。
+    const limit = projectContextLimitError(next);
+    if (!canReplaceProjectContext({ loaded, busy, overLimit: limit !== "" })) {
+      if (limit) setError(limit);
+      return;
+    }
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const { context } = await saveProjectContext(projectId, next);
+      setText(context.text);
+      setResources(context.resources.join("\n"));
+      setUpdatedAt(context.updatedAt);
+      // 下一轮对话才会读到新内容：进行中的那一轮用的是启动时的系统提示。
+      setNotice(context.updatedAt ? "已保存，下一轮对话生效。" : "已清空上下文。");
+    } catch (reason) {
+      setError(errorText(reason, "保存失败，请检查服务器日志"));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (loading) {
+    return (
+      <div className="project-context-body" role="status" aria-live="polite">
+        <Skeleton lines={2} />
+        <span className="visually-hidden">正在加载项目上下文…</span>
+      </div>
+    );
+  }
+
+  // 加载失败时不渲染表单：避免用户以为「还没有保存过」，一次保存就覆盖掉已有内容。
+  if (!loaded) {
+    return (
+      <div className="project-context-body">
+        <Notice tone="error">无法加载上下文：{loadError || LOAD_ERROR_FALLBACK}</Notice>
+        <p className="project-manage-add-hint">
+          没读到当前内容前不能保存，否则会覆盖这个项目已存的上下文。
+        </p>
+        <div className="project-manage-add-actions">
+          <button className="btn" type="button" onClick={() => setRetryToken((value) => value + 1)}>
+            重试
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const parsed = parseResources(resources);
+  // 具体说明是哪一项超限，否则「保存」置灰后用户不知道要改什么。
+  const overLimit = projectContextLimitError({ text, resources: parsed });
+  const empty = !text.trim() && parsed.length === 0;
+
+  return (
+    <div className="project-context-body">
+      {notice && <Notice tone="success" onDismiss={() => setNotice("")}>{notice}</Notice>}
+      {error && <Notice tone="error" onDismiss={() => setError("")}>{error}</Notice>}
+      <label className="field">
+        上下文
+        <textarea
+          className="project-context-text"
+          value={text}
+          rows={5}
+          placeholder="这个项目的长期背景：技术栈、约定、注意事项…"
+          onChange={(event) => setText(event.target.value)}
+        />
+      </label>
+      <label className="field">
+        资料路径 / 链接（每行一条）
+        <textarea
+          className="project-context-text mono"
+          value={resources}
+          rows={4}
+          placeholder={"docs/architecture.md\nhttps://example.com/wiki"}
+          onChange={(event) => setResources(event.target.value)}
+        />
+      </label>
+      <p className="project-manage-add-hint">
+        保存后每次新开的对话轮次都会注入这段上下文；资料只作为路径提示，模型需要时自己打开。
+        上下文最多 {PROJECT_CONTEXT_LIMITS.text} 字，资料最多 {PROJECT_CONTEXT_LIMITS.resources} 条、每条 {PROJECT_CONTEXT_LIMITS.resource} 字。
+        {" "}
+        {updatedAt ? `最近保存：${new Date(updatedAt).toLocaleString()}` : "还没有保存过。"}
+      </p>
+      {overLimit && <p className="error" role="alert">{overLimit}</p>}
+      <div className="project-manage-add-actions">
+        <button
+          className="btn btn-primary"
+          type="button"
+          disabled={!canReplaceProjectContext({ loaded, busy, overLimit: overLimit !== "" })}
+          onClick={() => void save({ text: text.trim(), resources: parsed })}
+        >
+          {busy ? "保存中…" : "保存"}
+        </button>
+        <button
+          className="btn"
+          type="button"
+          disabled={!canReplaceProjectContext({ loaded, busy }) || empty}
+          onClick={() => void save({ text: "", resources: [] })}
+        >
+          清空
+        </button>
+      </div>
+    </div>
+  );
 }
 
 /**
@@ -35,6 +191,8 @@ export function ProjectManager({ onChange }: { onChange?: () => void }) {
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [removingId, setRemovingId] = useState<string | null>(null);
+  // 一次只展开一个项目的上下文编辑，避免同时拉多份请求、也省纵向空间。
+  const [contextId, setContextId] = useState<string | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -294,8 +452,10 @@ export function ProjectManager({ onChange }: { onChange?: () => void }) {
                 : project.removable
                   ? "从跟踪列表移除"
                   : "来自 config.yaml，请修改配置文件后重启";
+              const contextOpen = contextId === project.id;
               return (
                 <li key={project.id} className="project-manage-item" data-available={project.available}>
+                  <div className="project-manage-row">
                   <div className="project-manage-main">
                     <div className="project-manage-title">
                       <strong>{project.name}</strong>
@@ -307,15 +467,28 @@ export function ProjectManager({ onChange }: { onChange?: () => void }) {
                       {PERMISSION_LABEL[project.permission]} · {source}{project.isolated ? " · 独立目录" : ""}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    className="text-btn danger"
-                    disabled={!project.removable || removingId !== null}
-                    title={removeHint}
-                    onClick={() => void onRemove(project)}
-                  >
-                    {removingId === project.id ? "移除中…" : "移除"}
-                  </button>
+                  <div className="project-manage-actions">
+                    <button
+                      type="button"
+                      className="text-btn"
+                      aria-expanded={contextOpen}
+                      title="编辑每次对话注入的项目上下文"
+                      onClick={() => setContextId(contextOpen ? null : project.id)}
+                    >
+                      {contextOpen ? "收起上下文" : "上下文"}
+                    </button>
+                    <button
+                      type="button"
+                      className="text-btn danger"
+                      disabled={!project.removable || removingId !== null}
+                      title={removeHint}
+                      onClick={() => void onRemove(project)}
+                    >
+                      {removingId === project.id ? "移除中…" : "移除"}
+                    </button>
+                  </div>
+                  </div>
+                  {contextOpen && <ProjectContextEditor projectId={project.id} />}
                 </li>
               );
             })}
