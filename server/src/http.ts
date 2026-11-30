@@ -82,6 +82,7 @@ import { MAX_DISCUSSION_PARTICIPANTS, MAX_DISCUSSION_ROUNDS } from "./discussion
 import { MAX_ROLE_ROUNDS } from "./prl-role.js";
 import type { InboxStore } from "./inbox.js";
 import type { ScheduleRunner, ScheduleStore } from "./schedules.js";
+import { resolveTimeZone } from "./cron.js";
 import { AgyLoginManager } from "./agy-login.js";
 import { CursorLoginManager } from "./cursor-login.js";
 import type { ArchiveSweeper } from "./retention.js";
@@ -1485,7 +1486,11 @@ export function createAppServer(options: {
       const schedules = ctx.schedules;
       if (!schedules) throw new HttpError(503, "定时任务不可用");
       if (method === "GET") {
-        sendJson(res, 200, { schedules: schedules.list(project.id) });
+        // timeZone 让前端把 local 预览按服务器时区计算，避免与浏览器时区不一致。
+        sendJson(res, 200, {
+          schedules: schedules.list(project.id),
+          timeZone: resolveTimeZone("local"),
+        });
         return;
       }
       if (method === "POST") {
@@ -1502,7 +1507,29 @@ export function createAppServer(options: {
         const effort = body.effort === undefined ? ctx.settings.current.effort : body.effort;
         if (!isEffort(effort)) throw new HttpError(400, "effort 必须是 low、medium、high、xhigh 或 max");
         const intervalMinutes = body.intervalMinutes;
-        if (typeof intervalMinutes !== "number") throw new HttpError(400, "间隔必须是数字");
+        if (intervalMinutes !== undefined && typeof intervalMinutes !== "number") {
+          throw new HttpError(400, "间隔必须是数字");
+        }
+        const cron = body.cron;
+        if (cron !== undefined && typeof cron !== "string") {
+          throw new HttpError(400, "cron 必须是字符串");
+        }
+        // cron 优先于固定间隔；两者至少给一个。
+        if (cron === undefined && intervalMinutes === undefined) {
+          throw new HttpError(400, "需要间隔或 cron 表达式");
+        }
+        const cronTimezone = body.cronTimezone;
+        if (cronTimezone !== undefined && typeof cronTimezone !== "string") {
+          throw new HttpError(400, "时区必须是字符串");
+        }
+        const skipIfRunning = body.skipIfRunning;
+        if (skipIfRunning !== undefined && typeof skipIfRunning !== "boolean") {
+          throw new HttpError(400, "skipIfRunning 必须是布尔值");
+        }
+        const autoPauseAfter = body.autoPauseAfter;
+        if (autoPauseAfter !== undefined && typeof autoPauseAfter !== "number") {
+          throw new HttpError(400, "自动暂停次数必须是数字");
+        }
         try {
           const schedule = schedules.create({
             projectId: project.id,
@@ -1510,7 +1537,11 @@ export function createAppServer(options: {
             providerId: provider.id,
             model,
             effort,
-            intervalMinutes,
+            ...(intervalMinutes === undefined ? {} : { intervalMinutes }),
+            ...(cron === undefined ? {} : { cron }),
+            ...(cronTimezone === undefined ? {} : { cronTimezone }),
+            ...(skipIfRunning === undefined ? {} : { skipIfRunning }),
+            ...(autoPauseAfter === undefined ? {} : { autoPauseAfter }),
           });
           sendJson(res, 201, { schedule });
         } catch (error) {
@@ -1544,10 +1575,27 @@ export function createAppServer(options: {
       }
       if (method === "PATCH") {
         const body = asRecord(await readJson(req));
-        const patch: { enabled?: boolean; intervalMinutes?: number; prompt?: string } = {};
+        const patch: {
+          enabled?: boolean;
+          intervalMinutes?: number;
+          prompt?: string;
+          cron?: string | null;
+          cronTimezone?: string;
+          skipIfRunning?: boolean;
+          autoPauseAfter?: number;
+        } = {};
         if (body.enabled !== undefined) patch.enabled = body.enabled as boolean;
         if (body.intervalMinutes !== undefined) patch.intervalMinutes = body.intervalMinutes as number;
         if (body.prompt !== undefined) patch.prompt = body.prompt as string;
+        if (body.cron !== undefined) {
+          if (body.cron !== null && typeof body.cron !== "string") {
+            throw new HttpError(400, "cron 必须是字符串");
+          }
+          patch.cron = body.cron as string | null;
+        }
+        if (body.cronTimezone !== undefined) patch.cronTimezone = body.cronTimezone as string;
+        if (body.skipIfRunning !== undefined) patch.skipIfRunning = body.skipIfRunning as boolean;
+        if (body.autoPauseAfter !== undefined) patch.autoPauseAfter = body.autoPauseAfter as number;
         try {
           sendJson(res, 200, { schedule: schedules.update(id, patch) });
         } catch (error) {

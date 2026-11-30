@@ -42,7 +42,7 @@ import { GeminiBridge } from "./gemini-bridge.js";
 import { findProvider, loadSettings, providerKind } from "./settings.js";
 import type { ProviderKind } from "./types.js";
 import { enabledSkillFilter, SkillSettings } from "./skills.js";
-import { configureLimits } from "./status.js";
+import { configureLimits, isActivePhase } from "./status.js";
 import { Store } from "./store.js";
 import { TerminalManager } from "./terminal.js";
 import { TerminalController } from "./terminal-http.js";
@@ -410,6 +410,11 @@ try {
 const scheduleRunner = scheduleStore
   ? new ScheduleRunner({
     store: scheduleStore,
+    // skipIfRunning 用：上一次运行创建的会话仍在排队/执行/等待输入时跳过本次。
+    sessionActive: (id) => {
+      const session = store.get(id);
+      return session !== undefined && isActivePhase(session.phase);
+    },
     createSession: async (schedule) => {
       const project = config.projects.find((item) => item.id === schedule.projectId);
       if (!project) throw new Error("定时任务所属项目已从配置移除");

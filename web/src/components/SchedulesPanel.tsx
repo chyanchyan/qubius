@@ -1,5 +1,11 @@
-import { memo, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { isTextOnlyProviderKind } from "../api";
+import {
+  formatCronPreviewTime,
+  nextCronPreview,
+  resolveCronTimeZone,
+  resolvePreviewZone,
+} from "../cron-preview";
 import {
   SCHEDULE_EFFORTS,
   createSchedule,
@@ -11,6 +17,7 @@ import {
   type Schedule,
   type ScheduleEffort,
   type ScheduleSettings,
+  type CreateScheduleInput,
 } from "../api-schedules";
 import {
   effortLabel,
@@ -30,6 +37,22 @@ const REFRESH_MS = 30_000;
 /** 相对时间每分钟刷新一次就够；页面隐藏时 useNow 会自动停表。 */
 const NOW_REFRESH_MS = 60_000;
 
+const MIN_AUTO_PAUSE = 1;
+const MAX_AUTO_PAUSE = 20;
+const DEFAULT_AUTO_PAUSE = 5;
+const DEFAULT_CRON = "0 9 * * 1-5";
+const DEFAULT_CRON_TIMEZONE = "Asia/Shanghai";
+
+/** 常用 IANA 时区；也可以直接输入其它名称，"local" 表示服务器本地时区。 */
+const CRON_TIMEZONES = [
+  "local",
+  "Asia/Shanghai",
+  "Asia/Tokyo",
+  "UTC",
+  "Europe/London",
+  "America/New_York",
+];
+
 /** 常用间隔预设；写入的是分钟数，展示交给 formatIntervalMinutes。 */
 const INTERVAL_PRESETS: Array<{ minutes: number; label: string }> = [
   { minutes: 5, label: "5 分钟" },
@@ -44,7 +67,12 @@ interface FormState {
   providerId: string;
   model: string;
   effort: ScheduleEffort;
+  trigger: "interval" | "cron";
   intervalMinutes: string;
+  cron: string;
+  cronTimezone: string;
+  skipIfRunning: boolean;
+  autoPauseAfter: string;
 }
 
 function errorText(reason: unknown, fallback: string): string {
@@ -57,6 +85,8 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
   const dialogs = useDialogs();
   const now = useNow(NOW_REFRESH_MS);
   const [schedules, setSchedules] = useState<Schedule[] | null>(null);
+  /** 服务端自身 IANA 时区；用于把 local 预览算成服务器时区。旧服务端没有该字段时为 null。 */
+  const [serverTimeZone, setServerTimeZone] = useState<string | null>(null);
   const [settings, setSettings] = useState<ScheduleSettings | null>(null);
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
@@ -74,7 +104,12 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
     providerId: "",
     model: "",
     effort: "high",
+    trigger: "interval",
     intervalMinutes: String(DEFAULT_INTERVAL),
+    cron: DEFAULT_CRON,
+    cronTimezone: DEFAULT_CRON_TIMEZONE,
+    skipIfRunning: false,
+    autoPauseAfter: String(DEFAULT_AUTO_PAUSE),
   });
   const effortTouched = useRef(false);
   const mounted = useRef(true);
@@ -87,6 +122,7 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
       const scheduleData = await getSchedules(projectId);
       if (!mounted.current || seq !== seqRef.current) return;
       setSchedules(scheduleData.schedules);
+      setServerTimeZone(scheduleData.timeZone ?? null);
       setError("");
     } catch (reason) {
       if (!mounted.current || seq !== seqRef.current) return;
@@ -101,6 +137,7 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
       const [scheduleData, settingsData] = await Promise.all([getSchedules(projectId), getScheduleSettings()]);
       if (!mounted.current || seq !== seqRef.current) return;
       setSchedules(scheduleData.schedules);
+      setServerTimeZone(scheduleData.timeZone ?? null);
       setSettings(settingsData);
       setForm((current) => {
         // 定时任务建的是普通会话，不接纯文本接口（agy）。
@@ -146,6 +183,33 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
   const intervalMinutesValue = Number(form.intervalMinutes);
   const intervalLabel = formatIntervalMinutes(intervalMinutesValue);
 
+  // Cron 表单实时预览：本地解析并算出下一次运行时间，不依赖服务端往返。
+  // local 必须按服务器时区解释；旧服务端没有 timeZone 字段时降级为浏览器时区并明确标注。
+  const cronPreview = useMemo<{ text: string; error: boolean } | null>(() => {
+    if (form.trigger !== "cron") return null;
+    const expression = form.cron.trim();
+    if (!expression) return { text: "cron 表达式不能为空", error: true };
+    const zoneChoice = resolvePreviewZone(form.cronTimezone, serverTimeZone);
+    try {
+      const next = nextCronPreview(expression, zoneChoice.zone, new Date(now));
+      const zoneName = resolveCronTimeZone(zoneChoice.zone);
+      const zoneNote = zoneChoice.usesServerTimeZone
+        ? `服务器时区 ${zoneName}`
+        : zoneChoice.degraded
+          ? `按浏览器时区 ${zoneName}，仅供参考`
+          : zoneName;
+      return {
+        text: `下一次运行（预览）：${formatCronPreviewTime(next, zoneChoice.zone)}（${zoneNote}）`,
+        error: false,
+      };
+    } catch (error) {
+      return {
+        text: `cron 无效：${error instanceof Error ? error.message : "表达式不合法"}`,
+        error: true,
+      };
+    }
+  }, [form.trigger, form.cron, form.cronTimezone, now, serverTimeZone]);
+
   function markBusy(key: string): void {
     setBusy((current) => {
       if (current.has(key)) return current;
@@ -187,17 +251,42 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
       setError("prompt 不能为空");
       return;
     }
-    const intervalMinutes = Number(form.intervalMinutes);
-    if (!Number.isInteger(intervalMinutes) || intervalMinutes < MIN_INTERVAL || intervalMinutes > MAX_INTERVAL) {
-      setError(`间隔必须是 ${MIN_INTERVAL} 到 ${MAX_INTERVAL} 分钟的整数`);
+    const autoPauseAfter = Number(form.autoPauseAfter);
+    if (!Number.isInteger(autoPauseAfter) || autoPauseAfter < MIN_AUTO_PAUSE || autoPauseAfter > MAX_AUTO_PAUSE) {
+      setError(`自动暂停次数必须是 ${MIN_AUTO_PAUSE} 到 ${MAX_AUTO_PAUSE} 的整数`);
       return;
     }
+    const cron = form.cron.trim();
+    const intervalMinutes = Number(form.intervalMinutes);
+    if (form.trigger === "interval") {
+      if (!Number.isInteger(intervalMinutes) || intervalMinutes < MIN_INTERVAL || intervalMinutes > MAX_INTERVAL) {
+        setError(`间隔必须是 ${MIN_INTERVAL} 到 ${MAX_INTERVAL} 分钟的整数`);
+        return;
+      }
+    } else if (!cron) {
+      setError("cron 表达式不能为空");
+      return;
+    } else if (cron.split(/\s+/).length !== 5) {
+      setError("cron 表达式必须是 5 段：分 时 日 月 周");
+      return;
+    }
+    const payload: CreateScheduleInput = {
+      prompt,
+      providerId: provider.id,
+      model,
+      effort: form.effort,
+      skipIfRunning: form.skipIfRunning,
+      autoPauseAfter,
+      ...(form.trigger === "cron"
+        ? { cron, cronTimezone: form.cronTimezone.trim() || "local" }
+        : { intervalMinutes }),
+    };
     const key = "create";
     markBusy(key);
     setError("");
     setNote("");
     try {
-      await createSchedule(projectId, { prompt, providerId: provider.id, model, effort: form.effort, intervalMinutes });
+      await createSchedule(projectId, payload);
       setForm((current) => ({ ...current, prompt: "" }));
       setNote("已添加定时任务");
       await refresh();
@@ -276,7 +365,7 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
     <section className="schedules" aria-label="定时任务">
       <div className="sched-head">
         <strong>定时任务</strong>
-        <span className="muted">按间隔自动用固定 prompt 新开对话</span>
+        <span className="muted">按间隔或 cron 自动用固定 prompt 新开对话</span>
       </div>
 
       {settings && providers.length === 0 && (
@@ -316,9 +405,17 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
                 </div>
                 <p className="sched-meta">
                   {provider?.name ?? schedule.providerId} · {schedule.model} · {effortLabel(schedule.effort)} ·{" "}
-                  <span title={`${schedule.intervalMinutes} 分钟`}>
-                    {formatIntervalMinutes(schedule.intervalMinutes) || `每 ${schedule.intervalMinutes} 分钟`}
-                  </span>
+                  {schedule.cron ? (
+                    <span title={`cron ${schedule.cron}（${schedule.cronTimezone ?? "local"}）`}>
+                      Cron <code className="sched-cron">{schedule.cron}</code>
+                      {" · "}
+                      {schedule.cronTimezone ?? "local"}
+                    </span>
+                  ) : (
+                    <span title={`${schedule.intervalMinutes ?? 0} 分钟`}>
+                      {formatIntervalMinutes(schedule.intervalMinutes ?? 0) || `每 ${schedule.intervalMinutes ?? 0} 分钟`}
+                    </span>
+                  )}
                 </p>
                 <p className="sched-meta">
                   下次运行：
@@ -342,6 +439,32 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
                 </p>
                 {schedule.lastError && (
                   <Notice tone="error" className="sched-error">上次失败：{schedule.lastError}</Notice>
+                )}
+                {schedule.pausedReason && (
+                  <Notice tone="warn" className="sched-error">{schedule.pausedReason}</Notice>
+                )}
+                {schedule.history && schedule.history.length > 0 && (
+                  <div className="sched-history" aria-label="最近运行历史">
+                    <span className="sched-meta">最近运行：</span>
+                    <ul>
+                      {schedule.history.slice(-5).reverse().map((run, index) => (
+                        <li key={`${run.at}-${index}`}>
+                          <span
+                            className="sched-history-status"
+                            data-tone={run.skipped ? "skip" : run.ok ? "ok" : "error"}
+                          >
+                            {run.skipped ? "跳过" : run.ok ? "成功" : "失败"}
+                          </span>
+                          <time dateTime={run.at} title={formatMessageFullTime(run.at) || run.at}>
+                            {formatRelativeTime(run.at, now) || run.at}
+                          </time>
+                          {run.error && (
+                            <span className="sched-history-error" title={run.error}>{run.error}</span>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
                 )}
                 <div className="actions">
                   <button
@@ -407,36 +530,114 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
               ))}
             </select>
           </label>
-          <label className="field">
-            间隔（分钟，{MIN_INTERVAL}–{MAX_INTERVAL}）
-            <input
-              type="number"
-              min={MIN_INTERVAL}
-              max={MAX_INTERVAL}
-              step={1}
-              value={form.intervalMinutes}
-              onChange={(event) => setForm((current) => ({ ...current, intervalMinutes: event.target.value }))}
-            />
-          </label>
-          <div className="sched-presets" role="group" aria-label="常用间隔">
-            {INTERVAL_PRESETS.map((preset) => (
+          <div className="field">
+            触发方式
+            <div className="sched-presets" role="group" aria-label="触发方式">
               <button
-                key={preset.minutes}
                 type="button"
                 className="btn sched-preset"
-                data-on={intervalMinutesValue === preset.minutes}
-                aria-pressed={intervalMinutesValue === preset.minutes}
-                onClick={() => setForm((current) => ({ ...current, intervalMinutes: String(preset.minutes) }))}
+                data-on={form.trigger === "interval"}
+                aria-pressed={form.trigger === "interval"}
+                onClick={() => setForm((current) => ({ ...current, trigger: "interval" }))}
               >
-                {preset.label}
+                固定间隔
               </button>
-            ))}
+              <button
+                type="button"
+                className="btn sched-preset"
+                data-on={form.trigger === "cron"}
+                aria-pressed={form.trigger === "cron"}
+                onClick={() => setForm((current) => ({ ...current, trigger: "cron" }))}
+              >
+                Cron
+              </button>
+            </div>
           </div>
-          <p className="sched-meta sched-interval-hint" role="status">
-            {intervalLabel
-              ? `当前：${intervalLabel}（${intervalMinutesValue} 分钟）`
-              : `请输入 ${MIN_INTERVAL}–${MAX_INTERVAL} 之间的分钟数`}
-          </p>
+          {form.trigger === "interval" ? (
+            <>
+              <label className="field">
+                间隔（分钟，{MIN_INTERVAL}–{MAX_INTERVAL}）
+                <input
+                  type="number"
+                  min={MIN_INTERVAL}
+                  max={MAX_INTERVAL}
+                  step={1}
+                  value={form.intervalMinutes}
+                  onChange={(event) => setForm((current) => ({ ...current, intervalMinutes: event.target.value }))}
+                />
+              </label>
+              <div className="sched-presets" role="group" aria-label="常用间隔">
+                {INTERVAL_PRESETS.map((preset) => (
+                  <button
+                    key={preset.minutes}
+                    type="button"
+                    className="btn sched-preset"
+                    data-on={intervalMinutesValue === preset.minutes}
+                    aria-pressed={intervalMinutesValue === preset.minutes}
+                    onClick={() => setForm((current) => ({ ...current, intervalMinutes: String(preset.minutes) }))}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+              <p className="sched-meta sched-interval-hint" role="status">
+                {intervalLabel
+                  ? `当前：${intervalLabel}（${intervalMinutesValue} 分钟）`
+                  : `请输入 ${MIN_INTERVAL}–${MAX_INTERVAL} 之间的分钟数`}
+              </p>
+            </>
+          ) : (
+            <>
+              <label className="field">
+                cron（分 时 日 月 周）
+                <input
+                  value={form.cron}
+                  placeholder="0 9 * * 1-5"
+                  spellCheck={false}
+                  onChange={(event) => setForm((current) => ({ ...current, cron: event.target.value }))}
+                />
+              </label>
+              <label className="field">
+                时区（IANA 名称或 local）
+                <input
+                  list="sched-timezones"
+                  value={form.cronTimezone}
+                  spellCheck={false}
+                  onChange={(event) => setForm((current) => ({ ...current, cronTimezone: event.target.value }))}
+                />
+              </label>
+              <datalist id="sched-timezones">
+                {CRON_TIMEZONES.map((timeZone) => (
+                  <option key={timeZone} value={timeZone} />
+                ))}
+              </datalist>
+              <p
+                className={`sched-meta sched-interval-hint${cronPreview?.error ? " sched-preview-error" : ""}`}
+                role="status"
+              >
+                {cronPreview?.text ?? "请输入 cron 表达式。"}
+              </p>
+            </>
+          )}
+          <label className="field">
+            连续失败自动暂停（{MIN_AUTO_PAUSE}–{MAX_AUTO_PAUSE} 次）
+            <input
+              type="number"
+              min={MIN_AUTO_PAUSE}
+              max={MAX_AUTO_PAUSE}
+              step={1}
+              value={form.autoPauseAfter}
+              onChange={(event) => setForm((current) => ({ ...current, autoPauseAfter: event.target.value }))}
+            />
+          </label>
+          <label className="sched-toggle sched-skip">
+            <input
+              type="checkbox"
+              checked={form.skipIfRunning}
+              onChange={(event) => setForm((current) => ({ ...current, skipIfRunning: event.target.checked }))}
+            />
+            上一次的会话仍在运行（排队/执行/等待输入）时跳过本次
+          </label>
           <div className="actions">
             <button className="btn-primary" disabled={busyAnywhere}>
               {busy.has("create") ? "添加中…" : "添加"}

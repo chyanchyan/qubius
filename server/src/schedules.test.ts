@@ -676,7 +676,7 @@ test("start 按 tick 运行，stop 后不再执行", async () => {
   // 不推进 nextRunAt，让日程一直处于到点状态，便于观察 tick 是否还在跑。
   const mutableStore = store as unknown as { markRun: typeof store.markRun };
   const originalMarkRun = store.markRun.bind(store);
-  mutableStore.markRun = () => true;
+  mutableStore.markRun = () => undefined;
 
   let calls = 0;
   const runner = new ScheduleRunner({
@@ -805,4 +805,433 @@ test("runNow 与到点运行共用防重入，正在跑时返回错误", async (
   release();
   const results = await running;
   assert.equal(results[0]!.ok, true);
+});
+
+test("旧数据没有 cron/history 等新字段也能照常加载并运行", () => {
+  const dir = tempDir();
+  const at = "2026-01-01T00:00:00.000Z";
+  const legacy = {
+    id: "legacy",
+    projectId: "p1",
+    prompt: "旧日程",
+    providerId: "prov",
+    model: "sonnet",
+    effort: "high",
+    intervalMinutes: 5,
+    enabled: true,
+    createdAt: at,
+    updatedAt: at,
+    nextRunAt: "2026-01-01T00:05:00.000Z",
+  };
+  fs.writeFileSync(path.join(dir, "schedules.json"), JSON.stringify([legacy]));
+  const time = clock(at);
+  const store = new ScheduleStore(dir, time.now);
+  const loaded = store.list()[0]!;
+  assert.equal(loaded.id, "legacy");
+  assert.equal(loaded.intervalMinutes, 5);
+  assert.equal(loaded.cron, undefined);
+  assert.equal(loaded.history, undefined);
+  assert.equal(loaded.skipIfRunning, undefined);
+  assert.equal(loaded.autoPauseAfter, undefined);
+
+  // 旧数据第一次运行后才出现 history；其它新字段按缺省语义处理。
+  store.markRun(loaded.id, {
+    lastRunAt: new Date("2026-01-01T00:05:00.000Z"),
+    nextRunAt: new Date("2026-01-01T00:10:00.000Z"),
+  });
+  const after = new ScheduleStore(dir, time.now).list()[0]!;
+  assert.equal(after.history?.length, 1);
+  assert.equal(after.history?.[0]?.ok, true);
+  assert.equal(after.nextRunAt, "2026-01-01T00:10:00.000Z");
+});
+
+test("cron 日程优先于固定间隔，并校验表达式和时区", () => {
+  const dir = tempDir();
+  const time = clock("2026-01-01T00:00:00.000Z");
+  const store = new ScheduleStore(dir, time.now);
+
+  const created = store.create(input({ intervalMinutes: 60, cron: "*/15 * * * *", cronTimezone: "UTC" }));
+  assert.equal(created.cron, "*/15 * * * *");
+  assert.equal(created.cronTimezone, "UTC");
+  assert.equal(created.nextRunAt, "2026-01-01T00:15:00.000Z");
+  assert.equal(created.autoPauseAfter, 5);
+  assert.equal(created.skipIfRunning, false);
+  assert.deepEqual(created.history, []);
+
+  // 只给 cron 时不需要 intervalMinutes。
+  const cronOnly = store.create(input({
+    prompt: "cron only",
+    intervalMinutes: undefined,
+    cron: "0 9 * * *",
+    cronTimezone: "Asia/Shanghai",
+  }));
+  assert.equal(cronOnly.intervalMinutes, undefined);
+  assert.equal(cronOnly.nextRunAt, "2026-01-01T01:00:00.000Z");
+
+  assert.throws(() => store.create(input({ cron: "60 * * * *" })), /分字段.*超出范围/);
+  assert.throws(
+    () => store.create(input({ cron: "0 0 * * *", cronTimezone: "Mars/Olympus" })),
+    /无效的时区/,
+  );
+  assert.throws(() => store.create(input({ intervalMinutes: undefined })), /需要间隔或 cron/);
+  assert.throws(() => store.create(input({ autoPauseAfter: 0 })), /自动暂停次数/);
+  assert.throws(() => store.create(input({ autoPauseAfter: 21 })), /自动暂停次数/);
+});
+
+test("update 切换 cron/固定间隔会重算 nextRunAt", () => {
+  const dir = tempDir();
+  const time = clock("2026-01-01T00:00:00.000Z");
+  const store = new ScheduleStore(dir, time.now);
+  const created = store.create(input({ intervalMinutes: 60 }));
+  assert.equal(created.nextRunAt, "2026-01-01T01:00:00.000Z");
+
+  time.set("2026-01-01T00:20:00.000Z");
+  const withCron = store.update(created.id, { cron: "30 0 * * *", cronTimezone: "UTC" });
+  assert.equal(withCron.cron, "30 0 * * *");
+  assert.equal(withCron.nextRunAt, "2026-01-01T00:30:00.000Z");
+
+  const back = store.update(created.id, { cron: null });
+  assert.equal(back.cron, undefined);
+  assert.equal(back.cronTimezone, undefined);
+  assert.equal(back.nextRunAt, "2026-01-01T01:20:00.000Z");
+
+  assert.throws(() => store.update(created.id, { cron: "bad" }), /5 段/);
+  assert.throws(() => store.update(created.id, { autoPauseAfter: 21 }), /自动暂停次数/);
+  assert.throws(() => store.update(created.id, { skipIfRunning: "yes" as unknown as boolean }), /skipIfRunning/);
+});
+
+test("重新启用 cron 日程时从当前时间重算，避免补跑", () => {
+  const dir = tempDir();
+  const time = clock("2026-01-01T00:00:00.000Z");
+  const store = new ScheduleStore(dir, time.now);
+  const created = store.create(input({
+    intervalMinutes: undefined,
+    cron: "0 0 * * *",
+    cronTimezone: "UTC",
+  }));
+  assert.equal(created.nextRunAt, "2026-01-02T00:00:00.000Z");
+
+  store.update(created.id, { enabled: false });
+  time.set("2026-01-05T12:00:00.000Z");
+  const on = store.update(created.id, { enabled: true });
+  assert.equal(on.enabled, true);
+  assert.equal(on.nextRunAt, "2026-01-06T00:00:00.000Z");
+});
+
+test("markRun 维护连续失败、自动暂停和历史条数", () => {
+  const dir = tempDir();
+  const time = clock("2026-01-01T00:00:00.000Z");
+  const store = new ScheduleStore(dir, time.now);
+  const created = store.create(input({ intervalMinutes: 5, autoPauseAfter: 2 }));
+  const fail = () => store.markRun(created.id, {
+    lastRunAt: time.now(),
+    nextRunAt: new Date(time.now().getTime() + 5 * 60_000),
+    lastError: "boom",
+  })!;
+
+  const first = fail();
+  assert.equal(first.consecutiveFailures, 1);
+  assert.equal(first.enabled, true);
+  const second = fail();
+  assert.equal(second.consecutiveFailures, 2);
+  assert.equal(second.enabled, false);
+  assert.match(second.pausedReason ?? "", /连续失败 2 次，已自动暂停/);
+  assert.equal(second.history?.length, 2);
+  assert.equal(second.history?.[1]?.ok, false);
+  assert.equal(second.lastError, "boom");
+
+  // 重新启用清零失败计数和暂停原因。
+  const revived = store.update(created.id, { enabled: true });
+  assert.equal(revived.consecutiveFailures, 0);
+  assert.equal(revived.pausedReason, undefined);
+
+  const recovered = store.markRun(created.id, {
+    lastRunAt: time.now(),
+    nextRunAt: new Date(time.now().getTime() + 5 * 60_000),
+  })!;
+  assert.equal(recovered.consecutiveFailures, 0);
+  assert.equal(recovered.lastError, undefined);
+  assert.equal(recovered.history?.at(-1)?.ok, true);
+});
+
+test("markRun 的 history 最多保留 20 条", () => {
+  const dir = tempDir();
+  const time = clock("2026-01-01T00:00:00.000Z");
+  const store = new ScheduleStore(dir, time.now);
+  const created = store.create(input({ intervalMinutes: 5 }));
+  for (let index = 0; index < 25; index++) {
+    store.markRun(created.id, {
+      lastRunAt: new Date(time.now().getTime() + index * 60_000),
+      nextRunAt: new Date(time.now().getTime() + (index + 5) * 60_000),
+    });
+  }
+  const schedule = store.getById(created.id)!;
+  assert.equal(schedule.history?.length, 20);
+});
+
+test("skipped 运行只写历史，不累加失败次数", () => {
+  const dir = tempDir();
+  const time = clock("2026-01-01T00:00:00.000Z");
+  const store = new ScheduleStore(dir, time.now);
+  const created = store.create(input({ intervalMinutes: 5, autoPauseAfter: 2 }));
+
+  store.markRun(created.id, {
+    lastRunAt: time.now(),
+    nextRunAt: new Date(time.now().getTime() + 5 * 60_000),
+    lastError: "boom",
+  });
+  const skipped = store.markRun(created.id, {
+    lastRunAt: time.now(),
+    nextRunAt: new Date(time.now().getTime() + 5 * 60_000),
+    skipped: true,
+  })!;
+  assert.equal(skipped.consecutiveFailures, 1);
+  assert.equal(skipped.enabled, true);
+  assert.equal(skipped.lastError, "boom");
+  assert.deepEqual(skipped.history?.at(-1), {
+    at: time.now().toISOString(),
+    ok: true,
+    skipped: true,
+  });
+});
+
+test("启动时过期超过 5 分钟的 cron 日程会重算到下一次", () => {
+  const dir = tempDir();
+  const stored = {
+    id: "cron-overdue",
+    projectId: "p1",
+    prompt: "过期 cron",
+    providerId: "prov",
+    model: "sonnet",
+    effort: "high",
+    cron: "0 9 * * *",
+    cronTimezone: "UTC",
+    enabled: true,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    nextRunAt: "2026-01-01T09:00:00.000Z",
+  };
+  fs.writeFileSync(path.join(dir, "schedules.json"), JSON.stringify([stored]));
+  const time = clock("2026-01-03T12:00:00.000Z");
+  const store = new ScheduleStore(dir, time.now);
+  assert.equal(store.list()[0]!.nextRunAt, "2026-01-04T09:00:00.000Z");
+
+  // 重算结果已经写回磁盘，重启不会再次补跑错过的次数。
+  const onDisk = JSON.parse(fs.readFileSync(path.join(dir, "schedules.json"), "utf8")) as Array<{ nextRunAt: string }>;
+  assert.equal(onDisk[0]!.nextRunAt, "2026-01-04T09:00:00.000Z");
+});
+
+test("runner 在 skipIfRunning 且上次会话仍活跃时跳过并记录 skipped", async () => {
+  const dir = tempDir();
+  const time = clock("2026-01-01T00:00:00.000Z");
+  const store = new ScheduleStore(dir, time.now);
+  const created = store.create(input({ intervalMinutes: 5, skipIfRunning: true }));
+  time.set("2026-01-01T00:05:00.000Z");
+
+  let calls = 0;
+  const runner = new ScheduleRunner({
+    store,
+    now: time.now,
+    sessionActive: (id) => id === "sess-1",
+    createSession: async () => {
+      calls += 1;
+      return { id: "sess-1" };
+    },
+  });
+
+  const first = await runner.runDue();
+  assert.deepEqual(first, [{ scheduleId: created.id, ok: true, sessionId: "sess-1" }]);
+  assert.equal(store.getById(created.id)!.lastSessionId, "sess-1");
+  assert.equal(store.getById(created.id)!.nextRunAt, "2026-01-01T00:10:00.000Z");
+
+  time.set("2026-01-01T00:10:00.000Z");
+  const second = await runner.runDue();
+  assert.deepEqual(second, [{ scheduleId: created.id, ok: true, skipped: true }]);
+  assert.equal(calls, 1);
+  const after = store.getById(created.id)!;
+  assert.equal(after.nextRunAt, "2026-01-01T00:15:00.000Z");
+  assert.deepEqual(after.history?.at(-1), {
+    at: "2026-01-01T00:10:00.000Z",
+    ok: true,
+    skipped: true,
+  });
+});
+
+test("skipIfRunning 为假或上次会话已结束时照常运行", async () => {
+  const dir = tempDir();
+  const time = clock("2026-01-01T00:00:00.000Z");
+  const store = new ScheduleStore(dir, time.now);
+  store.create(input({ prompt: "no-skip", intervalMinutes: 5, skipIfRunning: false }));
+  const withSkip = store.create(input({ prompt: "ended", intervalMinutes: 5, skipIfRunning: true }));
+  time.set("2026-01-01T00:05:00.000Z");
+
+  let calls = 0;
+  const runner = new ScheduleRunner({
+    store,
+    now: time.now,
+    // 会话已经结束：不应跳过。
+    sessionActive: () => false,
+    createSession: async () => {
+      calls += 1;
+      return { id: "sess" };
+    },
+  });
+  const results = await runner.runDue();
+  assert.equal(results.length, 2);
+  assert.ok(results.every((item) => item.ok && !item.skipped));
+  assert.equal(calls, 2);
+  assert.equal(store.getById(withSkip.id)!.lastSessionId, "sess");
+});
+
+test("手动 runNow 不受 skipIfRunning 限制", async () => {
+  const dir = tempDir();
+  const time = clock("2026-01-01T00:00:00.000Z");
+  const store = new ScheduleStore(dir, time.now);
+  const created = store.create(input({ intervalMinutes: 5, skipIfRunning: true }));
+
+  let calls = 0;
+  const runner = new ScheduleRunner({
+    store,
+    now: time.now,
+    sessionActive: () => true,
+    createSession: async () => {
+      calls += 1;
+      return { id: `sess-${calls}` };
+    },
+  });
+
+  assert.deepEqual(await runner.runNow(created.id), { ok: true, sessionId: "sess-1" });
+  assert.deepEqual(await runner.runNow(created.id), { ok: true, sessionId: "sess-2" });
+  assert.equal(calls, 2);
+});
+
+test("闰日 cron 跑完后会停用日程，不会反复创建会话", async () => {
+  const dir = tempDir();
+  const time = clock("2027-03-01T00:00:00.000Z");
+  const store = new ScheduleStore(dir, time.now);
+  // 2027-03-01 到 2028-02-29 在 366 天内，创建成功。
+  const created = store.create(input({
+    intervalMinutes: undefined,
+    cron: "0 0 29 2 *",
+    cronTimezone: "UTC",
+  }));
+  assert.equal(created.nextRunAt, "2028-02-29T00:00:00.000Z");
+
+  time.set("2028-02-29T00:00:10.000Z");
+  let calls = 0;
+  const runner = new ScheduleRunner({
+    store,
+    now: time.now,
+    createSession: async () => {
+      calls += 1;
+      return { id: `sess-${calls}` };
+    },
+  });
+
+  // 下一次闰日在 2032 年，超出 366 天；必须仍落盘失败历史并停用。
+  const first = await runner.runDue();
+  assert.equal(first.length, 1);
+  assert.equal(first[0]!.ok, false);
+  assert.equal(calls, 1);
+  const paused = store.getById(created.id)!;
+  assert.equal(paused.enabled, false);
+  assert.match(paused.pausedReason ?? "", /无法计算下一次运行时间/);
+  assert.equal(paused.history?.length, 1);
+  assert.equal(paused.history?.[0]?.ok, false);
+  assert.ok(paused.lastError);
+  // 兜底时间足够远，due() 不会再命中。
+  assert.ok(Date.parse(paused.nextRunAt) > Date.parse("2029-01-01T00:00:00.000Z"));
+
+  const second = await runner.runDue();
+  assert.deepEqual(second, []);
+  assert.equal(calls, 1);
+});
+
+test("markRun 落盘失败后冷却，连续两次 runDue 只创建一次会话", async () => {
+  const dir = tempDir();
+  const time = clock("2026-01-01T00:00:00.000Z");
+  const store = new ScheduleStore(dir, time.now);
+  const created = store.create(input({ intervalMinutes: 5 }));
+  time.set("2026-01-01T00:06:00.000Z");
+
+  // 模拟数据目录只读 / 磁盘满：rename 失败会让 markRun 回滚并抛错。
+  const mutableFs = fs as unknown as { renameSync: typeof fs.renameSync };
+  const originalRename = mutableFs.renameSync;
+  mutableFs.renameSync = () => {
+    throw new Error("只读文件系统");
+  };
+  let calls = 0;
+  const runner = new ScheduleRunner({
+    store,
+    now: time.now,
+    createSession: async () => {
+      calls += 1;
+      return { id: `sess-${calls}` };
+    },
+  });
+  const originalError = console.error;
+  console.error = () => undefined;
+  try {
+    const first = await runner.runDue();
+    assert.equal(first.length, 1);
+    assert.equal(first[0]!.ok, false);
+    assert.equal(calls, 1);
+
+    // 冷却期内 due() 仍然为真，但 runner 必须跳过，不再创建第二个会话。
+    const second = await runner.runDue();
+    assert.deepEqual(second, []);
+    assert.equal(calls, 1);
+
+    // 冷却结束后会再尝试一次（盘仍只读，仍然失败），不会每个 tick 都建会话。
+    time.advance(6 * 60_000);
+    const third = await runner.runDue();
+    assert.equal(third.length, 1);
+    assert.equal(third[0]!.ok, false);
+    assert.equal(calls, 2);
+  } finally {
+    mutableFs.renameSync = originalRename;
+    console.error = originalError;
+  }
+  // 落盘失败回滚了内存：nextRunAt 没有前进、history 也没有假装写入成功。
+  const stored = store.getById(created.id)!;
+  assert.equal(stored.nextRunAt, "2026-01-01T00:05:00.000Z");
+  assert.deepEqual(stored.history, []);
+});
+
+test("单条坏 history 只丢弃该条，日程仍能加载", () => {
+  const dir = tempDir();
+  const at = "2026-01-01T00:00:00.000Z";
+  const stored = {
+    id: "history-tolerant",
+    projectId: "p1",
+    prompt: "历史容错",
+    providerId: "prov",
+    model: "sonnet",
+    effort: "high",
+    intervalMinutes: 5,
+    enabled: true,
+    createdAt: at,
+    updatedAt: at,
+    nextRunAt: "2026-01-01T00:05:00.000Z",
+    history: [
+      { at: "2026-01-01T00:05:00.000Z", ok: true },
+      { at: "不是时间", ok: true },
+      { at, ok: "yes" },
+      42,
+    ],
+  };
+  fs.writeFileSync(path.join(dir, "schedules.json"), JSON.stringify([stored]));
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map((item) => String(item)).join(" "));
+  };
+  try {
+    const store = new ScheduleStore(dir, clock(at).now);
+    assert.equal(store.list().length, 1);
+    assert.deepEqual(store.list()[0]!.history, [{ at: "2026-01-01T00:05:00.000Z", ok: true }]);
+  } finally {
+    console.warn = originalWarn;
+  }
+  assert.equal(warnings.length, 3);
 });

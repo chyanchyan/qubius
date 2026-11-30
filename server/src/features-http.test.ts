@@ -563,6 +563,115 @@ test("定时任务可以创建、停用、立即运行和删除", async () => {
   }
 });
 
+test("定时任务支持 cron、时区、跳过和运行历史", async () => {
+  const harness = await startHarness();
+  try {
+    const created = await call<{
+      schedule: {
+        id: string;
+        cron?: string;
+        cronTimezone?: string;
+        nextRunAt: string;
+        history: unknown[];
+        skipIfRunning?: boolean;
+        autoPauseAfter?: number;
+      };
+    }>(harness, "POST", "/api/projects/p1/schedules", {
+      prompt: "cron 任务",
+      providerId: "prov1",
+      model: "model-x",
+      effort: "high",
+      cron: "*/5 * * * *",
+      cronTimezone: "UTC",
+      skipIfRunning: true,
+      autoPauseAfter: 3,
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.data.schedule.cron, "*/5 * * * *");
+    assert.equal(created.data.schedule.cronTimezone, "UTC");
+    assert.equal(created.data.schedule.skipIfRunning, true);
+    assert.equal(created.data.schedule.autoPauseAfter, 3);
+    assert.deepEqual(created.data.schedule.history, []);
+    assert.ok(Date.parse(created.data.schedule.nextRunAt) > Date.now());
+
+    // 列表响应带上服务器自身时区，供前端把 local 预览算成服务器本地时间。
+    const listed = await call<{ schedules: unknown[]; timeZone?: string }>(
+      harness,
+      "GET",
+      "/api/projects/p1/schedules",
+    );
+    assert.equal(listed.status, 200);
+    assert.equal(typeof listed.data.timeZone, "string");
+    assert.ok((listed.data.timeZone ?? "").length > 0);
+
+    const id = created.data.schedule.id;
+    const run = await call(harness, "POST", `/api/projects/p1/schedules/${id}/run`, {});
+    assert.equal(run.status, 200);
+
+    const patched = await call<{
+      schedule: {
+        skipIfRunning: boolean;
+        autoPauseAfter: number;
+        history: Array<{ ok: boolean; sessionId?: string }>;
+      };
+    }>(harness, "PATCH", `/api/projects/p1/schedules/${id}`, {
+      skipIfRunning: false,
+      autoPauseAfter: 5,
+    });
+    assert.equal(patched.status, 200);
+    assert.equal(patched.data.schedule.skipIfRunning, false);
+    assert.equal(patched.data.schedule.autoPauseAfter, 5);
+    assert.equal(patched.data.schedule.history.length, 1);
+    assert.equal(patched.data.schedule.history[0]!.ok, true);
+    assert.equal(patched.data.schedule.history[0]!.sessionId, "scheduled-session");
+
+    // 切回固定间隔：cron 和时区一起清掉。
+    const cleared = await call<{ schedule: { cron?: string; cronTimezone?: string; intervalMinutes?: number } }>(
+      harness,
+      "PATCH",
+      `/api/projects/p1/schedules/${id}`,
+      { cron: null, intervalMinutes: 30 },
+    );
+    assert.equal(cleared.status, 200);
+    assert.equal(cleared.data.schedule.cron, undefined);
+    assert.equal(cleared.data.schedule.cronTimezone, undefined);
+    assert.equal(cleared.data.schedule.intervalMinutes, 30);
+
+    const invalid = await call(harness, "POST", "/api/projects/p1/schedules", {
+      prompt: "坏 cron",
+      providerId: "prov1",
+      model: "model-x",
+      effort: "high",
+      cron: "60 * * * *",
+    });
+    assert.equal(invalid.status, 400);
+    const neither = await call(harness, "POST", "/api/projects/p1/schedules", {
+      prompt: "没有触发器",
+      providerId: "prov1",
+      model: "model-x",
+      effort: "high",
+    });
+    assert.equal(neither.status, 400);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("定时任务接口的非法 JSON 仍然返回 400", async () => {
+  const harness = await startHarness();
+  try {
+    const response = await fetch(`${harness.url}/api/projects/p1/schedules`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{不是 JSON",
+    });
+    assert.equal(response.status, 400);
+    assert.match(await response.text(), /请求不是 JSON/);
+  } finally {
+    await harness.close();
+  }
+});
+
 test("接口测试失败时不回显密钥", async () => {
   const harness = await startHarness();
   const fake = http.createServer((req, res) => {

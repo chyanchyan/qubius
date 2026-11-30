@@ -3,6 +3,15 @@ import { request, type ProviderKind } from "./api";
 export const SCHEDULE_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 export type ScheduleEffort = (typeof SCHEDULE_EFFORTS)[number];
 
+/** 一次运行记录：成功、失败，或因上一次会话仍在运行而跳过。 */
+export interface ScheduleRun {
+  at: string;
+  ok: boolean;
+  skipped?: boolean;
+  sessionId?: string;
+  error?: string;
+}
+
 /** 一次到点运行会用固定 prompt 新建一个对话，所以每条日程都有独立目录。 */
 export interface Schedule {
   id: string;
@@ -11,13 +20,24 @@ export interface Schedule {
   providerId: string;
   model: string;
   effort: ScheduleEffort;
-  intervalMinutes: number;
+  /** 固定间隔模式；cron 存在时不生效。 */
+  intervalMinutes?: number;
+  /** 5 段 cron 表达式，优先于 intervalMinutes。 */
+  cron?: string;
+  /** IANA 时区或 local。 */
+  cronTimezone?: string;
   enabled: boolean;
   createdAt: string;
   updatedAt: string;
   nextRunAt: string;
   lastRunAt?: string;
   lastError?: string;
+  lastSessionId?: string;
+  history?: ScheduleRun[];
+  skipIfRunning?: boolean;
+  consecutiveFailures?: number;
+  autoPauseAfter?: number;
+  pausedReason?: string;
 }
 
 export interface ScheduleProvider {
@@ -37,19 +57,34 @@ export interface CreateScheduleInput {
   providerId: string;
   model: string;
   effort: ScheduleEffort;
-  intervalMinutes: number;
+  intervalMinutes?: number;
+  cron?: string;
+  cronTimezone?: string;
+  skipIfRunning?: boolean;
+  autoPauseAfter?: number;
 }
 
 export interface SchedulePatch {
   enabled?: boolean;
   intervalMinutes?: number;
   prompt?: string;
+  /** null 表示清掉 cron、切回固定间隔。 */
+  cron?: string | null;
+  cronTimezone?: string;
+  skipIfRunning?: boolean;
+  autoPauseAfter?: number;
 }
 
 const ACTION_TIMEOUT_MS = 180_000;
 
-export function getSchedules(projectId: string, signal?: AbortSignal): Promise<{ schedules: Schedule[] }> {
-  return request<{ schedules: Schedule[] }>(`/api/projects/${projectId}/schedules`, undefined, signal);
+/** 列表响应里带服务器自身 IANA 时区；旧服务端没有该字段时前端按浏览器时区降级。 */
+export interface ScheduleList {
+  schedules: Schedule[];
+  timeZone?: string;
+}
+
+export function getSchedules(projectId: string, signal?: AbortSignal): Promise<ScheduleList> {
+  return request<ScheduleList>(`/api/projects/${projectId}/schedules`, undefined, signal);
 }
 
 export function createSchedule(

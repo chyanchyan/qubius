@@ -97,6 +97,11 @@
   margin: calc(-2px * var(--control-scale)) 0 0;
 }
 
+/* cron 预览非法时用错误色，避免和普通提示混在一起。 */
+.sched-preview-error {
+  color: var(--error);
+}
+
 .sched-form {
   margin-top: calc(4px * var(--control-scale));
   padding: calc(8px * var(--control-scale));
@@ -118,4 +123,68 @@
 .sched-textarea {
   resize: vertical;
   min-height: calc(64px * var(--control-scale));
+}
+
+/* cron 表达式用等宽字体，避免 0/9 这类字符和等宽数字混淆。 */
+.sched-cron {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--fs-12);
+}
+
+/* 最近运行历史：紧凑的列表，成功/失败/跳过用颜色区分。 */
+.sched-history {
+  display: flex;
+  flex-direction: column;
+  gap: calc(2px * var(--control-scale));
+  font-size: var(--fs-12);
+}
+
+.sched-history ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: calc(2px * var(--control-scale));
+}
+
+.sched-history li {
+  display: flex;
+  align-items: baseline;
+  gap: calc(6px * var(--control-scale));
+  min-width: 0;
+  color: var(--muted);
+}
+
+.sched-history-status {
+  flex: none;
+}
+
+.sched-history-status[data-tone="ok"] {
+  color: var(--green);
+}
+
+.sched-history-status[data-tone="error"] {
+  color: var(--error);
+}
+
+.sched-history-status[data-tone="skip"] {
+  color: var(--muted);
+}
+
+.sched-history-error {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 40ch;
+}
+
+.sched-skip {
+  white-space: normal;
+  line-height: 1.4;
+}
+
+.sched-skip input {
+  flex: none;
 }
