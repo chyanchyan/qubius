@@ -471,6 +471,11 @@ export interface Session {
   runEndedAt?: string;
   createdAt: string;
   updatedAt: string;
+  /**
+   * 最近一条用户消息的发送时间；列表按它倒序。旧版服务端没有该字段，
+   * 排序时回退到 createdAt。
+   */
+  lastUserMessageAt?: string;
   messages?: Transcript[];
   /**
    * 当前完整记录的消息总数（不含 messages）。详情 SSE 帧总会带；HTTP 快照

@@ -838,7 +838,7 @@ test("seen 超过 2000 条时只保留最近 2000 条并落盘", async () => {
   }
 });
 
-test("listAll 置顶优先、其余 createdAt 降序，重启后保持", async () => {
+test("listAll 置顶优先、没有用户消息时按 createdAt 降序，重启后保持", async () => {
   const dataDir = tempDir();
   let store: Store | undefined;
   try {
@@ -867,6 +867,63 @@ test("listAll 置顶优先、其余 createdAt 降序，重启后保持", async (
     assert.equal(reloaded.summary("b").pinned, true);
     assert.equal(readSession(dataDir, "b").pinned, true);
     await reloaded.flush();
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("列表按最近一条用户消息排序，给旧会话发消息后浮到第一", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    const withUserMessage = (id: string, at: string): SessionCore => ({
+      ...minimalSession(id),
+      messages: [{ id: `m-${id}`, role: "user", text: "问", at }],
+    });
+    // createdAt 相同，排序只能由最近用户消息时间决定。
+    writeSessionFile(dataDir, withUserMessage("a", "2026-01-01T00:00:01.000Z"));
+    writeSessionFile(dataDir, withUserMessage("b", "2026-01-03T00:00:00.000Z"));
+    writeSessionFile(dataDir, withUserMessage("c", "2026-01-02T00:00:00.000Z"));
+
+    store = new Store(dataDir);
+    assert.deepEqual(store.listAll().map((item) => item.id), ["b", "c", "a"]);
+    assert.equal(store.listAll()[0]?.lastUserMessageAt, "2026-01-03T00:00:00.000Z");
+
+    // 给最旧的会话发一条消息，它立即浮到最前面。
+    store.addUserMessage("a", "继续");
+    assert.deepEqual(store.listAll().map((item) => item.id), ["a", "b", "c"]);
+    assert.notEqual(store.summary("a").lastUserMessageAt, "2026-01-01T00:00:01.000Z");
+
+    // 置顶仍然优先于最近用户消息时间。
+    store.updateMeta("c", { pinned: true });
+    assert.deepEqual(store.listAll().map((item) => item.id), ["c", "a", "b"]);
+
+    await store.flush();
+    const reloaded = new Store(dataDir);
+    assert.deepEqual(reloaded.listAll().map((item) => item.id), ["c", "a", "b"]);
+    await reloaded.flush();
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("历史 transcript 里插话排在排队消息前时，取用户消息 at 的最大值", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    // 0.10.x 曾把插话插到排队消息之前：数组顺序不是时间顺序。
+    writeSessionFile(dataDir, {
+      ...minimalSession("s1"),
+      messages: [
+        { id: "m1", role: "user", text: "插话", at: "2026-01-02T00:00:00.000Z" },
+        { id: "m2", role: "user", text: "排队", at: "2026-01-01T00:00:00.000Z" },
+        { id: "m3", role: "assistant", text: "回复", at: "2026-01-02T00:00:05.000Z" },
+      ],
+    });
+    store = new Store(dataDir);
+    assert.equal(store.summary("s1").lastUserMessageAt, "2026-01-02T00:00:00.000Z");
   } finally {
     await store?.flush().catch(() => undefined);
     fs.rmSync(dataDir, { recursive: true, force: true });

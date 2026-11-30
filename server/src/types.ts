@@ -662,6 +662,11 @@ export interface SessionSummary {
   runEndedAt?: string;
   createdAt: string;
   updatedAt: string;
+  /**
+   * 最近一条用户消息的发送时间；列表按它倒序，让刚发过消息的会话浮到最前面。
+   * 旧数据没有用户消息的 at 时回退为 createdAt。
+   */
+  lastUserMessageAt: string;
   messages?: TranscriptItem[];
   /** 详情 SSE：当前完整 transcript 的条数；只有详情连接会带。 */
   messageCount?: number;

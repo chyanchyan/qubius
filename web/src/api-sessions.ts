@@ -17,7 +17,7 @@ export interface SessionPatch {
   reviewLevel?: ReviewLevel;
 }
 
-/** 全部项目的会话，服务端按 pinned 优先、createdAt 降序返回。 */
+/** 全部项目的会话，服务端按 pinned 优先、最近一条用户消息时间降序返回。 */
 export function listAllSessions(q?: string, signal?: AbortSignal): Promise<{ sessions: Session[] }> {
   const query = q?.trim() ?? "";
   const suffix = query ? `?q=${encodeURIComponent(query)}` : "";
