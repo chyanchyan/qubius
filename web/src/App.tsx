@@ -44,6 +44,7 @@ import { Approval } from "./components/Approval";
 import { BatchWatchPanel } from "./components/BatchWatchPanel";
 import { BranchBadge } from "./components/BranchBadge";
 import { getAgents, type AgentProfile } from "./api-agents";
+import { getUsage, type SessionUsage as SessionUsageInfo } from "./api-usage";
 import { ChipSelect, type ChipSelectOption } from "./components/ChipSelect";
 import { ComposerConfig } from "./components/ComposerConfig";
 import { Composer } from "./components/Composer";
@@ -96,6 +97,12 @@ import {
   pruneSelected,
   toggleSelected,
 } from "./session-selection";
+import {
+  formatSessionUsage,
+  sameSessionUsage,
+  sessionUsageById,
+  sessionUsageTitle,
+} from "./session-usage";
 import { shouldRetryFailure } from "./continue-target";
 import {
   FONT_PERCENT_KEY,
@@ -1285,6 +1292,7 @@ const BoardSessionRow = memo(function BoardSessionRow({
   selected,
   lamp,
   mergeBase,
+  usage,
   onToggleOpen,
   onDelete,
   onContinue,
@@ -1301,6 +1309,8 @@ const BoardSessionRow = memo(function BoardSessionRow({
   /** 分支灯状态：灰=本轮还没产出提交，橙=有未提交改动，黄=未合入，绿=已合入，浅绿=做过答复且无改动。 */
   lamp?: BranchLamp;
   mergeBase?: string;
+  /** 这场会话的累计 token 用量和成本；还没有用量时为空。 */
+  usage?: SessionUsageInfo;
   onToggleOpen: (id: string, open: boolean) => void;
   onDelete: (session: Session) => void;
   onContinue: (session: Session) => void;
@@ -1367,7 +1377,7 @@ const BoardSessionRow = memo(function BoardSessionRow({
             <span className="convo-sub">{session.summary || PHASE_LABEL[session.phase]}</span>
             {session.lastError && session.phase === "failed" && <span className="error">{session.lastError}</span>}
           </span>
-          <SessionMeta session={session} />
+          <SessionMeta session={session} usage={usage} />
         </button>
         {resumable && (
           <button
@@ -1416,12 +1426,13 @@ const PendingSessionRow = memo(function PendingSessionRow({ pending }: { pending
 });
 
 /**
- * 列表右侧：运行中的会话显示已运行时长（每秒刷新），落定后显示结束时间。
+ * 列表右侧：运行中的会话显示已运行时长（每秒刷新），落定后显示结束时间；
+ * 下面追加这场会话的累计 token 用量和成本。
  * 运行状态只看 phase：后台子 agent 的通知会在主轮 result 之后唤醒主 agent 继续跑，
  * 这时残留的 runEndedAt 不能再决定“结束”。没有时间数据（旧会话、还没运行过）时
  * 退回子 agent 计数或阶段文案。
  */
-function SessionMeta({ session }: { session: Session }) {
+function SessionMeta({ session, usage }: { session: Session; usage?: SessionUsageInfo }) {
   const [now, setNow] = useState(() => Date.now());
   const { live, timing } = runMeta(session, now);
   useEffect(() => {
@@ -1433,6 +1444,7 @@ function SessionMeta({ session }: { session: Session }) {
   const counts = session.subagentTotal > 0
     ? `${session.subagentDone}/${session.subagentTotal}`
     : "";
+  const usageLabel = formatSessionUsage(usage);
   return (
     <span className="convo-meta convo-run-meta">
       {timing ? (
@@ -1446,6 +1458,11 @@ function SessionMeta({ session }: { session: Session }) {
         </span>
       ) : counts ? null : PHASE_LABEL[session.phase]}
       {counts && <span className="convo-meta-sub">{counts}</span>}
+      {usage && usageLabel && (
+        <span className="convo-meta-sub convo-usage" title={sessionUsageTitle(usage)}>
+          {usageLabel}
+        </span>
+      )}
     </span>
   );
 }
@@ -1477,6 +1494,10 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   const dialogs = useDialogs();
   const [project, setProject] = useState<Project | null>(null);
   const [sessions, setSessions] = useState<Session[]>([]);
+  /* 会话 id → 累计 token 用量和成本；由 /api/usage 的 bySession 汇总，列表行直接查。 */
+  const [sessionUsage, setSessionUsage] = useState<ReadonlyMap<string, SessionUsageInfo>>(() => new Map());
+  /* 只接受最新一次用量请求的结果，避免慢响应把新数据覆盖回旧值。 */
+  const usageSeq = useRef(0);
   /* 供 onCreate 读取最新列表；ref 不参与依赖，避免 SSE 更新让回调不断重建。 */
   const sessionsRef = useRef<Session[]>([]);
   sessionsRef.current = sessions;
@@ -2140,6 +2161,19 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     }
   }
 
+  /* 会话用量是辅助信息：读取失败保留上一次结果，不打断对话列表；内容没变时
+     复用旧 Map，定时刷新不会让整个列表重渲染。 */
+  const refreshUsage = useCallback(async () => {
+    const seq = ++usageSeq.current;
+    try {
+      const next = sessionUsageById(await getUsage());
+      if (seq !== usageSeq.current) return;
+      setSessionUsage((current) => (sameSessionUsage(current, next) ? current : next));
+    } catch {
+      // 下一次刷新会再试。
+    }
+  }, []);
+
   useEffect(() => {
     loadProject();
     setListReady(false);
@@ -2147,14 +2181,16 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     setSelectMode(false);
     setSelectedIds(new Set());
     setMergeStatus(null);
+    setSessionUsage(new Map());
     void refreshSessions();
+    void refreshUsage();
     void refreshArchive();
     void refreshMerge();
     loadSettings();
     setBatchWatches(null);
     setBatchWatchError("");
     void refreshWatches();
-  }, [projectId, loadProject, loadSettings, refreshMerge, refreshWatches]);
+  }, [projectId, loadProject, loadSettings, refreshMerge, refreshWatches, refreshUsage]);
 
   /* 会话被归档或被其他端删除后，选中集合里已经不在列表中的 id 要丢掉。 */
   useEffect(() => {
@@ -2176,6 +2212,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     /* 每次 open 都刷新；listSeq 会丢弃重复/过期请求，也能覆盖首次连接失败的情况。 */
     onOpen: () => {
       void refreshSessions();
+      void refreshUsage();
       void refreshArchive();
       void refreshMerge();
     },
@@ -2192,10 +2229,16 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
           return;
         }
         if (data.projectId !== projectId) return;
+        const previous = sessionsRef.current.find((item) => item.id === data.id);
         /* 归档恢复会以同 id 重新出现：清掉删除墓碑，后续整表刷新不会把它过滤掉。 */
         removedIds.current.delete(data.id);
         sseTouchedAt.current.set(data.id, Date.now());
         setSessions((current) => upsertSession(current, data));
+        /* 一轮跑完时用量才落定：只在 running → 落定这个跳变时补拉一次，
+           避免每个流式分片都请求整表用量。 */
+        if (previous && isActivePhase(previous.phase) && !isActivePhase(data.phase)) {
+          void refreshUsage();
+        }
       },
     },
   });
@@ -2204,6 +2247,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     function onVisibility() {
       if (document.visibilityState === "visible") {
         void refreshSessions();
+        void refreshUsage();
         void refreshArchive();
         void refreshMerge();
         void refreshWatches();
@@ -2211,7 +2255,15 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     }
     document.addEventListener("visibilitychange", onVisibility);
     return () => document.removeEventListener("visibilitychange", onVisibility);
-  }, [projectId, refreshMerge, refreshWatches]);
+  }, [projectId, refreshMerge, refreshWatches, refreshUsage]);
+
+  /* 用量随每轮对话增长，低频兜底刷新；页面的 SSE/可见性刷新会更及时。 */
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refreshUsage();
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [refreshUsage]);
 
   /* 分支合入状态可能在本页打开期间变化（例如在终端里跑完 ttb）：低频轮询，
      页面不可见时暂停；内容没变时 refreshMerge 不会触发重渲染。非 git 项目
@@ -3059,6 +3111,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
                   tipAt: mergeStatus?.tipTimes?.[entry.session.branch],
                 }) : undefined}
                 mergeBase={mergeBase}
+                usage={sessionUsage.get(entry.session.id)}
                 onToggleOpen={onToggleSwipe}
                 onDelete={onDeleteSession}
                 onContinue={onContinueSession}
