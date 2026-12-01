@@ -2042,6 +2042,48 @@ test("primaryConsultDeps：快照 startedAt 与当前 workflow 不一致时回�
   }
 });
 
+test("primaryConsultDeps：补充要求超预算时保留最新的插话", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    store.setWorkflow("s1", "prl");
+    const signal = new AbortController().signal;
+    const deps = primaryConsultDepsOf(runtime)("s1", signal);
+    await preparePromptOf(runtime)("s1", {
+      id: "p0",
+      createdAt: new Date().toISOString(),
+      text: "原始需求",
+      images: [],
+    }, "prl", signal);
+    for (let index = 1; index <= 5; index += 1) {
+      await preparePromptOf(runtime)("s1", {
+        id: `p${index}`,
+        createdAt: new Date().toISOString(),
+        text: `补充${index}：${"x".repeat(300)}`,
+        images: [],
+      }, undefined, signal);
+    }
+    const request = deps.request() ?? "";
+    // 超出补充预算时保留最近的插话，最旧的被截掉。
+    assert.match(request, /补充5：/);
+    assert.doesNotMatch(request, /补充1：/);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("primaryConsultDeps：noteOutput 计入速度计，redact 去掉密钥", async () => {
   const dataDir = tempDir();
   try {
@@ -2493,7 +2535,8 @@ test("primaryConsultDeps：非 git 工作区明确提示读不到 diff", async (
     store.create(createInput("s1"));
     const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
 
-    const text = await deps.diff(["src/a.ts"]);
+    const first = await deps.diff(["src/a.ts"]);
+    const text = typeof first === "string" ? first : first.text;
     assert.match(text, /【工作区不是 git 仓库，服务端读不到 diff】/);
     assert.match(text, /context 里提供本单元改动摘要/);
     assert.match(text, /最终报告里说明该限制/);
@@ -2533,7 +2576,9 @@ test("primaryConsultDeps：带 files 过滤时列出清单外改动路径", asyn
     store.create({ ...createInput("s1"), cwd, git: true });
     const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
 
-    const text = await deps.diff(["src/owned.ts"]);
+    const first = await deps.diff(["src/owned.ts"]);
+    const text = typeof first === "string" ? first : first.text;
+    const firstUncovered = typeof first === "string" ? [] : (first.uncovered ?? []);
     const hintStart = text.indexOf("【未列入本单元但有改动的文件");
     assert.ok(hintStart >= 0, "缺少清单外改动提示");
     const hint = text.slice(hintStart);
@@ -2541,18 +2586,23 @@ test("primaryConsultDeps：带 files 过滤时列出清单外改动路径", asyn
     assert.match(hint, /outside\.ts/);
     // 清单内的文件不算「未列入」。
     assert.doesNotMatch(hint, /src\/owned\.ts/);
+    // 清单外路径随本次调用返回，不再依赖会话级暂存配对。
+    assert.deepEqual(firstUncovered.sort(), ["outside.ts", "src/extra.ts"]);
     // 清单内文件的真实 diff 仍在正文里。
     assert.match(text, /owned\.ts/);
 
     // 目录前缀覆盖其下所有文件：files=["src"] 时只列出 outside.ts。
-    const dirText = await deps.diff(["src"]);
+    const dirDiff = await deps.diff(["src"]);
+    const dirText = typeof dirDiff === "string" ? dirDiff : dirDiff.text;
     const dirHintStart = dirText.indexOf("【未列入本单元但有改动的文件");
     assert.ok(dirHintStart >= 0);
     assert.doesNotMatch(dirText.slice(dirHintStart), /src\//);
     assert.match(dirText.slice(dirHintStart), /outside\.ts/);
 
     // 归一化口径一致：`./` 和 magic 不会让本单元文件被误报成「清单外」。
-    const normalizedText = await deps.diff(["./src/owned.ts", ":(exclude)src/owned.ts"]);
+    const normalizedDiff = await deps.diff(["./src/owned.ts", ":(exclude)src/owned.ts"]);
+    const normalizedText =
+      typeof normalizedDiff === "string" ? normalizedDiff : normalizedDiff.text;
     const normalizedHintStart = normalizedText.indexOf("【未列入本单元但有改动的文件");
     assert.ok(normalizedHintStart >= 0);
     assert.doesNotMatch(
@@ -4710,6 +4760,7 @@ const roleTeam = {
 function makeRoleRuntime(
   store: Store,
   roleAgent: import("./role-agent.js").RoleAgent,
+  providerKind?: import("./types.js").ProviderKind,
 ): Runtime {
   return new Runtime(store, {
     maxConcurrent: 2,
@@ -4718,6 +4769,7 @@ function makeRoleRuntime(
     permission: () => "default",
     secrets: () => [],
     roleAgent,
+    ...(providerKind ? { providerKindOf: () => providerKind } : {}),
   });
 }
 
@@ -4785,6 +4837,7 @@ test("prl-role：编排前先只读探索，编排提示词带上对话上下文
       role: string;
       prompt: string;
       preset: boolean;
+      permissionMode: string;
       tools?: string[];
     }> = [];
     const runtime = makeRoleRuntime(store, async (request) => {
@@ -4792,6 +4845,7 @@ test("prl-role：编排前先只读探索，编排提示词带上对话上下文
         role: request.role,
         prompt: request.prompt,
         preset: request.preset,
+        permissionMode: request.permissionMode,
         ...(request.tools ? { tools: request.tools } : {}),
       });
       if (request.role === "executor" && request.prompt.includes("请先只读探索工作区")) {
@@ -4800,7 +4854,7 @@ test("prl-role：编排前先只读探索，编排提示词带上对话上下文
       if (request.role === "orchestrator") return { text: '["单元一"]', tools: [] };
       if (request.role === "executor") return { text: "完成", tools: [] };
       return { text: "结论：PASS", tools: [] };
-    });
+    }, "cursor");
 
     store.prepareRoleRun("s1", roleTeam);
     runtime.startRoleRun("s1", roleTeam);
@@ -4811,6 +4865,8 @@ test("prl-role：编排前先只读探索，编排提示词带上对话上下文
     assert.equal(explore.role, "executor");
     assert.equal(explore.preset, true);
     assert.deepEqual(explore.tools, ["Read", "Grep", "Glob", "LS"]);
+    // cursor 执行器按 permissionMode 传 --mode plan；只读探索不能跑在可写模式。
+    assert.equal(explore.permissionMode, "plan");
     assert.match(explore.prompt, /先讨论开发计划/);
     // 本轮触发消息只作为「用户请求」出现一次，不在对话上下文里重复。
     assert.equal(explore.prompt.match(/现在开始根据最新的开发计划推进/g)?.length, 1);
@@ -4825,6 +4881,33 @@ test("prl-role：编排前先只读探索，编排提示词带上对话上下文
     const brief = store.require("s1").messages.filter((item) => item.roleRun?.exploring);
     assert.equal(brief.length, 1);
     assert.match(brief[0]?.text ?? "", /a\.ts 第 10 行是校验入口/);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("prl-role：非 cursor 执行器的只读探索保持 default 模式", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "实现一个小改动"));
+    const modes: string[] = [];
+    const runtime = makeRoleRuntime(store, async (request) => {
+      if (request.role === "executor" && request.prompt.includes("请先只读探索工作区")) {
+        modes.push(request.permissionMode);
+        return { text: "代码简报", tools: ["Read"] };
+      }
+      if (request.role === "orchestrator") return { text: '["单元一"]', tools: [] };
+      if (request.role === "executor") return { text: "完成", tools: [] };
+      return { text: "结论：PASS", tools: [] };
+    }, "anthropic");
+    store.prepareRoleRun("s1", roleTeam);
+    runtime.startRoleRun("s1", roleTeam);
+    await waitUntil(() => store!.require("s1").roleRun?.phase === "completed");
+    // 只有 cursor 的本地 CLI 需要 plan 模式；Claude SDK 保持 default + 只读工具。
+    assert.deepEqual(modes, ["default"]);
   } finally {
     await store?.flush().catch(() => undefined);
     fs.rmSync(dataDir, { recursive: true, force: true });
@@ -4902,8 +4985,10 @@ test("prl-role：审核一直不通过时达到上限标为需要关注", async 
 
     const session = store.require("s1");
     // 单元两轮都 CHANGES 后，集成审核第 1 轮仍 CHANGES，意见里没有可定位路径，
-    // 保守回退把单元再派回修一次，所以执行者总共被调用 3 次。
-    assert.equal(devCalls, 3);
+    // 保守回退把单元再派回修；回修按独立的 maxRounds 预算继续「开发 → 子审核」，
+    // 子审核仍 CHANGES 时不会忽略结论，所以执行者总共被调用 2 + 2 = 4 次，
+    // 最后按回修预算耗尽标为需要关注。
+    assert.equal(devCalls, 4);
     assert.equal(session.roleRun?.units[0]?.phase, "needs_attention");
     assert.equal(session.roleRun?.units[0]?.verdict, "changes");
     assert.equal(session.roleRun?.agreed, false);
@@ -5348,12 +5433,14 @@ test("prl-role：回修轮子审核 CHANGES 后集成 PASS 时单元记为需要
 
     const session = store.require("s1");
     assert.equal(session.roleRun?.agreed, true);
-    assert.equal(devCalls, 2);
+    // 集成回修不再忽略子审核结论：子审核一直 CHANGES 时会用满回修预算
+    // （单元已用 1 轮 + maxRounds 3 轮 = 4），执行者共被调用 4 次。
+    assert.equal(devCalls, 4);
     assert.equal(integrations, 2);
     const unit = session.roleRun?.units[0];
-    // 回修轮子审核 CHANGES 且未到轮次上限：最终不能残留 running，也不能被
+    // 回修轮子审核 CHANGES 且回修预算耗尽：最终不能残留 running，也不能被
     // settleRoleRun 静默改成 stopped，而是按最后一次结论记为 needs_attention。
-    assert.equal(unit?.round, 2);
+    assert.equal(unit?.round, 4);
     assert.equal(unit?.verdict, "changes");
     assert.equal(unit?.phase, "needs_attention");
     assert.notEqual(unit?.phase, "stopped");
@@ -5890,7 +5977,8 @@ test("primaryConsultDeps：工作流中途 git commit 后 review diff 仍包含�
     git("commit", "-qm", "dev");
     assert.equal(git("status", "--porcelain").trim(), "");
 
-    const text = await deps.diff(["src/a.ts"]);
+    const committed = await deps.diff(["src/a.ts"]);
+    const text = typeof committed === "string" ? committed : committed.text;
     assert.match(text, /export const a = 2/);
     assert.doesNotMatch(text, /（没有改动）/);
     await store.flush();
@@ -5955,34 +6043,199 @@ test("primaryConsultDeps：nextReviewRound 按工作流/评审类型/单元递�
     const runtime = consultRuntime(store);
     store.create(createInput("s1", "prl"));
     store.setWorkflow("s1", "prl");
+    type RoundResult = number | { round: number; token?: string; limit?: number };
     type WithRounds = PrimaryConsultDeps & {
       nextReviewRound: (input: {
         kind: "review_unit" | "review_integration";
         unitIndex?: number;
-      }) => number | { round: number; token?: string };
+      }) => RoundResult;
     };
-    const roundOf = (value: number | { round: number; token?: string }) =>
+    const roundOf = (value: RoundResult) =>
       typeof value === "number" ? value : value.round;
+    const tokenOf = (value: RoundResult) =>
+      typeof value === "number" ? undefined : value.token;
     const signal = new AbortController().signal;
     const deps = primaryConsultDepsOf(runtime)("s1", signal) as WithRounds;
 
-    assert.equal(roundOf(deps.nextReviewRound({ kind: "review_unit", unitIndex: 1 })), 1);
-    assert.equal(roundOf(deps.nextReviewRound({ kind: "review_unit", unitIndex: 1 })), 2);
-    assert.equal(roundOf(deps.nextReviewRound({ kind: "review_unit", unitIndex: 2 })), 1);
-    assert.equal(roundOf(deps.nextReviewRound({ kind: "review_integration" })), 1);
-    assert.equal(roundOf(deps.nextReviewRound({ kind: "review_integration" })), 2);
+    const unit1First = deps.nextReviewRound({ kind: "review_unit", unitIndex: 1 });
+    const unit1Second = deps.nextReviewRound({ kind: "review_unit", unitIndex: 1 });
+    const unit2First = deps.nextReviewRound({ kind: "review_unit", unitIndex: 2 });
+    const integrationFirst = deps.nextReviewRound({ kind: "review_integration" });
+    const integrationSecond = deps.nextReviewRound({ kind: "review_integration" });
+    assert.equal(roundOf(unit1First), 1);
+    assert.equal(roundOf(unit1Second), 2);
+    assert.equal(roundOf(unit2First), 1);
+    assert.equal(roundOf(integrationFirst), 1);
+    assert.equal(roundOf(integrationSecond), 2);
+    // 只预留不落盘：失败/中止不会永久吃掉轮次。
+    assert.equal(store.require("s1").workflow?.prl?.rounds, undefined);
+
+    // 拿到有效评审结果后才提交轮次。
+    const commit = (
+      unit: { index: number; title: string } | undefined,
+      round: number,
+      token: string | undefined,
+    ) => deps.recordReview({
+      text: "结论：PASS",
+      toolName: "评审",
+      ...(unit ? { unit } : { integration: true }),
+      round,
+      verdict: "pass",
+      ...(token ? { token } : {}),
+    });
+    commit({ index: 1, title: "单元一" }, roundOf(unit1Second), tokenOf(unit1Second));
+    commit({ index: 2, title: "单元二" }, roundOf(unit2First), tokenOf(unit2First));
+    commit(undefined, roundOf(integrationSecond), tokenOf(integrationSecond));
     assert.deepEqual(store.require("s1").workflow?.prl?.rounds, {
       "review_unit:1": 2,
       "review_unit:2": 1,
       review_integration: 2,
     });
 
-    // 新一轮 prl（startedAt 变化）从 1 重新计数。
+    // 新一轮 prl（startedAt 变化）从 1 重新计数。中间让出 1ms，避免
+    // stop 和 setWorkflow 落在同一毫秒、生成相同的 startedAt。
     store.stop("s1", "测试结束");
+    await new Promise((resolve) => setTimeout(resolve, 2));
     store.setWorkflow("s1", "prl");
     const next = primaryConsultDepsOf(runtime)("s1", signal) as WithRounds;
     assert.equal(roundOf(next.nextReviewRound({ kind: "review_unit", unitIndex: 1 })), 1);
     await store.flush();
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：评审失败释放预留轮次，不永久吃掉评审预算", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = consultRuntime(store);
+    store.create(createInput("s1", "prl"));
+    store.setWorkflow("s1", "prl");
+    type RoundResult = number | { round: number; token?: string; limit?: number };
+    type WithRounds = PrimaryConsultDeps & {
+      nextReviewRound: (input: {
+        kind: "review_unit" | "review_integration";
+        unitIndex?: number;
+      }) => RoundResult;
+    };
+    const deps = primaryConsultDepsOf(runtime)(
+      "s1",
+      new AbortController().signal,
+    ) as WithRounds;
+    const roundOf = (value: RoundResult) =>
+      typeof value === "number" ? value : value.round;
+    const tokenOf = (value: RoundResult) =>
+      typeof value === "number" ? undefined : value.token;
+
+    const first = deps.nextReviewRound({ kind: "review_unit", unitIndex: 1 });
+    assert.equal(roundOf(first), 1);
+    const token = tokenOf(first);
+    assert.ok(token);
+    // 偶发网络错误/限流：失败记录消费令牌，但轮次不提交。
+    deps.recordFailure({
+      kind: "review_unit",
+      text: "网络超时",
+      unit: { index: 1, title: "单元一" },
+      round: 1,
+      token,
+    });
+    assert.equal(store.require("s1").workflow?.prl?.rounds, undefined);
+    const retry = deps.nextReviewRound({ kind: "review_unit", unitIndex: 1 });
+    assert.equal(roundOf(retry), 1, "失败后重试仍应从第 1 轮开始");
+    await store.flush();
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：集成退回给单元追加预算，第 5 轮后仍能复审", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = consultRuntime(store);
+    store.create(createInput("s1", "prl"));
+    store.setWorkflow("s1", "prl");
+    type RoundResult = number | { round: number; token?: string; limit?: number };
+    type WithRounds = PrimaryConsultDeps & {
+      nextReviewRound: (input: {
+        kind: "review_unit" | "review_integration";
+        unitIndex?: number;
+      }) => RoundResult;
+    };
+    const deps = primaryConsultDepsOf(runtime)(
+      "s1",
+      new AbortController().signal,
+    ) as WithRounds;
+    const roundOf = (value: RoundResult) =>
+      typeof value === "number" ? value : value.round;
+    const tokenOf = (value: RoundResult) =>
+      typeof value === "number" ? undefined : value.token;
+    deps.rememberUnits!([{ index: 1, title: "登录", files: ["src/a.ts"] }]);
+
+    // 单元先用满 5 轮。
+    for (let round = 1; round <= 5; round += 1) {
+      const planned = deps.nextReviewRound({ kind: "review_unit", unitIndex: 1 });
+      assert.equal(roundOf(planned), round);
+      deps.recordReview({
+        text: "结论：PASS",
+        toolName: "单元 1 · 登录",
+        unit: { index: 1, title: "登录" },
+        round,
+        verdict: "pass",
+        ...(tokenOf(planned) ? { token: tokenOf(planned) } : {}),
+      });
+    }
+    // 没有集成退回时第 6 轮直接越界。
+    const rejected = deps.nextReviewRound({ kind: "review_unit", unitIndex: 1 });
+    assert.equal(roundOf(rejected), 6);
+    assert.equal(tokenOf(rejected), undefined);
+
+    // 集成评审退回，阻塞项定位到单元 1。
+    const integration = deps.nextReviewRound({ kind: "review_integration" });
+    deps.recordReview({
+      text: "- [阻塞] src/a.ts:1 还要改\n\n结论：CHANGES",
+      toolName: "集成 diff",
+      integration: true,
+      round: 1,
+      verdict: "changes",
+      ...(tokenOf(integration) ? { token: tokenOf(integration) } : {}),
+    });
+    assert.deepEqual(store.require("s1").workflow?.prl?.stale, ["1"]);
+    assert.equal(
+      store.require("s1").workflow?.prl?.allowance?.["review_unit:1"],
+      5,
+    );
+
+    // 复审直接走 runPrimaryConsult：服务端会分配第 6 轮，且预算已放宽，
+    // 不会再报“最多 5 轮”。
+    const result = await runPrimaryConsult(
+      { kind: "review_unit", unitIndex: 1, unitTitle: "登录", round: 1 },
+      deps,
+    );
+    assert.equal(result.isError, undefined);
+    assert.match(result.text, /第 6 轮/);
+    // 第 6 轮成功提交后继续保留放宽后的上限（5 + 5 = 10）。
+    const after = deps.nextReviewRound({ kind: "review_unit", unitIndex: 1 });
+    assert.equal(roundOf(after), 7);
+    assert.equal(typeof after === "number" ? undefined : after.limit, 10);
+    await store.flush();
+
+    // 追加预算和已用轮次随会话状态保存；服务重启后工作流会落定，
+    // 新一轮 prl 使用新的状态，这里只验证持久化本身不丢字段。
+    const reloaded = new Store(dataDir);
+    try {
+      assert.equal(
+        reloaded.require("s1").workflow?.prl?.allowance?.["review_unit:1"],
+        5,
+      );
+      assert.equal(
+        reloaded.require("s1").workflow?.prl?.rounds?.["review_unit:1"],
+        6,
+      );
+    } finally {
+      await reloaded.flush();
+    }
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
@@ -6282,6 +6535,9 @@ test("primaryConsultDeps：清单外改动追加不改变 PASS / CHANGES_REQUEST
       ["没有阻塞性问题。\n\n结论：PASS\n\n**---**", /【判定】PASS/],
       ["没有阻塞性问题。\n\n结论：PASS\n\n`---`", /【判定】PASS/],
       ["需要修改。\n\n结论：CHANGES_REQUESTED\n\n**---**", /【判定】CHANGES_REQUESTED/],
+      // 结论值两侧加粗、句末标点：判定与插入位置必须共用同一份正则。
+      ["没有阻塞性问题。\n\n结论：**PASS**", /【判定】PASS/],
+      ["没有阻塞性问题。\n\n结论：PASS。", /【判定】PASS/],
     ];
     for (const [text, expected] of cases) {
       reply = text;
@@ -6327,8 +6583,11 @@ test("primaryConsultDeps：旧 decompose 晚到时不写入新工作流的单元
     const signal = new AbortController().signal;
     const deps = primaryConsultDepsOf(runtime)("s1", signal);
     // 旧调用发起时取 plan 令牌，模拟真实 decompose 的 per-call 令牌。
+    // 一个留给晚到的成功结果，一个留给晚到的失败记录。
     const oldPlanToken = deps.beginPlan?.();
+    const oldFailToken = deps.beginPlan?.();
     assert.ok(oldPlanToken);
+    assert.ok(oldFailToken);
 
     const pending = deps.consult({
       kind: "decompose",
@@ -6356,6 +6615,14 @@ test("primaryConsultDeps：旧 decompose 晚到时不写入新工作流的单元
     const beforePlan = store.require("s1").messages.length;
     deps.recordPlan({ text: "旧计划", token: oldPlanToken });
     assert.equal(store.require("s1").messages.length, beforePlan);
+    assert.equal(
+      store.require("s1").messages.some((item) => item.kind === "plan"),
+      false,
+    );
+    // 旧 decompose 晚到的失败同样要按 plan 令牌丢弃，不能写进新一轮对话。
+    const beforeFailure = store.require("s1").messages.length;
+    deps.recordFailure?.({ kind: "decompose", text: "旧拆解失败", token: oldFailToken });
+    assert.equal(store.require("s1").messages.length, beforeFailure);
     assert.equal(
       store.require("s1").messages.some((item) => item.kind === "plan"),
       false,
@@ -6543,29 +6810,43 @@ test("primaryConsultDeps：两个单元并发递增互不串轮次", async () =>
     const runtime = consultRuntime(store);
     store.create(createInput("s1", "prl"));
     store.setWorkflow("s1", "prl");
+    type RoundResult = number | { round: number; token?: string; limit?: number };
     type WithRounds = PrimaryConsultDeps & {
       nextReviewRound: (input: {
         kind: "review_unit" | "review_integration";
         unitIndex?: number;
-      }) => number | { round: number; token?: string };
+      }) => RoundResult;
     };
     const deps = primaryConsultDepsOf(runtime)(
       "s1",
       new AbortController().signal,
     ) as WithRounds;
 
-    // 模拟并行 review_unit：两个单元的增量互相穿插，但各自从 1 连续递增。
-    const results = await Promise.all([
+    // 模拟并行 review_unit：两个单元的预留互相穿插，但各自从 1 连续递增。
+    const values = await Promise.all([
       Promise.resolve().then(() => deps.nextReviewRound({ kind: "review_unit", unitIndex: 1 })),
       Promise.resolve().then(() => deps.nextReviewRound({ kind: "review_unit", unitIndex: 2 })),
       Promise.resolve().then(() => deps.nextReviewRound({ kind: "review_unit", unitIndex: 1 })),
       Promise.resolve().then(() => deps.nextReviewRound({ kind: "review_unit", unitIndex: 2 })),
       Promise.resolve().then(() => deps.nextReviewRound({ kind: "review_unit", unitIndex: 1 })),
-    ].map(async (call) => {
-      const value = await call;
-      return typeof value === "number" ? value : value.round;
-    }));
+    ]);
+    const results = values.map((value) => (typeof value === "number" ? value : value.round));
     assert.deepEqual(results, [1, 1, 2, 2, 3]);
+    // 预留不落盘；只有评审成功返回后由 recordReview 提交。
+    assert.equal(store.require("s1").workflow?.prl?.rounds, undefined);
+    const commit = (
+      unit: { index: number; title: string },
+      value: RoundResult,
+    ) => deps.recordReview({
+      text: "结论：PASS",
+      toolName: "单元评审",
+      unit,
+      round: typeof value === "number" ? value : value.round,
+      verdict: "pass",
+      ...(typeof value === "number" || !value.token ? {} : { token: value.token }),
+    });
+    commit({ index: 1, title: "单元一" }, values[4]!);
+    commit({ index: 2, title: "单元二" }, values[3]!);
     assert.deepEqual(store.require("s1").workflow?.prl?.rounds, {
       "review_unit:1": 3,
       "review_unit:2": 2,

@@ -1152,7 +1152,10 @@ test("createPrimaryConsultServer 的 schema 含八个字段并拒绝空 unitTitl
   assert.equal(shape.files!.safeParse(["src/a.ts"]).success, true);
   assert.equal(shape.files!.safeParse([""]).success, false);
   assert.equal(shape.round!.safeParse(5).success, true);
-  assert.equal(shape.round!.safeParse(6).success, false);
+  // 集成退回会给受影响单元追加预算，schema 不再硬性截断 6；真实上限由
+  // nextReviewRound 的服务端计数统一判定。
+  assert.equal(shape.round!.safeParse(6).success, true);
+  assert.equal(shape.round!.safeParse(0).success, false);
 });
 
 test("createPrimaryConsultServer 的 handler 返回 MCP text content", async () => {

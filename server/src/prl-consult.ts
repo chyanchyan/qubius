@@ -25,6 +25,17 @@ export const PRIMARY_CONSULT_TIMEOUT_MS = 630_000;
 
 export type PrlConsultKind = "decompose" | "review_unit" | "review_integration";
 
+/**
+ * 服务端读取的 diff 结果。
+ *
+ * review_unit 带文件清单时，服务端会同时算出「清单外但有改动」的路径；
+ * 直接随本次调用返回，避免再用会话级暂存数组猜测配对（并行评审会串单元，
+ * 调用失败时旧条目还会残留）。
+ */
+export type PrlDiffResult =
+  | string
+  | { text: string; uncovered?: string[] };
+
 /** 审核结论；unknown 表示主模型没有给出可识别的结论行。 */
 export type PrlVerdict = "pass" | "changes" | "unknown";
 
@@ -181,6 +192,14 @@ export function prlConsultHeader(input: PrlConsultInput): string {
   return `【主模型协作 · 单元评审 · ${unit} · 第 ${round} 轮】`;
 }
 
+const FENCE_OR_RULE = /^(?:`{3,}|~{3,}|-{3,}|\*{3,}|_{3,})$/;
+/**
+ * 结论行匹配：值两侧允许 Markdown 包裹和空白。parsePrlVerdict 与
+ * appendUncoveredNote 共用这一份，避免两处正则漂移后提示被静默丢弃。
+ */
+const CONCLUSION_LINE =
+  /^结论\s*[：:]\s*[*_`\s]*(PASS|CHANGES_REQUESTED|CHANGES|通过|需要修改|需要改动)[*_`\s]*$/i;
+
 /**
  * 解析审核回复最后一条有效行的结论；没有结论行时 unknown=true、pass=false。
  * 只看最后一行，避免把正文/diff 里引用的「结论：PASS」当成最终结论；解析前
@@ -188,8 +207,6 @@ export function prlConsultHeader(input: PrlConsultInput): string {
  * 结论后面补闭合围栏。system prompt 也要求模型把结论单独放在最后一行。
  */
 export function parsePrlVerdict(text: string): { pass: boolean; unknown: boolean } {
-  // 纯围栏或分隔线：没有语义，跳过。
-  const fenceOrRule = /^(?:`{3,}|~{3,}|-{3,}|\*{3,}|_{3,})$/;
   let lastLine = "";
   const lines = text.split(/\r?\n/);
   for (let index = lines.length - 1; index >= 0; index -= 1) {
@@ -197,13 +214,11 @@ export function parsePrlVerdict(text: string): { pass: boolean; unknown: boolean
     if (!trimmed) continue;
     // 模型偶尔会用 **结论：PASS**。 这类 Markdown 包裹和句末标点；迭代剥离。
     const unwrapped = stripVerdictWrappers(trimmed);
-    if (fenceOrRule.test(trimmed) || fenceOrRule.test(unwrapped)) continue;
+    if (FENCE_OR_RULE.test(trimmed) || FENCE_OR_RULE.test(unwrapped)) continue;
     lastLine = unwrapped;
     break;
   }
-  const match = /^结论\s*[：:]\s*[*_`\s]*(PASS|CHANGES_REQUESTED|CHANGES|通过|需要修改|需要改动)[*_`\s]*$/i.exec(
-    lastLine,
-  );
+  const match = CONCLUSION_LINE.exec(lastLine);
   if (!match) return { pass: false, unknown: true };
   const value = match[1]!.toLowerCase();
   return { pass: value === "pass" || value === "通过", unknown: false };
@@ -220,6 +235,62 @@ function stripVerdictWrappers(line: string): string {
       .replace(/[。．.!！?？,，;；:：)）\]】」』"'”’]+$/, "");
     if (text === before) return text;
   }
+}
+
+/** 这一行是否是结论行（允许 Markdown 包裹和句末标点）。 */
+function isPrlConclusionLine(line: string): boolean {
+  return CONCLUSION_LINE.test(stripVerdictWrappers(line.trim()));
+}
+
+/**
+ * 把「清单外改动」追加到 consult 的返回文本里，插在结论行之前。
+ *
+ * 跳过围栏/分隔线的口径必须与 parsePrlVerdict 完全一致（trimmed 与剥壳后的
+ * unwrapped 都要判断），否则 `**---**` / `` `---` `` 收尾会让插入位置算错。
+ * 追加后还校验前后判定不变；不一致就换位置，仍不行则放弃提示，绝不能把
+ * PASS/CHANGES_REQUESTED 翻成 UNKNOWN。
+ */
+export function appendUncoveredNote(text: string, paths: ReadonlyArray<string>): string {
+  if (paths.length === 0) return text;
+  const note = [
+    "【未列入本单元但有改动的文件（仅路径）】",
+    capMessageText(paths.join("\n"), 2_000),
+  ].join("\n");
+  const before = parsePrlVerdict(text);
+  const lines = text.split(/\r?\n/);
+  const insertNote = (index: number): string => {
+    const copy = [...lines];
+    copy.splice(index, 0, note, "");
+    return copy.join("\n");
+  };
+  const unchanged = (value: string): boolean => {
+    const after = parsePrlVerdict(value);
+    return after.pass === before.pass && after.unknown === before.unknown;
+  };
+
+  // 找最后一条有效行，跳过条件与 parsePrlVerdict 保持一致。
+  let lastIndex = -1;
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const trimmed = lines[index]!.trim();
+    if (!trimmed) continue;
+    const unwrapped = stripVerdictWrappers(trimmed);
+    if (FENCE_OR_RULE.test(trimmed) || FENCE_OR_RULE.test(unwrapped)) continue;
+    lastIndex = index;
+    break;
+  }
+  let candidate = lastIndex >= 0 && isPrlConclusionLine(lines[lastIndex]!)
+    ? insertNote(lastIndex)
+    : [...lines, "", note].join("\n");
+  if (unchanged(candidate)) return candidate;
+
+  // 兜底：无视围栏过滤，找最后一条明确的结论行，插到它前面。
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    if (!isPrlConclusionLine(lines[index]!)) continue;
+    candidate = insertNote(index);
+    if (unchanged(candidate)) return candidate;
+    break;
+  }
+  return text;
 }
 
 /** 把 parsePrlVerdict 的结果收敛成写入记录的结论。 */
@@ -493,7 +564,7 @@ export interface PrimaryConsultDeps {
   /** 当前 prl 轮次的触发消息（插话不覆盖）；没有快照时回退最近一条用户请求。 */
   request: () => string | undefined;
   /** 当前工作区 diff（stat+patch，含未跟踪文件内容）；review_unit 按文件清单过滤。 */
-  diff: (files?: string[]) => Promise<string>;
+  diff: (files?: string[]) => Promise<PrlDiffResult>;
   /**
    * 开始主模型等待：在读取 diff 之前调用，覆盖 diff + 主模型调用的整段时间。
    * 返回值在结束（成功、失败或中止）时交回 endWait。
@@ -513,20 +584,21 @@ export interface PrimaryConsultDeps {
   /** review_unit 没显式传 files 时，取拆解阶段记住的该单元文件清单。 */
   filesForUnit?: (index: number) => string[] | undefined;
   /**
-   * 服务端记录本次评审的真实轮次（从 1 开始，每次调用递增）。
+   * 服务端记录本次评审的真实轮次（从 1 开始，每次有效评审递增）。
    * 模型自报的 round 只做粗筛，真实上限以这里为准；记录和回复头部也用它。
-   * 可以返回轮次，或 `{ round, token }`：token 是本次评审的发起凭证，会原样
+   * 返回 `{ round, token?, limit? }`：token 是本次评审的发起凭证，会原样
    * 透传给 recordReview / recordFailure，供运行时校验结果是否仍属于同一轮
-   * 工作流（晚到的旧评审直接丢弃）。
+   * 工作流（晚到的旧评审直接丢弃）；limit 是该单元/集成评审的轮次上限
+   * （集成退回会给受影响单元追加预算，默认仍以 MAX_PRL_REVIEW_ROUNDS 为准）。
    * 没有注入时回退到 args.round ?? 1，保持单测和旧调用方可用。
    */
   nextReviewRound?: (input: {
     kind: "review_unit" | "review_integration";
     unitIndex?: number;
-  }) => number | { round: number; token?: string };
+  }) => number | { round: number; token?: string; limit?: number };
   /**
-   * 释放 nextReviewRound 发出的令牌。用户中止时不会走 recordReview /
-   * recordFailure，运行时需要借此清掉令牌表，避免泄漏。
+   * 放弃 nextReviewRound 预留的轮次（调用中止、参数/门禁失败或主模型报错时）。
+   * 轮次只在拿到有效评审结果后由 recordReview 提交，释放令牌即回退预留。
    */
   releaseToken?: (token: string) => void;
   /** 调用主模型（纯文本）；返回值可能带真实 usage。 */
@@ -736,6 +808,7 @@ export async function runPrimaryConsult(
     }
     if (
       args.kind !== "decompose" &&
+      !deps.nextReviewRound &&
       args.round !== undefined &&
       args.round > MAX_PRL_REVIEW_ROUNDS
     ) {
@@ -763,9 +836,16 @@ export async function runPrimaryConsult(
       typeof roundInfo === "number" ? roundInfo : roundInfo?.round;
     // 令牌原样透传给记录回调；旧调用方返回 number 时不带令牌。
     reviewToken = typeof roundInfo === "object" ? roundInfo?.token : undefined;
-    if (serverRound !== undefined && serverRound > MAX_PRL_REVIEW_ROUNDS) {
+    // 集成退回会给受影响单元追加预算，上限以服务端返回值为准。
+    const roundLimit =
+      (typeof roundInfo === "object" && roundInfo?.limit !== undefined
+        ? roundInfo.limit
+        : undefined) ?? MAX_PRL_REVIEW_ROUNDS;
+    if (serverRound !== undefined && serverRound > roundLimit) {
+      // 越界调用不生成令牌；若调用方仍发了令牌，这里顺手释放。
+      if (reviewToken !== undefined) deps.releaseToken?.(reviewToken);
       return {
-        text: `consult_primary 参数错误：评审最多 ${MAX_PRL_REVIEW_ROUNDS} 轮，服务端已记录本次是第 ${serverRound} 轮。请停止复审，在最终报告里说明仍未解决的问题。`,
+        text: `consult_primary 参数错误：评审最多 ${roundLimit} 轮，服务端已记录本次是第 ${serverRound} 轮。请停止复审，在最终报告里说明仍未解决的问题。`,
         isError: true,
       };
     }
@@ -809,8 +889,17 @@ export async function runPrimaryConsult(
       ...(args.issues !== undefined ? { issues: args.issues } : {}),
     };
 
+    let uncovered: string[] | undefined;
     if (readDiff) {
-      input.diff = await deps.diff(files);
+      const diffResult = await deps.diff(files);
+      if (typeof diffResult === "string") {
+        input.diff = diffResult;
+      } else {
+        input.diff = diffResult.text;
+        if (diffResult.uncovered && diffResult.uncovered.length > 0) {
+          uncovered = diffResult.uncovered;
+        }
+      }
     }
 
     const startedAt = Date.now();
@@ -841,6 +930,8 @@ export async function runPrimaryConsult(
         ...(failureUnit ? { unit: failureUnit } : {}),
         ...(failureRound !== undefined ? { round: failureRound } : {}),
         ...(reviewToken !== undefined ? { token: reviewToken } : {}),
+        // decompose 的失败也要带发起令牌，跨轮晚到的失败不能写进新工作流。
+        ...(args.kind === "decompose" && planToken !== undefined ? { token: planToken } : {}),
       });
       return { text: `${failurePrefix}：${detail}`, isError: true };
     }
@@ -850,9 +941,13 @@ export async function runPrimaryConsult(
     const usage = hasNonZeroUsage(result.usage) ? result.usage : undefined;
     // 审核结论只解析一次：记录和返回给执行模型的判定必须一致。
     const verdict = args.kind === "decompose" ? undefined : prlVerdict(text);
+    // 清单外路径直接附在本次工具结果里（而不是靠运行时侧信道配对），并插在
+    // 结论行之前，避免破坏 parsePrlVerdict 的末行解析。
+    const reviewText =
+      uncovered && uncovered.length > 0 ? appendUncoveredNote(text, uncovered) : text;
     // decompose 的展示/工具结果都使用按位置归一编号后的计划，确保执行模型
     // 后续 review_unit 看到的单元序号与服务端存储、门禁完全一致。
-    const planText = args.kind === "decompose" ? formatPrlDecomposition(text) : text;
+    const planText = args.kind === "decompose" ? formatPrlDecomposition(text) : reviewText;
     if (args.kind === "decompose") {
       // 记住每个单元的文件归属，后续单元评审据此过滤 diff。
       const unitFiles = parsePrlUnitFiles(text);
@@ -861,7 +956,11 @@ export async function runPrimaryConsult(
       if (!unitFiles || unitFiles.length === 0) {
         const detail =
           "拆解结果里没有可识别的工作单元（需要 JSON 对象数组，包含 title 和 files），请重新 decompose";
-        deps.recordFailure({ kind: "decompose", text: detail });
+        deps.recordFailure({
+          kind: "decompose",
+          text: detail,
+          ...(planToken !== undefined ? { token: planToken } : {}),
+        });
         return { text: `${failurePrefix}：${detail}`, isError: true };
       }
       deps.rememberUnits?.(unitFiles, planToken);
@@ -876,7 +975,7 @@ export async function runPrimaryConsult(
           ? `单元 ${input.unit!.index} · ${input.unit!.title}`
           : "集成 diff";
       deps.recordReview({
-        text,
+        text: planText,
         toolName,
         ...(args.kind === "review_unit"
           ? {
@@ -913,6 +1012,8 @@ export async function runPrimaryConsult(
       ...(failureUnit ? { unit: failureUnit } : {}),
       ...(failureRound !== undefined ? { round: failureRound } : {}),
       ...(reviewToken !== undefined ? { token: reviewToken } : {}),
+      // decompose 失败按发起令牌校验，晚到的旧拆解失败不能写进新工作流。
+      ...(args.kind === "decompose" && planToken !== undefined ? { token: planToken } : {}),
     });
     return { text: `${failurePrefix}：${detail}`, isError: true };
   } finally {
@@ -972,9 +1073,10 @@ export function createPrimaryConsultServer(
             .number()
             .int()
             .min(1)
-            .max(MAX_PRL_REVIEW_ROUNDS)
             .optional()
-            .describe(`审核轮次（最多 ${MAX_PRL_REVIEW_ROUNDS} 轮），默认 1`),
+            .describe(
+              `审核轮次，默认 1；真实轮次和上限由服务端记录（初始最多 ${MAX_PRL_REVIEW_ROUNDS} 轮，集成退回的修复轮另有追加预算）`,
+            ),
           issues: z.string().optional().describe("上一轮阻塞问题"),
         },
         async (toolArgs) => {
@@ -1001,8 +1103,8 @@ export function prlPrimaryCollabInstruction(planner: {
     '2. 拆分改为调用 consult_primary（kind="decompose"，context=探索简报）；以返回结果作为唯一拆分，不要自己另拆。',
     "3. 按拆分并行启动 dev 子 agent，仍使用 [wf:prl:i/n:dev] 进度标记；多个单元都开发完时，可以在同一条消息里并行调用 consult_primary（review_unit），不必串行等待。",
     '4. 每个单元开发后调用 consult_primary（kind="review_unit"，传 unitIndex / unitTitle / contract / files / round / issues；files 从拆解结果里该单元的文件列表原样复制）；服务端会按这些文件读取真实 git diff，不要另开 review 子 agent。diff 只覆盖 files 里的文件；执行模型必须自己用 git status --short 核对是否新增/修改了清单外文件；服务端列出的清单外路径会附在工具结果里，执行模型应据此在下一轮把这些路径补进 files。非 git 工作区读不到 diff，此时必须在 context 里提供改动摘要。',
-    "5. 结论为 CHANGES_REQUESTED 时，用 SendMessage 让同一个 dev agent 修复，然后 round+1、issues=本次阻塞项，再复审；每个单元最多 5 轮，仍未 PASS 就停止并在最终报告里说明。",
-    '6. 所有单元 PASS 后，跑完整测试/类型检查/构建，再调用 consult_primary（kind="review_integration"，context=验证结果）。集成评审返回 CHANGES_REQUESTED 时，把阻塞项发回对应单元修复；受影响单元修好后，必须先对它们重新调用 consult_primary（kind="review_unit"，round+1）复审通过，再重跑完整测试/类型检查/构建，最后对集成评审 round+1 复审（同样最多 5 轮）。最终报告里要写明这个顺序。',
+    "5. 结论为 CHANGES_REQUESTED 时，用 SendMessage 让同一个 dev agent 修复，然后 round+1、issues=本次阻塞项，再复审；每个单元初始最多 5 轮，仍未 PASS 就停止并在最终报告里说明。",
+    '6. 所有单元 PASS 后，跑完整测试/类型检查/构建，再调用 consult_primary（kind="review_integration"，context=验证结果）。集成评审返回 CHANGES_REQUESTED 时，把阻塞项发回对应单元修复；受影响单元修好后，必须先对它们重新调用 consult_primary（kind="review_unit"，round+1）复审通过（服务端会为集成回修追加轮次预算），再重跑完整测试/类型检查/构建，最后对集成评审 round+1 复审（集成评审同样最多 5 轮）。最终报告里要写明这个顺序。',
     "7. 拆解或评审失败时退回 prl skill 原流程，并在最终报告里说明。",
     "8. 最终报告要逐条回应所有阻塞项的处理结果。",
   ].join("\n");

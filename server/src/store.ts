@@ -3120,6 +3120,10 @@ const BASE_COMMIT_RE = /^[0-9a-f]{7,64}$/i;
  * 若把 unitCount 写成极大值，门禁会按 1..unitCount 逐个检查，阻塞事件循环。
  */
 export const MAX_PRL_UNITS = 100;
+/** 单个单元/集成评审最多能累计的追加预算；防止坏数据把上限撑得过大。 */
+const MAX_PRL_ALLOWANCE = 100;
+/** 持久化的同轮插话最多保留多少条，防止状态文件被无限追加撑大。 */
+const MAX_PRL_REQUEST_EXTRA = 32;
 const PRL_ROUND_KEY_RE = /^(?:review_integration|review_unit:[1-9][0-9]*)$/;
 const PRL_UNIT_KEY_RE = /^[1-9][0-9]*$/;
 const PRL_VERDICTS = new Set(["pass", "changes", "unknown"]);
@@ -3187,6 +3191,44 @@ function recoverPrlWorkflow(value: unknown): PrlWorkflowState | undefined {
     }
   }
   const decomposed = typeof record.decomposed === "boolean" ? record.decomposed : undefined;
+  const allowance: Record<string, number> = {};
+  if (record.allowance && typeof record.allowance === "object" && !Array.isArray(record.allowance)) {
+    for (const [key, raw] of Object.entries(record.allowance as Record<string, unknown>)) {
+      if (!PRL_ROUND_KEY_RE.test(key)) continue;
+      if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1) continue;
+      // 键数量有上限，避免损坏状态被大量 review_unit:<大数> 撑大。
+      if (Object.keys(allowance).length >= MAX_PRL_UNITS + 1) break;
+      allowance[key] = Math.min(raw, MAX_PRL_ALLOWANCE);
+    }
+  }
+  // 与 verdicts/stale 同一口径：越界单元的预算永远用不上，丢弃。
+  if (unitCount !== undefined) {
+    for (const key of Object.keys(allowance)) {
+      const match = /^review_unit:(\d+)$/.exec(key);
+      if (match && Number(match[1]) > unitCount) delete allowance[key];
+    }
+  }
+  // 触发消息快照：保存在本轮 workflow.prl 里，供同一工作流内的评审读取；
+  // 工作流结束后不会再用于新的 prl 轮次。
+  let request: PrlWorkflowState["request"];
+  const rawRequest = record.request;
+  if (rawRequest && typeof rawRequest === "object" && !Array.isArray(rawRequest)) {
+    const stored = rawRequest as Record<string, unknown>;
+    if (typeof stored.text === "string") {
+      const extra: Array<{ id: string; text: string }> = [];
+      if (Array.isArray(stored.extra)) {
+        for (const raw of stored.extra) {
+          if (extra.length >= MAX_PRL_REQUEST_EXTRA) break;
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+          const entry = raw as Record<string, unknown>;
+          if (typeof entry.id !== "string" || typeof entry.text !== "string") continue;
+          if (!entry.text.trim()) continue;
+          extra.push({ id: entry.id, text: entry.text });
+        }
+      }
+      request = { text: stored.text, ...(extra.length > 0 ? { extra } : {}) };
+    }
+  }
   if (
     Object.keys(units).length === 0
     && Object.keys(rounds).length === 0
@@ -3194,6 +3236,8 @@ function recoverPrlWorkflow(value: unknown): PrlWorkflowState | undefined {
     && stale.length === 0
     && unitCount === undefined
     && decomposed === undefined
+    && Object.keys(allowance).length === 0
+    && request === undefined
   ) {
     return undefined;
   }
@@ -3204,6 +3248,8 @@ function recoverPrlWorkflow(value: unknown): PrlWorkflowState | undefined {
   if (stale.length > 0) prl.stale = stale;
   if (unitCount !== undefined) prl.unitCount = unitCount;
   if (decomposed !== undefined) prl.decomposed = decomposed;
+  if (Object.keys(allowance).length > 0) prl.allowance = allowance;
+  if (request !== undefined) prl.request = request;
   return prl;
 }
 

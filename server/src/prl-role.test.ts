@@ -226,6 +226,21 @@ test("集成审核提示词显示轮次和上一轮问题，裁定指令仍在�
   assert.match(prompt, /结论：CHANGES/);
 });
 
+test("集成审核提示词在非 git 工作区带上各单元执行者自述", () => {
+  const prompt = roleIntegrationPrompt({
+    topic: "整体请求",
+    units: [{ index: 1, title: "单元一", phase: "passed", verdict: "pass" }],
+    diff: "（没有改动）",
+    executorSummaries: [
+      { index: 1, title: "单元一", summary: "改了 src/a.ts，测试通过" },
+    ],
+    textOnly: true,
+  });
+  assert.match(prompt, /执行者自述的改动说明/);
+  assert.match(prompt, /单元 1 · 单元一：改了 src\/a\.ts，测试通过/);
+  assert.match(prompt, /不得据此降低评审标准/);
+});
+
 test("affectedRoleUnits 按阻塞意见的文件路径定位受影响单元", () => {
   const units = [
     { index: 1, title: "单元一", files: ["src/a.ts"] },

@@ -412,6 +412,13 @@ export interface PrlWorkflowState {
   verdicts?: Record<string, "pass" | "changes" | "unknown">;
   /** 集成评审退回后需要重新 review_unit 的单元下标（字符串化）。 */
   stale?: string[];
+  /**
+   * 集成退回后给单元追加的评审轮次预算，按 rounds 的键存放。
+   * 单元先用满 5 轮再被集成退回时，不能再和初始上限冲突导致死锁。
+   */
+  allowance?: Record<string, number>;
+  /** 本轮 prl 的触发消息和同轮插话补充；随 workflow.prl 保存，工作流结束或新一轮 prl 时重置。 */
+  request?: { text: string; extra?: Array<{ id: string; text: string }> };
 }
 
 /** 一轮 prl/ser/plan/discuss 工作流；由发送区选择或消息末尾 token 触发。 */
