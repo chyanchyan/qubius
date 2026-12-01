@@ -3547,6 +3547,9 @@ export class Runtime {
           reviewKey && round !== undefined
             ? {
               ...(state.rounds ?? {}),
+              // 取已提交轮次和本轮预留号的较大值：乱序完成时不会回退预算。
+              // 同一单元并发重审且前序预留失败释放时，可能保守地多记 1 轮；
+              // 只会让上限更严，且正常流程不会对同一单元并发重审。
               [reviewKey]: Math.max(state.rounds?.[reviewKey] ?? 0, round),
             }
             : state.rounds;

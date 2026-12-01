@@ -3333,13 +3333,19 @@ test("prl 协作状态：新字段 round-trip，坏数据丢弃", async () => {
       stale: ["1"],
     });
 
-    // 越界的 units/verdicts/stale 按 unitCount 交叉校验丢弃，保持状态自洽。
+    // 越界的 units/verdicts/stale/rounds 按 unitCount 交叉校验丢弃，保持状态自洽。
     const raw2 = readSession(dataDir, "s1");
     (raw2.workflow!.prl as unknown as Record<string, unknown>) = {
       units: { "1": ["src/a.ts"], "2": ["src/b.ts"], "99": ["src/z.ts"] },
       decomposed: true,
       unitCount: 1,
       verdicts: { "1": "pass", "2": "pass", "99": "pass" },
+      rounds: {
+        "review_unit:1": 2,
+        "review_unit:2": 3,
+        "review_unit:99": 2,
+        review_integration: 1,
+      },
       stale: ["1", "2", "99"],
     };
     fs.writeFileSync(sessionFile(dataDir, "s1"), JSON.stringify(raw2));
@@ -3347,6 +3353,7 @@ test("prl 协作状态：新字段 round-trip，坏数据丢弃", async () => {
     assert.deepEqual(bounded, {
       units: { "1": ["src/a.ts"] },
       verdicts: { "1": "pass" },
+      rounds: { "review_unit:1": 2, review_integration: 1 },
       stale: ["1"],
       unitCount: 1,
       decomposed: true,
