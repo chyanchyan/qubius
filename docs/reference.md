@@ -245,6 +245,7 @@ agent 用 Bash 的 `run_in_background` 启动下载、安装等耗时命令后�
 - `POST /api/sessions/<id>/queue/<promptId>/send`：现在发送，提前放行这条排队消息。
 - `DELETE /api/sessions/<id>/queue/<promptId>`：删除未被取走的排队消息（只从队列移除，对话记录里本来就没有它）。
 - `GET /api/sessions/<id>/git`、`POST /api/sessions/<id>/git`（`commit` / `commit-push` / `push`）。
+- `GET /api/sessions/<id>/landing`：详情页 Diff 栏的落地状态。`dirty` 表示有未提交改动，`untouched` 表示分支从未提交过代码；`base` / `merged` 用本地 main（没有时退回 master）判断合入，`originBase` / `pushed` 用 `origin/main`、`origin/master` 判断是否已推送；`deployed` / `deployedHead` 表示主实例正在运行的构建是否已包含这条分支。无法判断的字段为 `null`，界面隐藏对应胶囊。
 - `GET|POST /api/sessions/<id>/diff-comments`：读取或新建 diff 行级评论；`PATCH|DELETE /api/sessions/<id>/diff-comments/<commentId>` 修改/删除单条，`DELETE /api/sessions/<id>/diff-comments` 清空。评论存在 `<dataDir>/diff-comments/<对话 id>.json`。
 - `GET|POST /api/sessions/<id>/pull-request`：读取或创建当前分支的 GitHub PR / GitLab MR。依赖本机已登录的 `gh` / `glab`；创建前会校验会话分支并 `git push -u origin HEAD`（不 force），body `{ title, body, base? }`。
 - `GET|POST /api/projects/<id>/multi-model-groups`：读取或保存多模型对比分组；`DELETE /api/projects/<id>/multi-model-groups/<groupId>` 删除一组。分组存在 `<dataDir>/multi-model-groups.json`，每个项目最多 20 组。
@@ -376,6 +377,7 @@ git 项目的每个对话是独立分支（新会话 `qubius/<对话 id>`，旧�
 
 ### Diff 评论、PR/MR 与多模型对比
 
+- **Diff 栏落地状态**：详情页输入框上方的 Diff 栏显示四个状态胶囊：提交（已提交 / 未提交 / 无改动）、合入 main、推送、部署。合入看本地 main（没有时退回 master），推送看 `origin/main`（或 `origin/master`），部署看主实例正在运行的构建；远端 main 已包含分支时也视为已合入，避免本地没 fetch 时出现「未合入 + 已推送」。分支从未提交过代码时只显示「无改动」；无法判断的步骤不显示胶囊。页面可见时每 20 秒刷新一次，一轮结束和 Git 面板提交/推送后立即刷新。
 - **Diff 评论**：详情页「Diff」面板按文件/行留言，可以标记解决、编辑或删除；每个会话最多 200 条，正文最多 2000 字。点「发送给 agent」会把所有未解决评论拼成一条带文件和行号的 prompt 发给当前对话，不会自动把评论标记为已解决。评论存在 `<dataDir>/diff-comments/<对话 id>.json`；删除会话或归档清理本地副本时会一并删除。
 - **PR/MR**：Git 面板使用本机已登录的 `gh`（GitHub）或 `glab`（GitLab），qubius 不保存托管平台 token。创建前会先校验 HEAD 是会话分支（`qubius/`、`qoder/` 或 `remote-coder/`），再普通推送（不 force）；面板显示 state、mergeable 和 checks。GitHub 返回检查明细；GitLab 从 `head_pipeline`/`pipeline` 读取 pipeline 状态，没有 pipeline 时 checks 为空。开启「监视」后，页面可见时每 30 秒刷新一次，状态或检查变化时提示；失败检查可以一键把摘要发给 agent。CLI 未安装/未登录时只影响这个面板。
 - **多模型对比**：输入区下方「多模型」可以选 2–4 个接口/模型/effort 组合；git 项目每个组合创建一个普通对话（各自独立 worktree），非 git/isolated 项目各自独立目录。只有全部创建成功才清空草稿。对比记录存在服务端 `<dataDir>/multi-model-groups.json`，每个项目最多 20 组，跨设备可见；对比面板里的状态和成本通过 `GET /api/projects/<id>/sessions` 和 `GET /api/usage` 读取。

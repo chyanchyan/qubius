@@ -675,13 +675,20 @@ export interface MergeStatus {
   tipTimes: Record<string, string>;
 }
 
-/* 优先本地 main，其次 master，最后远端同名分支；按顺序取第一个存在的。 */
-const MERGE_BASE_CANDIDATES = [
+/* 合入状态看本地基准分支，推送状态看远端同名分支；各自按顺序取第一个存在的。 */
+const LOCAL_MERGE_BASE_CANDIDATES = [
   { ref: "refs/heads/main", name: "main" },
   { ref: "refs/heads/master", name: "master" },
+] as const;
+const REMOTE_MERGE_BASE_CANDIDATES = [
   { ref: "refs/remotes/origin/main", name: "origin/main" },
   { ref: "refs/remotes/origin/master", name: "origin/master" },
 ] as const;
+/* 优先本地 main，其次 master，最后远端同名分支。 */
+const MERGE_BASE_CANDIDATES = [
+  ...LOCAL_MERGE_BASE_CANDIDATES,
+  ...REMOTE_MERGE_BASE_CANDIDATES,
+];
 
 async function readRefs(projectPath: string, refs: readonly string[]): Promise<Set<string>> {
   try {
@@ -919,6 +926,220 @@ export async function dirtySessionBranches(
   });
   await Promise.all(workers);
   return dirty.sort();
+}
+
+/**
+ * 会话分支的落地状态：改动是否已提交、是否合入本地基准分支、是否推送到
+ * origin 的基准分支、当前实例的构建是否已经包含这条分支。
+ *
+ * 只读探测；分支不存在、仓库损坏或目录已删除时返回 null 字段，界面据此
+ * 隐藏对应胶囊或按未知处理，不会把探测失败误报成「未提交 / 未合入」。
+ */
+export interface SessionLandingStatus {
+  git: boolean;
+  branch: string | null;
+  /** 合入判断用的本地基准分支名（main / master）；仓库里没有时为 null。 */
+  base: string | null;
+  /** 推送判断用的远端基准分支名（origin/main / origin/master）；没有 origin 时为 null。 */
+  originBase: string | null;
+  /** 会话 worktree 有未提交改动（含未跟踪文件）；读取失败为 null。 */
+  dirty: boolean | null;
+  /** 分支创建后从未提交过代码；reflog 过期时无法判断，为 null。 */
+  untouched: boolean | null;
+  /**
+   * 已合入基准分支：本地 main/master 包含它，或远端 main/master / 主实例部署的
+   * 构建已经包含它（本地还没 fetch 时也能判对）。无法判断为 null。
+   */
+  merged: boolean | null;
+  /** 已推送到远端基准分支；仓库没有远端时为 null。 */
+  pushed: boolean | null;
+  /** 当前实例的构建包含这条分支；没有构建信息或提交不在仓库里时为 null。 */
+  deployed: boolean | null;
+  /** 当前实例构建的提交；没有构建信息时省略。 */
+  deployedHead?: string;
+}
+
+/** 分支 tip 的提交 SHA；分支不存在或读取失败返回 undefined。 */
+async function branchTipSha(projectPath: string, branch: string): Promise<string | undefined> {
+  if (!hasSessionBranchPrefix(branch)) return undefined;
+  try {
+    const { stdout } = await exec(
+      "git",
+      [
+        "-C",
+        projectPath,
+        ...READ_ONLY_GIT_CONFIG,
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        `refs/heads/${branch}^{commit}`,
+      ],
+      {
+        windowsHide: true,
+        timeout: PROBE_TIMEOUT_MS,
+        maxBuffer: PROBE_MAX_BUFFER,
+        env: { ...childEnv(process.env), GIT_OPTIONAL_LOCKS: "0" },
+      },
+    );
+    const sha = stdout.trim();
+    return /^[0-9a-f]{40,64}$/i.test(sha) ? sha : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 分支创建时的提交；reflog 过期或关闭 ref 日志时返回 undefined。 */
+async function branchCreationSha(projectPath: string, branch: string): Promise<string | undefined> {
+  if (!hasSessionBranchPrefix(branch)) return undefined;
+  try {
+    const { stdout } = await exec(
+      "git",
+      [
+        "-C",
+        projectPath,
+        ...READ_ONLY_GIT_CONFIG,
+        "reflog",
+        "show",
+        "-n",
+        "1",
+        "--grep-reflog=branch: Created from",
+        "--format=%H",
+        `refs/heads/${branch}`,
+      ],
+      {
+        windowsHide: true,
+        timeout: PROBE_TIMEOUT_MS,
+        maxBuffer: PROBE_MAX_BUFFER,
+        env: { ...childEnv(process.env), GIT_OPTIONAL_LOCKS: "0" },
+      },
+    );
+    const sha = stdout.trim();
+    return /^[0-9a-f]{40,64}$/i.test(sha) ? sha : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 提交是否是另一个 ref / 提交的祖先；不存在或读取失败按「否」处理。 */
+async function isAncestor(projectPath: string, ancestor: string, descendant: string): Promise<boolean> {
+  try {
+    await exec(
+      "git",
+      ["-C", projectPath, ...READ_ONLY_GIT_CONFIG, "merge-base", "--is-ancestor", ancestor, descendant],
+      {
+        windowsHide: true,
+        timeout: PROBE_TIMEOUT_MS,
+        maxBuffer: PROBE_MAX_BUFFER,
+        env: { ...childEnv(process.env), GIT_OPTIONAL_LOCKS: "0" },
+      },
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 提交对象是否在当前仓库里（远端和主实例的构建提交不一定存在）。 */
+async function commitInRepo(projectPath: string, sha: string): Promise<boolean> {
+  if (!/^[0-9a-f]{7,64}$/i.test(sha)) return false;
+  try {
+    await exec(
+      "git",
+      ["-C", projectPath, ...READ_ONLY_GIT_CONFIG, "rev-parse", "--verify", "--quiet", `${sha}^{commit}`],
+      {
+        windowsHide: true,
+        timeout: PROBE_TIMEOUT_MS,
+        maxBuffer: PROBE_MAX_BUFFER,
+        env: { ...childEnv(process.env), GIT_OPTIONAL_LOCKS: "0" },
+      },
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 分支是否已经到达 targetRef：祖先关系，或领先的每个提交都有补丁等价提交
+ * （rebase / cherry-pick 后 SHA 被重写）。
+ */
+async function landedIn(
+  projectPath: string,
+  tip: string,
+  targetRef: string,
+  branch: string,
+): Promise<boolean> {
+  if (await isAncestor(projectPath, tip, targetRef)) return true;
+  return patchEquivalentMerged(projectPath, targetRef, branch);
+}
+
+export async function sessionLandingStatus(options: {
+  projectPath: string;
+  cwd?: string;
+  branch?: string;
+  /** 当前实例（副实例看主实例）正在运行的构建提交。 */
+  deployedHead?: string;
+}): Promise<SessionLandingStatus> {
+  const { projectPath, cwd, branch, deployedHead } = options;
+  const status: SessionLandingStatus = {
+    git: true,
+    branch: branch ?? null,
+    base: null,
+    originBase: null,
+    dirty: null,
+    untouched: null,
+    merged: null,
+    pushed: null,
+    deployed: null,
+  };
+  if (deployedHead) status.deployedHead = deployedHead;
+  if (!branch || !hasSessionBranchPrefix(branch)) return status;
+
+  const [refs, tip, created, dirty] = await Promise.all([
+    readRefs(projectPath, [
+      ...LOCAL_MERGE_BASE_CANDIDATES.map((candidate) => candidate.ref),
+      ...REMOTE_MERGE_BASE_CANDIDATES.map((candidate) => candidate.ref),
+    ]),
+    branchTipSha(projectPath, branch),
+    branchCreationSha(projectPath, branch),
+    cwd
+      ? readStatusEntries(cwd, DIRTY_PROBE_TIMEOUT_MS).then(
+        (entries) => entries.length > 0,
+        () => null,
+      )
+      : Promise.resolve(null),
+  ]);
+  status.dirty = dirty;
+  const base = LOCAL_MERGE_BASE_CANDIDATES.find((candidate) => refs.has(candidate.ref));
+  const remote = REMOTE_MERGE_BASE_CANDIDATES.find((candidate) => refs.has(candidate.ref));
+  if (base) status.base = base.name;
+  if (remote) status.originBase = remote.name;
+  // 分支不存在时无法判断合入/推送/部署，保留 null 让界面隐藏这些胶囊。
+  if (!tip) return status;
+  // reflog 查不到创建提交时不猜测，别把「无法判断」显示成「无改动」。
+  status.untouched = created ? created === tip : null;
+
+  const deployedProbe = deployedHead
+    ? (async () => (await commitInRepo(projectPath, deployedHead))
+      ? landedIn(projectPath, tip, deployedHead, branch)
+      : null)()
+    : Promise.resolve(null);
+  const [mergedLocal, pushed, deployed] = await Promise.all([
+    base ? landedIn(projectPath, tip, base.ref, branch) : Promise.resolve(null),
+    remote ? landedIn(projectPath, tip, remote.ref, branch) : Promise.resolve(null),
+    deployedProbe,
+  ]);
+  status.pushed = pushed;
+  status.deployed = deployed;
+  // 本地 main 可能还没 fetch：远端 main 或部署的构建已经包含这条分支时同样
+  // 算合入，避免出现「未合入 + 已推送 / 已部署」这种自相矛盾的胶囊。
+  const reached = mergedLocal === true || pushed === true || deployed === true;
+  status.merged = reached
+    ? true
+    : mergedLocal === null && pushed === null
+      ? null
+      : false;
+  return status;
 }
 
 export interface GitPushResult {
