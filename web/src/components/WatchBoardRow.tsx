@@ -23,8 +23,9 @@ type ActionKey = "" | "resume" | "skip" | "cancel";
 /**
  * 项目页列表里的监听任务行。
  *
- * 脚本监听中/已暂停的任务还不存在对应的整合审核会话，直接作为一条「会话条目」
- * 留在列表里；点开可以看到来源会话、处理阻塞，并在开始审核前增减监听会话。
+ * 脚本监听中/已暂停/审核整合中的任务都作为一条「会话条目」留在列表里：
+ * 点开可以看到来源会话、处理阻塞，审核开始前还能增减监听会话；审核期间
+ * 提供「打开审核会话」入口，整合审核会话本身另作为普通会话条目出现。
  */
 export const WatchBoardRow = memo(function WatchBoardRow({
   projectId,
@@ -159,6 +160,18 @@ export const WatchBoardRow = memo(function WatchBoardRow({
             />
           ) : (
             <div className="actions">
+              {watch.status === "reviewing" && watch.reviewSessionId && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => go(`/sessions/${watch.reviewSessionId}`)}
+                >
+                  打开审核会话
+                  {watch.reviewPhase && watch.reviewPhase !== "missing"
+                    ? `（${PHASE_LABEL[watch.reviewPhase]}）`
+                    : ""}
+                </button>
+              )}
               {canEdit && (
                 <button type="button" className="btn" disabled={Boolean(busy)} onClick={() => setEditing(true)}>
                   编辑监听会话

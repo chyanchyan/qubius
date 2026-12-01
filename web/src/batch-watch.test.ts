@@ -235,6 +235,26 @@ test("默认预选不选中之前监听任务创建的整合审核会话", () =>
   );
 });
 
+test("审核整合中的监听条目留在列表，但审核会话不会被再次预选", () => {
+  const dirty = "qubius/dirty";
+  const reviewing = makeWatch({ id: "w1", status: "reviewing", reviewSessionId: "review-1" });
+  // 状态胶囊继续展示在项目列表里。
+  assert.equal(isWatchInBoard(reviewing), true);
+
+  const excluded = watchExcludedSessionIds([reviewing]);
+  // 来源会话仍被这条审核中的任务占用，审核会话本身也不再作为新的来源。
+  assert.equal(excluded.has("s1"), true);
+  assert.equal(excluded.has("review-1"), true);
+  assert.deepEqual(
+    defaultWatchSessionIds([
+      makeSession("s1", "completed", { branch: dirty }),
+      makeSession("review-1", "running"),
+      makeSession("next", "completed", { branch: dirty }),
+    ], new Set([dirty]), excluded),
+    ["next"],
+  );
+});
+
 test("paginateWatches 按页截取监听记录，越界页码收敛到有效范围", () => {
   const watches = Array.from(
     { length: 12 },

@@ -1609,7 +1609,8 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   /* 监听任务刷新可能重叠（5 秒轮询与创建/取消/编辑并发），只接受最后一次请求的结果。 */
   const watchSeqRef = useRef(0);
   const batchWatchCount = useMemo(() => activeWatchCount(batchWatches ?? []), [batchWatches]);
-  /* 脚本监听/暂停阶段的任务作为列表条目展示；进入审核后由审核会话本身代表。 */
+  /* 脚本监听/暂停/审核整合中的任务都作为列表条目展示：审核期间继续保留
+     监听胶囊，整合审核会话本身另作为普通会话条目出现。 */
   const monitorWatches = useMemo(
     () => (batchWatches ?? []).filter(isWatchInBoard),
     [batchWatches],
