@@ -11,7 +11,7 @@ import { ArchiveError, type ArchiveStore } from "./archive.js";
 import { tokenFromRequest, tokenMatches } from "./auth.js";
 import type { BatchWatchManager } from "./batch-watch.js";
 import { queryProviderBalance, supportsBalance } from "./balance.js";
-import { resolveBuildInfo } from "./build-info.js";
+import { readBuildInfo, resolveBuildInfo } from "./build-info.js";
 import {
   CHAT_PROJECT_ID,
   DEFAULT_ALLOWED_HOSTS,
@@ -166,6 +166,7 @@ import {
   mergedSessionBranches,
   removeWorktree,
   sessionBranch,
+  sessionLandingStatus,
 } from "./worktree.js";
 import { prepareWorktree } from "./worktree-prep.js";
 
@@ -741,6 +742,27 @@ function validateApiRequest(
 // 会让“重新构建但没重启”的旧进程也报告新 build，从而骗过部署校验。
 const BUILD_INFO = resolveBuildInfo(BUILD_INFO_FILE, PACKAGE_FILE);
 const BUILD_HEAD = BUILD_INFO.head;
+
+/**
+ * 「部署」指的是生产主实例正在运行的构建：主实例用启动时读到的自身构建，
+ * 副实例读主检出里的 build.json。页面上的会话可能跑在副实例，但收尾流程
+ * （ttb / ttbm）部署的是主实例，胶囊要和它对齐。
+ *
+ * 只有会话所属项目就是主实例的检出时才算部署状态：别的仓库即使碰巧有相同
+ * 提交（例如镜像/克隆）也不代表它的改动被部署了。读不到构建信息时返回
+ * undefined，界面隐藏部署胶囊而不是误报未部署。
+ */
+function primaryDeployment(config: AppConfig, projectPath: string): string | undefined {
+  if (config.role === "primary") {
+    const repo = path.resolve(here, "..", "..");
+    return path.resolve(projectPath) === repo ? BUILD_HEAD : undefined;
+  }
+  const repo = config.secondary?.primaryRepo;
+  if (!repo) return undefined;
+  const resolved = path.resolve(repo);
+  if (path.resolve(projectPath) !== resolved) return undefined;
+  return readBuildInfo(path.join(resolved, "server", "dist", "build.json")).head;
+}
 
 function isWritable(dir: string): boolean {
   try {
@@ -2322,6 +2344,36 @@ export function createAppServer(options: {
         if (error instanceof GitActionBusyError) throw new HttpError(409, error.message);
         throw new HttpError(400, error instanceof Error ? error.message : "git 操作失败");
       }
+      return;
+    }
+    // 详情页 Diff 栏的落地状态胶囊：是否提交 / 合入 main / 推送 / 部署。
+    const landingPath = url.pathname.match(/^\/api\/sessions\/([^/]+)\/landing$/);
+    if (landingPath) {
+      if (method !== "GET") throw new HttpError(405, "不支持的方法");
+      const id = landingPath[1] || "";
+      if (!ID_RE.test(id)) throw new HttpError(400, "对话 id 无效");
+      const session = requireSession(store, id);
+      if (!session.git) {
+        sendJson(res, 200, {
+          git: false,
+          branch: null,
+          base: null,
+          originBase: null,
+          dirty: null,
+          untouched: null,
+          merged: null,
+          pushed: null,
+          deployed: null,
+        });
+        return;
+      }
+      const projectPath = session.projectPath || session.cwd;
+      sendJson(res, 200, await sessionLandingStatus({
+        projectPath,
+        cwd: session.cwd,
+        branch: session.branch,
+        deployedHead: primaryDeployment(config, projectPath),
+      }));
       return;
     }
     // 后台任务：/tasks/:taskId/output、/tasks/:taskId/stop、/tasks/background。

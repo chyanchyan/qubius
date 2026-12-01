@@ -80,6 +80,8 @@ import { pinnedPushOffset } from "../sticky-push";
 import { canOfferMessageActions, canSubmitMessageEdit, rewindCheckboxState } from "../message-actions";
 import { Lightbox, Menu, type LightboxImage } from "../ui";
 import { DiffReview } from "./DiffReview";
+import { LandingPills } from "./LandingPills";
+import type { SessionLandingStatus } from "../api-git";
 import { useNow } from "../useNow";
 import { subagentMetrics, subagentStats } from "../subagent-meta";
 import { stripAgentTag } from "../workflow-progress";
@@ -1989,6 +1991,7 @@ const ToolRow = memo(function ToolRow({
   name,
   kind = "tool",
   extra: extraProp,
+  badges,
   text,
   tone,
   status,
@@ -2007,6 +2010,8 @@ const ToolRow = memo(function ToolRow({
   kind?: "tool" | "diff" | "subagent";
   /** 显式摘要（Diff/子任务用）；不传时用 summarizeTool 生成人话摘要。 */
   extra?: ReactNode;
+  /** 摘要前的小胶囊（Diff 栏的落地状态）；不参与省略，容器放不下时裁掉统计。 */
+  badges?: ReactNode;
   text: string;
   tone?: string;
   /** 工具结果状态，写到 data-status 供样式区分成功/失败。 */
@@ -2086,6 +2091,7 @@ const ToolRow = memo(function ToolRow({
     >
       <summary>
         <span className="tool-name tool-badge">{toolDisplayName(name)}</span>
+        {badges}
         {extra && <span className="tool-extra">{extra}</span>}
         {duration && <span className="tool-duration">{duration}</span>}
         {canBackground && (
@@ -2131,6 +2137,7 @@ export function DiffDock({
   patch,
   cwd,
   sessionId,
+  landing,
   loaded = false,
   loading = false,
   onToggle,
@@ -2140,6 +2147,8 @@ export function DiffDock({
   cwd: string;
   /** 当前会话 id；行级评论和工具行“转到后台”需要。 */
   sessionId?: string;
+  /** 落地状态胶囊；未加载或非 git 会话时不显示。 */
+  landing?: SessionLandingStatus | null;
   /** diff 是否已经加载过；未加载时只显示占位，展开才触发加载。 */
   loaded?: boolean;
   loading?: boolean;
@@ -2171,6 +2180,7 @@ export function DiffDock({
       <ToolRow
         name="Diff"
         kind="diff"
+        badges={<LandingPills status={landing} />}
         extra={loading ? "读取中…" : loaded ? info.summary : "展开查看"}
         text={loading ? "正在读取改动…" : loaded ? info.body : "展开后读取改动"}
         tone={patch ? "ok" : undefined}

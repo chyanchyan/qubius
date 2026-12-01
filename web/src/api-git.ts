@@ -34,6 +34,30 @@ export function getMergeStatus(projectId: string, signal?: AbortSignal): Promise
   return request(`/api/projects/${projectId}/merge-status`, undefined, signal);
 }
 
+/**
+ * 会话分支的落地状态。字段为 null 表示无法判断（仓库、reflog、远端或构建
+ * 信息缺失），界面据此隐藏对应胶囊，不要按 false 显示成「未完成」。
+ */
+export interface SessionLandingStatus {
+  git: boolean;
+  branch: string | null;
+  /** 合入判断用的本地基准分支（main / master）。 */
+  base: string | null;
+  /** 推送判断用的远端基准分支（origin/main / origin/master）。 */
+  originBase: string | null;
+  dirty: boolean | null;
+  untouched: boolean | null;
+  merged: boolean | null;
+  pushed: boolean | null;
+  deployed: boolean | null;
+  /** 主实例正在运行的构建提交；没有构建信息时省略。 */
+  deployedHead?: string;
+}
+
+export function getSessionLanding(id: string, signal?: AbortSignal): Promise<SessionLandingStatus> {
+  return request(`/api/sessions/${encodeURIComponent(id)}/landing`, undefined, signal);
+}
+
 export type GitAction = "commit" | "commit-push" | "push";
 
 export interface GitActionBody {

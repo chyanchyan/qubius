@@ -1335,6 +1335,50 @@ test("合入状态接口返回基准分支、已合入分支和未提交改动",
   }
 });
 
+test("会话落地状态接口返回分支状态，无法判断的字段为 null", async () => {
+  type LandingBody = {
+    git: boolean;
+    branch: string | null;
+    base: string | null;
+    originBase: string | null;
+    dirty: boolean | null;
+    untouched: boolean | null;
+    merged: boolean | null;
+    pushed: boolean | null;
+    deployed: boolean | null;
+  };
+  const harness = await startHarness();
+  try {
+    const id = await createSession(harness, "p2", "做点事");
+    const landing = await call<LandingBody>(harness, "GET", `/api/sessions/${id}/landing`);
+    assert.equal(landing.status, 200);
+    assert.equal(landing.data.git, true);
+    assert.equal(landing.data.branch, `qubius/${id}`);
+    assert.ok(landing.data.base === "main" || landing.data.base === "master");
+    assert.equal(landing.data.dirty, false);
+    // 新会话还没有自己的提交，同时因为创建点就在基准分支上而算已合入。
+    assert.equal(landing.data.untouched, true);
+    assert.equal(landing.data.merged, true);
+    // 测试仓库没有 origin，推送状态未知而不是未推送。
+    assert.equal(landing.data.originBase, null);
+    assert.equal(landing.data.pushed, null);
+    // 测试进程没有 build.json，部署状态未知。
+    assert.equal(landing.data.deployed, null);
+
+    // 非 git 项目返回 git:false，前端据此不显示胶囊。
+    const plainId = await createSession(harness, "p1", "普通对话");
+    const plain = await call<LandingBody>(harness, "GET", `/api/sessions/${plainId}/landing`);
+    assert.equal(plain.status, 200);
+    assert.equal(plain.data.git, false);
+    assert.equal(plain.data.branch, null);
+
+    assert.equal((await call(harness, "POST", `/api/sessions/${id}/landing`, {})).status, 405);
+    assert.equal((await call(harness, "GET", "/api/sessions/not-an-id/landing")).status, 400);
+  } finally {
+    await harness.close();
+  }
+});
+
 test("Git 路由查看状态、提交，并在没有 origin 时拒绝推送", async () => {
   const harness = await startHarness();
   try {
