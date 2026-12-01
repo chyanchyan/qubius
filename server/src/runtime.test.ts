@@ -31,7 +31,13 @@ import { ROOT_FORK_POINT } from "./session-rewind.js";
 import { Store, type CreateSessionInput } from "./store.js";
 import type { DiscussionParticipant, ReviewLevel, TranscriptItem, WorkflowSkill } from "./types.js";
 import type { Discussant } from "./discussion.js";
-import { parsePrlUnitFiles, runPrimaryConsult, type PrimaryConsultDeps } from "./prl-consult.js";
+import {
+  MAX_PLAN_ROUNDS,
+  MAX_PRL_PLAN_CALLS,
+  parsePrlUnitFiles,
+  runPrimaryConsult,
+  type PrimaryConsultDeps,
+} from "./prl-consult.js";
 
 /**
  * canSubmit 是纯同步的状态检查：用临时 Store + fake 模式覆盖空会话/正常会话，
@@ -6436,6 +6442,116 @@ test("primaryConsultDeps：nextReviewRound 按工作流/评审类型/单元递�
   }
 });
 
+test("primaryConsultDeps：nextPlanCall 按工作流累计并落盘，超限后拒绝，新一轮重置", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    const runtime = consultRuntime(store);
+    store.create(createInput("s1", "plan"));
+    store.setWorkflow("s1", "plan");
+    type PlanCallResult = number | { count: number; limit?: number };
+    type WithPlanCalls = PrimaryConsultDeps & {
+      nextPlanCall: (input: { kind: "decompose" | "plan" }) => PlanCallResult;
+    };
+    const countOf = (value: PlanCallResult) =>
+      typeof value === "number" ? value : value.count;
+    const signal = new AbortController().signal;
+    const deps = primaryConsultDepsOf(runtime)("s1", signal) as WithPlanCalls;
+
+    // 每次调用立即计数并落到 workflow.plan.planCalls。
+    for (let expected = 1; expected <= MAX_PRL_PLAN_CALLS; expected += 1) {
+      assert.equal(countOf(deps.nextPlanCall({ kind: "plan" })), expected);
+    }
+    assert.equal(store.require("s1").workflow?.plan?.planCalls, MAX_PRL_PLAN_CALLS);
+    // 超限调用返回超限值，但不再把计数写大。
+    assert.equal(countOf(deps.nextPlanCall({ kind: "decompose" })), MAX_PRL_PLAN_CALLS + 1);
+    assert.equal(store.require("s1").workflow?.plan?.planCalls, MAX_PRL_PLAN_CALLS);
+
+    // 重启后计数仍在：清空预算只能靠开新一轮工作流，不能靠重载。
+    await store.flush();
+    const reloaded = new Store(dataDir);
+    const reloadedDeps = primaryConsultDepsOf(consultRuntime(reloaded))(
+      "s1",
+      signal,
+    ) as WithPlanCalls;
+    assert.equal(countOf(reloadedDeps.nextPlanCall({ kind: "plan" })), MAX_PRL_PLAN_CALLS + 1);
+
+    // 新一轮 plan（startedAt 变化）从 1 重新计数。中间让出 1ms，避免 stop 和
+    // setWorkflow 落在同一毫秒、生成相同的 startedAt。
+    reloaded.stop("s1", "测试结束");
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    reloaded.setWorkflow("s1", "plan");
+    const next = primaryConsultDepsOf(consultRuntime(reloaded))(
+      "s1",
+      signal,
+    ) as WithPlanCalls;
+    assert.equal(countOf(next.nextPlanCall({ kind: "plan" })), 1);
+    await reloaded.flush();
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：plan 轮次按首稿+5 轮修订预留，recordPlan 提交，失败回退", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = consultRuntime(store);
+    store.create(createInput("s1", "plan"));
+    store.setWorkflow("s1", "plan");
+    const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
+    const planRound = () => deps.nextPlanRound?.();
+    assert.ok(deps.beginPlan);
+    assert.ok(planRound);
+
+    // 首稿：beginPlan 发令牌，nextPlanRound 把在途调用算进预留。
+    const firstToken = deps.beginPlan!("plan");
+    assert.ok(firstToken);
+    assert.deepEqual(planRound(), { round: 1, limit: MAX_PLAN_ROUNDS });
+    deps.recordPlan({ text: "首稿", token: firstToken, round: 1 });
+    assert.equal(store.require("s1").workflow?.plan?.rounds?.plan, 1);
+
+    // 失败/中止：释放令牌即回退预留，不提交轮次，修订预算不被吃掉。
+    const failedToken = deps.beginPlan!("plan");
+    assert.ok(failedToken);
+    assert.deepEqual(planRound(), { round: 2, limit: MAX_PLAN_ROUNDS });
+    deps.releasePlanToken?.(failedToken);
+    assert.deepEqual(planRound(), { round: 2, limit: MAX_PLAN_ROUNDS });
+
+    // 连续成功修订到第 6 次（首稿 + 5 轮修订）；第 7 次越过上限。
+    for (let round = 2; round <= MAX_PLAN_ROUNDS; round += 1) {
+      const token = deps.beginPlan!("plan");
+      assert.ok(token);
+      assert.deepEqual(planRound(), { round, limit: MAX_PLAN_ROUNDS });
+      deps.recordPlan({ text: `修订 ${round}`, token, round });
+    }
+    assert.equal(store.require("s1").workflow?.plan?.rounds?.plan, MAX_PLAN_ROUNDS);
+    const overflowToken = deps.beginPlan!("plan");
+    assert.ok(overflowToken);
+    assert.deepEqual(planRound(), {
+      round: MAX_PLAN_ROUNDS + 1,
+      limit: MAX_PLAN_ROUNDS,
+    });
+    deps.releasePlanToken?.(overflowToken);
+    await store.flush();
+
+    // plan 轮次随 workflow 状态持久化；重启后仍保留已用次数。
+    const reloaded = new Store(dataDir);
+    try {
+      assert.equal(
+        reloaded.require("s1").workflow?.plan?.rounds?.plan,
+        MAX_PLAN_ROUNDS,
+      );
+    } finally {
+      await reloaded.flush();
+    }
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("primaryConsultDeps：评审失败释放预留轮次，不永久吃掉评审预算", async () => {
   const dataDir = tempDir();
   try {
@@ -6915,8 +7031,8 @@ test("primaryConsultDeps：旧 decompose 晚到时不写入新工作流的单元
     const deps = primaryConsultDepsOf(runtime)("s1", signal);
     // 旧调用发起时取 plan 令牌，模拟真实 decompose 的 per-call 令牌。
     // 一个留给晚到的成功结果，一个留给晚到的失败记录。
-    const oldPlanToken = deps.beginPlan?.();
-    const oldFailToken = deps.beginPlan?.();
+    const oldPlanToken = deps.beginPlan?.("decompose");
+    const oldFailToken = deps.beginPlan?.("decompose");
     assert.ok(oldPlanToken);
     assert.ok(oldFailToken);
 
@@ -6975,13 +7091,13 @@ test("primaryConsultDeps：重叠两次 decompose 的 per-call 令牌互不覆�
     const deps = primaryConsultDepsOf(runtime)("s1", signal);
 
     // 第一次 decompose 发起后用户 stop 并开了新一轮，第二次 decompose 才完成。
-    const tokenA = deps.beginPlan?.();
+    const tokenA = deps.beginPlan?.("decompose");
     assert.ok(tokenA);
     store.stop("s1", "用户停止");
     // startedAt 是毫秒级时间戳；等一格确保新一轮与旧轮可区分。
     await new Promise((resolve) => setTimeout(resolve, 2));
     store.setWorkflow("s1", "prl");
-    const tokenB = deps.beginPlan?.();
+    const tokenB = deps.beginPlan?.("decompose");
     assert.ok(tokenB);
     assert.notEqual(tokenA, tokenB);
 

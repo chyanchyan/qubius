@@ -6,10 +6,12 @@ import "./GitPanel.css";
 const MAX_DIRTY_SHOWN = 100;
 
 // 展开的面板不该跟着对话流每次推送都重新渲染；props 由父组件保持稳定。
-export const GitPanel = memo(function GitPanel({ sessionId, git, onError }: {
+export const GitPanel = memo(function GitPanel({ sessionId, git, onError, onChanged }: {
   sessionId: string;
   git: boolean;
   onError?: (message: string) => void;
+  /** 提交/推送完成后通知父级刷新 Diff 栏的落地状态胶囊。 */
+  onChanged?: () => void;
 }) {
   const [status, setStatus] = useState<GitStatus | null>(null);
   const [loading, setLoading] = useState(false);
@@ -98,6 +100,7 @@ export const GitPanel = memo(function GitPanel({ sessionId, git, onError }: {
       setBusy(false);
       // 失败时也要刷新：push 失败可能已经产生本地提交，状态已经变了。
       await refresh();
+      onChanged?.();
     }
   }
 

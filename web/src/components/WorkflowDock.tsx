@@ -11,6 +11,7 @@ import {
   type WorkflowUnit,
   type WorkflowUnitState,
   type WorkflowView,
+  type UnitStageState,
 } from "../workflow-progress";
 import "./WorkflowDock.css";
 
@@ -45,6 +46,15 @@ function trackFromUnit(state: WorkflowUnitState): WorkflowTrackState {
     default:
       return "pending";
   }
+}
+
+/** plan 的「计划」步状态（来自主模型是否已产出计划）→ 轨道格状态。 */
+function trackFromStep(state: UnitStageState): WorkflowTrackState {
+  if (state === "done") return "done";
+  if (state === "failed") return "failed";
+  if (state === "stopped") return "stopped";
+  if (state === "running") return "active";
+  return "pending";
 }
 
 function pillFromAgent(agent?: WorkflowAgent): PillState {
@@ -105,6 +115,10 @@ function legacyTrackCells(view: WorkflowView, labeled: boolean): WorkflowTrackSt
     for (const unit of view.units) {
       if (unit.unit === "final") {
         cells.push(trackFromUnit(unit.state));
+      } else if (view.skill === "plan") {
+        // plan 的「计划」步没有 dev 子任务，状态由主模型是否已产出计划决定。
+        cells.push(view.planStep ? trackFromStep(view.planStep) : trackFromAgent(unit.dev?.status));
+        cells.push(trackFromAgent(unit.review?.status));
       } else {
         cells.push(trackFromAgent(unit.dev?.status));
         cells.push(trackFromAgent(unit.review?.status));
@@ -122,11 +136,18 @@ function legacyTrackCells(view: WorkflowView, labeled: boolean): WorkflowTrackSt
  * 折叠时一行显示状态、阶段和用时，展开后按 skill 展示阶段条/单元队列和
  * 每个单元的开发、评审状态。只有派生视图处于推进中时才每秒刷新用时。
  */
-export function WorkflowDock({ session }: { session: Session }) {
+export function WorkflowDock({
+  session,
+  consultCapable,
+}: {
+  session: Session;
+  /** 执行模型是否支持 consult_primary；cursor 不支持，按普通流程展示。 */
+  consultCapable?: boolean;
+}) {
   const [now, setNow] = useState(() => Date.now());
   const [expanded, setExpanded] = useState(false);
   const panelId = useId();
-  const view = deriveWorkflow(session, now);
+  const view = deriveWorkflow(session, now, { consultCapable });
   const active = view?.active ?? false;
 
   useEffect(() => {
@@ -281,7 +302,16 @@ export function WorkflowDock({ session }: { session: Session }) {
                       <>
                         {labeled ? (
                           <>
-                            <span className="wf-pill" data-state={pillFromAgent(unit.dev)}>{devLabel}</span>
+                            <span
+                              className="wf-pill"
+                              data-state={
+                                view.skill === "plan" && view.planStep
+                                  ? view.planStep
+                                  : pillFromAgent(unit.dev)
+                              }
+                            >
+                              {devLabel}
+                            </span>
                             <span className="wf-pill" data-state={pillFromAgent(unit.review)}>评审</span>
                           </>
                         ) : (

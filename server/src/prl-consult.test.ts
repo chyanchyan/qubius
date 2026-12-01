@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  MAX_PLAN_ROUNDS,
+  MAX_PRL_PLAN_CALLS,
   MAX_PRL_REVIEW_ROUNDS,
   PLAN_SYSTEM_PROMPT,
   PRL_DECOMPOSE_SYSTEM_PROMPT,
@@ -10,6 +12,7 @@ import {
   PRIMARY_CONSULT_TIMEOUT_MS,
   PRIMARY_CONSULT_TOOL_NAME,
   SER_DECOMPOSE_SYSTEM_PROMPT,
+  SER_REVIEW_SYSTEM_PROMPT,
   createPrimaryConsultServer,
   formatPrlDecomposition,
   parsePrlUnitFiles,
@@ -48,6 +51,7 @@ interface RecordedPlan {
   text: string;
   usage?: TokenUsage;
   token?: string;
+  round?: number;
 }
 
 interface RecordedReview {
@@ -823,6 +827,70 @@ test("decompose 不消耗服务端评审轮次", async () => {
   assert.equal(calls.reviews[0]!.round, 1);
 });
 
+test("decompose / plan 有服务端调用硬上限：超限直接拒绝，不读 diff、不调主模型", async () => {
+  const planCalls: Array<{ kind: string }> = [];
+  const { deps, calls } = makeDeps({
+    consultText: JSON.stringify([{ index: 1, title: "单元一", files: ["a.ts"] }]),
+    overrides: {
+      nextPlanCall: (input) => {
+        planCalls.push(input);
+        return { count: MAX_PRL_PLAN_CALLS + 1, limit: MAX_PRL_PLAN_CALLS };
+      },
+    },
+  });
+
+  const decomposeResult = await runPrimaryConsult(
+    { kind: "decompose", context: "代码简报" },
+    deps,
+  );
+  assert.equal(decomposeResult.isError, true);
+  assert.match(decomposeResult.text, new RegExp(`最多调用 ${MAX_PRL_PLAN_CALLS} 次`));
+
+  const planResult = await runPrimaryConsult({ kind: "plan", context: "代码简报" }, deps);
+  assert.equal(planResult.isError, true);
+
+  // 两种调用都走服务端计数，且被拒绝时一不调主模型、二不读 diff、三不写记录。
+  assert.deepEqual(planCalls, [{ kind: "decompose" }, { kind: "plan" }]);
+  assert.equal(calls.consults.length, 0);
+  assert.equal(calls.diffCalls, 0);
+  assert.equal(calls.waits.length, 0);
+  assert.equal(calls.plans.length, 0);
+  assert.equal(calls.failures.length, 0);
+});
+
+test("nextPlanCall 未超限时 plan 正常调用主模型", async () => {
+  const { deps, calls } = makeDeps({
+    overrides: {
+      nextPlanCall: () => ({ count: MAX_PRL_PLAN_CALLS, limit: MAX_PRL_PLAN_CALLS }),
+    },
+  });
+
+  const result = await runPrimaryConsult({ kind: "plan", plan: "上一版计划" }, deps);
+  assert.equal(result.isError, undefined);
+  assert.equal(calls.consults.length, 1);
+  assert.equal(calls.consults[0]!.kind, "plan");
+  assert.equal(calls.plans.length, 1);
+});
+
+test("评审调用不占用 decompose / plan 的调用预算", async () => {
+  let planCalls = 0;
+  const { deps } = makeDeps({
+    overrides: {
+      nextPlanCall: () => {
+        planCalls += 1;
+        return planCalls;
+      },
+    },
+  });
+
+  await runPrimaryConsult(
+    { kind: "review_unit", unitIndex: 1, unitTitle: "单元一" },
+    deps,
+  );
+  await runPrimaryConsult({ kind: "review_integration" }, deps);
+  assert.equal(planCalls, 0);
+});
+
 test("decompose 带前后说明时仍记住单元文件", async () => {
   const decomposition = JSON.stringify([
     { index: 1, title: "改造校验", files: ["src/a.ts"] },
@@ -1560,7 +1628,7 @@ test("planConsultGateError：只放行 plan", () => {
   );
 });
 
-test("prlConsultSystemPrompt：ser 用专用拆解提示，plan 用计划提示，评审不受 skill 影响", () => {
+test("prlConsultSystemPrompt：ser 用专用拆解/评审提示，plan 用计划提示", () => {
   assert.equal(prlConsultSystemPrompt("decompose", "ser"), SER_DECOMPOSE_SYSTEM_PROMPT);
   assert.notEqual(SER_DECOMPOSE_SYSTEM_PROMPT, PRL_DECOMPOSE_SYSTEM_PROMPT);
   assert.equal(prlConsultSystemPrompt("decompose", "prl"), PRL_DECOMPOSE_SYSTEM_PROMPT);
@@ -1568,7 +1636,14 @@ test("prlConsultSystemPrompt：ser 用专用拆解提示，plan 用计划提示�
   assert.equal(prlConsultSystemPrompt("decompose"), PRL_DECOMPOSE_SYSTEM_PROMPT);
   assert.equal(prlConsultSystemPrompt("plan"), PLAN_SYSTEM_PROMPT);
   assert.equal(prlConsultSystemPrompt("plan", "ser"), PLAN_SYSTEM_PROMPT);
-  assert.equal(prlConsultSystemPrompt("review_unit", "ser"), PRL_REVIEW_SYSTEM_PROMPT);
+  assert.equal(prlConsultSystemPrompt("review_unit", "prl"), PRL_REVIEW_SYSTEM_PROMPT);
+  assert.equal(prlConsultSystemPrompt("review_unit"), PRL_REVIEW_SYSTEM_PROMPT);
+  assert.equal(prlConsultSystemPrompt("review_unit", "ser"), SER_REVIEW_SYSTEM_PROMPT);
+  // ser 串行流程允许前后单元改同一文件，评审提示要说明累计 diff 里包含
+  // 前置已完成单元在同一文件上的改动，不能判成越界。
+  assert.ok(SER_REVIEW_SYSTEM_PROMPT.includes("前置已完成单元"));
+  assert.ok(SER_REVIEW_SYSTEM_PROMPT.includes("累计改动"));
+  assert.ok(!PRL_REVIEW_SYSTEM_PROMPT.includes("前置已完成单元"));
   assert.equal(
     prlConsultSystemPrompt("review_integration", "plan"),
     PRL_INTEGRATION_SYSTEM_PROMPT,
@@ -1629,19 +1704,28 @@ test("prlConsultPrompt plan 拼装需求、简报、上一版计划和阻塞项"
   assert.ok(!truncated.includes(marker));
 });
 
-test("runPrimaryConsult plan：不读 diff、不计数、不解析判定，记录计划", async () => {
+test("runPrimaryConsult plan：不读 diff、不解析判定，记录计划和服务端轮次", async () => {
   let roundCalls = 0;
+  let planRoundCalls = 0;
+  const beginKinds: string[] = [];
   const released: string[] = [];
   const { deps, calls } = makeDeps({
     request: "用户原始请求",
     consultText: "计划正文内容",
     usage: PASS_USAGE,
     overrides: {
-      beginPlan: () => "plan-token",
+      beginPlan: (kind) => {
+        beginKinds.push(kind);
+        return "plan-token";
+      },
       releasePlanToken: (token) => released.push(token),
       nextReviewRound: () => {
         roundCalls += 1;
         return 1;
+      },
+      nextPlanRound: () => {
+        planRoundCalls += 1;
+        return { round: 2, limit: MAX_PLAN_ROUNDS };
       },
     },
   });
@@ -1661,10 +1745,14 @@ test("runPrimaryConsult plan：不读 diff、不计数、不解析判定，记�
 
   assert.equal(result.isError, undefined);
   assert.equal(calls.diffCalls, 0);
+  // plan 不消耗评审轮次，但要走独立的计划轮次（首稿 + 修订）。
   assert.equal(roundCalls, 0);
+  assert.equal(planRoundCalls, 1);
+  assert.deepEqual(beginKinds, ["plan"]);
   assert.equal(calls.consults.length, 1);
   assert.equal(calls.consults[0]!.kind, "plan");
   assert.equal(calls.consults[0]!.systemPrompt, PLAN_SYSTEM_PROMPT);
+  // plan 的轮次只用于服务端上限，不拼进提示里的【审核轮次】。
   assert.equal(calls.consults[0]!.round, undefined);
   assert.equal(calls.consults[0]!.unitIndex, undefined);
   assert.equal(calls.consults[0]!.unitTitle, undefined);
@@ -1677,12 +1765,46 @@ test("runPrimaryConsult plan：不读 diff、不计数、不解析判定，记�
   assert.ok(calls.plans[0]!.text.includes("计划正文内容"));
   assert.deepEqual(calls.plans[0]!.usage, PASS_USAGE);
   assert.equal(calls.plans[0]!.token, "plan-token");
+  assert.equal(calls.plans[0]!.round, 2);
   assert.equal(calls.reviews.length, 0);
   assert.equal(calls.failures.length, 0);
   assert.ok(result.text.startsWith(prlConsultHeader({ kind: "plan", request: "" })));
   assert.ok(result.text.includes("计划正文内容"));
   assert.ok(!result.text.includes("【判定】"));
   assert.deepEqual(released, ["plan-token"]);
+});
+
+test("nextPlanRound：plan 超过首稿+5 轮修订时在调主模型前拒绝", async () => {
+  let planRoundCalls = 0;
+  const released: string[] = [];
+  const { deps, calls } = makeDeps({
+    consultText: "计划正文",
+    overrides: {
+      beginPlan: () => "plan-token",
+      releasePlanToken: (token) => released.push(token),
+      nextPlanRound: () => {
+        planRoundCalls += 1;
+        return { round: planRoundCalls, limit: MAX_PLAN_ROUNDS };
+      },
+    },
+  });
+
+  // 首稿 + 5 轮修订共 6 次都放行。
+  for (let expected = 1; expected <= MAX_PLAN_ROUNDS; expected += 1) {
+    const result = await runPrimaryConsult({ kind: "plan" }, deps);
+    assert.equal(result.isError, undefined);
+    assert.equal(calls.plans.at(-1)!.round, expected);
+  }
+  const rejected = await runPrimaryConsult({ kind: "plan" }, deps);
+  assert.equal(rejected.isError, true);
+  assert.match(rejected.text, /最多 6 次/);
+  assert.match(rejected.text, /第 7 次/);
+  // 第 7 次在调用主模型之前就被拦住，不记录计划。
+  assert.equal(calls.consults.length, MAX_PLAN_ROUNDS);
+  assert.equal(calls.plans.length, MAX_PLAN_ROUNDS);
+  assert.equal(planRoundCalls, MAX_PLAN_ROUNDS + 1);
+  // 每次调用的 plan 令牌都在 finally 释放。
+  assert.equal(released.length, MAX_PLAN_ROUNDS + 1);
 });
 
 test("runPrimaryConsult plan 空返回：按计划失败记录并带 plan 令牌", async () => {

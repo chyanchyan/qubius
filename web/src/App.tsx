@@ -40,6 +40,9 @@ import {
   effortOptionLabel,
   formatMessageFullTime,
 } from "./format";
+import { ApplyDiffPanel } from "./components/ApplyDiffPanel";
+/* 组件本身保持无副作用，便于用 react-dom/server 静态渲染测试；样式在这里随应用加载。 */
+import "./components/ApplyDiffPanel.css";
 import { Approval } from "./components/Approval";
 import { BatchWatchPanel } from "./components/BatchWatchPanel";
 import { BranchBadge } from "./components/BranchBadge";
@@ -65,7 +68,12 @@ import { getBatchWatches, type BatchWatch } from "./api-batch-watch";
 import { activeWatchCount, isWatchInBoard } from "./batch-watch";
 import { startDiscussion } from "./api-discussion";
 import { AccessModeIcon, FontSizeIcon, MoreIcon, RefreshIcon } from "./header-icons";
-import { getMergeStatus, type MergeStatus } from "./api-git";
+import {
+  getMergeStatus,
+  getSessionLanding,
+  type MergeStatus,
+  type SessionLandingStatus,
+} from "./api-git";
 import { branchLampState, type BranchLamp } from "./branch-state";
 import { isActivePhase } from "./project-activity";
 import { patchSession } from "./api-sessions";
@@ -1572,6 +1580,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   const [sweeping, setSweeping] = useState(false);
   const [showSchedules, setShowSchedules] = useState(false);
   const [showBatchWatch, setShowBatchWatch] = useState(false);
+  const [showApplyDiff, setShowApplyDiff] = useState(false);
   /* 监听任务由项目页统一轮询：整合面板和列表条目共用同一份数据。 */
   const [batchWatches, setBatchWatches] = useState<BatchWatch[] | null>(null);
   const [batchWatchError, setBatchWatchError] = useState("");
@@ -1601,6 +1610,13 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
             : "监听任务已创建，正在脚本监听所选会话",
     );
   }, []);
+  /* 应用 diff 成功：收起面板，把新会话并入列表并跳到详情。 */
+  const onApplyDiffCreated = useCallback((session: Session) => {
+    sseTouchedAt.current.set(session.id, Date.now());
+    setSessions((current) => upsertSession(current, windowSessionSnapshot(session)));
+    setShowApplyDiff(false);
+    go(`/sessions/${session.id}`);
+  }, [go]);
   const archiveSeq = useRef(0);
 
   const refreshArchive = useCallback(async () => {
@@ -2714,6 +2730,15 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
       label: showSchedules ? "收起定时任务" : "定时任务",
       onSelect: () => setShowSchedules((value) => !value),
     },
+    ...(project?.git
+      ? [
+          {
+            id: "apply-diff",
+            label: showApplyDiff ? "收起应用diff" : "应用diff",
+            onSelect: () => setShowApplyDiff((value) => !value),
+          },
+        ]
+      : []),
   ];
 
   /* 真实会话、「创建中」占位行和监听任务一起排序：置顶优先，其余按创建时间倒序。 */
@@ -2932,6 +2957,16 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         >
           {showSchedules ? "收起定时任务" : "定时任务"}
         </button>
+        {project?.git && (
+          <button
+            className="text-btn panel-toggle"
+            aria-expanded={showApplyDiff}
+            data-tooltip="创建新会话和 worktree，把粘贴的 diff 应用到工作区"
+            onClick={() => setShowApplyDiff((value) => !value)}
+          >
+            {showApplyDiff ? "收起应用diff" : "应用diff"}
+          </button>
+        )}
       </div>
       {showBatchWatch && (
         <BatchWatchPanel
@@ -2952,6 +2987,17 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         />
       )}
       {showSchedules && <SchedulesPanel projectId={projectId} go={go} />}
+      {showApplyDiff && project?.git && (
+        <ApplyDiffPanel
+          projectId={projectId}
+          providers={settings?.providers?.filter((item) => !isTextOnlyProviderKind(item.kind)) ?? []}
+          defaultProviderId={providerId}
+          defaultModel={model}
+          defaultEffort={effort}
+          go={go}
+          onCreated={onApplyDiffCreated}
+        />
+      )}
       {selectMode && (
         <div className="archive-bar select-bar">
           <span className="archive-path">已选 {selectedIds.size} 个</span>
@@ -3196,6 +3242,8 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
   const [patch, setPatch] = useState("");
   const [diffLoaded, setDiffLoaded] = useState(false);
   const [diffLoading, setDiffLoading] = useState(false);
+  /* Diff 栏的落地状态胶囊（提交 / 合入 / 推送 / 部署）；读不到时保留上一次。 */
+  const [landing, setLanding] = useState<SessionLandingStatus | null>(null);
   const [error, setError] = useState("");
   const [settings, setSettings] = useState<Settings | null>(null);
   const [permission, setPermission] = useState<PermissionLevel | "">("");
@@ -3287,6 +3335,7 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
   const fallbackTimer = useRef(0);
   const reloadAbort = useRef<AbortController | null>(null);
   const diffAbort = useRef<AbortController | null>(null);
+  const landingAbort = useRef<AbortController | null>(null);
   /* Diff 行/Git 面板当前是否展开；展开时终态变化要按新 key 重拉 diff。 */
   const diffOpenRef = useRef(false);
   const showGitRef = useRef(false);
@@ -3583,6 +3632,42 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
     return () => observer.disconnect();
   }, [session?.id]);
 
+  /* 落地状态和 diff 分开拉取：胶囊要一直显示，不能等用户展开 Diff 才加载。
+     合入、推送、部署可能由其它会话或外部脚本完成，所以页面可见时按 20 秒轮询；
+     切会话立即清空旧值，避免先闪一帧上一个会话的胶囊。 */
+  const landingSeq = useRef(0);
+  const loadLanding = useCallback((id: string) => {
+    landingAbort.current?.abort();
+    const controller = new AbortController();
+    landingAbort.current = controller;
+    const seq = ++landingSeq.current;
+    void getSessionLanding(id, controller.signal)
+      .then((next) => {
+        if (controller.signal.aborted || seq !== landingSeq.current) return;
+        setLanding(next);
+      })
+      .catch(() => {
+        // 读不到状态不影响对话；保留上一次结果，下一轮轮询再试。
+      });
+  }, []);
+  /* Git 面板提交/推送后立刻刷新胶囊；稳定引用，避免 memo 的 GitPanel 跟着
+     流式输出重渲染。 */
+  const onGitChanged = useCallback(() => loadLanding(sessionId), [loadLanding, sessionId]);
+  useEffect(() => {
+    setLanding(null);
+    const tick = () => {
+      if (document.visibilityState === "visible") loadLanding(sessionId);
+    };
+    tick();
+    const timer = window.setInterval(tick, 20_000);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", tick);
+      landingAbort.current?.abort();
+    };
+  }, [sessionId, loadLanding]);
+
   /* diff 只在用户展开 Diff 行/Git 面板时按需加载，并按 id + updatedAt 缓存：
      进入会话和每轮完成都不再无条件拉取整个 patch。 */
   const diffSeq = useRef(0);
@@ -3683,7 +3768,9 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
     diffLoadedKey.current = "";
     setDiffLoaded(false);
     if (diffOpenRef.current || showGitRef.current) loadDiff(current.id, current.updatedAt);
-  }, [session?.updatedAt, session?.phase, loadDiff]);
+    // 一轮结束后 agent 可能刚提交/合入/推送/部署过，立即刷新胶囊。
+    loadLanding(current.id);
+  }, [session?.updatedAt, session?.phase, loadDiff, loadLanding]);
 
   function toggleGit() {
     const next = !showGit;
@@ -4371,7 +4458,14 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
         />
       </div>
       <ConnectionBanner status={connection} onRetry={reconnect} />
-      {showGit && <GitPanel sessionId={session.id} git={session.git} onError={setError} />}
+      {showGit && (
+        <GitPanel
+          sessionId={session.id}
+          git={session.git}
+          onError={setError}
+          onChanged={onGitChanged}
+        />
+      )}
       <div className="thread-wrap">
         <Thread
           session={session}
@@ -4458,6 +4552,11 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
       <WorkflowDock
         key={session.id + ":" + (session.workflow?.startedAt ?? "")}
         session={session}
+        /* cursor 执行模型没有 consult_primary，和后端的 executionKind 判断保持一致。 */
+        consultCapable={
+          settings?.providers.find((item) => item.id === session.executor?.providerId)?.kind
+            !== "cursor"
+        }
       />
       {/* 输入框上方的固定栈自上而下：工作流/子任务进度 → 当前改动 → 排队/其他。 */}
       {session.git !== false && (
@@ -4466,6 +4565,7 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
           patch={diffLoading ? "" : patch}
           cwd={session.cwd}
           sessionId={session.id}
+          landing={landing}
           loaded={diffLoaded}
           loading={diffLoading}
           onToggle={onDiffToggle}

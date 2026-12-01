@@ -3586,6 +3586,7 @@ test("ser 协作状态：坏数据/越界仍由恢复逻辑丢弃", async () => 
       rounds: { "review_unit:1": 2, "review_unit:0": 3, bogus: 1 },
       verdicts: { "1": "pass", "99": "pass", "0": "unknown", x: "pass", "2": "bogus" },
       allowance: { "review_unit:1": 3, "review_unit:99": 5, "review_unit:0": 2, bogus: 1 },
+      planCalls: 4,
       unitCount: 1,
       decomposed: true,
       request: { text: "做", extra: extras },
@@ -3599,6 +3600,7 @@ test("ser 协作状态：坏数据/越界仍由恢复逻辑丢弃", async () => 
       verdicts: { "1": "pass" },
       unitCount: 1,
       decomposed: true,
+      planCalls: 4,
       allowance: { "review_unit:1": 3 },
       request: {
         text: "做",

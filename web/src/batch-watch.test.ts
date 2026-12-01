@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   MAX_WATCH_SESSIONS,
+  WATCH_HISTORY_PAGE_SIZE,
   activeWatchCount,
   defaultWatchSessionIds,
   isWatchInBoard,
+  paginateWatches,
   summarizeActions,
   toggleWatchAction,
   watchCanEditTargets,
@@ -193,6 +195,40 @@ test("defaultWatchSessionIds 排除已在活跃监听任务里的会话", () => 
     makeSession("s3", "completed", { branch: dirty }),
   ], new Set([dirty]), excluded);
   assert.deepEqual(ids, ["s3"]);
+});
+
+test("paginateWatches 按页截取监听记录，越界页码收敛到有效范围", () => {
+  const watches = Array.from(
+    { length: 12 },
+    (_, index) => makeWatch({ id: `w${index}`, createdAt: `2026-01-01T00:${String(index).padStart(2, "0")}:00.000Z` }),
+  );
+
+  const first = paginateWatches(watches, 1);
+  assert.equal(first.page, 1);
+  assert.equal(first.pageCount, 3);
+  assert.equal(first.total, 12);
+  assert.deepEqual(first.items.map((item) => item.id), ["w0", "w1", "w2", "w3", "w4"]);
+
+  const second = paginateWatches(watches, 2);
+  assert.deepEqual(second.items.map((item) => item.id), ["w5", "w6", "w7", "w8", "w9"]);
+
+  const last = paginateWatches(watches, 3);
+  assert.equal(last.items.length, 2);
+
+  // 删除最后一页的记录后页码越界：显示最后一页，而不是空白页。
+  const clipped = paginateWatches(watches.slice(0, 10), 3);
+  assert.equal(clipped.page, 2);
+  assert.equal(clipped.pageCount, 2);
+  assert.deepEqual(clipped.items.map((item) => item.id), ["w5", "w6", "w7", "w8", "w9"]);
+
+  // 0、负数等非法页码回到第 1 页；空列表也保持稳定的 1/1。
+  assert.equal(paginateWatches(watches, 0).page, 1);
+  assert.equal(paginateWatches(watches, -3).page, 1);
+  const empty = paginateWatches([], 2);
+  assert.equal(empty.page, 1);
+  assert.equal(empty.pageCount, 1);
+  assert.deepEqual(empty.items, []);
+  assert.equal(WATCH_HISTORY_PAGE_SIZE, 5);
 });
 
 test("defaultWatchSessionIds 活跃会话优先并截断到服务端上限", () => {

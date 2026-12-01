@@ -1335,6 +1335,50 @@ test("合入状态接口返回基准分支、已合入分支和未提交改动",
   }
 });
 
+test("会话落地状态接口返回分支状态，无法判断的字段为 null", async () => {
+  type LandingBody = {
+    git: boolean;
+    branch: string | null;
+    base: string | null;
+    originBase: string | null;
+    dirty: boolean | null;
+    untouched: boolean | null;
+    merged: boolean | null;
+    pushed: boolean | null;
+    deployed: boolean | null;
+  };
+  const harness = await startHarness();
+  try {
+    const id = await createSession(harness, "p2", "做点事");
+    const landing = await call<LandingBody>(harness, "GET", `/api/sessions/${id}/landing`);
+    assert.equal(landing.status, 200);
+    assert.equal(landing.data.git, true);
+    assert.equal(landing.data.branch, `qubius/${id}`);
+    assert.ok(landing.data.base === "main" || landing.data.base === "master");
+    assert.equal(landing.data.dirty, false);
+    // 新会话还没有自己的提交，同时因为创建点就在基准分支上而算已合入。
+    assert.equal(landing.data.untouched, true);
+    assert.equal(landing.data.merged, true);
+    // 测试仓库没有 origin，推送状态未知而不是未推送。
+    assert.equal(landing.data.originBase, null);
+    assert.equal(landing.data.pushed, null);
+    // 测试进程没有 build.json，部署状态未知。
+    assert.equal(landing.data.deployed, null);
+
+    // 非 git 项目返回 git:false，前端据此不显示胶囊。
+    const plainId = await createSession(harness, "p1", "普通对话");
+    const plain = await call<LandingBody>(harness, "GET", `/api/sessions/${plainId}/landing`);
+    assert.equal(plain.status, 200);
+    assert.equal(plain.data.git, false);
+    assert.equal(plain.data.branch, null);
+
+    assert.equal((await call(harness, "POST", `/api/sessions/${id}/landing`, {})).status, 405);
+    assert.equal((await call(harness, "GET", "/api/sessions/not-an-id/landing")).status, 400);
+  } finally {
+    await harness.close();
+  }
+});
+
 test("Git 路由查看状态、提交，并在没有 origin 时拒绝推送", async () => {
   const harness = await startHarness();
   try {
@@ -1363,6 +1407,80 @@ test("Git 路由查看状态、提交，并在没有 origin 时拒绝推送", as
     const push = await call<{ error: string }>(harness, "POST", `/api/sessions/${id}/git`, { action: "push" });
     assert.equal(push.status, 400);
     assert.match(push.data.error, /origin/);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("应用 diff：先写 worktree 再建会话，首条消息带成功提示和文件概要", async () => {
+  const harness = await startHarness();
+  try {
+    // 非 git 项目没有可写的工作区。
+    const isolated = await call(harness, "POST", "/api/projects/p1/apply-diff", {
+      diff: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,2 @@\n hello\n+world\n",
+      providerId: "prov1",
+      model: "model-x",
+      effort: "high",
+    });
+    assert.equal(isolated.status, 400);
+
+    // 缺少 diff、GET 方法都拒绝，不创建会话/worktree。
+    const empty = await call(harness, "POST", "/api/projects/p2/apply-diff", {
+      providerId: "prov1",
+      model: "model-x",
+      effort: "high",
+    });
+    assert.equal(empty.status, 400);
+    const wrongMethod = await call(harness, "GET", "/api/projects/p2/apply-diff");
+    assert.equal(wrongMethod.status, 405);
+
+    // 补丁对不上工作区时整体失败，会话和 worktree 都不留下。
+    const bad = await call(harness, "POST", "/api/projects/p2/apply-diff", {
+      diff: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,2 @@\n 不存在的上下文\n+world\n",
+      providerId: "prov1",
+      model: "model-x",
+      effort: "high",
+    });
+    assert.equal(bad.status, 400);
+    assert.equal(harness.store.list("p2").length, 0);
+    const worktreeRoot = path.join(harness.dataDir, "worktrees", "p2");
+    assert.deepEqual(fs.existsSync(worktreeRoot) ? fs.readdirSync(worktreeRoot) : [], []);
+
+    const diff = [
+      "diff --git a/a.txt b/a.txt",
+      "--- a/a.txt",
+      "+++ b/a.txt",
+      "@@ -1 +1,2 @@",
+      " hello",
+      "+world",
+      "diff --git a/new.txt b/new.txt",
+      "new file mode 100644",
+      "--- /dev/null",
+      "+++ b/new.txt",
+      "@@ -0,0 +1 @@",
+      "+新文件",
+      "",
+    ].join("\n");
+    const created = await call<{ session: { id: string; title: string; cwd: string } }>(
+      harness,
+      "POST",
+      "/api/projects/p2/apply-diff",
+      { diff, providerId: "prov1", model: "model-x", effort: "high" },
+    );
+    assert.equal(created.status, 201);
+    const id = created.data.session.id;
+    assert.match(created.data.session.title, /应用 diff/);
+
+    const session = harness.store.get(id);
+    assert.ok(session);
+    const first = session.messages[0];
+    assert.equal(first?.role, "user");
+    assert.match(first?.text ?? "", /^应用diff成功/);
+    assert.match(first?.text ?? "", /修改文件概要/);
+    assert.match(first?.text ?? "", /a\.txt/);
+    assert.match(first?.text ?? "", /new\.txt/);
+    assert.equal(fs.readFileSync(path.join(session.cwd, "a.txt"), "utf8"), "hello\nworld\n");
+    assert.equal(fs.readFileSync(path.join(session.cwd, "new.txt"), "utf8"), "新文件\n");
   } finally {
     await harness.close();
   }

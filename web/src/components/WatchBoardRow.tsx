@@ -150,7 +150,10 @@ export const WatchBoardRow = memo(function WatchBoardRow({
               onSave={async (sessionIds) => {
                 await updateBatchWatchTargets(projectId, watch.id, sessionIds);
                 await onChanged();
+                /* 和创建后收起整合面板一致：保存成功即折叠整层详情，
+                   编辑表单随详情一起消失，列表回到紧凑状态。 */
                 setEditing(false);
+                setOpen(false);
               }}
               onCancel={() => setEditing(false)}
             />

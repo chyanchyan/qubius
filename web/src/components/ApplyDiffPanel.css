@@ -1,0 +1,51 @@
+.apply-diff {
+  display: flex;
+  flex-direction: column;
+  gap: calc(8px * var(--control-scale));
+  margin-top: calc(16px * var(--control-scale));
+  padding-top: calc(12px * var(--control-scale));
+  border-top: 1px solid var(--line);
+}
+
+.ad-head {
+  display: flex;
+  align-items: baseline;
+  gap: calc(8px * var(--control-scale));
+  flex-wrap: wrap;
+}
+
+.ad-form {
+  display: flex;
+  flex-direction: column;
+  gap: calc(8px * var(--control-scale));
+  padding: calc(8px * var(--control-scale));
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--elev);
+}
+
+.ad-form .field textarea,
+.ad-form .field select {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--input);
+  padding: calc(6px * var(--control-scale)) calc(8px * var(--control-scale));
+}
+
+/* diff 用等宽字体并保留原始空白；纵向可手动拉高。 */
+.ad-textarea {
+  resize: vertical;
+  min-height: calc(160px * var(--control-scale));
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--fs-12);
+  line-height: 1.4;
+  white-space: pre;
+  overflow: auto;
+}
+
+.ad-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: calc(8px * var(--control-scale));
+}

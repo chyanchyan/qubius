@@ -85,6 +85,8 @@ import {
 } from "./session-title.js";
 import {
   createPrimaryConsultServer,
+  MAX_PLAN_ROUNDS,
+  MAX_PRL_PLAN_CALLS,
   MAX_PRL_REVIEW_ROUNDS,
   planConsultGateError,
   planPrimaryCollabInstruction,
@@ -921,7 +923,13 @@ export class Runtime {
    */
   private prlPlanTokens = new Map<
     string,
-    { sessionId: string; startedAt: string; skill: ConsultWorkflowSkill }
+    {
+      sessionId: string;
+      startedAt: string;
+      skill: ConsultWorkflowSkill;
+      /** 令牌来自 decompose 还是 plan 调用；plan 轮次预留按 kind 统计在途调用。 */
+      kind: "decompose" | "plan";
+    }
   >();
   /**
    * 评审令牌 → 发起评审时的会话、startedAt、轮次键和 skill。nextReviewRound
@@ -3208,7 +3216,7 @@ export class Runtime {
         }
         return latestUserRequest(current.messages);
       },
-      beginPlan: () => {
+      beginPlan: (kind) => {
         const current = this.store.get(id);
         const workflow = current?.workflow;
         const consult = consultStateOf(workflow);
@@ -3219,6 +3227,7 @@ export class Runtime {
           sessionId: id,
           startedAt: workflow.startedAt,
           skill: consult.skill,
+          kind,
         });
         return token;
       },
@@ -3372,8 +3381,55 @@ export class Runtime {
         });
         return { round: next, token, limit };
       },
+      nextPlanRound: () => {
+        const current = this.store.get(id);
+        const consult = current?.workflow ? consultStateByName(current.workflow) : undefined;
+        // 只有 plan 工作流需要计划轮次；其它 skill 不调用这个上限。
+        if (!current?.workflow || !consult || consult.skill !== "plan") return undefined;
+        const state = consult.state;
+        const used = state.rounds?.plan ?? 0;
+        // 并行/重叠的 plan 调用各持有 beginPlan 令牌；预留数要算上在途调用，
+        // 本次令牌已由 beginPlan 发出，所以 pending 至少为 1。
+        let pending = 0;
+        for (const snapshot of this.prlPlanTokens.values()) {
+          if (
+            snapshot.sessionId === id
+            && snapshot.startedAt === current.workflow.startedAt
+            && snapshot.skill === consult.skill
+            && snapshot.kind === "plan"
+          ) {
+            pending += 1;
+          }
+        }
+        return { round: used + Math.max(1, pending), limit: MAX_PLAN_ROUNDS };
+      },
       releaseToken: (token) => {
         this.prlReviewTokens.delete(token);
+      },
+      nextPlanCall: () => {
+        const current = this.store.get(id);
+        // 与 nextReviewRound 一样按 skill 读状态，不看 endedAt：runPrimaryConsult
+        // 的 active() 门禁已经拦下工作流结束后的调用。
+        const consult = current?.workflow
+          ? consultStateByName(current.workflow)
+          : undefined;
+        if (!current?.workflow || !consult) {
+          // 没有工作流计数无从谈起；返回超限值让调用方按错误处理。
+          return { count: MAX_PRL_PLAN_CALLS + 1, limit: MAX_PRL_PLAN_CALLS };
+        }
+        const state = consult.state;
+        // 已到上限的重复调用不再递增落盘，避免异常循环把计数无限写大。
+        if ((state.planCalls ?? 0) >= MAX_PRL_PLAN_CALLS) {
+          return { count: MAX_PRL_PLAN_CALLS + 1, limit: MAX_PRL_PLAN_CALLS };
+        }
+        // 计数立即落盘：主模型失败/中止也要计入，重试不能重新获得预算。
+        // 这里到 patchWorkflow 之间没有 await，并发调用不会读到同一个旧值。
+        const count = (state.planCalls ?? 0) + 1;
+        this.store.patchWorkflow(id, consultStatePatch(consult.skill, {
+          ...state,
+          planCalls: count,
+        }));
+        return { count, limit: MAX_PRL_PLAN_CALLS };
       },
       beginWait: (input) => {
         const wait: PrimaryConsultWait = {
@@ -3468,7 +3524,7 @@ export class Runtime {
         }
         return result;
       },
-      recordPlan: ({ text, usage, token }) => {
+      recordPlan: ({ text, usage, token, round }) => {
         // 先消费令牌：即使这次结果已失效，也要把它从表里清掉。
         const plan = this.checkPrlPlanToken(id, token, true);
         if (!plan.valid) return;
@@ -3484,6 +3540,18 @@ export class Runtime {
           && plan.startedAt !== current.workflow.startedAt
         ) {
           return;
+        }
+        // plan 轮次只在成功记录时提交：首稿 + 修订共用 rounds.plan，失败/中止
+        // 时令牌释放、轮次不落盘，不会因为一次网络错误永久吃掉一次修订预算。
+        if (round !== undefined && consult.skill === "plan") {
+          const state = consult.state;
+          this.store.patchWorkflow(id, consultStatePatch("plan", {
+            ...state,
+            rounds: {
+              ...(state.rounds ?? {}),
+              plan: Math.max(state.rounds?.plan ?? 0, round),
+            },
+          }));
         }
         this.store.appendPlanMessage(id, {
           text,

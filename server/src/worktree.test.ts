@@ -18,6 +18,7 @@ import {
   normalizeReviewPaths,
   redactGitCredentials,
   removeWorktree,
+  sessionLandingStatus,
   untrackedText,
 } from "./worktree.js";
 
@@ -546,6 +547,97 @@ test("dirtySessionBranches 报告有未提交改动的会话分支", async () =>
       ]),
       [branch],
     );
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("sessionLandingStatus 依次报告提交、合入、推送和部署", async () => {
+  const { base, work } = setupRepo();
+  try {
+    git(work, "push", "-q", "-u", "origin", "main");
+    const branch = `qubius/${randomUUID()}`;
+    git(work, "checkout", "-q", "-b", branch);
+    fs.writeFileSync(path.join(work, "landing.txt"), "landing\n");
+    git(work, "add", "-A");
+    git(work, "commit", "-qm", "landing");
+
+    let status = await sessionLandingStatus({ projectPath: work, cwd: work, branch });
+    assert.equal(status.base, "main");
+    assert.equal(status.originBase, "origin/main");
+    assert.equal(status.dirty, false);
+    assert.equal(status.untouched, false);
+    assert.equal(status.merged, false);
+    assert.equal(status.pushed, false);
+    // 没有构建信息时不猜测部署状态。
+    assert.equal(status.deployed, null);
+
+    // 未提交改动只影响「提交」那一步，不会篡改分支的合入/推送状态。
+    fs.writeFileSync(path.join(work, "landing.txt"), "landing2\n");
+    status = await sessionLandingStatus({ projectPath: work, cwd: work, branch });
+    assert.equal(status.dirty, true);
+    assert.equal(status.merged, false);
+    git(work, "checkout", "--", "landing.txt");
+
+    git(work, "checkout", "-q", "main");
+    git(work, "merge", "-q", "--ff-only", branch);
+    status = await sessionLandingStatus({ projectPath: work, cwd: work, branch });
+    assert.equal(status.merged, true);
+    assert.equal(status.pushed, false);
+
+    git(work, "push", "-q", "origin", "main");
+    const mainSha = git(work, "rev-parse", "main");
+    status = await sessionLandingStatus({
+      projectPath: work,
+      cwd: work,
+      branch,
+      deployedHead: mainSha,
+    });
+    assert.equal(status.pushed, true);
+    assert.equal(status.deployed, true);
+    assert.equal(status.deployedHead, mainSha);
+
+    // 本地 main 被回退 / 还没 fetch 时，远端 main 已包含分支仍算合入，
+    // 不会出现「未合入 + 已推送」的矛盾状态。
+    git(work, "reset", "-q", "--hard", "HEAD~1");
+    status = await sessionLandingStatus({ projectPath: work, cwd: work, branch });
+    assert.equal(status.pushed, true);
+    assert.equal(status.merged, true);
+
+    // 构建提交不在当前仓库里（例如别的项目）时保持未知，不误报未部署。
+    status = await sessionLandingStatus({
+      projectPath: work,
+      cwd: work,
+      branch,
+      deployedHead: "0".repeat(40),
+    });
+    assert.equal(status.deployed, null);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("sessionLandingStatus 区分从未改动的分支和无法判断的状态", async () => {
+  const { base, work } = setupRepo();
+  try {
+    const branch = `qubius/${randomUUID()}`;
+    git(work, "checkout", "-q", "-b", branch);
+    const status = await sessionLandingStatus({ projectPath: work, cwd: work, branch });
+    assert.equal(status.dirty, false);
+    assert.equal(status.untouched, true);
+    assert.equal(status.merged, true);
+    // 仓库没有 origin/main，推送状态未知而不是未推送。
+    assert.equal(status.originBase, null);
+    assert.equal(status.pushed, null);
+
+    // 不存在的分支不抛错，字段保持 null。
+    const missing = await sessionLandingStatus({
+      projectPath: work,
+      cwd: work,
+      branch: `qubius/${randomUUID()}`,
+    });
+    assert.equal(missing.untouched, null);
+    assert.equal(missing.merged, null);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }

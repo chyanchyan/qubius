@@ -108,7 +108,7 @@ export const PLAN_SYSTEM_PROMPT = [
 ].join("\n");
 
 /** 单元评审：独立评审者，只依据需求、单元契约和真实 diff。 */
-export const PRL_REVIEW_SYSTEM_PROMPT = [
+const REVIEW_SYSTEM_LINES = [
   "你是本次 prl / ser 工作流的独立评审者（主模型），只负责评审一个工作单元的改动。",
   "- 你的依据只有：用户原始需求、该单元契约、服务端提供的真实 git diff。",
   "- 不要相信开发者的自述或摘要；以 diff 中的实际改动为准。",
@@ -121,6 +121,17 @@ export const PRL_REVIEW_SYSTEM_PROMPT = [
   "- 最后一行必须单独输出以下两种之一，不能缺省：",
   "结论：PASS",
   "结论：CHANGES_REQUESTED",
+];
+export const PRL_REVIEW_SYSTEM_PROMPT = REVIEW_SYSTEM_LINES.join("\n");
+
+/**
+ * ser 的单元评审：串行流程允许前后单元按顺序改同一文件，diff 以工作流起点为
+ * 基线是累计改动，需要说明前置单元已通过的改动不算越界。
+ */
+export const SER_REVIEW_SYSTEM_PROMPT = [
+  ...REVIEW_SYSTEM_LINES.slice(0, 6),
+  "- ser 是串行流程：diff 以工作流起点为基线，是累计改动，可能包含前置已完成单元在同一文件上的改动；只评审当前单元契约对应的改动，不要把前置单元已通过的改动判成越界。",
+  ...REVIEW_SYSTEM_LINES.slice(6),
 ].join("\n");
 
 /** 集成评审：审查全部单元合并后的整体 diff。 */
@@ -145,7 +156,9 @@ export function prlConsultSystemPrompt(
   if (kind === "decompose") {
     return skill === "ser" ? SER_DECOMPOSE_SYSTEM_PROMPT : PRL_DECOMPOSE_SYSTEM_PROMPT;
   }
-  if (kind === "review_unit") return PRL_REVIEW_SYSTEM_PROMPT;
+  if (kind === "review_unit") {
+    return skill === "ser" ? SER_REVIEW_SYSTEM_PROMPT : PRL_REVIEW_SYSTEM_PROMPT;
+  }
   return PRL_INTEGRATION_SYSTEM_PROMPT;
 }
 
@@ -160,6 +173,17 @@ const FILES_MAX = 100;
 const FILES_TEXT_MAX = 2_000;
 /** 单元评审最多 5 轮，避免主模型反复 CHANGES 时无限复审。 */
 export const MAX_PRL_REVIEW_ROUNDS = 5;
+/**
+ * 同一轮工作流内 decompose / plan 的服务端硬上限。
+ *
+ * plan 的「最多 5 轮修订」目前只靠提示词约束；执行模型若陷入异常循环（例如
+ * 被探索到的外部内容间接注入）反复调用主模型，会持续产生 API 费用。这个上限
+ * 比正常用法宽松（初始计划 + 5 轮修订 = 6 次，prl/ser 正常也只需 1 次拆解），
+ * 只做兜底。
+ */
+export const MAX_PRL_PLAN_CALLS = 10;
+/** plan 计划调用上限：首稿 1 次 + 最多 5 轮修订，共 6 次。 */
+export const MAX_PLAN_ROUNDS = 6;
 
 /** 把主模型的输入拼成带中文标题的正文；只拼接存在的字段，长度用 capMessageText 限制。 */
 export function prlConsultPrompt(input: PrlConsultInput): string {
@@ -657,6 +681,16 @@ export interface PrimaryConsultDeps {
    * 轮次只在拿到有效评审结果后由 recordReview 提交，释放令牌即回退预留。
    */
   releaseToken?: (token: string) => void;
+  /**
+   * 记录并返回本轮工作流内第几次 decompose / plan 调用（从 1 开始）。
+   * 与 nextReviewRound 不同，这里没有「预留-提交」机制：计数在调用主模型前
+   * 提交，失败/中止也计入，避免异常循环借失败重试绕过硬上限。返回
+   * `{ count, limit? }`，limit 缺省时用 MAX_PRL_PLAN_CALLS。
+   * 没有注入时不做上限检查，保持旧调用方可用。
+   */
+  nextPlanCall?: (input: {
+    kind: "decompose" | "plan";
+  }) => number | { count: number; limit?: number };
   /** 调用主模型（纯文本）；返回值可能带真实 usage。 */
   consult: (input: {
     kind: PrlConsultKind;
@@ -670,14 +704,27 @@ export interface PrimaryConsultDeps {
     round?: number;
   }) => Promise<{ text: string; usage?: TokenUsage }>;
   /**
-   * decompose 调用开始时取一个 plan 令牌。它与 review 令牌一样绑定发起时的
+   * decompose / plan 调用开始时取一个 plan 令牌。它与 review 令牌一样绑定发起时的
    * 工作流 startedAt，会原样透传给 rememberUnits / recordPlan，供运行时丢弃
    * 晚到或与其它 decompose 重叠的结果。没有注入时保持旧行为。
    */
-  beginPlan?: () => string | undefined;
+  beginPlan?: (kind: "decompose" | "plan") => string | undefined;
   /** 释放 beginPlan 发出的令牌；失败/空返回/中止时由 runPrimaryConsult 在 finally 清理。 */
   releasePlanToken?: (token: string) => void;
-  recordPlan: (input: { text: string; usage?: TokenUsage; token?: string }) => void;
+  /**
+   * plan 的服务端调用次数：首稿 + 修订共用一个计数，键为本轮 plan 状态的
+   * `rounds.plan`。与评审轮次一样只预留不落盘，recordPlan 成功记录后才提交；
+   * 失败/中止时 beginPlan 令牌被释放，预留随之回退。
+   * 返回 `{ round, limit }`；没有注入时不做上限（单测/旧调用方）。
+   */
+  nextPlanRound?: () => number | { round: number; limit?: number } | undefined;
+  recordPlan: (input: {
+    text: string;
+    usage?: TokenUsage;
+    token?: string;
+    /** plan 的服务端轮次；成功记录时提交，失败/中止不占用。 */
+    round?: number;
+  }) => void;
   recordReview: (input: {
     text: string;
     toolName: string;
@@ -891,10 +938,10 @@ export async function runPrimaryConsult(
         };
       }
       // 在真正进入 decompose 时取令牌；参数校验失败不占用令牌。
-      planToken = deps.beginPlan?.();
+      planToken = deps.beginPlan?.("decompose");
     } else if (args.kind === "plan") {
       // 探索失败也允许仅凭需求制定计划，不强制 context 非空；与 decompose 一样取令牌。
-      planToken = deps.beginPlan?.();
+      planToken = deps.beginPlan?.("plan");
     } else if (args.kind === "review_unit") {
       if (
         typeof args.unitIndex !== "number" ||
@@ -930,6 +977,24 @@ export async function runPrimaryConsult(
     const gateError = deps.gate?.(args);
     if (gateError) return { text: gateError, isError: true };
 
+    // decompose / plan 不消耗评审轮次，但同样有服务端硬上限：plan 的「最多 5 轮
+    // 修订」只靠提示词约束，异常循环（例如探索外部代码时被间接注入）会反复调用
+    // 主模型烧额度。计数在调用主模型前提交，失败/中止也计入，不能靠重试绕过。
+    if (args.kind === "decompose" || args.kind === "plan") {
+      const planInfo = deps.nextPlanCall?.({ kind: args.kind });
+      const planCount = typeof planInfo === "number" ? planInfo : planInfo?.count;
+      const planLimit =
+        (typeof planInfo === "object" && planInfo?.limit !== undefined
+          ? planInfo.limit
+          : undefined) ?? MAX_PRL_PLAN_CALLS;
+      if (planCount !== undefined && planCount > planLimit) {
+        return {
+          text: `consult_primary 参数错误：本轮工作流最多调用 ${planLimit} 次主模型做拆解或计划（服务端已记录本次是第 ${planCount} 次）。请停止继续调用，在最终报告里说明当前计划或未能完成的部分。`,
+          isError: true,
+        };
+      }
+    }
+
     // 真实轮次由服务端记录：模型可能漏传 round 或每轮都传 1，不能拿自报值做上限。
     // decompose / plan 不消耗评审轮次；没有注入该 deps 时回退到 args.round ?? 1。
     const roundInfo =
@@ -953,6 +1018,23 @@ export async function runPrimaryConsult(
       if (reviewToken !== undefined) deps.releaseToken?.(reviewToken);
       return {
         text: `consult_primary 参数错误：评审最多 ${roundLimit} 轮，服务端已记录本次是第 ${serverRound} 轮。请停止复审，在最终报告里说明仍未解决的问题。`,
+        isError: true,
+      };
+    }
+
+    // plan 与评审一样有服务端上限：首稿 1 次 + 最多 5 轮修订，共 6 次。
+    // 轮次只预留不落盘，recordPlan 成功记录后才提交；失败/中止时 beginPlan
+    // 令牌在 finally 释放，预留随之回退。
+    const planRoundInfo = args.kind === "plan" ? deps.nextPlanRound?.() : undefined;
+    const planRound =
+      typeof planRoundInfo === "number" ? planRoundInfo : planRoundInfo?.round;
+    const planRoundLimit =
+      (typeof planRoundInfo === "object" && planRoundInfo?.limit !== undefined
+        ? planRoundInfo.limit
+        : undefined) ?? MAX_PLAN_ROUNDS;
+    if (planRound !== undefined && planRound > planRoundLimit) {
+      return {
+        text: `consult_primary 参数错误：计划最多 ${planRoundLimit} 次（首稿 1 次 + ${planRoundLimit - 1} 轮修订），服务端已记录本次是第 ${planRound} 次。请停止修改计划，在最终报告里说明仍未解决的问题。`,
         isError: true,
       };
     }
@@ -1086,11 +1168,13 @@ export async function runPrimaryConsult(
         ...(planToken !== undefined ? { token: planToken } : {}),
       });
     } else if (args.kind === "plan") {
-      // plan 结果走 recordPlan 记录，不解析单元、不产生评审记录。
+      // plan 结果走 recordPlan 记录，不解析单元、不产生评审记录；服务端轮次
+      // 随成功记录一起提交（首稿也占一次）。
       deps.recordPlan({
         text: planText,
         ...(usage ? { usage } : {}),
         ...(planToken !== undefined ? { token: planToken } : {}),
+        ...(planRound !== undefined ? { round: planRound } : {}),
       });
     } else {
       const toolName =
@@ -1157,7 +1241,7 @@ export function createPrimaryConsultServer(
     "prl / ser：用 decompose 拆解（context=执行模型整理的代码探索简报），用 review_unit 评审单个单元，用 review_integration 做集成评审。",
     "review_unit 传 unitIndex / unitTitle / contract，并把拆解结果里该单元的 files 原样传进来；服务端只读这些文件路径的 diff。多个单元都开发完时，可以在同一条消息里并行调用多次 review_unit。",
     "review_unit / review_integration 不需要传 diff，服务端会读取真实 git diff；context 用于非 git 工作区的改动摘要或额外说明。",
-    'plan：用 consult_primary(kind="plan") 制定或修订开发计划（context=代码探索简报，plan=上一版计划，issues=上一轮阻塞项）。',
+    'plan：用 consult_primary(kind="plan") 制定或修订开发计划（context=代码探索简报，plan=上一版计划，issues=上一轮阻塞项）；服务端限制首稿 1 次 + 最多 5 轮修订。',
   ].join("\n");
 
   return createSdkMcpServer({
@@ -1267,7 +1351,7 @@ export function planPrimaryCollabInstruction(planner: {
     "本流程用主模型参与计划制定，替换 plan skill 里对应的步骤：",
     "1. 先只读探索代码，整理「代码现状简报」；全程不改文件。",
     '2. 计划改为调用 consult_primary（kind="plan"，context=简报）；以返回结果为唯一计划，不要自己另写，也不要启动制定计划的子 agent；结果记为「主模型计划」。',
-    "3. 启动一个只读评审子 agent（[wf:plan:1/1:review]），输入原始需求 + 计划全文；有阻塞项时，用 consult_primary（kind=\"plan\"，context=简报，plan=上一版计划全文，issues=阻塞项）修订，再让同一个评审 agent 复审；最多 5 轮。",
+    "3. 启动一个只读评审子 agent（[wf:plan:1/1:review]），输入原始需求 + 计划全文；有阻塞项时，用 consult_primary（kind=\"plan\"，context=简报，plan=上一版计划全文，issues=阻塞项）修订，再让同一个评审 agent 复审；最多 5 轮修订（含首稿共 6 次，服务端会拒绝超出的调用）。",
     "4. 不提交、不推送、不部署；最终回复给出完整计划、评审轮数和结论。",
   ].join("\n");
 }

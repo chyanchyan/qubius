@@ -3124,7 +3124,8 @@ export const MAX_PRL_UNITS = 100;
 const MAX_PRL_ALLOWANCE = 100;
 /** 持久化的同轮插话最多保留多少条，防止状态文件被无限追加撑大。 */
 const MAX_PRL_REQUEST_EXTRA = 32;
-const PRL_ROUND_KEY_RE = /^(?:review_integration|review_unit:[1-9][0-9]*)$/;
+/** consult 轮次键：unit / 集成评审，以及 plan 的首稿+修订次数。 */
+const PRL_ROUND_KEY_RE = /^(?:plan|review_integration|review_unit:[1-9][0-9]*)$/;
 const PRL_UNIT_KEY_RE = /^[1-9][0-9]*$/;
 const PRL_VERDICTS = new Set(["pass", "changes", "unknown"]);
 
@@ -3195,6 +3196,14 @@ function recoverPrlWorkflow(value: unknown): PrlWorkflowState | undefined {
     }
   }
   const decomposed = typeof record.decomposed === "boolean" ? record.decomposed : undefined;
+  // decompose / plan 的主模型调用次数：正整数值才认，和 rounds 一样不在这里
+  // 裁到上限（超限状态要继续生效，避免重载后重新获得调用预算）。
+  const planCalls =
+    typeof record.planCalls === "number"
+    && Number.isInteger(record.planCalls)
+    && record.planCalls >= 1
+      ? record.planCalls
+      : undefined;
   const allowance: Record<string, number> = {};
   if (record.allowance && typeof record.allowance === "object" && !Array.isArray(record.allowance)) {
     for (const [key, raw] of Object.entries(record.allowance as Record<string, unknown>)) {
@@ -3240,6 +3249,7 @@ function recoverPrlWorkflow(value: unknown): PrlWorkflowState | undefined {
     && stale.length === 0
     && unitCount === undefined
     && decomposed === undefined
+    && planCalls === undefined
     && Object.keys(allowance).length === 0
     && request === undefined
   ) {
@@ -3252,6 +3262,7 @@ function recoverPrlWorkflow(value: unknown): PrlWorkflowState | undefined {
   if (stale.length > 0) prl.stale = stale;
   if (unitCount !== undefined) prl.unitCount = unitCount;
   if (decomposed !== undefined) prl.decomposed = decomposed;
+  if (planCalls !== undefined) prl.planCalls = planCalls;
   if (Object.keys(allowance).length > 0) prl.allowance = allowance;
   if (request !== undefined) prl.request = request;
   return prl;

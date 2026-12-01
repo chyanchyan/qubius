@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState, type FormEvent } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { EFFORTS, PHASE_LABEL, type Effort, type Provider, type Session } from "../api";
 import {
   cancelBatchWatch,
@@ -15,10 +15,12 @@ import {
   MERGE_MODE_LABEL,
   WATCH_STATUS_LABEL,
   defaultWatchSessionIds,
+  paginateWatches,
   summarizeActions,
   toggleWatchAction,
   watchCanEditTargets,
   watchTargetSessionIds,
+  watchTitle,
 } from "../batch-watch";
 import { effortLabel, effortOptionLabel, formatMessageFullTime, formatRelativeTime } from "../format";
 import { Notice, useDialogs } from "../ui";
@@ -111,12 +113,23 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
     baseBranch: "main",
   });
   const [extraPrompt, setExtraPrompt] = useState("");
+  /* 面板分成「新建监听」和「历史监听」两个标签：默认只露出建表单，历史记录
+     单独翻页查看，避免记录越积越多把面板撑满、把提交按钮挤到很远。 */
+  const [tab, setTab] = useState<"create" | "history">("create");
+  const [historyPage, setHistoryPage] = useState(1);
+  /* 同一时间只展开一条监听记录的详情，手机上不会同时摊开多段会话列表。 */
+  const [expandedId, setExpandedId] = useState("");
+  const history = useMemo(
+    () => paginateWatches(watches ?? [], historyPage),
+    [watches, historyPage],
+  );
 
   // 外部传入预选会话（例如在列表多选后点「监听整合」）时覆盖当前勾选。
   useEffect(() => {
     if (!initialSessionIds || initialSessionIds.length === 0) return;
     userTouched.current = true;
     setSelectedIds(new Set(initialSessionIds));
+    setTab("create");
     onInitialConsumed?.();
   }, [initialSessionIds, onInitialConsumed]);
 
@@ -320,365 +333,447 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
         <span className="muted">服务端脚本监听所选会话（等待阶段 0 token），全部完成后自动用指定模型审核修订</span>
       </div>
 
-      {providers.length === 0 && (
-        <Notice tone="warn">
-          还没有接口配置，无法创建审核整合任务。
-          {" "}
-          <button type="button" className="text-btn" onClick={() => go("/settings")}>去设置里添加</button>
-        </Notice>
-      )}
+      <div className="bw-tabs" role="tablist" aria-label="批量监听分类">
+        <button
+          type="button"
+          role="tab"
+          id="bw-tab-create"
+          className="bw-tab"
+          aria-selected={tab === "create"}
+          aria-controls="bw-panel-create"
+          tabIndex={tab === "create" ? 0 : -1}
+          onClick={() => setTab("create")}
+        >
+          新建监听
+        </button>
+        <button
+          type="button"
+          role="tab"
+          id="bw-tab-history"
+          className="bw-tab"
+          aria-selected={tab === "history"}
+          aria-controls="bw-panel-history"
+          tabIndex={tab === "history" ? 0 : -1}
+          onClick={() => setTab("history")}
+        >
+          历史监听{watches && watches.length > 0 ? ` (${watches.length})` : ""}
+        </button>
+      </div>
 
       {error && <Notice tone="error" onDismiss={() => setError("")}>{error}</Notice>}
       {note && <Notice tone="success" onDismiss={() => setNote("")}>{note}</Notice>}
       {loadError && <Notice tone="error">{loadError}</Notice>}
 
-      {watches === null && !loadError && <p className="muted">正在读取监听任务…</p>}
-      {watches && watches.length > 0 && (
-        <div className="bw-list">
-          {watches.map((watch) => {
-            const readyCount = watch.targetViews.filter((t) => t.ready).length;
-            const totalCount = watch.targetViews.length;
-            const canCancel = watch.status === "waiting" || watch.status === "paused";
-            const canResume = watch.status === "paused" || watch.status === "failed";
-            const hasBlockers = (watch.pausedSessionIds?.length ?? 0) > 0;
-            return (
-              <article key={watch.id} className="bw-item" data-status={watch.status}>
-                <div className="bw-item-head">
-                  <span className="bw-badge" data-status={watch.status}>
-                    {WATCH_STATUS_LABEL[watch.status]}
-                  </span>
-                  <span className="bw-progress">
-                    就绪 {readyCount}/{totalCount}
-                  </span>
-                  <span className="bw-meta-inline">
-                    审核模型：{watch.providerName} · {watch.model} · {effortLabel(watch.effort)}
-                  </span>
-                </div>
-                <p className="bw-meta">
-                  收尾动作：{summarizeActions(watch.actions)} · 创建于{" "}
-                  <time
-                    dateTime={watch.createdAt}
-                    title={formatMessageFullTime(watch.createdAt) || watch.createdAt}
-                  >
-                    {formatRelativeTime(watch.createdAt, now) || watch.createdAt}
-                  </time>
-                </p>
-
-                {editingId === watch.id ? (
-                  <WatchTargetsEditor
-                    sessions={sessions}
-                    targets={watch.targetViews}
-                    busy={busyAnywhere}
-                    onSave={async (sessionIds) => {
-                      await updateBatchWatchTargets(projectId, watch.id, sessionIds);
-                      setEditingId("");
-                      await onRefresh();
-                    }}
-                    onCancel={() => setEditingId("")}
-                  />
-                ) : (
-                  <ul className="bw-targets">
-                    {watch.targetViews.map((target) => (
-                      <li
-                        key={target.sessionId}
-                        className="bw-target"
-                        data-skipped={target.skipped ? "true" : undefined}
-                        data-blocked={target.blocker ? "true" : undefined}
+      {tab === "history" && (
+        <div className="bw-history" role="tabpanel" id="bw-panel-history" aria-labelledby="bw-tab-history">
+          {watches === null && !loadError && <p className="muted">正在读取监听任务…</p>}
+          {watches && watches.length === 0 && (
+            <p className="muted">还没有监听记录。切到「新建监听」创建第一条。</p>
+          )}
+          {watches && watches.length > 0 && (
+            <div className="bw-list">
+              {history.items.map((watch) => {
+                const readyCount = watch.targetViews.filter((t) => t.ready).length;
+                const totalCount = watch.targetViews.length;
+                const canCancel = watch.status === "waiting" || watch.status === "paused";
+                const canResume = watch.status === "paused" || watch.status === "failed";
+                const hasBlockers = (watch.pausedSessionIds?.length ?? 0) > 0;
+                const expanded = expandedId === watch.id;
+                return (
+                  <article key={watch.id} className="bw-item" data-status={watch.status}>
+                    <div className="bw-item-head">
+                      <span className="bw-badge" data-status={watch.status}>
+                        {WATCH_STATUS_LABEL[watch.status]}
+                      </span>
+                      <span className="bw-progress">
+                        就绪 {readyCount}/{totalCount}
+                      </span>
+                      <span className="bw-item-title" title={watchTitle(watch)}>
+                        {watchTitle(watch)}
+                      </span>
+                      <button
+                        type="button"
+                        className="text-btn bw-detail-toggle"
+                        aria-expanded={expanded}
+                        aria-controls={`bw-detail-${watch.id}`}
+                        onClick={() => {
+                          if (expanded && editingId === watch.id) setEditingId("");
+                          setExpandedId(expanded ? "" : watch.id);
+                        }}
                       >
-                        <button
-                          type="button"
-                          className="bw-target-link"
-                          disabled={target.phase === "missing"}
-                          onClick={() => go(`/sessions/${target.sessionId}`)}
-                        >
-                          {target.currentTitle}
-                        </button>
-                        <span className="bw-target-state">
-                          {target.skipped
-                            ? "已跳过"
-                            : target.phase === "missing"
-                              ? "已删除"
-                              : PHASE_LABEL[target.phase]}
-                        </span>
-                        {canResume && !target.skipped && target.blocker && (
-                          <button
-                            type="button"
-                            className="text-btn bw-skip-one"
-                            disabled={busyAnywhere}
-                            onClick={() => void onResume(watch, { skipSessionId: target.sessionId })}
-                          >
-                            跳过此会话
-                          </button>
+                        {expanded ? "收起" : "详情"}
+                      </button>
+                    </div>
+                    <p className="bw-meta">
+                      收尾动作：{summarizeActions(watch.actions)} · 创建于{" "}
+                      <time
+                        dateTime={watch.createdAt}
+                        title={formatMessageFullTime(watch.createdAt) || watch.createdAt}
+                      >
+                        {formatRelativeTime(watch.createdAt, now) || watch.createdAt}
+                      </time>
+                    </p>
+
+                    {expanded && (
+                      <div className="bw-detail" id={`bw-detail-${watch.id}`}>
+                        <p className="bw-meta-inline">
+                          审核模型：{watch.providerName} · {watch.model} · {effortLabel(watch.effort)}
+                        </p>
+
+                        {editingId === watch.id ? (
+                          <WatchTargetsEditor
+                            sessions={sessions}
+                            targets={watch.targetViews}
+                            busy={busyAnywhere}
+                            onSave={async (sessionIds) => {
+                              await updateBatchWatchTargets(projectId, watch.id, sessionIds);
+                              setEditingId("");
+                              await onRefresh();
+                            }}
+                            onCancel={() => setEditingId("")}
+                          />
+                        ) : (
+                          <ul className="bw-targets">
+                            {watch.targetViews.map((target) => (
+                              <li
+                                key={target.sessionId}
+                                className="bw-target"
+                                data-skipped={target.skipped ? "true" : undefined}
+                                data-blocked={target.blocker ? "true" : undefined}
+                              >
+                                <button
+                                  type="button"
+                                  className="bw-target-link"
+                                  disabled={target.phase === "missing"}
+                                  onClick={() => go(`/sessions/${target.sessionId}`)}
+                                >
+                                  {target.currentTitle}
+                                </button>
+                                <span className="bw-target-state">
+                                  {target.skipped
+                                    ? "已跳过"
+                                    : target.phase === "missing"
+                                      ? "已删除"
+                                      : PHASE_LABEL[target.phase]}
+                                </span>
+                                {canResume && !target.skipped && target.blocker && (
+                                  <button
+                                    type="button"
+                                    className="text-btn bw-skip-one"
+                                    disabled={busyAnywhere}
+                                    onClick={() => void onResume(watch, { skipSessionId: target.sessionId })}
+                                  >
+                                    跳过此会话
+                                  </button>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
                         )}
-                      </li>
-                    ))}
-                  </ul>
-                )}
 
-                {watch.pauseReason && watch.status === "paused" && (
-                  <Notice tone="warn" className="bw-notice">
-                    已暂停：{watch.pauseReason}
-                  </Notice>
-                )}
-                {watch.lastError && watch.status === "failed" && (
-                  <Notice tone="error" className="bw-notice">
-                    失败：{watch.lastError}
-                  </Notice>
-                )}
+                        {watch.pauseReason && watch.status === "paused" && (
+                          <Notice tone="warn" className="bw-notice">
+                            已暂停：{watch.pauseReason}
+                          </Notice>
+                        )}
+                        {watch.lastError && watch.status === "failed" && (
+                          <Notice tone="error" className="bw-notice">
+                            失败：{watch.lastError}
+                          </Notice>
+                        )}
 
-                {editingId !== watch.id && (
-                  <div className="actions">
-                    {watchCanEditTargets(watch) && (
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={busyAnywhere}
-                        onClick={() => setEditingId(watch.id)}
-                      >
-                        编辑监听会话
-                      </button>
+                        {editingId !== watch.id && (
+                          <div className="actions">
+                            {watchCanEditTargets(watch) && (
+                              <button
+                                type="button"
+                                className="btn"
+                                disabled={busyAnywhere}
+                                onClick={() => setEditingId(watch.id)}
+                              >
+                                编辑监听会话
+                              </button>
+                            )}
+                            {watch.reviewSessionId && (
+                              <button
+                                type="button"
+                                className="btn"
+                                onClick={() => go(`/sessions/${watch.reviewSessionId}`)}
+                              >
+                                打开审核会话
+                                {watch.reviewPhase && watch.reviewPhase !== "missing"
+                                  ? `（${PHASE_LABEL[watch.reviewPhase]}）`
+                                  : ""}
+                              </button>
+                            )}
+                            {canResume && (
+                              <button
+                                type="button"
+                                className="btn"
+                                disabled={busyAnywhere}
+                                onClick={() => void onResume(watch, { skipBlockers: false })}
+                              >
+                                重新检查并继续
+                              </button>
+                            )}
+                            {canResume && hasBlockers && (
+                              <button
+                                type="button"
+                                className="text-btn"
+                                disabled={busyAnywhere}
+                                onClick={() => void onResume(watch, { skipBlockers: true })}
+                              >
+                                跳过异常会话继续
+                              </button>
+                            )}
+                            {canCancel && (
+                              <button
+                                type="button"
+                                className="text-btn danger"
+                                disabled={busyAnywhere}
+                                onClick={() => void onCancel(watch)}
+                              >
+                                取消监听
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="text-btn danger"
+                              disabled={busyAnywhere}
+                              onClick={() => void onRemove(watch)}
+                            >
+                              删除记录
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     )}
-                    {watch.reviewSessionId && (
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() => go(`/sessions/${watch.reviewSessionId}`)}
-                      >
-                        打开审核会话
-                        {watch.reviewPhase && watch.reviewPhase !== "missing"
-                          ? `（${PHASE_LABEL[watch.reviewPhase]}）`
-                          : ""}
-                      </button>
-                    )}
-                    {canResume && (
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={busyAnywhere}
-                        onClick={() => void onResume(watch, { skipBlockers: false })}
-                      >
-                        重新检查并继续
-                      </button>
-                    )}
-                    {canResume && hasBlockers && (
-                      <button
-                        type="button"
-                        className="text-btn"
-                        disabled={busyAnywhere}
-                        onClick={() => void onResume(watch, { skipBlockers: true })}
-                      >
-                        跳过异常会话继续
-                      </button>
-                    )}
-                    {canCancel && (
-                      <button
-                        type="button"
-                        className="text-btn danger"
-                        disabled={busyAnywhere}
-                        onClick={() => void onCancel(watch)}
-                      >
-                        取消监听
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="text-btn danger"
-                      disabled={busyAnywhere}
-                      onClick={() => void onRemove(watch)}
-                    >
-                      删除记录
-                    </button>
-                  </div>
-                )}
-              </article>
-            );
-          })}
+                  </article>
+                );
+              })}
+            </div>
+          )}
+          {history.pageCount > 1 && (
+            <div className="bw-pager" role="group" aria-label="监听记录翻页">
+              <button
+                type="button"
+                className="text-btn"
+                disabled={history.page <= 1}
+                onClick={() => setHistoryPage(history.page - 1)}
+              >
+                上一页
+              </button>
+              <span className="muted">
+                第 {history.page}/{history.pageCount} 页 · 共 {history.total} 条
+              </span>
+              <button
+                type="button"
+                className="text-btn"
+                disabled={history.page >= history.pageCount}
+                onClick={() => setHistoryPage(history.page + 1)}
+              >
+                下一页
+              </button>
+            </div>
+          )}
         </div>
       )}
 
-      <form className="bw-form" onSubmit={(event) => void onCreate(event)}>
-        <div className="bw-section-head">
-          <strong>新建监听任务</strong>
-          <div className="bw-quick-actions">
-            <button
-              type="button"
-              className="text-btn"
-              disabled={sessions.length === 0}
-              onClick={selectActiveSessions}
-            >
-              选运行中/有改动
-            </button>
-            <button
-              type="button"
-              className="text-btn"
-              disabled={sessions.length === 0}
-              onClick={() => {
-                userTouched.current = true;
-                setSelectedIds(new Set(sessions.map((item) => item.id)));
-              }}
-            >
-              全选
-            </button>
-            <button
-              type="button"
-              className="text-btn"
-              disabled={selectedIds.size === 0}
-              onClick={() => {
-                userTouched.current = true;
-                setSelectedIds(new Set());
-              }}
-            >
-              清空
-            </button>
-          </div>
-        </div>
-
-        <div className="bw-session-picker" role="group" aria-label="选择要监听的会话">
-          {sessions.length === 0 && (
-            <p className="muted">当前项目还没有会话，先发起开发会话后再监听。</p>
+      {tab === "create" && (
+        <div className="bw-create" role="tabpanel" id="bw-panel-create" aria-labelledby="bw-tab-create">
+          {providers.length === 0 && (
+            <Notice tone="warn">
+              还没有接口配置，无法创建审核整合任务。
+              {" "}
+              <button type="button" className="text-btn" onClick={() => go("/settings")}>去设置里添加</button>
+            </Notice>
           )}
-          {sessions.map((item) => (
-            <label key={item.id} className="bw-session-option">
-              <input
-                type="checkbox"
-                checked={selectedIds.has(item.id)}
-                disabled={busyAnywhere}
-                onChange={() => toggleSession(item.id)}
-              />
-              <span className="bw-session-title" title={item.title}>{item.title}</span>
-              <span className="bw-session-phase">{PHASE_LABEL[item.phase]}</span>
-            </label>
-          ))}
-        </div>
 
-        <div className="bw-grid">
-          <div className="field">
-            <label htmlFor="bw-provider">审核接口</label>
-            <select
-              id="bw-provider"
-              value={providerId}
-              disabled={busyAnywhere || providers.length === 0}
-              onChange={(event) => chooseProvider(event.target.value)}
-            >
-              {providers.length === 0 && <option value="">无可用配置</option>}
-              {providers.map((item) => (
-                <option key={item.id} value={item.id}>{item.name}</option>
-              ))}
-            </select>
-          </div>
-          <div className="field">
-            <label htmlFor="bw-model">审核模型</label>
-            <select
-              id="bw-model"
-              value={model}
-              disabled={busyAnywhere || !currentProvider || currentProvider.models.length === 0}
-              onChange={(event) => setModel(event.target.value)}
-            >
-              {(!currentProvider || currentProvider.models.length === 0) && <option value="">无可用模型</option>}
-              {(currentProvider?.models ?? []).map((item) => (
-                <option key={item} value={item}>{item}</option>
-              ))}
-            </select>
-          </div>
-          <div className="field">
-            <label htmlFor="bw-effort">Effort</label>
-            <select
-              id="bw-effort"
-              value={effort}
-              disabled={busyAnywhere}
-              onChange={(event) => setEffort(event.target.value as Effort)}
-            >
-              {EFFORTS.map((item) => (
-                <option key={item} value={item}>{effortOptionLabel(item)}</option>
-              ))}
-            </select>
-          </div>
-        </div>
+          <form className="bw-form" onSubmit={(event) => void onCreate(event)}>
+            <div className="bw-section-head">
+              <strong>新建监听任务</strong>
+              <div className="bw-quick-actions">
+                <button
+                  type="button"
+                  className="text-btn"
+                  disabled={sessions.length === 0}
+                  onClick={selectActiveSessions}
+                >
+                  选运行中/有改动
+                </button>
+                <button
+                  type="button"
+                  className="text-btn"
+                  disabled={sessions.length === 0}
+                  onClick={() => {
+                    userTouched.current = true;
+                    setSelectedIds(new Set(sessions.map((item) => item.id)));
+                  }}
+                >
+                  全选
+                </button>
+                <button
+                  type="button"
+                  className="text-btn"
+                  disabled={selectedIds.size === 0}
+                  onClick={() => {
+                    userTouched.current = true;
+                    setSelectedIds(new Set());
+                  }}
+                >
+                  清空
+                </button>
+              </div>
+            </div>
 
-        <div className="bw-actions-box">
-          <span className="bw-actions-label">收尾动作</span>
-          <div className="bw-actions-row">
-            <label className="bw-check">
-              <input
-                type="checkbox"
-                checked={actions.commit}
-                disabled={busyAnywhere}
-                onChange={(event) => setActions((cur) => toggleWatchAction(cur, { commit: event.target.checked }))}
-              />
-              提交
-            </label>
-            <label className="bw-inline-select">
-              合入方式
-              <select
-                aria-label="合入方式"
-                value={actions.mergeMode}
-                disabled={busyAnywhere}
-                onChange={(event) => setActions((cur) =>
-                  toggleWatchAction(cur, { mergeMode: event.target.value as BatchMergeMode }),
-                )}
-              >
-                {(["none", "merge", "rebase"] as const).map((mode) => (
-                  <option key={mode} value={mode}>{MERGE_MODE_LABEL[mode]}</option>
-                ))}
-              </select>
-            </label>
-            {actions.mergeMode !== "none" && (
-              <label className="bw-inline-input">
-                目标分支
-                <input
-                  type="text"
-                  aria-label="目标分支"
-                  value={actions.baseBranch ?? "main"}
+            <div className="bw-session-picker" role="group" aria-label="选择要监听的会话">
+              {sessions.length === 0 && (
+                <p className="muted">当前项目还没有会话，先发起开发会话后再监听。</p>
+              )}
+              {sessions.map((item) => (
+                <label key={item.id} className="bw-session-option">
+                  <input
+                    type="checkbox"
+                    checked={selectedIds.has(item.id)}
+                    disabled={busyAnywhere}
+                    onChange={() => toggleSession(item.id)}
+                  />
+                  <span className="bw-session-title" title={item.title}>{item.title}</span>
+                  <span className="bw-session-phase">{PHASE_LABEL[item.phase]}</span>
+                </label>
+              ))}
+            </div>
+
+            <div className="bw-grid">
+              <div className="field">
+                <label htmlFor="bw-provider">审核接口</label>
+                <select
+                  id="bw-provider"
+                  value={providerId}
+                  disabled={busyAnywhere || providers.length === 0}
+                  onChange={(event) => chooseProvider(event.target.value)}
+                >
+                  {providers.length === 0 && <option value="">无可用配置</option>}
+                  {providers.map((item) => (
+                    <option key={item.id} value={item.id}>{item.name}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="bw-model">审核模型</label>
+                <select
+                  id="bw-model"
+                  value={model}
+                  disabled={busyAnywhere || !currentProvider || currentProvider.models.length === 0}
+                  onChange={(event) => setModel(event.target.value)}
+                >
+                  {(!currentProvider || currentProvider.models.length === 0) && <option value="">无可用模型</option>}
+                  {(currentProvider?.models ?? []).map((item) => (
+                    <option key={item} value={item}>{item}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="bw-effort">Effort</label>
+                <select
+                  id="bw-effort"
+                  value={effort}
                   disabled={busyAnywhere}
-                  onChange={(event) => setActions((cur) => ({ ...cur, baseBranch: event.target.value }))}
-                  placeholder="main"
-                />
-              </label>
-            )}
-            <label className="bw-check">
-              <input
-                type="checkbox"
-                checked={actions.push}
-                disabled={busyAnywhere}
-                onChange={(event) => setActions((cur) => toggleWatchAction(cur, { push: event.target.checked }))}
-              />
-              推送
-            </label>
-            <label className="bw-check">
-              <input
-                type="checkbox"
-                checked={actions.deploy}
-                disabled={busyAnywhere}
-                onChange={(event) => setActions((cur) => toggleWatchAction(cur, { deploy: event.target.checked }))}
-              />
-              部署
-            </label>
-          </div>
-        </div>
+                  onChange={(event) => setEffort(event.target.value as Effort)}
+                >
+                  {EFFORTS.map((item) => (
+                    <option key={item} value={item}>{effortOptionLabel(item)}</option>
+                  ))}
+                </select>
+              </div>
+            </div>
 
-        <div className="field">
-          <label htmlFor="bw-extra">额外审核说明（可选）</label>
-          <textarea
-            id="bw-extra"
-            className="bw-textarea"
-            rows={2}
-            value={extraPrompt}
-            disabled={busyAnywhere}
-            onChange={(event) => setExtraPrompt(event.target.value)}
-            placeholder="例如：重点检查移动端布局回归、合入后按项目规范递增版本号…"
-          />
-        </div>
+            <div className="bw-actions-box">
+              <span className="bw-actions-label">收尾动作</span>
+              <div className="bw-actions-row">
+                <label className="bw-check">
+                  <input
+                    type="checkbox"
+                    checked={actions.commit}
+                    disabled={busyAnywhere}
+                    onChange={(event) => setActions((cur) => toggleWatchAction(cur, { commit: event.target.checked }))}
+                  />
+                  提交
+                </label>
+                <label className="bw-inline-select">
+                  合入方式
+                  <select
+                    aria-label="合入方式"
+                    value={actions.mergeMode}
+                    disabled={busyAnywhere}
+                    onChange={(event) => setActions((cur) =>
+                      toggleWatchAction(cur, { mergeMode: event.target.value as BatchMergeMode }),
+                    )}
+                  >
+                    {(["none", "merge", "rebase"] as const).map((mode) => (
+                      <option key={mode} value={mode}>{MERGE_MODE_LABEL[mode]}</option>
+                    ))}
+                  </select>
+                </label>
+                {actions.mergeMode !== "none" && (
+                  <label className="bw-inline-input">
+                    目标分支
+                    <input
+                      type="text"
+                      aria-label="目标分支"
+                      value={actions.baseBranch ?? "main"}
+                      disabled={busyAnywhere}
+                      onChange={(event) => setActions((cur) => ({ ...cur, baseBranch: event.target.value }))}
+                      placeholder="main"
+                    />
+                  </label>
+                )}
+                <label className="bw-check">
+                  <input
+                    type="checkbox"
+                    checked={actions.push}
+                    disabled={busyAnywhere}
+                    onChange={(event) => setActions((cur) => toggleWatchAction(cur, { push: event.target.checked }))}
+                  />
+                  推送
+                </label>
+                <label className="bw-check">
+                  <input
+                    type="checkbox"
+                    checked={actions.deploy}
+                    disabled={busyAnywhere}
+                    onChange={(event) => setActions((cur) => toggleWatchAction(cur, { deploy: event.target.checked }))}
+                  />
+                  部署
+                </label>
+              </div>
+            </div>
 
-        <div className="actions">
-          <button
-            type="submit"
-            className="btn"
-            disabled={busyAnywhere || selectedIds.size === 0 || providers.length === 0}
-          >
-            {busy.has("create") ? "创建中…" : `开始监听（已选 ${selectedIds.size} 个）`}
-          </button>
+            <div className="field">
+              <label htmlFor="bw-extra">额外审核说明（可选）</label>
+              <textarea
+                id="bw-extra"
+                className="bw-textarea"
+                rows={2}
+                value={extraPrompt}
+                disabled={busyAnywhere}
+                onChange={(event) => setExtraPrompt(event.target.value)}
+                placeholder="例如：重点检查移动端布局回归、合入后按项目规范递增版本号…"
+              />
+            </div>
+
+            <div className="actions">
+              <button
+                type="submit"
+                className="btn"
+                disabled={busyAnywhere || selectedIds.size === 0 || providers.length === 0}
+              >
+                {busy.has("create") ? "创建中…" : `开始监听（已选 ${selectedIds.size} 个）`}
+              </button>
+            </div>
+          </form>
         </div>
-      </form>
+      )}
     </section>
   );
 });

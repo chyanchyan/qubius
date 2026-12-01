@@ -152,3 +152,31 @@ export function watchTitle(watch: BatchWatch): string {
 export function watchReadyCount(watch: BatchWatch): number {
   return watch.targetViews.filter((target) => target.ready).length;
 }
+
+/** 历史监听每页条数：手机上保持一屏可读，翻页成本低。 */
+export const WATCH_HISTORY_PAGE_SIZE = 5;
+
+export interface WatchHistoryPage {
+  /** 当前实际页码（1 起）；越界时已收敛到有效范围。 */
+  page: number;
+  pageCount: number;
+  total: number;
+  items: BatchWatch[];
+}
+
+/**
+ * 把监听记录切成单页。删除最后一页的记录后页码会越界，这里收敛到有效范围，
+ * 避免翻出空白页；记录为空时也保持 1/1，让界面有稳定的页码可显示。
+ */
+export function paginateWatches(
+  watches: readonly BatchWatch[],
+  page: number,
+  pageSize: number = WATCH_HISTORY_PAGE_SIZE,
+): WatchHistoryPage {
+  const size = Math.max(1, Math.trunc(pageSize) || 1);
+  const total = watches.length;
+  const pageCount = Math.max(1, Math.ceil(total / size));
+  const current = Math.min(Math.max(1, Math.trunc(page) || 1), pageCount);
+  const start = (current - 1) * size;
+  return { page: current, pageCount, total, items: watches.slice(start, start + size) };
+}
