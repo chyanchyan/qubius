@@ -482,6 +482,9 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
                         {watch.pauseReason && watch.status === "paused" && (
                           <Notice tone="warn" className="bw-notice">
                             已暂停：{watch.pauseReason}
+                            {watch.targetViews.some((target) => !target.skipped && target.phase === "needs_input")
+                              ? "；回答或确认后会自动继续监听"
+                              : ""}
                           </Notice>
                         )}
                         {watch.lastError && watch.status === "failed" && (

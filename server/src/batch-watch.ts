@@ -22,6 +22,7 @@ const exec = promisify(execFile);
  * 解决多会话并行开发后「等全部完成 → 统一审核修订 → 合并提交/推送/部署」的痛点：
  * - 等待阶段完全由服务端脚本监听 Store 事件（零 LLM token 消耗），不再开一个对话空转轮询；
  * - 任一被监听会话失败、已停止或进入等待确认时，暂停并标明原因，由用户决定跳过继续、重试或取消；
+ * - 暂停期间被监听会话恢复推进（例如用户回答了模型的提问、重试了失败会话）后自动继续监听，不需要手动恢复；
  * - 全部目标会话就绪后，自动创建一个指定接口/模型/effort 的整合会话，由模型统一审核修订各会话工作区/分支并按所选收尾动作（提交 / merge 或 rebase / 推送 / 部署）完成落地。
  *
  * 持久化到 `<dataDir>/batch-watches.json`（按项目过滤），进程重启后仍在等待中的任务会自动恢复监听。
@@ -618,7 +619,8 @@ export interface BatchWatchManagerDeps {
 /**
  * 脚本化监听管理器：
  * 订阅 Store 事件，零 LLM 轮询成本；所有目标会话完成即自动触发审核整合会话，
- * 任一目标异常/等待确认即暂停并记录原因等待用户介入。
+ * 任一目标异常/等待确认即暂停并记录原因等待用户介入；暂停期间目标恢复推进
+ * （回答提问、重试会话等）后自动继续。
  */
 export class BatchWatchManager {
   private unsubscribe?: () => void;
@@ -642,6 +644,9 @@ export class BatchWatchManager {
     for (const watch of this.deps.watchStore.list()) {
       if (watch.status === "waiting" || watch.status === "reviewing") {
         void this.evaluate(watch.id);
+      } else if (watch.status === "paused") {
+        // 暂停期间阻塞可能已经解除（例如用户在别处回答完提问），直接重新求值。
+        this.recheckPaused(watch);
       }
     }
   }
@@ -653,12 +658,59 @@ export class BatchWatchManager {
 
   private onSessionEvent(event: SessionEvent): void {
     for (const watch of this.deps.watchStore.list(event.projectId)) {
-      if (watch.status === "waiting" && watch.targets.some((t) => t.sessionId === event.id)) {
+      const touchesTarget = watch.targets.some((t) => t.sessionId === event.id);
+      if (watch.status === "waiting" && touchesTarget) {
         void this.evaluate(watch.id);
+      } else if (watch.status === "paused" && touchesTarget) {
+        // 被监听的会话恢复推进（例如用户回答了模型的提问）后自动继续。
+        this.recheckPaused(watch);
       } else if (watch.status === "reviewing" && watch.reviewSessionId === event.id) {
         this.syncReviewSession(watch, event);
       }
     }
+  }
+
+  /**
+   * 暂停任务在关联会话状态变化后重新求值：
+   * - 阻塞全部解除（用户回答了提问、重试了失败会话等）：回到 waiting 继续监听，
+   *   其余会话也都完成时立即启动审核整合；
+   * - 仍有阻塞：保持暂停，只刷新暂停原因，避免继续显示已经处理过的会话。
+   */
+  private recheckPaused(record: BatchWatchRecord): void {
+    if (record.status !== "paused") return;
+    const evaluation = evaluateWatchTargets(record.targets, (id) => {
+      const session = this.deps.store.get(id);
+      return session
+        ? { phase: session.phase, title: session.title, lastError: session.lastError }
+        : undefined;
+    });
+    const stillBlocked = evaluation.decision === "paused" || evaluation.decision === "no_active_targets";
+    if (stillBlocked) {
+      const before = [...(record.pausedSessionIds ?? [])].sort();
+      const after = [...evaluation.pausedSessionIds].sort();
+      const unchanged = evaluation.pauseReason === record.pauseReason
+        && before.length === after.length
+        && before.every((id, index) => id === after[index]);
+      if (unchanged) return;
+    }
+    const updated = this.deps.watchStore.update(record.id, (current) => {
+      if (current.status !== "paused") return current;
+      if (stillBlocked) {
+        return {
+          ...current,
+          pauseReason: evaluation.pauseReason,
+          pausedSessionIds: evaluation.pausedSessionIds,
+        };
+      }
+      return {
+        ...current,
+        status: "waiting",
+        pauseReason: undefined,
+        pausedSessionIds: undefined,
+        lastError: undefined,
+      };
+    });
+    if (!stillBlocked && updated.status === "waiting") void this.evaluate(record.id);
   }
 
   private syncReviewSession(watch: BatchWatchRecord, event: SessionEvent): void {

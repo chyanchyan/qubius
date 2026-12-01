@@ -19,7 +19,7 @@ import { createAppServer } from "./http.js";
 import { Runtime } from "./runtime.js";
 import type { StoredSettings } from "./settings.js";
 import { Store } from "./store.js";
-import type { Effort, Phase } from "./types.js";
+import type { Effort, PendingRequest, Phase } from "./types.js";
 
 function tempDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "qubius-batch-watch-"));
@@ -61,6 +61,19 @@ function finishSession(store: Store, id: string, subtype: "success" | "error_dur
     is_error: subtype !== "success",
     result: subtype === "success" ? "已完成改动" : "执行出错",
   });
+}
+
+/** 模拟模型调用 AskUserQuestion、会话停在等待回答的状态。 */
+function pendingQuestion(id: string): PendingRequest {
+  return {
+    requestId: `req-${id}`,
+    kind: "question",
+    toolName: "AskUserQuestion",
+    inputPreview: "要采用哪个方案？",
+    inputText: "{}",
+    inputTruncated: false,
+    requiresExpand: false,
+  };
 }
 
 /** 为 updateTargets 相关用例搭建最小可用的管理器环境。 */
@@ -433,6 +446,105 @@ test("BatchWatchManager 遇到失败会话时暂停，允许用户跳过异常�
     assert.doesNotMatch(launched[0]!.prompt, /出错会话/);
   } finally {
     manager.stop();
+  }
+});
+
+test("监听会话等待回答提问时暂停，回答后自动继续并在全部完成后启动审核", async () => {
+  const h = createUpdateHarness();
+  const idA = "aaaaaaaa-1111-1111-1111-111111111111";
+  const idB = "bbbbbbbb-2222-2222-2222-222222222222";
+  createFakeSession(h.store, idA, "p1", "提问会话");
+  createFakeSession(h.store, idB, "p1", "完成会话");
+  const manager = h.makeManager();
+  manager.start();
+
+  try {
+    const watch = createWatch(manager, [idA, idB]);
+    finishSession(h.store, idB, "success");
+    await sleep(30);
+
+    // A 需要回答模型提问：任务暂停并标出原因，等待用户处理。
+    h.store.setPending(idA, pendingQuestion(idA));
+    await waitFor(() => h.watchStore.get(watch.id)?.status === "paused");
+    assert.match(h.watchStore.get(watch.id)?.pauseReason ?? "", /等待确认/);
+    assert.equal(h.launched.length, 0);
+
+    // 用户回答后 pending 清除、会话恢复推进：任务自动继续，不需要手动恢复。
+    h.store.clearPending(idA);
+    await waitFor(() => h.watchStore.get(watch.id)?.status === "waiting");
+    assert.equal(h.watchStore.get(watch.id)?.pauseReason, undefined);
+    assert.equal(h.watchStore.get(watch.id)?.pausedSessionIds, undefined);
+
+    // A 随后完成，自动启动整合审核。
+    finishSession(h.store, idA, "success");
+    await waitFor(() => h.launched.length === 1);
+    assert.equal(h.watchStore.get(watch.id)?.status, "reviewing");
+  } finally {
+    manager.stop();
+  }
+});
+
+test("回答一个提问后仍有其它阻塞会话时保持暂停并刷新原因", async () => {
+  const h = createUpdateHarness();
+  const idA = "aaaaaaaa-3333-3333-3333-333333333333";
+  const idB = "bbbbbbbb-4444-4444-4444-444444444444";
+  createFakeSession(h.store, idA, "p1", "提问会话");
+  createFakeSession(h.store, idB, "p1", "失败会话");
+  finishSession(h.store, idB, "error_during_execution");
+  const manager = h.makeManager();
+  manager.start();
+
+  try {
+    const watch = createWatch(manager, [idA, idB]);
+    await waitFor(() => h.watchStore.get(watch.id)?.status === "paused");
+    assert.deepEqual(h.watchStore.get(watch.id)?.pausedSessionIds, [idB]);
+
+    // A 也进入等待回答：暂停原因同时列出两个会话。
+    h.store.setPending(idA, pendingQuestion(idA));
+    await waitFor(() => (h.watchStore.get(watch.id)?.pausedSessionIds ?? []).length === 2);
+    const both = h.watchStore.get(watch.id)!;
+    assert.match(both.pauseReason ?? "", /提问会话/);
+    assert.match(both.pauseReason ?? "", /失败会话/);
+
+    // 回答 A 的提问后 B 仍然失败：保持暂停，但原因不再提到 A。
+    h.store.clearPending(idA);
+    await waitFor(() => h.watchStore.get(watch.id)?.pausedSessionIds?.length === 1);
+    const refreshed = h.watchStore.get(watch.id)!;
+    assert.equal(refreshed.status, "paused");
+    assert.match(refreshed.pauseReason ?? "", /失败会话/);
+    assert.doesNotMatch(refreshed.pauseReason ?? "", /提问会话/);
+
+    // 用户重试失败的 B：阻塞解除后自动继续，全部完成后启动审核。
+    h.store.beginTurn(idB);
+    await waitFor(() => h.watchStore.get(watch.id)?.status === "waiting");
+    finishSession(h.store, idB, "success");
+    finishSession(h.store, idA, "success");
+    await waitFor(() => h.launched.length === 1);
+  } finally {
+    manager.stop();
+  }
+});
+
+test("服务重启后的暂停任务在阻塞解除时自动继续", async () => {
+  const h = createUpdateHarness();
+  const idA = "aaaaaaaa-5555-5555-5555-555555555555";
+  createFakeSession(h.store, idA, "p1", "提问会话");
+  const first = h.makeManager();
+  first.start();
+  const watch = createWatch(first, [idA]);
+  h.store.setPending(idA, pendingQuestion(idA));
+  await waitFor(() => h.watchStore.get(watch.id)?.status === "paused");
+  first.stop();
+
+  // 暂停期间用户已经回答了提问（服务重启前状态已推进），重启后应自动继续。
+  h.store.clearPending(idA);
+  const second = h.makeManager();
+  second.start();
+  try {
+    await waitFor(() => h.watchStore.get(watch.id)?.status === "waiting");
+    assert.equal(h.watchStore.get(watch.id)?.pauseReason, undefined);
+  } finally {
+    second.stop();
   }
 });
 
