@@ -322,7 +322,10 @@ function CopyButton({ value, label = "" }: { value: string; label?: string }) {
 
 interface ResetSecret {
   title: string;
-  value: string;
+  /** 本机重置时返回明文凭据；远程隐藏令牌时省略。 */
+  value?: string;
+  /** 远程隐藏令牌时展示令牌文件路径，方便用户到本机查看。 */
+  file?: string;
   urls?: string[];
   hint: string;
 }
@@ -351,10 +354,19 @@ function SecretDialog({ secret, onDismiss }: { secret: ResetSecret; onDismiss: (
           ))}
         </dl>
       )}
-      <div className="deploy-once-token">
-        <code className="mono">{secret.value}</code>
-        <CopyButton value={secret.value} label={secret.title} />
-      </div>
+      {secret.value && (
+        <div className="deploy-once-token">
+          <code className="mono">{secret.value}</code>
+          <CopyButton value={secret.value} label={secret.title} />
+        </div>
+      )}
+      {!secret.value && secret.file && (
+        <div className="deploy-once-token">
+          <span>令牌文件</span>
+          <code className="mono">{secret.file}</code>
+          <CopyButton value={secret.file} label="令牌文件路径" />
+        </div>
+      )}
       <div className="dialog-actions">
         <button type="button" className="btn" onClick={onDismiss}>关闭</button>
       </div>
@@ -483,17 +495,22 @@ function OneTimeCredentials({
   onDismiss: () => void;
 }) {
   const token = info.authToken;
+  const hasVisibleSecret = Boolean(info.lan || token);
   return (
     <Dialog
       open
       wide
       showActions={false}
-      title="部署凭据（只显示这一次）"
-      description={(
+      title={hasVisibleSecret ? "部署凭据（只显示这一次）" : "API 访问令牌已更新"}
+      description={hasVisibleSecret ? (
         <>
           部署完成后生效。密码和访问令牌不会再次弹出；关闭后如需找回，请查看配置目录的
           <span className="mono"> lan-proxy.credentials</span>，以及 env 文件或数据目录的
           <span className="mono"> auth-token</span>。
+        </>
+      ) : (
+        <>
+          部署完成后新访问令牌将生效；为避免明文通过远程响应泄露，本页面不会显示令牌明文。
         </>
       )}
       onConfirm={() => {}}
@@ -533,8 +550,16 @@ function OneTimeCredentials({
           <CopyButton value={token} label="API 访问令牌" />
         </div>
       )}
+      {!token && info.tokenHidden && (
+        <Notice tone="info">
+          远程访问不返回 API 访问令牌明文。服务重启后当前登录会失效，请在本机打开部署页，或查看
+          env 文件 / 数据目录的 <span className="mono">auth-token</span> 获取新令牌后重新登录。
+        </Notice>
+      )}
       <div className="dialog-actions">
-        <button type="button" className="btn" onClick={onDismiss}>我已保存，关闭</button>
+        <button type="button" className="btn" onClick={onDismiss}>
+          {hasVisibleSecret ? "我已保存，关闭" : "我知道了"}
+        </button>
       </div>
     </Dialog>
   );
@@ -612,6 +637,10 @@ export function DeployPage() {
   const [oneTime, setOneTime] = useState<DeployOneTimeInfo | null>(() => readOneTimeInfo());
   /** 供轮询回调读取，避免一次性凭据还没保存完就自动刷新。 */
   const oneTimeRef = useRef<DeployOneTimeInfo | null>(oneTime);
+  /** 与弹窗展示解耦：用户提前关闭一次性凭据框后，部署重启阶段的自动切令牌或
+      远程隐藏令牌 401 收尾仍需记住本次部署的新令牌状态。 */
+  const pendingAuthTokenRef = useRef<string>(oneTime?.authToken ?? "");
+  const pendingTokenHiddenRef = useRef<boolean>(oneTime?.tokenHidden === true);
   function dismissOneTime() {
     clearOneTimeInfo();
     oneTimeRef.current = null;
@@ -714,6 +743,8 @@ export function DeployPage() {
         if (next.state === "success") {
           // 当前服务端口仍在新配置里才允许 reload；否则旧 origin 已无服务。
           const samePort = submittedPorts.current.includes(servicePort.current);
+          pendingAuthTokenRef.current = "";
+          pendingTokenHiddenRef.current = false;
           setPhaseSafe("success");
           stopPolling();
           setPortChanged(!samePort);
@@ -729,6 +760,8 @@ export function DeployPage() {
           return;
         }
         if (next.state === "failed") {
+          pendingAuthTokenRef.current = "";
+          pendingTokenHiddenRef.current = false;
           setPhaseSafe("failed");
           stopPolling();
           return;
@@ -739,13 +772,14 @@ export function DeployPage() {
       .catch((error: unknown) => {
         if (!mounted.current || controller.signal.aborted) return;
         pollFailures.current += 1;
+        const status = (error as RequestError | undefined)?.status;
         /* 新实例启用鉴权后会换用部署响应里的一次性令牌；页面此刻仍带着旧
            Cookie，状态接口持续 401。等到这一步再登录：旧实例还没重启时登录
            会失败，继续按重启逻辑等待；新实例起来后登录成功，立即重试轮询，
            部署页不会在 90 秒后放弃。 */
-        const oneTimeToken = oneTimeRef.current?.authToken;
+        const oneTimeToken = pendingAuthTokenRef.current || oneTimeRef.current?.authToken || "";
         if (
-          (error as RequestError | undefined)?.status === 401
+          status === 401
           && oneTimeToken
           && !switchingToken.current
         ) {
@@ -754,6 +788,7 @@ export function DeployPage() {
             switchingToken.current = false;
             if (!mounted.current || controller.signal.aborted) return;
             if (ok) {
+              pendingAuthTokenRef.current = "";
               pollFailures.current = 0;
               restartDeadline.current = 0;
               schedulePoll(0);
@@ -762,6 +797,7 @@ export function DeployPage() {
             const at = Date.now();
             if (restartDeadline.current === 0) restartDeadline.current = at + RESTART_WAIT_MS;
             if (at >= restartDeadline.current) {
+              pendingAuthTokenRef.current = "";
               setPhaseSafe("unknown");
               stopPolling();
               return;
@@ -769,6 +805,17 @@ export function DeployPage() {
             setPhaseSafe("restarting");
             schedulePoll();
           });
+          return;
+        }
+        /* 远程部署不返回明文新令牌：新实例以新令牌重启后状态接口立即 401，
+           页面不可能靠自动登录恢复，不必继续空转 90 秒后报「部署状态未知」。 */
+        if (
+          status === 401
+          && (pendingTokenHiddenRef.current || oneTimeRef.current?.tokenHidden === true)
+        ) {
+          pendingTokenHiddenRef.current = false;
+          setPhaseSafe("auth_required");
+          stopPolling();
           return;
         }
         // 当前端口不在新配置里：重启后本页面一定连不上，无需等满 90 秒。
@@ -936,14 +983,28 @@ export function DeployPage() {
   /** 服务端重置 API 令牌：立即生效（旧令牌 60 秒宽限），无需重启服务。 */
   async function resetAuthToken() {
     if (resetting) return;
+    const confirmed = await dialogs.confirm({
+      title: "重置 API 访问令牌",
+      message:
+        "立即生成新的 API 访问令牌？旧令牌在 60 秒宽限期后失效，当前实时连接和命令行会话会断开。"
+        + "远程访问时页面不会显示新令牌明文，需在本机部署页或令牌文件中查看。",
+      confirmLabel: "重置令牌",
+      danger: true,
+    });
+    if (!confirmed) return;
     setResetting("token");
     setFormError("");
     try {
       const result = await resetAuthTokenApi();
-      // 远程访问只返回来源，不返回明文令牌；此时无法自动登录，提示到本机查看。
+      // 远程访问只返回来源，不返回明文令牌；先更新表单再弹持久提示框，避免
+      // 被 update() 清空 formError，同时展示令牌文件路径方便本机查看。
       if (!result.token) {
-        setFormError(result.note || "令牌已重置；远程访问不显示明文令牌，请在本机打开部署页查看。");
         update({ authMode: "custom", authToken: "", authTokenSet: true });
+        setResetSecret({
+          title: "API 访问令牌已重置",
+          file: result.file,
+          hint: result.note || "令牌已重置；远程访问不显示明文令牌，请在本机打开部署页或查看令牌文件。",
+        });
         return;
       }
       // 先更新浏览器令牌，避免重置后页面自己的请求收到 401；等待 Cookie 写入
@@ -1055,6 +1116,8 @@ export function DeployPage() {
     setPortChanged(false);
     setSubmittedForm(cloneForm(nextForm));
     submittedPorts.current = enabledPortsOf(nextForm);
+    pendingAuthTokenRef.current = "";
+    pendingTokenHiddenRef.current = false;
     pollFailures.current = 0;
     window.clearTimeout(reloadTimer.current);
     restartDeadline.current = 0;
@@ -1069,6 +1132,8 @@ export function DeployPage() {
   function acceptDeploy(result: { jobId: string; oneTime?: DeployOneTimeInfo }): void {
     if (result.oneTime) {
       oneTimeRef.current = result.oneTime;
+      pendingAuthTokenRef.current = result.oneTime.authToken ?? "";
+      pendingTokenHiddenRef.current = result.oneTime.tokenHidden === true;
       storeOneTimeInfo(result.oneTime);
       setOneTime(result.oneTime);
     }
@@ -1133,6 +1198,7 @@ export function DeployPage() {
       phase === "running" ||
       phase === "restarting" ||
       phase === "relocated" ||
+      phase === "auth_required" ||
       reloading
     ) return;
 
@@ -1201,6 +1267,7 @@ export function DeployPage() {
       phase === "running" ||
       phase === "restarting" ||
       phase === "relocated" ||
+      phase === "auth_required" ||
       reloading
     ) return;
 
@@ -1257,6 +1324,7 @@ export function DeployPage() {
       phase === "running" ||
       phase === "restarting" ||
       phase === "relocated" ||
+      phase === "auth_required" ||
       reloading
     ) return;
 
@@ -1487,6 +1555,7 @@ export function DeployPage() {
       case "failed": return "部署失败";
       case "unknown": return "部署状态未知";
       case "relocated": return "部署已提交";
+      case "auth_required": return "需要重新登录";
       default: return job ? "上次部署结果" : "部署";
     }
   }
@@ -1562,7 +1631,24 @@ export function DeployPage() {
             部署已提交，服务将不再监听当前端口，请用以下地址访问：
           </p>
         )}
-        {(phase === "success" || phase === "unknown" || phase === "relocated" || historicalSuccess) &&
+        {phase === "auth_required" && (
+          <>
+            <p className="deploy-message">
+              服务已使用新的 API 访问令牌重启，当前登录已失效。请在本机打开部署页，或查看
+              env 文件 / 数据目录的 <span className="mono">auth-token</span> 获取新令牌后重新登录。
+            </p>
+            <div className="deploy-status-actions">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => window.location.reload()}
+              >
+                刷新并重新登录
+              </button>
+            </div>
+          </>
+        )}
+        {(phase === "success" || phase === "unknown" || phase === "relocated" || phase === "auth_required" || historicalSuccess) &&
           links.length > 0 && (
           <ul className="deploy-links">
             {links.map((link) => (
@@ -1597,7 +1683,7 @@ export function DeployPage() {
           <button
             type="button"
             className="btn btn-primary"
-            disabled={busy || reloading || phase === "relocated"}
+            disabled={busy || reloading || phase === "relocated" || phase === "auth_required"}
             onClick={onUpdateDeploy}
           >
             {githubVersion?.status === "ahead" && githubVersion.version
@@ -1607,7 +1693,7 @@ export function DeployPage() {
           <button
             type="button"
             className="btn"
-            disabled={busy || reloading || phase === "relocated"}
+            disabled={busy || reloading || phase === "relocated" || phase === "auth_required"}
             onClick={() => openWizard("redeploy")}
           >
             重新部署…
@@ -1615,7 +1701,7 @@ export function DeployPage() {
           <button
             type="button"
             className="btn"
-            disabled={busy || reloading || phase === "relocated"}
+            disabled={busy || reloading || phase === "relocated" || phase === "auth_required"}
             onClick={() => onForceRestart()}
           >
             强制重启…
@@ -2450,7 +2536,7 @@ export function DeployPage() {
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={busy || reloading || phase === "relocated"}
+              disabled={busy || reloading || phase === "relocated" || phase === "auth_required"}
             >
               {phase === "submitting"
                 ? "正在提交…"
@@ -2458,7 +2544,9 @@ export function DeployPage() {
                   ? "部署进行中…"
                   : phase === "relocated"
                     ? "部署已提交"
-                    : form.pullLatest
+                    : phase === "auth_required"
+                      ? "需要重新登录"
+                      : form.pullLatest
                       ? "拉取最新代码并部署"
                       : "保存并部署"}
             </button>

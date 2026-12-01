@@ -371,7 +371,7 @@ export function DeployWizard({
   const index = Math.min(stepIndex, steps.length - 1);
   const step = steps[index] ?? "scenario";
   const busy = phase === "submitting" || phase === "running" || phase === "restarting";
-  const terminal = phase === "relocated";
+  const terminal = phase === "relocated" || phase === "auth_required";
 
   /* 刷新了正在运行的部署：直接展示进度。历史失败/成功任务不跳步，
      让用户从第一步重新确认配置。 */

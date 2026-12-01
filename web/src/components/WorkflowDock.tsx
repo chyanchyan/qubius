@@ -141,7 +141,7 @@ export function WorkflowDock({ session }: { session: Session }) {
   /* prl 以及 ser consult 协作轮都按阶段胶囊 + 每单元一格展示；ser 非协作轮
      仍走开发/评审两格的旧布局，plan 不使用该分支。 */
   const consultLayout = prl || view.consult;
-  const stageDefs = view.skill === "plan" ? PLAN_STAGES : prl ? PRL_STAGES : null;
+  const stageDefs = view.skill === "plan" ? PLAN_STAGES : consultLayout ? PRL_STAGES : null;
   const numericUnits = view.units.filter((unit) => typeof unit.unit === "number");
   /* 还没有子任务落地的占位单元（例如 ser 队列里还没轮到的单元）只在轨道和
      单元队列里体现规划，不在明细列表里显示成没有工作的“子任务 N”。 */

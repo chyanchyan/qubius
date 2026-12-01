@@ -655,7 +655,7 @@ test("deriveWorkflow：plan 主模型制定/修订计划时优先显示制定计
   assert.ok(drafting);
   assert.equal(drafting.units.length, 0);
   // stage 已经是「主模型制定计划中」，current 只补等待状态，避免重复。
-  assert.equal(drafting.current, "已等待");
+  assert.equal(drafting.current, "等待主模型返回");
   assert.equal(drafting.stage, "主模型制定计划中");
   assert.notEqual(drafting.stage, "分析需求");
   assert.equal(drafting.detail, "");
@@ -674,7 +674,7 @@ test("deriveWorkflow：plan 主模型制定/修订计划时优先显示制定计
   }), Date.parse(STARTED));
   assert.ok(revising);
   assert.equal(revising.stage, "主模型制定计划中");
-  assert.equal(revising.current, "已等待");
+  assert.equal(revising.current, "等待主模型返回");
   assert.equal(revising.detail, "1/1 单元");
   // 单元全部 done 也不能高亮「整理」，计划修订期间仍停在「制定」。
   assert.equal(revising.stageIndex, 1);
@@ -1395,7 +1395,7 @@ test("deriveWorkflow：动作评审期间 current 与 stage 显示等待状态",
     subagents: [],
   }), Date.parse(STARTED));
   assert.ok(view);
-  assert.equal(view.current, "已等待");
+  assert.equal(view.current, "等待主模型返回");
   assert.equal(view.stage, "主模型评审中");
   assert.equal(view.stageIndex, 2);
 
@@ -1408,7 +1408,7 @@ test("deriveWorkflow：动作评审期间 current 与 stage 显示等待状态",
   }), Date.parse(STARTED));
   assert.ok(withUnit);
   assert.equal(withUnit.units.length, 1);
-  assert.equal(withUnit.current, "已等待");
+  assert.equal(withUnit.current, "等待主模型返回");
   assert.equal(withUnit.stage, "主模型评审中");
   assert.equal(withUnit.stageIndex, 2);
 });

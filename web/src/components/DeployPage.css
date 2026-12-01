@@ -155,7 +155,8 @@ fieldset.deploy-section { padding: calc(8px * var(--control-scale)) calc(12px * 
 .deploy-status[data-state="failed"] { border-color: var(--red); }
 .deploy-status[data-state="restarting"],
 .deploy-status[data-state="unknown"],
-.deploy-status[data-state="relocated"] { border-color: var(--warn); }
+.deploy-status[data-state="relocated"],
+.deploy-status[data-state="auth_required"] { border-color: var(--warn); }
 
 .deploy-status p { margin: calc(6px * var(--control-scale)) 0 0; }
 .deploy-status .deploy-message { overflow-wrap: anywhere; }

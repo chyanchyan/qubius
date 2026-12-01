@@ -2492,6 +2492,9 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
       && executorProvider.kind !== "cursor"
       && executorModel,
     );
+    const consultHint = effectiveWorkflow === "plan"
+      ? "plan 模式下由主模型制定与修订计划，这里的逐动作评审不生效"
+      : "prl / ser 模式下由主模型按节点协作（拆解、单元/集成评审），这里的逐动作评审不生效";
     return (
       <>
         <ChipSelect
@@ -2574,7 +2577,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
             <ChipSelect
               ariaLabel="主模型评审"
               title={prlConsult
-                ? "prl / ser / plan 模式下由主模型按节点协作（拆解/计划、单元/集成评审），这里的逐动作评审不生效"
+                ? consultHint
                 : "主模型在执行过程中评审动作；只给建议，不会阻止工具执行（需要执行模型）"}
               value={reviewLevel}
               options={REVIEW_OPTIONS}
@@ -2628,9 +2631,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
                 label: "主模型评审",
                 value: reviewLevel,
                 options: REVIEW_OPTIONS,
-                hint: prlConsult
-                  ? "prl / ser / plan 模式下由主模型按节点协作（拆解/计划、单元/集成评审），这里的逐动作评审不生效"
-                  : undefined,
+                hint: prlConsult ? consultHint : undefined,
                 onChange: (next: string) => setReviewLevel(next as ReviewLevel),
               }]),
               {
@@ -4031,6 +4032,9 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
       && !isTextOnlyProviderKind(executorProvider.kind)
       && executorProvider.kind !== "cursor",
     );
+    const consultHint = (effectiveWorkflow === "plan" || (!effectiveWorkflow && runningConsult && runningSkill === "plan"))
+      ? "plan 模式下由主模型制定与修订计划，这里的逐动作评审不生效"
+      : "prl / ser 模式下由主模型按节点协作（拆解、单元/集成评审），这里的逐动作评审不生效";
     const executorProviderOptions: Array<{ value: string; label: string }> = [
       { value: "", label: "无（主模型执行）" },
       ...(settings?.providers ?? [])
@@ -4137,7 +4141,7 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
             <ChipSelect
               ariaLabel="主模型评审"
               title={prlConsult
-                ? "prl / ser / plan 模式下由主模型按节点协作（拆解/计划、单元/集成评审），这里的逐动作评审不生效"
+                ? consultHint
                 : "主模型在执行过程中评审动作；只给建议，不会阻止工具执行（需要执行模型）"}
               value={session.reviewLevel ?? "off"}
               options={REVIEW_OPTIONS}
@@ -4182,9 +4186,7 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
                 label: "主模型评审",
                 value: session.reviewLevel ?? "off",
                 options: REVIEW_OPTIONS,
-                hint: prlConsult
-                  ? "prl / ser / plan 模式下由主模型按节点协作（拆解/计划、单元/集成评审），这里的逐动作评审不生效"
-                  : undefined,
+                hint: prlConsult ? consultHint : undefined,
                 onChange: (next: string) => void onReviewLevelChange(next as ReviewLevel),
               }]),
               {

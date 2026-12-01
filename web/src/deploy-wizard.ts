@@ -12,7 +12,8 @@ export type DeployPhase =
   | "success"
   | "failed"
   | "unknown"
-  | "relocated";
+  | "relocated"
+  | "auth_required";
 
 export type WizardRole = "primary" | "secondary";
 export type WizardScenario = "local" | "remote" | "dual";

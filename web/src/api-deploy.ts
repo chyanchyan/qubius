@@ -241,8 +241,10 @@ export interface DeployLanInfo {
 
 export interface DeployOneTimeInfo {
   lan?: DeployLanInfo;
-  /** 部署后生效的 API 访问令牌；未启用 auth 时省略。 */
+  /** 部署后生效的 API 访问令牌；未启用 auth 或远程隐藏时省略。 */
   authToken?: string;
+  /** 远程部署启用或变更了访问令牌，但不通过远程响应返回明文。 */
+  tokenHidden?: boolean;
 }
 
 /** 提交部署表单；成功时服务端返回 202、后台任务 id，以及一次性凭据。 */

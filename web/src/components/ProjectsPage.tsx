@@ -333,7 +333,7 @@ export function ProjectsPage({ go }: { go: (to: string) => void }) {
                   className="convo"
                   onClick={() => go(`/projects/${project.id}`)}
                   disabled={!project.available}
-                  title={project.available ? undefined : UNAVAILABLE_HINT}
+                  title={project.available ? (busy ? "该项目有会话正在运行" : undefined) : UNAVAILABLE_HINT}
                   aria-label={project.available ? undefined : `${project.name}：不可用，${UNAVAILABLE_HINT}`}
                 >
                   <i className="dot" data-tone={tone} data-busy={busy || undefined} />
@@ -341,7 +341,8 @@ export function ProjectsPage({ go }: { go: (to: string) => void }) {
                     <strong className="convo-title">{project.name}</strong>
                     <span className="convo-sub mono">{project.path}</span>
                   </span>
-                  <span className="convo-meta">
+                  <span className="convo-meta project-row-meta">
+                    {busy && <span className="project-running-badge">运行中</span>}
                     {!project.available
                       ? "不可用"
                       : project.builtin

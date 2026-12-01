@@ -531,7 +531,7 @@ export function Thread({
                 ? session.workflow?.skill === "prl" || session.workflow?.skill === "ser"
                   ? `执行模型 ${runningModel}（主模型 ${session.model} 负责拆解与评审）`
                   : session.workflow?.skill === "plan"
-                    ? `执行模型 ${runningModel}（主模型 ${session.model} 负责制定计划与评审）`
+                    ? `执行模型 ${runningModel}（主模型 ${session.model} 负责制定与修订计划）`
                     : `执行模型 ${runningModel}（主模型 ${session.model} 负责规划）`
                 : "本轮使用的模型"}
             >

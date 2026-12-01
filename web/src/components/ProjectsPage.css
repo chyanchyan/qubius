@@ -270,6 +270,24 @@
   color: var(--green);
 }
 
+/* 项目列表行右侧：运行中标签与权限信息同排展示，确保减弱动画与读屏用户也能感知。 */
+.project-row-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(6px * var(--control-scale));
+  white-space: nowrap;
+}
+
+.project-running-badge {
+  padding: 0 calc(6px * var(--control-scale));
+  border: 1px solid color-mix(in srgb, var(--green) 45%, var(--line));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+  color: var(--green);
+  font-size: var(--fs-11);
+  line-height: 1.5;
+}
+
 .project-manage-loading {
   display: flex;
   flex-direction: column;

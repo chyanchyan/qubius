@@ -1896,8 +1896,15 @@ button.agent-badge:hover:not(:disabled) { border-color: var(--muted); color: var
 .dot[data-tone="empty"] { background: transparent; box-shadow: inset 0 0 0 1px var(--muted); }
 
 /* 项目里只要有会话正在运行，灯就缓慢呼吸；灯色仍表示分支状态。
-   不可用项目的红点不叠加这个效果，避免掩盖路径错误。 */
+   不可用项目的红点不叠加这个效果，避免掩盖路径错误。
+   空心灯/灰灯纯靠透明度变化几乎看不清，补一层柔和绿圈/强调色提高辨识度。 */
 .dot[data-busy] { animation: breathe 2.4s ease-in-out infinite; }
+.dot[data-tone="empty"][data-busy] {
+  box-shadow: inset 0 0 0 1.5px var(--green), 0 0 0 2px color-mix(in srgb, var(--green) 22%, transparent);
+}
+.dot[data-tone="starting"][data-busy] {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--green) 28%, transparent);
+}
 
 /* 完成会话的对勾：占位宽度和圆点一致，列表标题不会因此左右跳动。 */
 .phase-check {
