@@ -4458,6 +4458,11 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
       <WorkflowDock
         key={session.id + ":" + (session.workflow?.startedAt ?? "")}
         session={session}
+        /* cursor 执行模型没有 consult_primary，和后端的 executionKind 判断保持一致。 */
+        consultCapable={
+          settings?.providers.find((item) => item.id === session.executor?.providerId)?.kind
+            !== "cursor"
+        }
       />
       {/* 输入框上方的固定栈自上而下：工作流/子任务进度 → 当前改动 → 排队/其他。 */}
       {session.git !== false && (

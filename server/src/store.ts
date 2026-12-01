@@ -3124,7 +3124,8 @@ export const MAX_PRL_UNITS = 100;
 const MAX_PRL_ALLOWANCE = 100;
 /** 持久化的同轮插话最多保留多少条，防止状态文件被无限追加撑大。 */
 const MAX_PRL_REQUEST_EXTRA = 32;
-const PRL_ROUND_KEY_RE = /^(?:review_integration|review_unit:[1-9][0-9]*)$/;
+/** consult 轮次键：unit / 集成评审，以及 plan 的首稿+修订次数。 */
+const PRL_ROUND_KEY_RE = /^(?:plan|review_integration|review_unit:[1-9][0-9]*)$/;
 const PRL_UNIT_KEY_RE = /^[1-9][0-9]*$/;
 const PRL_VERDICTS = new Set(["pass", "changes", "unknown"]);
 

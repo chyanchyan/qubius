@@ -31,7 +31,7 @@ import { ROOT_FORK_POINT } from "./session-rewind.js";
 import { Store, type CreateSessionInput } from "./store.js";
 import type { DiscussionParticipant, ReviewLevel, TranscriptItem, WorkflowSkill } from "./types.js";
 import type { Discussant } from "./discussion.js";
-import { parsePrlUnitFiles, runPrimaryConsult, type PrimaryConsultDeps } from "./prl-consult.js";
+import { MAX_PLAN_ROUNDS, parsePrlUnitFiles, runPrimaryConsult, type PrimaryConsultDeps } from "./prl-consult.js";
 
 /**
  * canSubmit 是纯同步的状态检查：用临时 Store + fake 模式覆盖空会话/正常会话，
@@ -6431,6 +6431,64 @@ test("primaryConsultDeps：nextReviewRound 按工作流/评审类型/单元递�
     const next = primaryConsultDepsOf(runtime)("s1", signal) as WithRounds;
     assert.equal(roundOf(next.nextReviewRound({ kind: "review_unit", unitIndex: 1 })), 1);
     await store.flush();
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：plan 轮次按首稿+5 轮修订预留，recordPlan 提交，失败回退", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = consultRuntime(store);
+    store.create(createInput("s1", "plan"));
+    store.setWorkflow("s1", "plan");
+    const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
+    const planRound = () => deps.nextPlanRound?.();
+    assert.ok(deps.beginPlan);
+    assert.ok(planRound);
+
+    // 首稿：beginPlan 发令牌，nextPlanRound 把在途调用算进预留。
+    const firstToken = deps.beginPlan!("plan");
+    assert.ok(firstToken);
+    assert.deepEqual(planRound(), { round: 1, limit: MAX_PLAN_ROUNDS });
+    deps.recordPlan({ text: "首稿", token: firstToken, round: 1 });
+    assert.equal(store.require("s1").workflow?.plan?.rounds?.plan, 1);
+
+    // 失败/中止：释放令牌即回退预留，不提交轮次，修订预算不被吃掉。
+    const failedToken = deps.beginPlan!("plan");
+    assert.ok(failedToken);
+    assert.deepEqual(planRound(), { round: 2, limit: MAX_PLAN_ROUNDS });
+    deps.releasePlanToken?.(failedToken);
+    assert.deepEqual(planRound(), { round: 2, limit: MAX_PLAN_ROUNDS });
+
+    // 连续成功修订到第 6 次（首稿 + 5 轮修订）；第 7 次越过上限。
+    for (let round = 2; round <= MAX_PLAN_ROUNDS; round += 1) {
+      const token = deps.beginPlan!("plan");
+      assert.ok(token);
+      assert.deepEqual(planRound(), { round, limit: MAX_PLAN_ROUNDS });
+      deps.recordPlan({ text: `修订 ${round}`, token, round });
+    }
+    assert.equal(store.require("s1").workflow?.plan?.rounds?.plan, MAX_PLAN_ROUNDS);
+    const overflowToken = deps.beginPlan!("plan");
+    assert.ok(overflowToken);
+    assert.deepEqual(planRound(), {
+      round: MAX_PLAN_ROUNDS + 1,
+      limit: MAX_PLAN_ROUNDS,
+    });
+    deps.releasePlanToken?.(overflowToken);
+    await store.flush();
+
+    // plan 轮次随 workflow 状态持久化；重启后仍保留已用次数。
+    const reloaded = new Store(dataDir);
+    try {
+      assert.equal(
+        reloaded.require("s1").workflow?.plan?.rounds?.plan,
+        MAX_PLAN_ROUNDS,
+      );
+    } finally {
+      await reloaded.flush();
+    }
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
