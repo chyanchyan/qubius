@@ -18,6 +18,7 @@ import {
   nextWorkflow,
   randomId,
   subagentCounts,
+  type RawUsage,
   type SdkMessage,
 } from "./status.js";
 import { DEFAULT_DISCUSSION_ROUNDS, MAX_DISCUSSION_ROUNDS } from "./discussion.js";
@@ -56,6 +57,8 @@ import {
   type WorkflowSkill,
 } from "./types.js";
 import { TokenRateMeter } from "./token-rate.js";
+import { clipText, sanitizeDetail, stripNul, toCount } from "./analytics/sanitize.js";
+import type { AnalyticsEvent, AnalyticsRecorder } from "./analytics/types.js";
 import {
   summarizeMessagesByProvider,
   usageReport as buildUsageReport,
@@ -249,9 +252,30 @@ export class Store {
    */
   private planningOwners = new Map<string, string>();
   private writeSeq = 0;
+  /**
+   * 会话分析埋点的运行时状态，全部只存在内存里，不写进 SessionCore：
+   * 每轮的 turnId、按「会话:子 agent」记录的单次调用开始时间、以及本轮
+   * 已记录的 model_call 次数（用于 result 兜底时避免重复累加）。
+   */
+  private analyticsTurnIds = new Map<string, string>();
+  private analyticsCallStarts = new Map<string, { at: number; firstDeltaAt?: number }>();
+  private analyticsTurnCalls = new Map<string, number>();
+  /** 已经记录过 tool_call 的工具，避免同一 toolUseId 重复记录。 */
+  private analyticsRecordedTools = new Set<string>();
+  /** 本轮已记录的 cursor_usage 次数：同一轮多次调用时保证 eventId 唯一。 */
+  private analyticsCursorCalls = new Map<string, number>();
 
-  constructor(private dataDir: string) {
+  constructor(
+    private dataDir: string,
+    /** 会话分析记录器；未配置 PostgreSQL 时传 no-op 或省略。 */
+    private readonly analytics?: AnalyticsRecorder,
+  ) {
     this.load();
+  }
+
+  /** 运行时/服务端埋点读取；未注入时为 undefined。 */
+  get analyticsRecorder(): AnalyticsRecorder | undefined {
+    return this.analytics;
   }
 
   private dir(): string {
@@ -746,6 +770,7 @@ export class Store {
     // 新会话是关键状态：立即落盘，避免崩溃后留下无文件的 worktree/图片。
     this.markDirty(session.id);
     this.emit(session);
+    this.recordPrompt(session, first, input.prompt, input.images?.length ?? 0, false);
     return session;
   }
 
@@ -783,12 +808,14 @@ export class Store {
     }
     // 工作流不在这里切换：消息可能还在排队。由 runtime 在 prompt 真正被 agent
     // 消费时调用 setWorkflow；同一条 query run 里则等上一轮 result 后再生效。
-    return this.commit({
+    const session = this.commit({
       ...current,
       messages: limitTranscript(messages),
       summary: summarizeInput(text, images),
       updatedAt: now,
     });
+    this.recordPrompt(session, message, text, images.length, options.local === true);
+    return session;
   }
 
   /**
@@ -1899,6 +1926,8 @@ export class Store {
    * 落定，会话却会一直停在运行中。
    */
   private settleWorkflow(id: string): void {
+    // result 已由 recordTurn 落定埋点；这里再兜底清理一次，避免异常路径残留。
+    this.clearAnalyticsState(id);
     this.awaitingResult.delete(id);
     const list = this.deferredWorkflows.get(id);
     if (!list || list.length === 0) return;
@@ -1923,6 +1952,12 @@ export class Store {
     const now = new Date().toISOString();
     // 运行中追加消息也会调用 beginTurn：本轮起点保持第一次的时间，不能每次追加都重置。
     const continuing = current.turnActive && current.runStartedAt !== undefined;
+    if (!continuing) {
+      // 上一轮没有正常 result（例如进程重启）可能留下未清理的轮次/计时/去重状态。
+      this.clearAnalyticsState(id);
+      this.analyticsTurnIds.set(id, randomUUID());
+      this.analyticsTurnCalls.set(id, 0);
+    }
     this.commit({
       ...current,
       turnActive: true,
@@ -1984,6 +2019,8 @@ export class Store {
     // 去重命中（next === current）时这条消息没有生效，不能再计一次速度。
     if (next !== current) this.noteOutputTokens(id, message);
     this.commit(next);
+    // 埋点只针对真正生效的消息：uuid 去重命中时不重复记录。
+    if (next !== current) this.recordAnalytics(id, next, message, runModel, runOrigin);
     // result 落定旧工作流的 endedAt 之后，再切到排队中的下一轮工作流。
     // 只有消息确实被应用（uuid 去重未命中）才推进 deferred，避免重放 result
     // 凭空切走一个选择。
@@ -2228,6 +2265,7 @@ export class Store {
     this.awaitingResult.delete(id);
     this.deferredWorkflows.delete(id);
     this.planningOwners.delete(id);
+    this.clearAnalyticsState(id);
     const file = path.join(this.dir(), `${id}.json`);
     // 删除后 sessions 里已没有该 id，在途写会在 rename 后自检并清掉文件。
     if (fs.existsSync(file)) fs.rmSync(file);
@@ -2562,6 +2600,465 @@ export class Store {
       console.error(`[store] 会话事件监听器失败 ${event.id}:`, error);
     }
   }
+
+  // ---- 会话分析埋点（只读会话状态，失败绝不影响会话推进） ----
+
+  /** 用户消息落库后记录 prompt 事件。 */
+  private recordPrompt(
+    session: SessionCore,
+    message: TranscriptItem,
+    text: string,
+    images: number,
+    local: boolean,
+  ): void {
+    try {
+      const prompt = clipText(text, 32_768);
+      this.emitAnalytics({
+        eventId: `prompt:${session.id}:${message.id}`,
+        createdAt: message.at ?? session.createdAt,
+        eventType: "prompt",
+        sessionId: session.id,
+        projectId: session.projectId,
+        // 顶层 workflow 与 model_call/turn/tool_call 对齐，保证按 workflow 聚合不漏 prompt。
+        ...(session.workflow ? { workflow: session.workflow.skill } : {}),
+        promptChars: stripNul(text).length,
+        detail: {
+          prompt,
+          images,
+          local,
+          ...(session.workflow ? { workflow: session.workflow.skill } : {}),
+        },
+      });
+    } catch {
+      // 埋点失败不影响消息落库。
+    }
+  }
+
+  /** 按消息类型分派埋点；整体包一层 try/catch，埋点异常不能中断会话。 */
+  private recordAnalytics(
+    id: string,
+    session: SessionCore,
+    message: SdkMessage,
+    runModel?: string,
+    runOrigin?: { providerId: string; providerName: string },
+  ): void {
+    try {
+      if (message.type === "assistant") {
+        this.recordAssistantCall(id, session, message, runModel, runOrigin);
+      } else if (message.type === "stream_event") {
+        this.recordStreamTiming(id, message);
+      } else if (message.type === "system" && message.subtype === "cursor_usage") {
+        this.recordCursorCall(id, session, message, runModel, runOrigin);
+      } else if (message.type === "user") {
+        this.recordToolCalls(id, session, message);
+      } else if (message.type === "result") {
+        this.recordTurn(id, session, message, runModel, runOrigin);
+      }
+    } catch {
+      // 埋点失败不影响会话推进。
+    }
+  }
+
+  /**
+   * 每次模型调用记录一条 model_call。只要有任意 token 字段就记录，即使这条
+   * assistant 消息只有 tool_use / thinking、没有正文。
+   */
+  private recordAssistantCall(
+    id: string,
+    session: SessionCore,
+    message: SdkMessage,
+    runModel?: string,
+    runOrigin?: { providerId: string; providerName: string },
+  ): void {
+    const usage = analyticsUsage(message.message?.usage);
+    if (!usage) return;
+    const agentId = message.agent_id || message.parent_tool_use_id || undefined;
+    const role = agentId
+      ? "subagent"
+      : this.isExecutorModel(session, runModel, runOrigin) ? "executor" : "primary";
+    const key = this.analyticsCallKey(id, agentId);
+    const timing = this.requestTiming(key, session, message);
+    // 一次 message_start 对应一条完整 assistant 消息，消费后清掉，避免下一条复用。
+    this.analyticsCallStarts.delete(key);
+    const stats = assistantUsageStats(message);
+    // 子 agent 的真实模型由消息自身携带；缺失时回退到本轮绑定模型/会话模型。
+    const model = message.message?.model ?? runModel ?? session.model;
+    this.emitAnalytics({
+      eventId: `model:${id}:${message.uuid ?? randomId()}`,
+      createdAt: analyticsTimestamp(message.timestamp),
+      eventType: "model_call",
+      sessionId: id,
+      projectId: session.projectId,
+      ...(this.analyticsTurnIds.has(id) ? { turnId: this.analyticsTurnIds.get(id) } : {}),
+      ...(agentId ? { subagentId: agentId } : {}),
+      ...(session.workflow ? { workflow: session.workflow.skill } : {}),
+      ...analyticsOrigin(runOrigin),
+      model,
+      effort: session.effort,
+      role,
+      inputTokens: usage.input,
+      outputTokens: usage.output,
+      cacheReadTokens: usage.cacheRead,
+      cacheWriteTokens: usage.cacheWrite,
+      ...(timing.durationMs !== undefined ? { durationMs: timing.durationMs } : {}),
+      ...(timing.ttftMs !== undefined ? { ttftMs: timing.ttftMs } : {}),
+      detail: {
+        messageId: message.uuid,
+        textChars: stats.textChars,
+        toolUseCount: stats.toolUseCount,
+        thinkingChars: stats.thinkingChars,
+        durationSource: timing.durationSource,
+      },
+    });
+    this.bumpTurnCalls(id);
+  }
+
+  /** 流式事件：message_start 记调用起点，首个增量记 TTFT。 */
+  private recordStreamTiming(id: string, message: SdkMessage): void {
+    const event = message.event;
+    if (!event) return;
+    const agentId = message.agent_id || message.parent_tool_use_id || undefined;
+    const key = this.analyticsCallKey(id, agentId);
+    if (event.type === "message_start") {
+      const parsed = typeof message.timestamp === "string" ? Date.parse(message.timestamp) : NaN;
+      // 已有未结束的 start 直接覆盖，以最新一次调用为准。
+      this.analyticsCallStarts.set(key, { at: Number.isFinite(parsed) ? parsed : Date.now() });
+      return;
+    }
+    if (event.type === "content_block_delta") {
+      const start = this.analyticsCallStarts.get(key);
+      if (start && start.firstDeltaAt === undefined) start.firstDeltaAt = Date.now();
+    }
+  }
+
+  /** cursor 执行模型以工具调用收尾、没有正文可挂用量时，单独补一条 model_call。 */
+  private recordCursorCall(
+    id: string,
+    session: SessionCore,
+    message: SdkMessage,
+    runModel?: string,
+    runOrigin?: { providerId: string; providerName: string },
+  ): void {
+    const usage = analyticsUsage(message.usage);
+    if (!usage) return;
+    const role = this.isExecutorModel(session, runModel, runOrigin) ? "executor" : "primary";
+    const key = this.analyticsCallKey(id, undefined);
+    const timing = this.requestTiming(key, session, message);
+    this.analyticsCallStarts.delete(key);
+    const turnId = this.analyticsTurnIds.get(id);
+    // runtime 的 cursor_usage 没有 uuid/timestamp：用本轮 turnId 兜底，并追加轮内
+    // 序号，避免同一轮两次 cursor 调用得到相同 eventId 被 ON CONFLICT 吞掉。
+    const seq = (this.analyticsCursorCalls.get(id) ?? 0) + 1;
+    this.analyticsCursorCalls.set(id, seq);
+    const identity = message.uuid ?? message.timestamp ?? turnId ?? randomId();
+    this.emitAnalytics({
+      eventId: `model:${id}:cursor:${identity}:${seq}`,
+      createdAt: analyticsTimestamp(message.timestamp),
+      eventType: "model_call",
+      sessionId: id,
+      projectId: session.projectId,
+      ...(this.analyticsTurnIds.has(id) ? { turnId: this.analyticsTurnIds.get(id) } : {}),
+      ...(session.workflow ? { workflow: session.workflow.skill } : {}),
+      ...analyticsOrigin(runOrigin),
+      model: runModel ?? session.model,
+      effort: session.effort,
+      role,
+      inputTokens: usage.input,
+      outputTokens: usage.output,
+      cacheReadTokens: usage.cacheRead,
+      cacheWriteTokens: usage.cacheWrite,
+      ...(timing.durationMs !== undefined ? { durationMs: timing.durationMs } : {}),
+      ...(timing.ttftMs !== undefined ? { ttftMs: timing.ttftMs } : {}),
+      detail: { cursor: true, durationSource: timing.durationSource },
+    });
+    this.bumpTurnCalls(id);
+  }
+
+  /** tool_result 落定后，用工具条目上已有的状态/耗时/结果记录 tool_call。 */
+  private recordToolCalls(id: string, session: SessionCore, message: SdkMessage): void {
+    const content = message.message?.content;
+    if (!Array.isArray(content)) return;
+    const createdAt = analyticsTimestamp(message.timestamp);
+    for (const raw of content) {
+      if (!raw || typeof raw !== "object") continue;
+      const block = raw as { type?: unknown; tool_use_id?: unknown };
+      if (block.type !== "tool_result") continue;
+      const toolUseId = block.tool_use_id;
+      if (typeof toolUseId !== "string" || !toolUseId) continue;
+      const dedupKey = `${id}:${toolUseId}`;
+      if (this.analyticsRecordedTools.has(dedupKey)) continue;
+      let item: TranscriptItem | undefined;
+      for (let index = session.messages.length - 1; index >= 0; index -= 1) {
+        const candidate = session.messages[index];
+        if (candidate.role === "tool" && candidate.toolUseId === toolUseId) {
+          item = candidate;
+          break;
+        }
+      }
+      if (!item) continue;
+      this.analyticsRecordedTools.add(dedupKey);
+      this.emitAnalytics({
+        eventId: `tool:${id}:${toolUseId}`,
+        createdAt,
+        eventType: "tool_call",
+        sessionId: id,
+        projectId: session.projectId,
+        ...(this.analyticsTurnIds.has(id) ? { turnId: this.analyticsTurnIds.get(id) } : {}),
+        ...(session.workflow ? { workflow: session.workflow.skill } : {}),
+        ...(item.toolName ? { toolName: item.toolName } : {}),
+        status: item.toolStatus === "error" ? "error" : "ok",
+        ...(item.durationMs !== undefined ? { durationMs: item.durationMs } : {}),
+        model: item.model ?? session.model,
+        detail: {
+          input: clipText(item.text, 4_096),
+          result: clipText(item.result ?? "", 4_096),
+          toolUseId,
+        },
+      });
+    }
+  }
+
+  /**
+   * 每轮结束记录 turn 事件；若本轮到 result 为止没有任何 model_call 而 result
+   * 带有用量，补一条 primary 调用兜底（已有 assistant 记录时不重复累加）。
+   */
+  private recordTurn(
+    id: string,
+    session: SessionCore,
+    message: SdkMessage,
+    runModel?: string,
+    runOrigin?: { providerId: string; providerName: string },
+  ): void {
+    const turnId = this.analyticsTurnIds.get(id);
+    const failed = message.subtype !== "success" || message.is_error === true;
+    const parsedEnd = typeof message.timestamp === "string" ? Date.parse(message.timestamp) : NaN;
+    const end = Number.isFinite(parsedEnd) ? parsedEnd : Date.now();
+    const parsedStart = typeof session.runStartedAt === "string" ? Date.parse(session.runStartedAt) : NaN;
+    const durationMs = Number.isFinite(parsedStart)
+      ? Math.max(0, Math.round(end - parsedStart))
+      : undefined;
+    this.emitAnalytics({
+      eventId: `turn:${id}:${turnId ?? message.uuid ?? randomId()}`,
+      createdAt: analyticsTimestamp(message.timestamp),
+      eventType: "turn",
+      sessionId: id,
+      projectId: session.projectId,
+      ...(turnId ? { turnId } : {}),
+      ...(session.workflow ? { workflow: session.workflow.skill } : {}),
+      ...analyticsOrigin(runOrigin),
+      model: runModel ?? session.model,
+      effort: session.effort,
+      status: failed ? "error" : "ok",
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      detail: {
+        resultUsage: message.usage,
+        duration_ms: toCount(message.duration_ms),
+        duration_api_ms: toCount(message.duration_api_ms),
+        num_turns: toCount(message.num_turns),
+        total_cost_usd: message.total_cost_usd,
+      },
+    });
+    const calls = this.analyticsTurnCalls.get(id) ?? 0;
+    const usage = analyticsUsage(message.usage);
+    if (calls === 0 && usage) {
+      this.emitAnalytics({
+        eventId: `model:${id}:result:${message.uuid ?? turnId ?? randomId()}`,
+        createdAt: analyticsTimestamp(message.timestamp),
+        eventType: "model_call",
+        sessionId: id,
+        projectId: session.projectId,
+        ...(turnId ? { turnId } : {}),
+        ...(session.workflow ? { workflow: session.workflow.skill } : {}),
+        ...analyticsOrigin(runOrigin),
+        model: runModel ?? session.model,
+        effort: session.effort,
+        // 本轮由执行模型运行时兜底也标 executor（同时比对接口）。
+        role: this.isExecutorModel(session, runModel, runOrigin) ? "executor" : "primary",
+        inputTokens: usage.input,
+        outputTokens: usage.output,
+        cacheReadTokens: usage.cacheRead,
+        cacheWriteTokens: usage.cacheWrite,
+        detail: { fallback: true },
+      });
+    }
+    this.finalizeAnalyticsTurn(id);
+  }
+
+  /**
+   * 本轮模型是否就是配置的执行模型。除模型名外还要比对接口：主模型和执行
+   * 模型恰好同名但走不同接口时，不能把主模型误标成 executor。
+   */
+  private isExecutorModel(
+    session: SessionCore,
+    runModel?: string,
+    runOrigin?: { providerId: string; providerName: string },
+  ): boolean {
+    if (!runModel || !session.executor || runModel !== session.executor.model) return false;
+    if (runOrigin?.providerId) return runOrigin.providerId === session.executor.providerId;
+    return true;
+  }
+
+  private analyticsCallKey(id: string, agentId: string | undefined): string {
+    return `${id}:${agentId ?? ""}`;
+  }
+
+  /** 单次调用耗时与 TTFT；没有 message_start 时回退到本轮起点。 */
+  private requestTiming(
+    key: string,
+    session: SessionCore,
+    message: SdkMessage,
+  ): { durationMs?: number; ttftMs?: number; durationSource: "stream" | "turn" | "unknown" } {
+    const start = this.analyticsCallStarts.get(key);
+    const parsedEnd = typeof message.timestamp === "string" ? Date.parse(message.timestamp) : NaN;
+    const end = Number.isFinite(parsedEnd) ? parsedEnd : Date.now();
+    if (start) {
+      const durationMs = Math.max(0, Math.round(end - start.at));
+      const ttftMs = start.firstDeltaAt !== undefined
+        ? Math.max(0, Math.round(start.firstDeltaAt - start.at))
+        : undefined;
+      return { durationMs, ttftMs, durationSource: "stream" };
+    }
+    const parsedStart = typeof session.runStartedAt === "string"
+      ? Date.parse(session.runStartedAt)
+      : NaN;
+    if (Number.isFinite(parsedStart)) {
+      // 与 turn 事件用同一个终点时间源（解析后的 message.timestamp，非法时 now）。
+      return { durationMs: Math.max(0, Math.round(end - parsedStart)), durationSource: "turn" };
+    }
+    return { durationSource: "unknown" };
+  }
+
+  private bumpTurnCalls(id: string): void {
+    this.analyticsTurnCalls.set(id, (this.analyticsTurnCalls.get(id) ?? 0) + 1);
+  }
+
+  private clearAnalyticsCallStarts(id: string): void {
+    const prefix = `${id}:`;
+    for (const key of this.analyticsCallStarts.keys()) {
+      if (key.startsWith(prefix)) this.analyticsCallStarts.delete(key);
+    }
+  }
+
+  /** 一轮结束后清掉该会话的轮次/计时/去重状态。 */
+  private finalizeAnalyticsTurn(id: string): void {
+    this.clearAnalyticsState(id);
+  }
+
+  /** 清掉会话的所有埋点运行时状态：轮次 id、计数、调用起点与工具去重集合。 */
+  private clearAnalyticsState(id: string): void {
+    this.analyticsTurnIds.delete(id);
+    this.analyticsTurnCalls.delete(id);
+    this.analyticsCursorCalls.delete(id);
+    this.clearAnalyticsCallStarts(id);
+    const prefix = `${id}:`;
+    for (const key of this.analyticsRecordedTools) {
+      if (key.startsWith(prefix)) this.analyticsRecordedTools.delete(key);
+    }
+  }
+
+  /** 统一清洗并投递事件；未注入记录器或抛错时静默忽略。 */
+  private emitAnalytics(event: AnalyticsEvent): void {
+    const recorder = this.analytics;
+    if (!recorder) return;
+    try {
+      const cleaned: Record<string, unknown> = { ...event };
+      for (const field of ANALYTICS_STRING_FIELDS) {
+        const value = cleaned[field];
+        if (typeof value === "string") cleaned[field] = stripNul(value);
+      }
+      if (event.detail !== undefined) {
+        // 与 prompt 正文的上限保持一致，避免把已按 32768 截断的正文再截一次。
+        cleaned.detail = sanitizeDetail(event.detail, 32_768) as Record<string, unknown>;
+      }
+      recorder.record(cleaned as unknown as AnalyticsEvent);
+    } catch {
+      // 埋点失败不影响会话。
+    }
+  }
+}
+
+/** AnalyticsEvent 上会被写入数据库的字符串列；入库前统一去 NUL。 */
+const ANALYTICS_STRING_FIELDS = [
+  "eventId",
+  "createdAt",
+  "instance",
+  "sessionId",
+  "projectId",
+  "turnId",
+  "subagentId",
+  "workflow",
+  "providerId",
+  "providerName",
+  "model",
+  "effort",
+  "role",
+  "status",
+  "toolName",
+] as const;
+
+/** SDK 时间戳归一化为 ISO；缺失或非法时用当前时间。 */
+function analyticsTimestamp(value: string | undefined): string {
+  if (typeof value === "string" && value) {
+    const time = Date.parse(value);
+    if (Number.isFinite(time)) return new Date(time).toISOString();
+  }
+  return new Date().toISOString();
+}
+
+/** 非负 token 取整；缺失/非法/负数一律按 0。 */
+function positiveToken(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.round(value) : 0;
+}
+
+/** 从 SDK snake_case 用量读出 token；四项全为 0 时视为没有用量。 */
+function analyticsUsage(raw: RawUsage | undefined): {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+} | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const input = positiveToken(raw.input_tokens);
+  const output = positiveToken(raw.output_tokens);
+  const cacheRead = positiveToken(raw.cache_read_input_tokens);
+  const cacheWrite = positiveToken(raw.cache_creation_input_tokens);
+  if (input === 0 && output === 0 && cacheRead === 0 && cacheWrite === 0) return undefined;
+  return { input, output, cacheRead, cacheWrite };
+}
+
+/** assistant 消息里各类内容块的字符数/数量，供 model_call 明细使用。 */
+function assistantUsageStats(message: SdkMessage): {
+  textChars: number;
+  toolUseCount: number;
+  thinkingChars: number;
+} {
+  let textChars = 0;
+  let thinkingChars = 0;
+  let toolUseCount = 0;
+  const content = message.message?.content;
+  if (Array.isArray(content)) {
+    for (const raw of content) {
+      if (!raw || typeof raw !== "object") continue;
+      const block = raw as { type?: unknown; text?: unknown; thinking?: unknown };
+      if (block.type === "text" && typeof block.text === "string") {
+        textChars += block.text.length;
+      } else if (block.type === "thinking" && typeof block.thinking === "string") {
+        thinkingChars += block.thinking.length;
+      } else if (block.type === "tool_use") {
+        toolUseCount += 1;
+      }
+    }
+  }
+  return { textChars, toolUseCount, thinkingChars };
+}
+
+/** 产生内容的接口字段；旧版本/假运行没有 runOrigin 时省略。 */
+function analyticsOrigin(
+  runOrigin?: { providerId: string; providerName: string },
+): { providerId?: string; providerName?: string } {
+  return runOrigin
+    ? { providerId: runOrigin.providerId, providerName: runOrigin.providerName }
+    : {};
 }
 
 /** 尽力 fsync 目录，让 rename 本身也落盘；部分平台/文件系统不支持，失败忽略。 */

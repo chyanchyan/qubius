@@ -3,7 +3,7 @@ import { callAgyText, type AgyTextDeps } from "./agy.js";
 import { callCursorText, type CursorTextDeps } from "./cursor.js";
 import { claudeConnection, claudeEnv } from "./endpoint.js";
 import { clip } from "./status.js";
-import { isTextOnlyProviderKind, type ProviderKind, type SessionCore } from "./types.js";
+import { isTextOnlyProviderKind, type ProviderKind, type SessionCore, type TokenUsage } from "./types.js";
 
 /**
  * 会话标题。
@@ -56,14 +56,24 @@ export interface TitleSummaryInput {
   /** 本轮助手的最终文字回复。 */
   reply: string;
   providerId: string;
+  /** 实际执行标题总结的接口名；有执行模型时是执行模型的名称。 */
+  providerName?: string;
   model: string;
   cwd: string;
   /** 服务关闭或超时时中止这次总结。 */
   signal?: AbortSignal;
 }
 
-/** 生成标题的函数；返回原始文本，清洗由调用方完成。 */
-export type TitleSummarizer = (input: TitleSummaryInput) => Promise<string | undefined>;
+/** 标题模型返回的文案；SDK/CLI 能拿到用量时一并带回，供分析埋点记账。 */
+export interface TitleSummaryOutput {
+  title: string;
+  usage?: TokenUsage;
+}
+
+/** 生成标题的函数；返回原始文本或带用量的对象，清洗由调用方完成。 */
+export type TitleSummarizer = (
+  input: TitleSummaryInput,
+) => Promise<string | TitleSummaryOutput | undefined>;
 
 /**
  * 从会话记录里挑出发给标题模型的材料：首条用户请求和本轮最后的助手正文。
@@ -93,6 +103,7 @@ export function titleInput(
     request: clip(request?.text ?? "", REQUEST_CHARS),
     reply: clip(reply?.text ?? "", REPLY_CHARS),
     providerId: modelSource.providerId,
+    providerName: modelSource.providerName,
     model: modelSource.model,
     cwd: session.cwd,
   };
@@ -151,6 +162,26 @@ export function resultText(message: {
   return typeof message.result === "string" ? message.result : undefined;
 }
 
+/** SDK result 里的 usage 字段；标题调用只需要映射这四项。 */
+interface TitleRawUsage {
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  cache_read_input_tokens?: number | null;
+  cache_creation_input_tokens?: number | null;
+}
+
+/** 把 SDK usage 归一化成 TokenUsage；全 0 视为没有用量，避免占位值入库。 */
+function titleUsage(raw: TitleRawUsage | undefined): TokenUsage | undefined {
+  if (!raw) return undefined;
+  const usage: TokenUsage = {
+    input: raw.input_tokens ?? 0,
+    output: raw.output_tokens ?? 0,
+    cacheRead: raw.cache_read_input_tokens ?? 0,
+    cacheWrite: raw.cache_creation_input_tokens ?? 0,
+  };
+  return Object.values(usage).some((value) => value > 0) ? usage : undefined;
+}
+
 /**
  * 起一个一次性调用来总结标题：和主对话走同一套接口配置/鉴权。
  * anthropic / gemini 用 SDK（不加载项目设置、不启用内置工具、不落盘 session）；
@@ -191,7 +222,10 @@ export function createSdkTitleSummarizer(deps: {
             signal: abort.signal,
             ...(deps.cursorApiKey ? { apiKey: deps.cursorApiKey(input.providerId) ?? "" } : {}),
           });
-        return result.text;
+        return {
+          title: result.text,
+          ...(result.usage ? { usage: result.usage } : {}),
+        };
       } finally {
         clearTimeout(timer);
         input.signal?.removeEventListener("abort", onAbort);
@@ -227,7 +261,10 @@ export function createSdkTitleSummarizer(deps: {
       stream = query({ prompt: titlePrompt(input), options });
       for await (const message of stream) {
         if (message.type !== "result") continue;
-        return resultText(message);
+        const title = resultText(message);
+        if (title === undefined) return undefined;
+        const usage = titleUsage(message.usage);
+        return { title, ...(usage ? { usage } : {}) };
       }
       return undefined;
     } finally {

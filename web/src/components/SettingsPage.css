@@ -269,3 +269,30 @@
     grid-template-columns: 1fr;
   }
 }
+
+/* PostgreSQL 分析：状态标签和按钮行；卡片外观复用 .provider。 */
+.settings-analytics-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(8px * var(--control-scale));
+}
+
+.settings-analytics-state {
+  padding: 0 calc(8px * var(--control-scale));
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: var(--fs-11);
+  white-space: nowrap;
+}
+
+.settings-analytics-state[data-state="saved"] {
+  border-color: var(--green);
+  color: var(--green);
+}
+
+.settings-analytics-actions {
+  align-items: center;
+  flex-wrap: wrap;
+}

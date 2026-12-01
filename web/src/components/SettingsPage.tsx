@@ -23,12 +23,15 @@ import {
   readApiToken,
   saveSettings,
   SETTINGS_SAVED_EVENT,
+  SETTINGS_TAB_EVENT,
   startAgyLogin,
   startCursorLogin,
+  testAnalyticsPostgres,
   writeApiToken,
   type AgyLoginResult,
   type Effort,
   type Limits,
+  type PostgresTestResultView,
   type ProviderDraft,
   type ProviderKind,
   type RoleBinding,
@@ -51,7 +54,11 @@ type PricingKey = "input" | "output" | "cacheRead" | "cacheWrite";
 type EditablePricing = Record<PricingKey, string>;
 
 /** 设置页顶部分类标签：模型相关的接口/角色占第一页，登录单独一页，其余本机设置归到「其他」。 */
-type SettingsTab = "models" | "login" | "other";
+export type SettingsTab = "models" | "login" | "other";
+
+/** 服务端当前已保存的 PostgreSQL 分析配置；旧服务端没有该字段时视为未配置。 */
+type AnalyticsSaved = { configured: boolean; maskedUrl: string };
+const EMPTY_ANALYTICS: AnalyticsSaved = { configured: false, maskedUrl: "" };
 
 const SETTINGS_TABS: Array<{ id: SettingsTab; label: string }> = [
   { id: "models", label: "模型配置" },
@@ -333,6 +340,70 @@ export function settingsCanSave(loadState: SettingsLoadState, saving: boolean): 
   return loadState === "ready" && !saving;
 }
 
+/**
+ * 计算保存请求里的 analytics 补丁：
+ * - 只有点了「清除配置」才发送 { postgresUrl: null }；
+ * - 输入了新 URL → { postgresUrl }；
+ * - 没动过、或输入框为空但没有点清除 → undefined（省略字段，保留服务端值）。
+ *
+ * 输入框为空时外观相同，语义统一为「不修改」：要有意清除必须点按钮。
+ */
+export function analyticsSavePatch(state: {
+  touched: boolean;
+  cleared: boolean;
+  url: string;
+}): { postgresUrl?: string | null } | undefined {
+  if (state.cleared) return { postgresUrl: null };
+  const url = state.url.trim();
+  if (!state.touched || !url) return undefined;
+  return { postgresUrl: url };
+}
+
+/** 把 PostgreSQL 测试结果整理成一行提示，包含目标、版本、表是否存在和建表权限。 */
+export function formatAnalyticsTestResult(result: PostgresTestResultView): string {
+  const parts = [result.ok ? "连接正常" : `连接失败：${result.detail || "未知错误"}`];
+  if (result.target) parts.push(`目标 ${result.target}`);
+  if (result.serverVersion) parts.push(`版本 ${result.serverVersion}`);
+  if (result.tableExists !== undefined) parts.push(`表${result.tableExists ? "已存在" : "不存在"}`);
+  if (result.canCreate !== undefined) parts.push(result.canCreate ? "有建表权限" : "无建表权限");
+  return parts.join(" · ");
+}
+
+/** 从 SETTINGS_TAB_EVENT 的 detail 里取合法的标签 id；非法值返回 null。 */
+export function settingsTabFromRequest(detail: unknown): SettingsTab | null {
+  const tab = (detail as { tab?: unknown } | null | undefined)?.tab;
+  return tab === "models" || tab === "login" || tab === "other" ? tab : null;
+}
+
+/**
+ * 监听外部（顶栏分析图标等）的切标签请求，返回取消订阅函数。
+ * target 可注入，便于无 DOM 测试。
+ */
+export function onSettingsTabRequest(
+  handler: (tab: SettingsTab) => void,
+  target: EventTarget = window,
+): () => void {
+  const listener = (event: Event) => {
+    const tab = settingsTabFromRequest((event as CustomEvent<unknown>).detail);
+    if (tab) handler(tab);
+  };
+  target.addEventListener(SETTINGS_TAB_EVENT, listener);
+  return () => target.removeEventListener(SETTINGS_TAB_EVENT, listener);
+}
+
+/**
+ * 切标签请求处理完成后清掉 URL 的 tab 参数，避免刷新又跳回；
+ * 用 replaceState 不增加历史记录，也不影响 App 的 pathname 路由。
+ */
+export function clearSettingsTabQuery(): void {
+  if (typeof window === "undefined") return;
+  const url = new URL(window.location.href);
+  if (!url.searchParams.has("tab")) return;
+  url.searchParams.delete("tab");
+  const next = `${url.pathname}${url.search}${url.hash}`;
+  window.history.replaceState(window.history.state, "", next || url.pathname);
+}
+
 export function SettingsPage() {
   const dialogs = useDialogs();
   /** 当前分类标签；页面里所有表单都保持挂载，只切换显示，保存时仍然一次提交。 */
@@ -407,6 +478,16 @@ export function SettingsPage() {
   const [cursorLogin, setCursorLogin] = useState<{ id: string; url: string } | null>(null);
   const [cursorLoginBusy, setCursorLoginBusy] = useState(false);
   const [cursorLoginResult, setCursorLoginResult] = useState<AgyLoginResult | null>(null);
+  /** 服务端已保存的 PostgreSQL 分析配置（脱敏）；只用于展示，不能当真实 URL 回写。 */
+  const [analyticsSaved, setAnalyticsSaved] = useState<AnalyticsSaved>(EMPTY_ANALYTICS);
+  /** 用户本次输入的连接串；空串表示没有新输入（沿用/清除已保存配置）。 */
+  const [analyticsUrl, setAnalyticsUrl] = useState("");
+  /** 用户本次是否动过分析连接串（输入或清除）；没动过保存时不带 analytics。 */
+  const [analyticsTouched, setAnalyticsTouched] = useState(false);
+  /** 用户点了「清除配置」且没有重新输入：保存时发送 null。 */
+  const [analyticsCleared, setAnalyticsCleared] = useState(false);
+  const [analyticsTesting, setAnalyticsTesting] = useState(false);
+  const [analyticsTestResult, setAnalyticsTestResult] = useState<PostgresTestResultView | null>(null);
 
   const mounted = useRef(true);
 
@@ -476,6 +557,11 @@ export function SettingsPage() {
       setRoleTouched(false);
       setRoleEdited(false);
       setRoleError("");
+      setAnalyticsSaved(data.analytics ?? EMPTY_ANALYTICS);
+      setAnalyticsUrl("");
+      setAnalyticsTouched(false);
+      setAnalyticsCleared(false);
+      setAnalyticsTestResult(null);
       setDirty(false);
       setLoadState("ready");
     } catch (reason) {
@@ -488,6 +574,45 @@ export function SettingsPage() {
   useEffect(() => {
     void loadSettings();
   }, [loadSettings]);
+
+  /* 滚到分析区块；尊重 prefers-reduced-motion，避免动效敏感用户被平滑滚动打扰。 */
+  const scrollToAnalytics = useCallback(() => {
+    const section = document.getElementById("analytics");
+    if (!section) return;
+    const reduce = typeof window.matchMedia === "function"
+      && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    section.scrollIntoView({ block: "start", behavior: reduce ? "auto" : "smooth" });
+  }, []);
+
+  /* 顶栏分析图标用 /settings?tab=other 进入：App 的路由只匹配 pathname，
+     query 由设置页自己处理。首次挂载读取 ?tab，处理后清掉 query 避免刷新跳回。 */
+  useEffect(() => {
+    const requested = new URLSearchParams(window.location.search).get("tab");
+    const target = SETTINGS_TABS.find((item) => item.id === requested);
+    if (!target) return;
+    setTab(target.id);
+    clearSettingsTabQuery();
+    if (target.id !== "other") return;
+    let inner = 0;
+    const outer = window.requestAnimationFrame(() => {
+      // 等 tab 切换后的这一次渲染提交，再滚动到分析区块。
+      inner = window.requestAnimationFrame(scrollToAnalytics);
+    });
+    return () => {
+      window.cancelAnimationFrame(outer);
+      window.cancelAnimationFrame(inner);
+    };
+  }, [scrollToAnalytics]);
+
+  /* 已经在设置页时再点顶栏图标：pathname 没变、组件不会重新挂载，
+     靠事件通知切换标签并滚动。 */
+  useEffect(() => {
+    return onSettingsTabRequest((next) => {
+      setTab(next);
+      clearSettingsTabQuery();
+      if (next === "other") window.requestAnimationFrame(scrollToAnalytics);
+    });
+  }, [scrollToAnalytics]);
 
   /* Warn before a reload/closing the tab would discard unsaved edits. In-app
      navigation is intentionally not intercepted. */
@@ -721,6 +846,13 @@ export function SettingsPage() {
         return;
       }
     }
+    // 只有本次动过分析连接串时才发送 analytics：null 表示清除，字符串表示保存。
+    // 没动过就省略，避免用旧值覆盖其它标签页刚保存的配置。
+    const analyticsBody = analyticsSavePatch({
+      touched: analyticsTouched,
+      cleared: analyticsCleared,
+      url: analyticsUrl,
+    });
     savingRef.current = true;
     setSaving(true);
     try {
@@ -755,6 +887,7 @@ export function SettingsPage() {
       };
       // roleTouched 时才写 roleTeam：null 表示清除默认团队。
       if (roleTouched) payload.roleTeam = roleTeamBody;
+      if (analyticsBody) payload.analytics = analyticsBody;
       const saved = await saveSettings(payload) as SettingsWithPricing;
       const nextProviders = fromSettings(saved);
       setProviders(nextProviders);
@@ -764,6 +897,12 @@ export function SettingsPage() {
       setLimits({ ...DEFAULT_LIMITS, ...(saved.limits ?? {}) });
       setArchiveRetentionDays(saved.archiveRetentionDays ?? DEFAULT_ARCHIVE_RETENTION_DAYS);
       setSessionMemory(saved.sessionMemory === true);
+      // 保存后以服务端回发的脱敏配置为准；输入框清空，绝不把掩码当真实 URL 回写。
+      setAnalyticsSaved(saved.analytics ?? EMPTY_ANALYTICS);
+      setAnalyticsUrl("");
+      setAnalyticsTouched(false);
+      setAnalyticsCleared(false);
+      setAnalyticsTestResult(null);
       const savedTeam = saved.roleTeam ? { ...saved.roleTeam } : null;
       setRoleTeamDraft(savedTeam);
       setSavedRoleTeam(savedTeam);
@@ -925,6 +1064,42 @@ export function SettingsPage() {
       }
     } finally {
       if (mounted.current) setBalanceKey(null);
+    }
+  }
+
+  /** 输入/修改连接串：重新输入会撤销之前的「清除」标记。 */
+  function onAnalyticsInput(value: string) {
+    setAnalyticsUrl(value);
+    setAnalyticsTouched(true);
+    setAnalyticsCleared(false);
+    setAnalyticsTestResult(null);
+    setDirty(true);
+  }
+
+  /** 标记清除：保存时发送 postgresUrl: null。 */
+  function onClearAnalytics() {
+    setAnalyticsUrl("");
+    setAnalyticsTouched(true);
+    setAnalyticsCleared(true);
+    setAnalyticsTestResult(null);
+    setDirty(true);
+  }
+
+  /** 用输入框当前值测试；为空时测试服务端已保存的连接串。 */
+  async function onTestAnalytics() {
+    if (analyticsTesting) return;
+    setAnalyticsTesting(true);
+    setAnalyticsTestResult(null);
+    try {
+      const url = analyticsUrl.trim();
+      const result = await testAnalyticsPostgres(url || undefined);
+      if (mounted.current) setAnalyticsTestResult(result);
+    } catch (reason) {
+      if (mounted.current) {
+        setAnalyticsTestResult({ ok: false, detail: readableError(reason, "测试连接失败") });
+      }
+    } finally {
+      if (mounted.current) setAnalyticsTesting(false);
     }
   }
 
@@ -1688,6 +1863,76 @@ export function SettingsPage() {
           会话/请求上限保存后立即生效：新请求按新请求体上限处理，旧会话在下次加载或保存时按新条数/字节上限收敛。
           部署环境里的 limits 只作为初始默认值。
         </p>
+      <article
+        className="provider settings-section settings-analytics"
+        id="analytics"
+        aria-label="PostgreSQL 分析"
+      >
+        <div className="settings-analytics-head">
+          <strong>PostgreSQL 分析</strong>
+          <span
+            className="settings-analytics-state"
+            data-state={analyticsSaved.configured ? "saved" : "none"}
+          >
+            {analyticsSaved.configured ? "已配置" : "未配置"}
+          </span>
+        </div>
+        <p className="muted">
+          配置后会把会话分析数据写入 PostgreSQL；连接串只保存在这台开发机上，服务端不回显明文。
+          顶部数据库图标会显示运行状态（未配置时也常显灰色），点击可回到这里。
+        </p>
+        <label className="field">
+          PostgreSQL 连接串
+          <input
+            type="password"
+            autoComplete="off"
+            spellCheck={false}
+            value={analyticsUrl}
+            placeholder="postgres://user:pass@host:5432/db"
+            onChange={(event) => onAnalyticsInput(event.target.value)}
+          />
+        </label>
+        {analyticsSaved.configured && !analyticsTouched && (
+          <p className="muted">
+            当前已配置：{analyticsSaved.maskedUrl || "（已配置）"}；留空表示不修改。
+          </p>
+        )}
+        {analyticsTouched && (
+          <p className="muted">
+            {analyticsCleared
+              ? "已标记清除，保存后生效；重新输入连接串可撤销。"
+              : analyticsUrl.trim()
+                ? "保存后会更新连接串；测试连接使用输入框里的值。"
+                : "输入框为空，保存不会修改已保存的连接串；要清除请点「清除配置」。"}
+          </p>
+        )}
+        <div className="actions settings-analytics-actions">
+          <button
+            type="button"
+            className="btn"
+            disabled={analyticsTesting}
+            onClick={() => void onTestAnalytics()}
+          >
+            {analyticsTesting ? "测试中…" : "测试连接"}
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={analyticsCleared || (!analyticsSaved.configured && !analyticsUrl)}
+            onClick={onClearAnalytics}
+          >
+            清除配置
+          </button>
+        </div>
+        {analyticsTestResult && (
+          <Notice
+            tone={analyticsTestResult.ok ? "success" : "error"}
+            onDismiss={() => setAnalyticsTestResult(null)}
+          >
+            {formatAnalyticsTestResult(analyticsTestResult)}
+          </Notice>
+        )}
+      </article>
       <article className="provider" aria-label="访问令牌">
         <strong>访问令牌</strong>
         <p className="muted">

@@ -33,6 +33,11 @@ export interface SdkMessage {
   timestamp?: string;
   /** result 消息的整体用量。 */
   usage?: RawUsage;
+  /** result 消息的 SDK 统计字段；缺失或旧版本没有时省略。 */
+  duration_ms?: number;
+  duration_api_ms?: number;
+  num_turns?: number;
+  total_cost_usd?: number;
   task_id?: string;
   task_type?: string;
   run_id?: string;
@@ -75,6 +80,8 @@ export interface SdkMessage {
   message?: {
     role?: string;
     content?: unknown;
+    /** assistant 消息实际使用的模型；子 agent 的模型以此为准。 */
+    model?: string;
     /** assistant 消息的用量。 */
     usage?: RawUsage;
   };

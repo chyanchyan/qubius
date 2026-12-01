@@ -773,6 +773,37 @@ export interface Limits {
   historyPage: number;
 }
 
+/** PostgreSQL 分析后端的运行状态；disabled 表示未配置/未启用。 */
+export type AnalyticsState = "disabled" | "connecting" | "ok" | "degraded" | "error";
+
+/** GET /api/analytics/status 的响应；旧服务端没有这个接口时前端按 error 展示。 */
+export interface AnalyticsStatusView {
+  state: AnalyticsState;
+  /** 是否已经保存了连接串。 */
+  configured: boolean;
+  /** 脱敏后的目标（host:port/db）。 */
+  target?: string;
+  /** 待写入队列长度。 */
+  queued: number;
+  /** 因队列/错误丢弃的条数。 */
+  dropped: number;
+  /** 已写入的条数。 */
+  written: number;
+  lastWriteAt?: string;
+  lastProbeAt?: string;
+  lastError?: string;
+}
+
+/** POST /api/settings/postgres/test 的响应。 */
+export interface PostgresTestResultView {
+  ok: boolean;
+  detail: string;
+  target?: string;
+  serverVersion?: string;
+  tableExists?: boolean;
+  canCreate?: boolean;
+}
+
 export interface Settings {
   providers: Provider[];
   effort: Effort;
@@ -791,6 +822,8 @@ export interface Settings {
   sessionMemory: boolean;
   /** 设置页保存的 prl-role 默认四角色团队；没有配置时缺省。 */
   roleTeam?: RoleTeam;
+  /** PostgreSQL 分析的脱敏配置；旧服务端没有这个字段。 */
+  analytics?: { configured: boolean; maskedUrl: string };
 }
 
 /** 与服务端 settings.ts 的 MAX_CONCURRENT_MIN / MAX_CONCURRENT_MAX / DEFAULT_MAX_CONCURRENT 保持一致。 */
@@ -826,6 +859,12 @@ export const LIMIT_RANGES: Array<{ key: keyof Limits; min: number; max: number }
 
 /** 设置页保存成功后广播；顶栏据此立即更新并发 / agent 上限，不必重新请求。 */
 export const SETTINGS_SAVED_EVENT = "qubius:settings-saved";
+
+/**
+ * 顶栏等外部入口请求切到设置页的某个标签（detail: { tab }）。
+ * 仅改 query 不会让同 pathname 的 SettingsPage 重新挂载，所以用事件通知已挂载的页面。
+ */
+export const SETTINGS_TAB_EVENT = "qubius:settings-tab";
 
 /** 部署成功等入口配置变化后广播；顶栏据此重新读取已启用的访问入口。 */
 export const INSTANCE_REFRESH_EVENT = "qubius:instance-refresh";
@@ -1279,8 +1318,33 @@ export function saveSettings(body: {
   sessionMemory?: boolean;
   /** null 表示清除默认团队，弹窗退回会话当前模型。 */
   roleTeam?: RoleTeam | null;
+  /**
+   * PostgreSQL 分析连接串：不传=保留，null/空串=清除，非空=保存。
+   * 未改动分析字段时整项省略，避免覆盖其它标签页刚保存的值。
+   */
+  analytics?: { postgresUrl?: string | null };
 }, signal?: AbortSignal): Promise<Settings> {
   return request("/api/settings", { method: "PUT", body: JSON.stringify(body) }, signal);
+}
+
+/** 读取 PostgreSQL 分析的运行状态；顶栏状态图标轮询这个接口。 */
+export function getAnalyticsStatus(signal?: AbortSignal): Promise<AnalyticsStatusView> {
+  return request("/api/analytics/status", undefined, signal);
+}
+
+/**
+ * 测试 PostgreSQL 连接：传当前输入的连接串，空/省略时测试服务端已保存的配置。
+ * 成功/失败都走 HTTP 200 由 ok 字段表达；服务端明确报错才抛出。
+ */
+export function testAnalyticsPostgres(
+  postgresUrl?: string,
+  signal?: AbortSignal,
+): Promise<PostgresTestResultView> {
+  const body = postgresUrl && postgresUrl.trim() ? { postgresUrl: postgresUrl.trim() } : {};
+  return request("/api/settings/postgres/test", {
+    method: "POST",
+    body: JSON.stringify(body),
+  }, signal);
 }
 
 /**

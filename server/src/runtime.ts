@@ -15,6 +15,8 @@ import {
 import { randomUUID, type UUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { clipText, toCount } from "./analytics/sanitize.js";
+import type { AnalyticsEvent, AnalyticsRecorder } from "./analytics/types.js";
 import {
   answerPrompt,
   decomposePrompt,
@@ -271,6 +273,121 @@ interface SubtaskResult {
 /** 全 0 的 usage 只是占位，不写入讨论记录（与规划、prl 路径一致）。 */
 function nonZeroUsage(usage: TokenUsage | undefined): TokenUsage | undefined {
   return usage && Object.values(usage).some((value) => value > 0) ? usage : undefined;
+}
+
+/** 辅助模型调用类别；与 AnalyticsEvent.role 的取值保持一致。 */
+export type AuxModelCallRole = "planner" | "reviewer" | "consultant" | "discussant" | "role" | "title";
+
+/** 一次辅助模型调用的埋点上下文；不包含 prompt/回复正文，只记录长度和分类。 */
+export interface AuxModelCallInfo {
+  sessionId: string;
+  projectId?: string;
+  /** 调用发生时会话所属的工作流 skill；普通对话省略。 */
+  workflow?: string;
+  role: AuxModelCallRole;
+  providerId?: string;
+  providerName?: string;
+  model?: string;
+  effort?: string;
+  /** 实际送给模型的 prompt 字符数（截断前）。 */
+  promptChars?: number;
+  /** 结构化上下文，例如 kind / stage / round / 单元和参与者名。 */
+  detail?: Record<string, unknown>;
+}
+
+/** usage 全 0 时视为没有用量（和规划/讨论的记账口径一致）。 */
+function auxUsageFields(
+  usage: TokenUsage | undefined,
+): Pick<AnalyticsEvent, "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens"> {
+  const normalized = nonZeroUsage(usage);
+  if (!normalized) return {};
+  const fields: Pick<
+    AnalyticsEvent,
+    "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens"
+  > = {};
+  const input = toCount(normalized.input);
+  const output = toCount(normalized.output);
+  const cacheRead = toCount(normalized.cacheRead);
+  const cacheWrite = toCount(normalized.cacheWrite);
+  if (input !== undefined) fields.inputTokens = input;
+  if (output !== undefined) fields.outputTokens = output;
+  if (cacheRead !== undefined) fields.cacheReadTokens = cacheRead;
+  if (cacheWrite !== undefined) fields.cacheWriteTokens = cacheWrite;
+  return fields;
+}
+
+/**
+ * 记录一次辅助模型调用（规划 / 评审 / consult / 讨论 / 角色 / 标题）。
+ *
+ * 埋点失败绝不能影响原来的调用流程：recorder 缺失、构造事件或写入抛错
+ * 都吞掉。正文一律不进 detail，只保留长度和分类上下文。
+ */
+function recordAuxModelCall(
+  recorder: AnalyticsRecorder | undefined,
+  info: AuxModelCallInfo,
+  durationMs: number,
+  status: "ok" | "error",
+  usage: TokenUsage | undefined,
+  error?: unknown,
+): void {
+  if (!recorder) return;
+  try {
+    const detail: Record<string, unknown> = { ...info.detail };
+    if (error !== undefined) detail.error = clipText(errorText(error), 500).text;
+    const event: AnalyticsEvent = {
+      eventId: `aux:${info.sessionId}:${info.role}:${randomUUID()}`,
+      createdAt: new Date().toISOString(),
+      eventType: "model_call",
+      sessionId: info.sessionId,
+      turnId: `aux:${randomUUID()}`,
+      role: info.role,
+      status,
+      durationMs: Math.max(0, Math.round(durationMs)),
+      ...(info.projectId ? { projectId: info.projectId } : {}),
+      ...(info.workflow ? { workflow: info.workflow } : {}),
+      ...(info.providerId ? { providerId: info.providerId } : {}),
+      ...(info.providerName ? { providerName: info.providerName } : {}),
+      ...(info.model ? { model: info.model } : {}),
+      ...(info.effort ? { effort: info.effort } : {}),
+      ...(info.promptChars !== undefined
+        ? { promptChars: Math.max(0, Math.round(info.promptChars)) }
+        : {}),
+      ...auxUsageFields(usage),
+      ...(Object.keys(detail).length > 0 ? { detail } : {}),
+    };
+    recorder.record(event);
+  } catch {
+    // 分析记录是旁路能力，任何失败都不能改变辅助调用的结果。
+  }
+}
+
+/**
+ * 计时并记录一次辅助模型调用。成功/失败都会记一条 eventType=model_call，
+ * 失败时记录 status=error 后原样抛出。usageOf 只读取返回值里的 usage，
+ * 调用方不需要关心事件结构。
+ */
+export async function instrumentAuxModelCall<T>(
+  recorder: AnalyticsRecorder | undefined,
+  info: AuxModelCallInfo,
+  call: () => Promise<T>,
+  usageOf: (result: T) => TokenUsage | undefined,
+): Promise<T> {
+  const started = Date.now();
+  try {
+    const result = await call();
+    let usage: TokenUsage | undefined;
+    try {
+      usage = usageOf(result);
+    } catch {
+      // 用量提取失败只影响埋点字段，不能改变辅助调用的返回值。
+      usage = undefined;
+    }
+    recordAuxModelCall(recorder, info, Date.now() - started, "ok", usage);
+    return result;
+  } catch (error) {
+    recordAuxModelCall(recorder, info, Date.now() - started, "error", undefined, error);
+    throw error;
+  }
 }
 
 /**
@@ -1477,29 +1594,52 @@ export class Runtime {
     // 执行者：完整工具，走现有授权流程。
     const executorBinding = roleBindingFor(team, "executor");
     const permission = this.deps.permission(session.projectId);
-    const developed = await agent({
-      role: "executor",
-      binding: executorBinding,
-      cwd: session.cwd,
-      projectConfigRoot: input.projectConfigRoot,
-      prompt: roleDevelopPrompt({
-        topic,
-        unit,
-        round,
-        issues: input.issues,
-        previousSummary: input.previousSummary,
-        ...(input.conversation ? { context: input.conversation } : {}),
-        ...(input.brief ? { brief: input.brief } : {}),
-      }),
-      systemPrompt: roleSystemPrompt("executor"),
-      preset: true,
-      maxTurns: 40,
-      permissionMode: permission,
-      ...(permission === "bypassPermissions" ? { allowDangerouslySkipPermissions: true } : {}),
-      canUseTool: (toolName, toolInput, options) => this.allowTool(id, toolName, toolInput, options),
-      onProgress: this.roleProgress(id),
-      signal,
+    const developPrompt = roleDevelopPrompt({
+      topic,
+      unit,
+      round,
+      issues: input.issues,
+      previousSummary: input.previousSummary,
+      ...(input.conversation ? { context: input.conversation } : {}),
+      ...(input.brief ? { brief: input.brief } : {}),
     });
+    const developed = await instrumentAuxModelCall(
+      this.store.analyticsRecorder,
+      {
+        sessionId: session.id,
+        projectId: session.projectId,
+        ...(session.workflow?.skill ? { workflow: session.workflow.skill } : {}),
+        role: "role",
+        providerId: executorBinding.providerId,
+        providerName: executorBinding.providerName,
+        model: executorBinding.model,
+        effort: executorBinding.effort,
+        promptChars: developPrompt.length,
+        detail: {
+          role: "executor",
+          stage: "develop",
+          round,
+          unitIndex: unit.index,
+          unitTitle: unit.title,
+        },
+      },
+      () => agent({
+        role: "executor",
+        binding: executorBinding,
+        cwd: session.cwd,
+        projectConfigRoot: input.projectConfigRoot,
+        prompt: developPrompt,
+        systemPrompt: roleSystemPrompt("executor"),
+        preset: true,
+        maxTurns: 40,
+        permissionMode: permission,
+        ...(permission === "bypassPermissions" ? { allowDangerouslySkipPermissions: true } : {}),
+        canUseTool: (toolName, toolInput, options) => this.allowTool(id, toolName, toolInput, options),
+        onProgress: this.roleProgress(id),
+        signal,
+      }),
+      (output) => output.usage,
+    );
     if (signal.aborted) throw new Error("已停止");
     const developedText = developed.text.trim();
     if (!developedText) throw new Error("执行模型没有返回内容");
@@ -1549,31 +1689,54 @@ export class Runtime {
       activeUnit: unit.index,
       round,
     });
-    const reviewed = await agent({
-      role: "sub-reviewer",
-      binding: subReviewerBinding,
-      cwd: session.cwd,
-      projectConfigRoot: input.projectConfigRoot,
-      prompt: roleReviewPrompt({
-        topic,
-        unit,
-        round,
-        diff,
-        issues: input.issues,
-        ...(executorSummary ? { executorSummary } : {}),
-        ...(input.conversation ? { context: input.conversation } : {}),
-        ...(input.brief ? { brief: input.brief } : {}),
-        textOnly: subReviewerTextOnly,
-      }),
-      systemPrompt: roleSystemPrompt("sub-reviewer"),
-      preset: false,
-      tools: ["Read", "Grep", "Glob", "LS"],
-      maxTurns: 8,
-      permissionMode: "default",
-      canUseTool: readOnlyPermission(session.cwd),
-      onProgress: this.roleProgress(id),
-      signal,
+    const reviewPromptText = roleReviewPrompt({
+      topic,
+      unit,
+      round,
+      diff,
+      issues: input.issues,
+      ...(executorSummary ? { executorSummary } : {}),
+      ...(input.conversation ? { context: input.conversation } : {}),
+      ...(input.brief ? { brief: input.brief } : {}),
+      textOnly: subReviewerTextOnly,
     });
+    const reviewed = await instrumentAuxModelCall(
+      this.store.analyticsRecorder,
+      {
+        sessionId: session.id,
+        projectId: session.projectId,
+        ...(session.workflow?.skill ? { workflow: session.workflow.skill } : {}),
+        role: "role",
+        providerId: subReviewerBinding.providerId,
+        providerName: subReviewerBinding.providerName,
+        model: subReviewerBinding.model,
+        effort: subReviewerBinding.effort,
+        promptChars: reviewPromptText.length,
+        detail: {
+          role: "sub-reviewer",
+          stage: "review",
+          round,
+          unitIndex: unit.index,
+          unitTitle: unit.title,
+        },
+      },
+      () => agent({
+        role: "sub-reviewer",
+        binding: subReviewerBinding,
+        cwd: session.cwd,
+        projectConfigRoot: input.projectConfigRoot,
+        prompt: reviewPromptText,
+        systemPrompt: roleSystemPrompt("sub-reviewer"),
+        preset: false,
+        tools: ["Read", "Grep", "Glob", "LS"],
+        maxTurns: 8,
+        permissionMode: "default",
+        canUseTool: readOnlyPermission(session.cwd),
+        onProgress: this.roleProgress(id),
+        signal,
+      }),
+      (output) => output.usage,
+    );
     if (signal.aborted) throw new Error("已停止");
     const reviewedText = reviewed.text.trim();
     if (!reviewedText) throw new Error("子审核模型没有返回内容");
@@ -1642,28 +1805,45 @@ export class Runtime {
         integrating: false,
       });
       try {
-        const explored = await agent({
-          role: "executor",
-          binding: executorBinding,
-          cwd: session.cwd,
-          projectConfigRoot,
-          prompt: roleExplorePrompt({
-            topic,
-            ...(conversation ? { context: conversation } : {}),
-          }),
-          systemPrompt: roleExploreSystemPrompt(),
-          preset: true,
-          tools: ["Read", "Grep", "Glob", "LS"],
-          maxTurns: 8,
-          // 只读探索：cursor 等本地 CLI 用 plan 模式拿到 --mode plan，不会写文件；
-          // Claude SDK 仍用 default + readOnlyPermission，避免额外改变其系统提示行为。
-          permissionMode: this.deps.providerKindOf?.(executorBinding.providerId) === "cursor"
-            ? "plan"
-            : "default",
-          canUseTool: readOnlyPermission(session.cwd),
-          onProgress: this.roleProgress(id),
-          signal,
+        const explorePrompt = roleExplorePrompt({
+          topic,
+          ...(conversation ? { context: conversation } : {}),
         });
+        const explored = await instrumentAuxModelCall(
+          this.store.analyticsRecorder,
+          {
+            sessionId: session.id,
+            projectId: session.projectId,
+            ...(session.workflow?.skill ? { workflow: session.workflow.skill } : {}),
+            role: "role",
+            providerId: executorBinding.providerId,
+            providerName: executorBinding.providerName,
+            model: executorBinding.model,
+            effort: executorBinding.effort,
+            promptChars: explorePrompt.length,
+            detail: { role: "executor", stage: "explore", round: 1 },
+          },
+          () => agent({
+            role: "executor",
+            binding: executorBinding,
+            cwd: session.cwd,
+            projectConfigRoot,
+            prompt: explorePrompt,
+            systemPrompt: roleExploreSystemPrompt(),
+            preset: true,
+            tools: ["Read", "Grep", "Glob", "LS"],
+            maxTurns: 8,
+            // 只读探索：cursor 等本地 CLI 用 plan 模式拿到 --mode plan，不会写文件；
+            // Claude SDK 仍用 default + readOnlyPermission，避免额外改变其系统提示行为。
+            permissionMode: this.deps.providerKindOf?.(executorBinding.providerId) === "cursor"
+              ? "plan"
+              : "default",
+            canUseTool: readOnlyPermission(session.cwd),
+            onProgress: this.roleProgress(id),
+            signal,
+          }),
+          (output) => output.usage,
+        );
         if (signal.aborted) throw new Error("已停止");
         brief = explored.text.trim() || undefined;
         if (brief) {
@@ -1705,24 +1885,41 @@ export class Runtime {
         integrating: false,
       });
       const orchestratorBinding = roleBindingFor(team, "orchestrator");
-      const decomposed = await agent({
-        role: "orchestrator",
-        binding: orchestratorBinding,
-        cwd: session.cwd,
-        projectConfigRoot,
-        prompt: roleDecomposePrompt({
-          topic,
-          ...(conversation ? { context: conversation } : {}),
-          ...(brief ? { brief } : {}),
-        }),
-        systemPrompt: roleSystemPrompt("orchestrator"),
-        preset: false,
-        tools: [],
-        maxTurns: 1,
-        permissionMode: "default",
-        onProgress: this.roleProgress(id),
-        signal,
+      const decomposePrompt = roleDecomposePrompt({
+        topic,
+        ...(conversation ? { context: conversation } : {}),
+        ...(brief ? { brief } : {}),
       });
+      const decomposed = await instrumentAuxModelCall(
+        this.store.analyticsRecorder,
+        {
+          sessionId: session.id,
+          projectId: session.projectId,
+          ...(session.workflow?.skill ? { workflow: session.workflow.skill } : {}),
+          role: "role",
+          providerId: orchestratorBinding.providerId,
+          providerName: orchestratorBinding.providerName,
+          model: orchestratorBinding.model,
+          effort: orchestratorBinding.effort,
+          promptChars: decomposePrompt.length,
+          detail: { role: "orchestrator", stage: "decompose", round: 1 },
+        },
+        () => agent({
+          role: "orchestrator",
+          binding: orchestratorBinding,
+          cwd: session.cwd,
+          projectConfigRoot,
+          prompt: decomposePrompt,
+          systemPrompt: roleSystemPrompt("orchestrator"),
+          preset: false,
+          tools: [],
+          maxTurns: 1,
+          permissionMode: "default",
+          onProgress: this.roleProgress(id),
+          signal,
+        }),
+        (output) => output.usage,
+      );
       if (signal.aborted) throw new Error("已停止");
       const decomposedText = decomposed.text.trim();
       if (!decomposedText) throw new Error("编排模型没有返回拆分结果");
@@ -1833,31 +2030,52 @@ export class Runtime {
               : [];
           })
           : [];
-        const integrated = await agent({
-          role: "integration-reviewer",
-          binding: integrationBinding,
-          cwd: session.cwd,
-          projectConfigRoot,
-          prompt: roleIntegrationPrompt({
-            topic,
-            units,
-            diff: integrationDiff,
-            round: integrationRound,
-            issues: integrationIssues,
-            ...(executorSummaries.length > 0 ? { executorSummaries } : {}),
-            ...(conversation ? { context: conversation } : {}),
-            ...(brief ? { brief } : {}),
-            textOnly: integrationTextOnly,
-          }),
-          systemPrompt: roleSystemPrompt("integration-reviewer"),
-          preset: false,
-          tools: ["Read", "Grep", "Glob", "LS"],
-          maxTurns: 8,
-          permissionMode: "default",
-          canUseTool: readOnlyPermission(session.cwd),
-          onProgress: this.roleProgress(id),
-          signal,
+        const integrationPromptText = roleIntegrationPrompt({
+          topic,
+          units,
+          diff: integrationDiff,
+          round: integrationRound,
+          issues: integrationIssues,
+          ...(executorSummaries.length > 0 ? { executorSummaries } : {}),
+          ...(conversation ? { context: conversation } : {}),
+          ...(brief ? { brief } : {}),
+          textOnly: integrationTextOnly,
         });
+        const integrated = await instrumentAuxModelCall(
+          this.store.analyticsRecorder,
+          {
+            sessionId: session.id,
+            projectId: session.projectId,
+            ...(session.workflow?.skill ? { workflow: session.workflow.skill } : {}),
+            role: "role",
+            providerId: integrationBinding.providerId,
+            providerName: integrationBinding.providerName,
+            model: integrationBinding.model,
+            effort: integrationBinding.effort,
+            promptChars: integrationPromptText.length,
+            detail: {
+              role: "integration-reviewer",
+              stage: "integrate",
+              round: integrationRound,
+            },
+          },
+          () => agent({
+            role: "integration-reviewer",
+            binding: integrationBinding,
+            cwd: session.cwd,
+            projectConfigRoot,
+            prompt: integrationPromptText,
+            systemPrompt: roleSystemPrompt("integration-reviewer"),
+            preset: false,
+            tools: ["Read", "Grep", "Glob", "LS"],
+            maxTurns: 8,
+            permissionMode: "default",
+            canUseTool: readOnlyPermission(session.cwd),
+            onProgress: this.roleProgress(id),
+            signal,
+          }),
+          (output) => output.usage,
+        );
         if (signal.aborted) throw new Error("已停止");
         const integratedText = integrated.text.trim();
         if (!integratedText) throw new Error("集成审核模型没有返回内容");
@@ -2012,16 +2230,41 @@ export class Runtime {
       ...(scope.integrating ? { integrating: true } : {}),
     });
     const discussant = this.deps.discussant ?? fakeDiscussant;
-    const cwd = this.store.get(id)?.cwd ?? process.cwd();
-    const result = await discussant({
-      participant,
-      kind,
-      round,
-      systemPrompt: discussionSystemPrompt(participant, context),
-      prompt,
-      cwd,
-      signal,
-    });
+    const current = this.store.get(id);
+    const cwd = current?.cwd ?? process.cwd();
+    const result = await instrumentAuxModelCall(
+      this.store.analyticsRecorder,
+      {
+        sessionId: id,
+        ...(current?.projectId ? { projectId: current.projectId } : {}),
+        ...(current?.workflow?.skill ? { workflow: current.workflow.skill } : {}),
+        role: "discussant",
+        providerId: participant.providerId,
+        providerName: participant.providerName,
+        model: participant.model,
+        effort: participant.effort,
+        promptChars: prompt.length,
+        detail: {
+          kind,
+          round,
+          participant: participant.name,
+          ...(scope.subtask
+            ? { subtask: scope.subtask.index, subtaskTitle: scope.subtask.title }
+            : {}),
+          ...(scope.integrating ? { integrating: true } : {}),
+        },
+      },
+      () => discussant({
+        participant,
+        kind,
+        round,
+        systemPrompt: discussionSystemPrompt(participant, context),
+        prompt,
+        cwd,
+        signal,
+      }),
+      (output) => discussantUsage(output),
+    );
     const text = discussantText(result).trim();
     const usage = nonZeroUsage(discussantUsage(result));
     if (signal.aborted) throw new DiscussionStopped();
@@ -3160,23 +3403,40 @@ export class Runtime {
     // 结束时（无论成功、失败还是停止）在 finally 里清掉。
     const startedAt = Date.now();
     this.store.beginPlanning(id, planner, undefined, undefined, PROMPT_PLANNING_OWNER);
+    const auxPrompt = plannerPrompt(request, context);
     try {
-      const raw = this.deps.planner
-        ? await this.deps.planner({ session, prompt: request, context, signal })
-        : await createPlannerConsult({
+      const raw = await instrumentAuxModelCall(
+        this.store.analyticsRecorder,
+        {
+          sessionId: session.id,
+          projectId: session.projectId,
+          ...(session.workflow?.skill ? { workflow: session.workflow.skill } : {}),
+          role: "planner",
           providerId: planner.providerId,
           providerName: planner.providerName,
           model: planner.model,
           effort: session.effort,
-          cwd: session.cwd,
-          providerKindOf: this.deps.providerKindOf,
-          credential: this.deps.credential,
-          apiKey: this.deps.providerApiKey?.(planner.providerId),
-        })({
-          systemPrompt: PLANNER_SYSTEM_PROMPT,
-          prompt: plannerPrompt(request, context),
-          signal,
-        });
+          promptChars: auxPrompt.length,
+          detail: { stage: "plan" },
+        },
+        async () => (this.deps.planner
+          ? this.deps.planner({ session, prompt: request, context, signal })
+          : createPlannerConsult({
+            providerId: planner.providerId,
+            providerName: planner.providerName,
+            model: planner.model,
+            effort: session.effort,
+            cwd: session.cwd,
+            providerKindOf: this.deps.providerKindOf,
+            credential: this.deps.credential,
+            apiKey: this.deps.providerApiKey?.(planner.providerId),
+          })({
+            systemPrompt: PLANNER_SYSTEM_PROMPT,
+            prompt: auxPrompt,
+            signal,
+          })),
+        (raw) => (typeof raw === "string" ? undefined : raw.usage),
+      );
       const result = typeof raw === "string" ? { text: raw } : raw;
       const plan = result.text.trim();
       if (!plan) throw new Error("主模型没有返回计划内容");
@@ -3257,38 +3517,55 @@ export class Runtime {
     // 评审是一次非流式调用，期间 transcript 没有变化：先写运行时状态让界面
     // 显示「主模型评审中 · 已等待」，结束时在 finally 里清掉。
     this.store.beginPlanning(id, planner, { stage: "review" }, undefined, owner);
+    const auxPrompt = actionReviewPrompt({
+      toolName: info.toolName,
+      toolInput: info.toolInput,
+      ...(info.toolResult !== undefined ? { toolResult: info.toolResult } : {}),
+      ...(info.error !== undefined ? { error: info.error } : {}),
+      ...(request ? { userRequest: request } : {}),
+      ...(plan ? { plan } : {}),
+      ...(context ? { context } : {}),
+    });
     try {
-      const raw = this.deps.reviewer
-        ? await this.deps.reviewer({
-          session,
-          toolName: info.toolName,
-          toolInput: info.toolInput,
-          ...(info.toolResult !== undefined ? { toolResult: info.toolResult } : {}),
-          ...(info.error !== undefined ? { error: info.error } : {}),
-          signal,
-        })
-        : await createPlannerConsult({
+      const raw = await instrumentAuxModelCall(
+        this.store.analyticsRecorder,
+        {
+          sessionId: session.id,
+          projectId: session.projectId,
+          ...(session.workflow?.skill ? { workflow: session.workflow.skill } : {}),
+          role: "reviewer",
           providerId: planner.providerId,
           providerName: planner.providerName,
           model: planner.model,
           effort: session.effort,
-          cwd: session.cwd,
-          providerKindOf: this.deps.providerKindOf,
-          credential: this.deps.credential,
-          apiKey: this.deps.providerApiKey?.(planner.providerId),
-        })({
-          systemPrompt: REVIEW_SYSTEM_PROMPT,
-          prompt: actionReviewPrompt({
+          promptChars: auxPrompt.length,
+          detail: { stage: "review", tool: info.toolName },
+        },
+        async () => (this.deps.reviewer
+          ? this.deps.reviewer({
+            session,
             toolName: info.toolName,
             toolInput: info.toolInput,
             ...(info.toolResult !== undefined ? { toolResult: info.toolResult } : {}),
             ...(info.error !== undefined ? { error: info.error } : {}),
-            ...(request ? { userRequest: request } : {}),
-            ...(plan ? { plan } : {}),
-            ...(context ? { context } : {}),
-          }),
-          signal,
-        });
+            signal,
+          })
+          : createPlannerConsult({
+            providerId: planner.providerId,
+            providerName: planner.providerName,
+            model: planner.model,
+            effort: session.effort,
+            cwd: session.cwd,
+            providerKindOf: this.deps.providerKindOf,
+            credential: this.deps.credential,
+            apiKey: this.deps.providerApiKey?.(planner.providerId),
+          })({
+            systemPrompt: REVIEW_SYSTEM_PROMPT,
+            prompt: auxPrompt,
+            signal,
+          })),
+        (raw) => (typeof raw === "string" ? undefined : raw.usage),
+      );
       const result = typeof raw === "string" ? { text: raw } : raw;
       const text = result.text.trim();
       if (!text) throw new Error("主模型没有返回评审意见");
@@ -4488,33 +4765,50 @@ export class Runtime {
         // 在任何开发写操作之前，重复调用不会覆盖已经记下的 HEAD。plan 不需要。
         await this.ensurePrlBaseCommit(id, input.kind);
         let result: { text: string; usage?: TokenUsage };
+        const planner = {
+          providerId: current.providerId,
+          providerName: current.providerName || current.providerId,
+          model: current.model,
+        };
         try {
-          if (this.deps.consultant) {
-            const raw = await this.deps.consultant({
-              session: current,
-              kind: input.kind,
-              systemPrompt: input.systemPrompt,
-              prompt: input.prompt,
-              signal: input.signal,
-            });
-            result = typeof raw === "string" ? { text: raw } : raw;
-          } else {
-            const planner = {
-              providerId: current.providerId,
-              providerName: current.providerName || current.providerId,
-              model: current.model,
-            };
-            result = await createPlannerConsult({
+          result = await instrumentAuxModelCall(
+            this.store.analyticsRecorder,
+            {
+              sessionId: current.id,
+              projectId: current.projectId,
+              ...(current.workflow?.skill ? { workflow: current.workflow.skill } : {}),
+              role: "consultant",
               providerId: planner.providerId,
               providerName: planner.providerName,
               model: planner.model,
               effort: current.effort,
-              cwd: current.cwd,
-              providerKindOf: this.deps.providerKindOf,
-              credential: this.deps.credential,
-              apiKey: this.deps.providerApiKey?.(planner.providerId),
-            })({ systemPrompt: input.systemPrompt, prompt: input.prompt, signal: input.signal });
-          }
+              promptChars: input.prompt.length,
+              detail: { kind: input.kind, stage: "consult" },
+            },
+            async () => {
+              if (this.deps.consultant) {
+                const raw = await this.deps.consultant({
+                  session: current,
+                  kind: input.kind,
+                  systemPrompt: input.systemPrompt,
+                  prompt: input.prompt,
+                  signal: input.signal,
+                });
+                return typeof raw === "string" ? { text: raw } : raw;
+              }
+              return createPlannerConsult({
+                providerId: planner.providerId,
+                providerName: planner.providerName,
+                model: planner.model,
+                effort: current.effort,
+                cwd: current.cwd,
+                providerKindOf: this.deps.providerKindOf,
+                credential: this.deps.credential,
+                apiKey: this.deps.providerApiKey?.(planner.providerId),
+              })({ systemPrompt: input.systemPrompt, prompt: input.prompt, signal: input.signal });
+            },
+            (output) => output.usage,
+          );
         } catch (error) {
           // decompose 令牌由 runPrimaryConsult 在 finally 统一释放，这里无需清理。
           throw error;
@@ -5072,31 +5366,49 @@ export class Runtime {
       consult: async (input) => {
         const current = this.store.get(id);
         if (!current) throw new Error("会话已结束");
-        if (this.deps.consultant) {
-          const raw = await this.deps.consultant({
-            session: current,
-            kind: input.kind,
-            systemPrompt: input.systemPrompt,
-            prompt: input.prompt,
-            signal: input.signal,
-          });
-          return typeof raw === "string" ? { text: raw } : raw;
-        }
         const planner = {
           providerId: current.providerId,
           providerName: current.providerName || current.providerId,
           model: current.model,
         };
-        return createPlannerConsult({
-          providerId: planner.providerId,
-          providerName: planner.providerName,
-          model: planner.model,
-          effort: current.effort,
-          cwd: current.cwd,
-          providerKindOf: this.deps.providerKindOf,
-          credential: this.deps.credential,
-          apiKey: this.deps.providerApiKey?.(planner.providerId),
-        })({ systemPrompt: input.systemPrompt, prompt: input.prompt, signal: input.signal });
+        return instrumentAuxModelCall(
+          this.store.analyticsRecorder,
+          {
+            sessionId: current.id,
+            projectId: current.projectId,
+            ...(current.workflow?.skill ? { workflow: current.workflow.skill } : {}),
+            role: "consultant",
+            providerId: planner.providerId,
+            providerName: planner.providerName,
+            model: planner.model,
+            effort: current.effort,
+            promptChars: input.prompt.length,
+            detail: { kind: input.kind, stage: "consult" },
+          },
+          async () => {
+            if (this.deps.consultant) {
+              const raw = await this.deps.consultant({
+                session: current,
+                kind: input.kind,
+                systemPrompt: input.systemPrompt,
+                prompt: input.prompt,
+                signal: input.signal,
+              });
+              return typeof raw === "string" ? { text: raw } : raw;
+            }
+            return createPlannerConsult({
+              providerId: planner.providerId,
+              providerName: planner.providerName,
+              model: planner.model,
+              effort: current.effort,
+              cwd: current.cwd,
+              providerKindOf: this.deps.providerKindOf,
+              credential: this.deps.credential,
+              apiKey: this.deps.providerApiKey?.(planner.providerId),
+            })({ systemPrompt: input.systemPrompt, prompt: input.prompt, signal: input.signal });
+          },
+          (output) => output.usage,
+        );
       },
       recordPlan: ({ text, usage, token }) => {
         const current = this.store.get(id);
@@ -5681,8 +5993,29 @@ export class Runtime {
     // 抛错的总结函数；否则 finally 可能先于 set 清掉登记项。
     const job = Promise.resolve().then(async () => {
       try {
-        const raw = await summarize({ ...input, signal: abort.signal });
-        const title = raw ? cleanGeneratedTitle(raw) : undefined;
+        const raw = await instrumentAuxModelCall(
+          this.store.analyticsRecorder,
+          {
+            sessionId: session.id,
+            projectId: session.projectId,
+            ...(session.workflow?.skill ? { workflow: session.workflow.skill } : {}),
+            role: "title",
+            providerId: input.providerId,
+            ...(input.providerName ? { providerName: input.providerName } : {}),
+            model: input.model,
+            // 标题 SDK 调用固定用 low；agy/cursor 的纯文本 CLI 不使用 effort，
+            // 此时省略，不写会话主模型的 effort 以免误导。
+            ...(isLocalCliProviderKind(this.deps.providerKindOf?.(input.providerId))
+              ? {}
+              : { effort: "low" }),
+            promptChars: input.request.length + input.reply.length,
+            detail: { stage: "title" },
+          },
+          () => summarize({ ...input, signal: abort.signal }),
+          (output) => (typeof output === "string" ? undefined : output?.usage),
+        );
+        const output = typeof raw === "string" ? { title: raw } : raw;
+        const title = output?.title ? cleanGeneratedTitle(output.title) : undefined;
         if (title && !abort.signal.aborted) this.store.setGeneratedTitle(id, title);
       } catch (error) {
         if (!abort.signal.aborted) {

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ArchiveStore } from "./archive.js";
+import { AnalyticsService } from "./analytics/service.js";
 import { writeFileAtomic } from "./atomic-file.js";
 import { AUTH_TOKEN_FILE, resolveAuthToken } from "./auth.js";
 import { BatchWatchManager, BatchWatchStore } from "./batch-watch.js";
@@ -219,10 +220,25 @@ const settings = {
 };
 // 会话裁剪/截断上限来自设置（首次启动时继承配置）；在加载会话前生效，旧文件也会按新上限收敛。
 configureLimits(settings.current.limits);
+// 会话分析库：设置页保存后通过 reconfigure 热切换；未配置时服务处于 disabled。
+// 日志只说明是否启用，绝不打印 DSN 或密码。
+const analytics = new AnalyticsService({
+  instance: config.role,
+  url: settings.current.analytics?.postgresUrl,
+  secrets: () => [
+    ...settings.current.providers.map((provider) => provider.apiKey),
+    settings.current.analytics?.postgresUrl ?? "",
+  ],
+});
+console.log(
+  settings.current.analytics?.postgresUrl
+    ? "[analytics] 已启用 PostgreSQL 会话分析"
+    : "[analytics] 未配置 PostgreSQL 会话分析",
+);
 const permissions = { current: loadProjectPermissions(config.dataDir) };
 // 项目级 swarm 单元上限；与权限文件同级，独立于全局并发上限。
 const swarmLimits = { current: loadProjectSwarmLimits(config.dataDir) };
-const store = new Store(config.dataDir);
+const store = new Store(config.dataDir, analytics);
 // 会话记录的是创建时的项目绝对路径；项目改名/搬移后按当前配置重新对齐，
 // 否则旧会话会在下一轮因为 `--project-config-root` 不存在而启动失败。
 const reconciled = store.reconcileProjects(config.projects);
@@ -501,6 +517,7 @@ const server = createAppServer({
   permissions,
   swarmLimits,
   repoRoot,
+  analytics,
   archive,
   sweeper,
   push,
@@ -604,6 +621,16 @@ async function shutdown(signal: string, exitCode: number): Promise<void> {
   } catch (error) {
     console.error("退出时清理运行时失败", error);
     cleanupFailed = true;
+  }
+  // 退出前尽量把分析队列写出去；失败只记录日志，不阻断退出。
+  try {
+    await analytics.close(3000);
+  } catch (error) {
+    const code = (error as { code?: unknown } | undefined)?.code;
+    console.error(
+      "[analytics] 退出时关闭分析服务失败"
+        + (typeof code === "string" ? `（${code}）` : ""),
+    );
   }
   clearTimeout(force);
   process.exit(cleanupFailed ? 1 : exitCode);

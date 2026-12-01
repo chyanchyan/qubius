@@ -68,7 +68,7 @@ import { getDeployState } from "./api-deploy";
 import { getBatchWatches, type BatchWatch } from "./api-batch-watch";
 import { activeWatchCount, isWatchInBoard } from "./batch-watch";
 import { startDiscussion } from "./api-discussion";
-import { AccessModeIcon, FontSizeIcon, MoreIcon, RefreshIcon } from "./header-icons";
+import { AccessModeIcon, AnalyticsBadge, FontSizeIcon, MoreIcon, RefreshIcon } from "./header-icons";
 import {
   getMergeStatus,
   getSessionLanding,
@@ -162,6 +162,7 @@ import {
   isTextOnlyProviderKind,
   sendMessage,
   SETTINGS_SAVED_EVENT,
+  SETTINGS_TAB_EVENT,
   startArchiveSweep,
   startRoleRun,
   stopSession,
@@ -925,6 +926,15 @@ export function App() {
             </span>
           )}
         </span>
+        {/* PostgreSQL 分析状态：未配置也常显，点击进入设置页的分析区块。
+            先 pushState 再派发事件：已在设置页时靠事件切标签，未挂载时靠 ?tab。 */}
+        <AnalyticsBadge
+          enabled={!needsToken}
+          onOpen={() => {
+            go("/settings?tab=other");
+            window.dispatchEvent(new CustomEvent(SETTINGS_TAB_EVENT, { detail: { tab: "other" } }));
+          }}
+        />
         <AgentBadge
           running={attention.runningAgents}
           limit={sessionLimit}

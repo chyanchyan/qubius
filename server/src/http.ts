@@ -7,6 +7,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { constants as zlibConstants, createGzip } from "node:zlib";
 import { readAccessEntries } from "./access-entries.js";
+import { readPostgresUrl } from "./analytics/sanitize.js";
+import type { AnalyticsServiceLike, PostgresTestResult } from "./analytics/types.js";
 import { applyUnifiedDiff, MAX_APPLY_DIFF_CHARS } from "./apply-diff.js";
 import { ArchiveError, type ArchiveStore } from "./archive.js";
 import { tokenFromRequest, tokenMatches } from "./auth.js";
@@ -624,6 +626,8 @@ function tokenGraceAllowed(method: string, pathname: string): boolean {
   const sensitivePrefixes = [
     "/api/config/token",
     "/api/settings",
+    // 分析库状态含目标库信息和写入错误摘要，轮换后旧令牌也不该继续读取。
+    "/api/analytics",
     "/api/deploy",
     "/api/terminal",
     "/api/instance",
@@ -834,6 +838,8 @@ export function createAppServer(options: {
   projectContexts?: ProjectContextStore;
   /** 收件箱状态存储；未注入时 /api/inbox 返回 503。 */
   inbox?: InboxStore;
+  /** 会话分析服务；未注入时 /api/analytics/status 返回 disabled，测试接口 503。 */
+  analytics?: AnalyticsServiceLike;
   /** 配置文件不存在（冷启动）时为 true，部署页据此引导填写。 */
   setupRequired?: boolean;
   /** 公网入口依赖注入（测试）；生产使用默认实现。 */
@@ -1456,6 +1462,17 @@ export function createAppServer(options: {
       res.end();
       return;
     }
+    if (url.pathname === "/api/analytics/status" && method === "GET") {
+      // 未接入分析服务时按未配置处理，前端顶栏直接显示「未配置」。
+      sendJson(res, 200, ctx.analytics?.status ?? {
+        state: "disabled",
+        configured: false,
+        queued: 0,
+        dropped: 0,
+        written: 0,
+      });
+      return;
+    }
     if (url.pathname === "/api/settings" && method === "GET") {
       sendJson(res, 200, settingsView(ctx.settings.current));
       return;
@@ -1471,6 +1488,7 @@ export function createAppServer(options: {
       }
       // 先落盘再改内存：写盘失败时返回 500，运行参数保持旧值，
       // 避免内存里已是新设置、重启后又退回旧文件的不一致状态。
+      const previousAnalyticsUrl = ctx.settings.current.analytics?.postgresUrl;
       saveSettings(config.dataDir, next);
       ctx.settings.current = next;
       // 运行参数即时生效：并发上限调高后立即启动排队中的对话；确认超时、
@@ -1480,7 +1498,46 @@ export function createAppServer(options: {
       ctx.runtime.setApprovalTimeoutMinutes(resolved.approvalTimeoutMinutes);
       configureLimits(resolved.limits);
       ctx.sweeper?.setRetentionDays(resolved.archiveRetentionDays);
+      // 分析库已先落盘；只有连接串真的变了才重连，避免保存无关字段时
+      // 反复建连。热切换失败只记录固定文案（错误对象可能含 DSN/密码），
+      // 不回滚已保存的配置；服务内部会继续退避重试，重复保存同一连接串
+      // 不会触发重连。
+      if (resolved.analytics?.postgresUrl !== previousAnalyticsUrl) {
+        try {
+          await ctx.analytics?.reconfigure(resolved.analytics?.postgresUrl);
+        } catch (error) {
+          const code = (error as { code?: unknown } | undefined)?.code;
+          console.warn(
+            "[analytics] 切换 PostgreSQL 分析库失败，配置已保存"
+              + (typeof code === "string" ? `（${code}）` : ""),
+          );
+        }
+      }
       sendJson(res, 200, settingsView(next));
+      return;
+    }
+    if (url.pathname === "/api/settings/postgres/test" && method === "POST") {
+      if (!ctx.analytics) throw new HttpError(503, "分析服务不可用");
+      const body = asRecord(await readJson(req));
+      let candidate: string | undefined;
+      if (body.postgresUrl !== undefined && body.postgresUrl !== null) {
+        try {
+          candidate = readPostgresUrl(body.postgresUrl);
+        } catch (error) {
+          throw new HttpError(400, error instanceof Error ? error.message : "PostgreSQL 连接串无效");
+        }
+      }
+      // 省略或空串时测当前已保存的 DSN；两者都没有则无法测试。
+      const saved = ctx.settings.current.analytics?.postgresUrl;
+      if (!candidate && !saved) throw new HttpError(400, "还没有配置 PostgreSQL");
+      // 连接失败按 200 + ok:false 返回固定文案，不把可能含 DSN/密码的原始错误外发。
+      let result: PostgresTestResult;
+      try {
+        result = await ctx.analytics.testConnection(candidate);
+      } catch {
+        result = { ok: false, detail: "连接失败或权限不足" };
+      }
+      sendJson(res, 200, result);
       return;
     }
     if (url.pathname === "/api/settings/agy-login" && method === "POST") {

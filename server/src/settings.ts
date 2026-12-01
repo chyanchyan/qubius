@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { maskDsn, readPostgresUrl } from "./analytics/sanitize.js";
 import { writeFileAtomic } from "./atomic-file.js";
 import { DEFAULT_LIMITS, LIMIT_RULES, type LimitsConfig } from "./config.js";
 import {
@@ -42,9 +43,17 @@ export function providerKind(provider: { kind?: ProviderKind }): ProviderKind {
 /** 对外设置里的接口配置：PublicProvider 本身没有价格字段，这里用交叉类型补上。 */
 export type PublicProviderWithPricing = PublicProvider & { pricing?: ProviderPricing };
 
-/** 与 PublicSettings 兼容，但 provider 上可能带 pricing。 */
+/** 设置页回发的分析库配置：只告诉是否已配置和脱敏后的地址。 */
+export interface PublicAnalyticsSettings {
+  configured: boolean;
+  /** 已脱敏的 DSN（密码为 ***）；未配置时为空串。 */
+  maskedUrl: string;
+}
+
+/** 与 PublicSettings 兼容，但 provider 上可能带 pricing，并附带分析库配置。 */
 export type PublicSettingsView = Omit<PublicSettings, "providers"> & {
   providers: PublicProviderWithPricing[];
+  analytics: PublicAnalyticsSettings;
 };
 
 /** 价格字段名；顺序也用于前端展示。 */
@@ -77,6 +86,13 @@ export interface StoredSettings {
   sessionMemory?: boolean;
   /** prl-role 的默认四角色团队；没有配置时缺省，配置弹窗退回会话当前模型。 */
   roleTeam?: RoleTeam;
+  /** 会话分析库（PostgreSQL）配置；没有配置时不记录分析事件。 */
+  analytics?: StoredAnalyticsSettings;
+}
+
+/** 分析库配置；连接串含密码，只在服务端内存和 secrets.json 里保存。 */
+export interface StoredAnalyticsSettings {
+  postgresUrl?: string;
 }
 
 /** 补全默认值后的设置：落盘和运行期使用，三个新字段一定存在。 */
@@ -240,6 +256,9 @@ export function saveSettings(dataDir: string, stored: StoredSettings): void {
       archiveRetentionDays: settings.archiveRetentionDays,
       sessionMemory: settings.sessionMemory,
       ...(settings.roleTeam ? { roleTeam: settings.roleTeam } : {}),
+      ...(settings.analytics?.postgresUrl
+        ? { analytics: { postgresUrl: settings.analytics.postgresUrl } }
+        : {}),
       providers: settings.providers.map((provider) => {
         const pricing = cleanPricing(provider.pricing);
         return {
@@ -273,6 +292,10 @@ export function publicSettings(stored: StoredSettings): PublicSettingsView {
     archiveRetentionDays: settings.archiveRetentionDays,
     sessionMemory: settings.sessionMemory,
     ...(settings.roleTeam ? { roleTeam: settings.roleTeam } : {}),
+    // 分析库连接串只在服务端使用：对外只回发是否已配置和脱敏后的地址。
+    analytics: settings.analytics?.postgresUrl
+      ? { configured: true, maskedUrl: maskDsn(settings.analytics.postgresUrl) }
+      : { configured: false, maskedUrl: "" },
     providers: settings.providers.map((provider) => {
       const pricing = cleanPricing(provider.pricing);
       return {
@@ -300,6 +323,8 @@ export interface SettingsPatch {
   archiveRetentionDays?: unknown;
   sessionMemory?: unknown;
   roleTeam?: unknown;
+  /** { postgresUrl } 或 null（清除）；undefined 表示保留当前值。 */
+  analytics?: unknown;
 }
 
 export function applySettingsPatch(current: StoredSettings, patch: SettingsPatch): ResolvedSettings {
@@ -312,6 +337,9 @@ export function applySettingsPatch(current: StoredSettings, patch: SettingsPatch
     archiveRetentionDays: base.archiveRetentionDays,
     sessionMemory: base.sessionMemory,
     ...(base.roleTeam ? { roleTeam: base.roleTeam } : {}),
+    ...(base.analytics?.postgresUrl
+      ? { analytics: { postgresUrl: base.analytics.postgresUrl } }
+      : {}),
     providers: base.providers.map((provider) => ({ ...provider, models: [...provider.models] })),
   };
   if (patch.effort !== undefined) {
@@ -353,6 +381,22 @@ export function applySettingsPatch(current: StoredSettings, patch: SettingsPatch
     if (patch.roleTeam === null) delete next.roleTeam;
     else next.roleTeam = readRoleTeam(patch.roleTeam, next.providers);
   }
+  // 分析库配置：undefined 保留当前值，null 清除；对象里没有 postgresUrl 时
+  // 同样保留，null 或空串清除，非空字符串校验后保存。
+  if (patch.analytics !== undefined) {
+    if (patch.analytics === null) {
+      delete next.analytics;
+    } else if (typeof patch.analytics === "object" && !Array.isArray(patch.analytics)) {
+      const record = patch.analytics as Record<string, unknown>;
+      if (record.postgresUrl !== undefined) {
+        const postgresUrl = readPostgresUrl(record.postgresUrl);
+        if (postgresUrl) next.analytics = { postgresUrl };
+        else delete next.analytics;
+      }
+    } else {
+      throw new Error("analytics 必须是对象或 null");
+    }
+  }
   return next;
 }
 
@@ -392,6 +436,9 @@ function parseStored(
   const sessionMemory = record.sessionMemory === undefined
     ? defaults.sessionMemory
     : record.sessionMemory === true;
+  // 分析库是后加的可选字段：旧文件没有 analytics 正常；单个非法 URL 只丢弃
+  // 这一项并告警，不能连接口和密钥一起降级。
+  const analytics = readAnalyticsOrUndefined(record.analytics);
   const common = {
     effort,
     maxConcurrent,
@@ -399,6 +446,7 @@ function parseStored(
     limits,
     archiveRetentionDays,
     sessionMemory,
+    ...(analytics ? { analytics } : {}),
   };
   let providers: ProviderConfig[];
   let migrated = false;
@@ -439,6 +487,24 @@ function parseStored(
     migrated,
     settings: { ...common, ...(roleTeam ? { roleTeam } : {}), providers },
   };
+}
+
+/** 加载时容错：analytics 缺失返回 undefined；URL 非法时告警并丢弃该项。 */
+function readAnalyticsOrUndefined(value: unknown): StoredAnalyticsSettings | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "object" || Array.isArray(value)) {
+    warnInvalidSetting("analytics", new Error("analytics 必须是对象"));
+    return undefined;
+  }
+  const record = value as Record<string, unknown>;
+  if (record.postgresUrl === undefined || record.postgresUrl === null) return undefined;
+  try {
+    const postgresUrl = readPostgresUrl(record.postgresUrl);
+    return postgresUrl ? { postgresUrl } : undefined;
+  } catch (error) {
+    warnInvalidSetting("analytics.postgresUrl", error);
+    return undefined;
+  }
 }
 
 /** 加载时单个字段非法：记录告警并使用默认值，不让整份设置加载失败。 */

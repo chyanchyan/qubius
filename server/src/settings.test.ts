@@ -927,3 +927,103 @@ test("角色团队：设置文件里的失效默认团队加载时被忽略", ()
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("分析库：对外只回发脱敏地址，未配置时标记为未配置", () => {
+  const dsn = "postgres://analytics:s3cret-pass@db.example.com:5432/qubius";
+  const stored: StoredSettings = { ...sample(), analytics: { postgresUrl: dsn } };
+  const view = publicSettings(stored);
+  assert.equal(view.analytics.configured, true);
+  assert.match(view.analytics.maskedUrl, /\*\*\*/);
+  assert.equal(view.analytics.maskedUrl.includes("s3cret-pass"), false);
+  assert.equal(JSON.stringify(view).includes("s3cret-pass"), false);
+  assert.deepEqual(publicSettings(sample()).analytics, { configured: false, maskedUrl: "" });
+});
+
+test("分析库：query 参数里的密码不会出现在对外设置里", () => {
+  // pg-connection-string 也接受 ?password= / ?sslpassword=；脱敏必须丢掉整个 query。
+  const dsn = "postgres://u:secret@h/db?password=querysecret&sslpassword=hunter2";
+  const view = publicSettings({ ...sample(), analytics: { postgresUrl: dsn } });
+  const json = JSON.stringify(view);
+  assert.equal(view.analytics.configured, true);
+  assert.equal(json.includes("secret"), false);
+  assert.equal(json.includes("querysecret"), false);
+  assert.equal(json.includes("hunter2"), false);
+  assert.equal(view.analytics.maskedUrl.includes("?"), false);
+  assert.match(view.analytics.maskedUrl, /\*\*\*/);
+});
+
+test("分析库补丁：undefined 保留，null 或空串清除，合法 URL 保存", () => {
+  const dsn = "postgres://u:p@localhost:5432/analytics";
+  const configured = applySettingsPatch(sample(), { analytics: { postgresUrl: dsn } });
+  assert.equal(configured.analytics?.postgresUrl, dsn);
+
+  // patch.analytics 缺省、对象里缺 postgresUrl 都保留当前值。
+  assert.equal(applySettingsPatch(configured, {}).analytics?.postgresUrl, dsn);
+  assert.equal(applySettingsPatch(configured, { analytics: {} }).analytics?.postgresUrl, dsn);
+  assert.equal(
+    applySettingsPatch(configured, { analytics: { postgresUrl: undefined } }).analytics?.postgresUrl,
+    dsn,
+  );
+
+  // null / 空串 / 纯空白都表示清除。
+  assert.equal(applySettingsPatch(configured, { analytics: null }).analytics, undefined);
+  assert.equal(applySettingsPatch(configured, { analytics: { postgresUrl: null } }).analytics, undefined);
+  assert.equal(applySettingsPatch(configured, { analytics: { postgresUrl: "" } }).analytics, undefined);
+  assert.equal(applySettingsPatch(configured, { analytics: { postgresUrl: "   " } }).analytics, undefined);
+});
+
+test("分析库补丁：非法协议、非字符串或错误类型抛出中文错误", () => {
+  assert.throws(
+    () => applySettingsPatch(sample(), { analytics: { postgresUrl: "https://db.example.com" } }),
+    /postgres:\/\//,
+  );
+  assert.throws(
+    () => applySettingsPatch(sample(), { analytics: { postgresUrl: 123 } }),
+    /必须是字符串/,
+  );
+  assert.throws(() => applySettingsPatch(sample(), { analytics: "postgres://x" }), /analytics/);
+  assert.throws(() => applySettingsPatch(sample(), { analytics: [] }), /analytics/);
+});
+
+test("分析库：保存后重新加载仍可用，旧文件没有 analytics 也能正常加载", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-settings-analytics-"));
+  try {
+    const dsn = "postgres://u:p@localhost:5432/analytics";
+    saveSettings(dir, applySettingsPatch(sample(), { analytics: { postgresUrl: dsn } }));
+    const loaded = loadSettings(dir);
+    assert.equal(loaded.analytics?.postgresUrl, dsn);
+    assert.equal(publicSettings(loaded).analytics.configured, true);
+    // 连接串必须落盘到 0600 的 secrets.json（服务端自用），不能只在内存。
+    const raw = fs.readFileSync(path.join(dir, "secrets.json"), "utf8");
+    assert.equal(raw.includes(dsn), true);
+
+    // 旧版设置文件完全没有 analytics 字段。
+    fs.writeFileSync(path.join(dir, "secrets.json"), JSON.stringify({
+      effort: "high",
+      maxConcurrent: 4,
+      providers: [],
+    }));
+    const legacy = loadSettings(dir);
+    assert.equal(legacy.analytics, undefined);
+    assert.deepEqual(publicSettings(legacy).analytics, { configured: false, maskedUrl: "" });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("分析库：设置文件里的非法 URL 只丢弃该项，其余设置正常加载", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-settings-analytics-bad-"));
+  try {
+    fs.writeFileSync(path.join(dir, "secrets.json"), JSON.stringify({
+      effort: "high",
+      maxConcurrent: 6,
+      analytics: { postgresUrl: "mysql://db.example.com/qubius" },
+      providers: [],
+    }));
+    const loaded = loadSettings(dir);
+    assert.equal(loaded.analytics, undefined);
+    assert.equal(loaded.maxConcurrent, 6);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
