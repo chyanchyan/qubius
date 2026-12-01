@@ -1,14 +1,18 @@
 import type { Phase, Session } from "./api";
 
 /**
- * 项目活动灯的逻辑。只关心「哪些会话仍在推进」以及每个项目有几个这样的会话，
- * 不依赖 React/DOM，方便单独测试。
+ * 项目活动灯的逻辑。只关心「哪些会话仍在推进」「哪些会话正在运行」以及每个项目
+ * 有几个这样的会话，不依赖 React/DOM，方便单独测试。
  */
 
-/** 活跃会话 id → 所属项目 id；项目 id → 活跃会话数（只保留 > 0）。 */
+/**
+ * 活跃会话 id → 所属项目 id；项目 id → 活跃会话数（只保留 > 0）；
+ * running 是其中真正在运行（phase 为 running）的会话，用于项目列表灯的呼吸效果。
+ */
 export interface ProjectActivity {
   readonly sessions: ReadonlyMap<string, string>;
   readonly counts: ReadonlyMap<string, number>;
+  readonly running: ReadonlyMap<string, string>;
 }
 
 /** queued / running / needs_input 视为仍在推进。 */
@@ -16,8 +20,13 @@ export function isActivePhase(phase: Phase): boolean {
   return phase === "queued" || phase === "running" || phase === "needs_input";
 }
 
+/** 只有 running 表示 agent 正在干活；排队或等待确认时灯保持常亮。 */
+export function isRunningPhase(phase: Phase): boolean {
+  return phase === "running";
+}
+
 export function emptyActivity(): ProjectActivity {
-  return { sessions: new Map(), counts: new Map() };
+  return { sessions: new Map(), counts: new Map(), running: new Map() };
 }
 
 /**
@@ -30,7 +39,9 @@ export function applyActivity(
   event: Pick<Session, "id" | "projectId" | "phase" | "updatedAt" | "removed">,
 ): ProjectActivity {
   const previous = state.sessions.get(event.id);
+  const wasRunning = state.running.has(event.id);
   const active = !event.removed && isActivePhase(event.phase);
+  const running = !event.removed && isRunningPhase(event.phase);
 
   if (!active) {
     if (previous === undefined) return state;
@@ -40,11 +51,18 @@ export function applyActivity(
     const left = (counts.get(previous) ?? 1) - 1;
     if (left > 0) counts.set(previous, left);
     else counts.delete(previous);
-    return { sessions, counts };
+    // running 是 sessions 的子集，会话不再活跃时一定也要移出 running。
+    let runningNext: ReadonlyMap<string, string> = state.running;
+    if (wasRunning) {
+      const next = new Map(state.running);
+      next.delete(event.id);
+      runningNext = next;
+    }
+    return { sessions, counts, running: runningNext };
   }
 
-  // 已经在同一项目里活跃，phase 在活跃态之间变化不影响灯。
-  if (previous === event.projectId) return state;
+  // 仍在同一项目且运行状态没变，灯不需要更新。
+  if (previous === event.projectId && wasRunning === running) return state;
 
   const sessions = new Map(state.sessions);
   const counts = new Map(state.counts);
@@ -55,7 +73,16 @@ export function applyActivity(
   }
   sessions.set(event.id, event.projectId);
   counts.set(event.projectId, (counts.get(event.projectId) ?? 0) + 1);
-  return { sessions, counts };
+
+  let runningNext: ReadonlyMap<string, string> = state.running;
+  // 运行状态变化，或运行中的会话换了项目，都要更新 running 里的项目归属。
+  if (running !== wasRunning || (running && state.running.get(event.id) !== event.projectId)) {
+    const next = new Map(state.running);
+    if (running) next.set(event.id, event.projectId);
+    else next.delete(event.id);
+    runningNext = next;
+  }
+  return { sessions, counts, running: runningNext };
 }
 
 /**
@@ -73,15 +100,17 @@ export function mergeActivity(
   const known = new Map<string, Pick<Session, "id" | "projectId" | "phase" | "updatedAt">>();
   const sessions = new Map<string, string>();
   const counts = new Map<string, number>();
+  const running = new Map<string, string>();
   for (const item of snapshot) {
     if (known.has(item.id)) continue;
     known.set(item.id, item);
     if (!isActivePhase(item.phase)) continue;
     sessions.set(item.id, item.projectId);
     counts.set(item.projectId, (counts.get(item.projectId) ?? 0) + 1);
+    if (isRunningPhase(item.phase)) running.set(item.id, item.projectId);
   }
 
-  let state: ProjectActivity = { sessions, counts };
+  let state: ProjectActivity = { sessions, counts, running };
   for (const event of events) {
     const previous = known.get(event.id);
     // ISO 8601 时间串按字典序比较与时间先后一致。
@@ -94,4 +123,9 @@ export function mergeActivity(
 /** 当前有活跃会话的项目 id 集合。 */
 export function activeProjectIds(state: ProjectActivity): Set<string> {
   return new Set(state.counts.keys());
+}
+
+/** 当前有会话正在运行的项目 id 集合，用于项目列表灯的呼吸效果。 */
+export function runningProjectIds(state: ProjectActivity): Set<string> {
+  return new Set(state.running.values());
 }

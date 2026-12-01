@@ -19,6 +19,7 @@ import {
   applyActivity,
   emptyActivity,
   mergeActivity,
+  runningProjectIds,
   type ProjectActivity,
 } from "../project-activity";
 import { Dialog, ErrorState, Notice, Skeleton, useDialogs } from "../ui";
@@ -69,6 +70,9 @@ export function ProjectsPage({ go }: { go: (to: string) => void }) {
   const [contextDirty, setContextDirty] = useState(false);
   const [activeIds, setActiveIds] = useState<ReadonlySet<string>>(() => new Set());
   const activeIdsRef = useRef<ReadonlySet<string>>(activeIds);
+  /* 有会话正在运行的项目：项目灯叠加呼吸效果，数据同样来自 SSE，实时更新。 */
+  const [runningIds, setRunningIds] = useState<ReadonlySet<string>>(() => new Set());
+  const runningIdsRef = useRef<ReadonlySet<string>>(runningIds);
   const activityRef = useRef<ProjectActivity>(emptyActivity());
   /* 项目列表的灯：会话快照 + 每个项目的分支状态。灯数据没到位前沿用原来的
      活动灯（run / idle），避免首屏闪一下空心。 */
@@ -84,9 +88,15 @@ export function ProjectsPage({ go }: { go: (to: string) => void }) {
   const publishActivity = useCallback((state: ProjectActivity) => {
     activityRef.current = state;
     const next = activeProjectIds(state);
-    if (sameIds(activeIdsRef.current, next)) return;
-    activeIdsRef.current = next;
-    setActiveIds(next);
+    if (!sameIds(activeIdsRef.current, next)) {
+      activeIdsRef.current = next;
+      setActiveIds(next);
+    }
+    const nextRunning = runningProjectIds(state);
+    if (!sameIds(runningIdsRef.current, nextRunning)) {
+      runningIdsRef.current = nextRunning;
+      setRunningIds(nextRunning);
+    }
   }, []);
 
   const refreshActivity = useCallback(() => {
@@ -299,6 +309,7 @@ export function ProjectsPage({ go }: { go: (to: string) => void }) {
             {ordered.map((project) => {
               // 不可用项目优先显示红点；灯数据到位后按项目内的分支灯取
               // 橙 > 黄 > 浅绿 > 绿 > 灰，没有分支时用空心灯；数据加载前沿用活动灯。
+              // 项目里有会话正在运行时，灯在灯色上叠加呼吸效果。
               const status = projectStatuses[project.id];
               const lamp = lampSessions === null
                 ? undefined
@@ -314,6 +325,8 @@ export function ProjectsPage({ go }: { go: (to: string) => void }) {
                 : lampSessions === null
                   ? (activeIds.has(project.id) ? "run" : "idle")
                   : (lamp ?? "empty");
+              // 不可用项目保持静态红点，避免呼吸效果掩盖路径错误。
+              const busy = project.available && runningIds.has(project.id);
               return (
                 <button
                   key={project.id}
@@ -323,7 +336,7 @@ export function ProjectsPage({ go }: { go: (to: string) => void }) {
                   title={project.available ? undefined : UNAVAILABLE_HINT}
                   aria-label={project.available ? undefined : `${project.name}：不可用，${UNAVAILABLE_HINT}`}
                 >
-                  <i className="dot" data-tone={tone} />
+                  <i className="dot" data-tone={tone} data-busy={busy || undefined} />
                   <span className="convo-text">
                     <strong className="convo-title">{project.name}</strong>
                     <span className="convo-sub mono">{project.path}</span>
