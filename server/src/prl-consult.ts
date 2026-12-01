@@ -160,6 +160,15 @@ const FILES_MAX = 100;
 const FILES_TEXT_MAX = 2_000;
 /** 单元评审最多 5 轮，避免主模型反复 CHANGES 时无限复审。 */
 export const MAX_PRL_REVIEW_ROUNDS = 5;
+/**
+ * 同一轮工作流内 decompose / plan 的服务端硬上限。
+ *
+ * plan 的「最多 5 轮修订」目前只靠提示词约束；执行模型若陷入异常循环（例如
+ * 被探索到的外部内容间接注入）反复调用主模型，会持续产生 API 费用。这个上限
+ * 比正常用法宽松（初始计划 + 5 轮修订 = 6 次，prl/ser 正常也只需 1 次拆解），
+ * 只做兜底。
+ */
+export const MAX_PRL_PLAN_CALLS = 10;
 
 /** 把主模型的输入拼成带中文标题的正文；只拼接存在的字段，长度用 capMessageText 限制。 */
 export function prlConsultPrompt(input: PrlConsultInput): string {
@@ -657,6 +666,16 @@ export interface PrimaryConsultDeps {
    * 轮次只在拿到有效评审结果后由 recordReview 提交，释放令牌即回退预留。
    */
   releaseToken?: (token: string) => void;
+  /**
+   * 记录并返回本轮工作流内第几次 decompose / plan 调用（从 1 开始）。
+   * 与 nextReviewRound 不同，这里没有「预留-提交」机制：计数在调用主模型前
+   * 提交，失败/中止也计入，避免异常循环借失败重试绕过硬上限。返回
+   * `{ count, limit? }`，limit 缺省时用 MAX_PRL_PLAN_CALLS。
+   * 没有注入时不做上限检查，保持旧调用方可用。
+   */
+  nextPlanCall?: (input: {
+    kind: "decompose" | "plan";
+  }) => number | { count: number; limit?: number };
   /** 调用主模型（纯文本）；返回值可能带真实 usage。 */
   consult: (input: {
     kind: PrlConsultKind;
@@ -929,6 +948,24 @@ export async function runPrimaryConsult(
     // 这里直接返回，不消耗评审轮次，也不写失败记录。
     const gateError = deps.gate?.(args);
     if (gateError) return { text: gateError, isError: true };
+
+    // decompose / plan 不消耗评审轮次，但同样有服务端硬上限：plan 的「最多 5 轮
+    // 修订」只靠提示词约束，异常循环（例如探索外部代码时被间接注入）会反复调用
+    // 主模型烧额度。计数在调用主模型前提交，失败/中止也计入，不能靠重试绕过。
+    if (args.kind === "decompose" || args.kind === "plan") {
+      const planInfo = deps.nextPlanCall?.({ kind: args.kind });
+      const planCount = typeof planInfo === "number" ? planInfo : planInfo?.count;
+      const planLimit =
+        (typeof planInfo === "object" && planInfo?.limit !== undefined
+          ? planInfo.limit
+          : undefined) ?? MAX_PRL_PLAN_CALLS;
+      if (planCount !== undefined && planCount > planLimit) {
+        return {
+          text: `consult_primary 参数错误：本轮工作流最多调用 ${planLimit} 次主模型做拆解或计划（服务端已记录本次是第 ${planCount} 次）。请停止继续调用，在最终报告里说明当前计划或未能完成的部分。`,
+          isError: true,
+        };
+      }
+    }
 
     // 真实轮次由服务端记录：模型可能漏传 round 或每轮都传 1，不能拿自报值做上限。
     // decompose / plan 不消耗评审轮次；没有注入该 deps 时回退到 args.round ?? 1。

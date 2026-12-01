@@ -31,7 +31,7 @@ import { ROOT_FORK_POINT } from "./session-rewind.js";
 import { Store, type CreateSessionInput } from "./store.js";
 import type { DiscussionParticipant, ReviewLevel, TranscriptItem, WorkflowSkill } from "./types.js";
 import type { Discussant } from "./discussion.js";
-import { parsePrlUnitFiles, runPrimaryConsult, type PrimaryConsultDeps } from "./prl-consult.js";
+import { MAX_PRL_PLAN_CALLS, parsePrlUnitFiles, runPrimaryConsult, type PrimaryConsultDeps } from "./prl-consult.js";
 
 /**
  * canSubmit 是纯同步的状态检查：用临时 Store + fake 模式覆盖空会话/正常会话，
@@ -6432,6 +6432,58 @@ test("primaryConsultDeps：nextReviewRound 按工作流/评审类型/单元递�
     assert.equal(roundOf(next.nextReviewRound({ kind: "review_unit", unitIndex: 1 })), 1);
     await store.flush();
   } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：nextPlanCall 按工作流累计并落盘，超限后拒绝，新一轮重置", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    const runtime = consultRuntime(store);
+    store.create(createInput("s1", "plan"));
+    store.setWorkflow("s1", "plan");
+    type PlanCallResult = number | { count: number; limit?: number };
+    type WithPlanCalls = PrimaryConsultDeps & {
+      nextPlanCall: (input: { kind: "decompose" | "plan" }) => PlanCallResult;
+    };
+    const countOf = (value: PlanCallResult) =>
+      typeof value === "number" ? value : value.count;
+    const signal = new AbortController().signal;
+    const deps = primaryConsultDepsOf(runtime)("s1", signal) as WithPlanCalls;
+
+    // 每次调用立即计数并落到 workflow.plan.planCalls。
+    for (let expected = 1; expected <= MAX_PRL_PLAN_CALLS; expected += 1) {
+      assert.equal(countOf(deps.nextPlanCall({ kind: "plan" })), expected);
+    }
+    assert.equal(store.require("s1").workflow?.plan?.planCalls, MAX_PRL_PLAN_CALLS);
+    // 超限调用返回超限值，但不再把计数写大。
+    assert.equal(countOf(deps.nextPlanCall({ kind: "decompose" })), MAX_PRL_PLAN_CALLS + 1);
+    assert.equal(store.require("s1").workflow?.plan?.planCalls, MAX_PRL_PLAN_CALLS);
+
+    // 重启后计数仍在：清空预算只能靠开新一轮工作流，不能靠重载。
+    await store.flush();
+    const reloaded = new Store(dataDir);
+    const reloadedDeps = primaryConsultDepsOf(consultRuntime(reloaded))(
+      "s1",
+      signal,
+    ) as WithPlanCalls;
+    assert.equal(countOf(reloadedDeps.nextPlanCall({ kind: "plan" })), MAX_PRL_PLAN_CALLS + 1);
+
+    // 新一轮 plan（startedAt 变化）从 1 重新计数。中间让出 1ms，避免 stop 和
+    // setWorkflow 落在同一毫秒、生成相同的 startedAt。
+    reloaded.stop("s1", "测试结束");
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    reloaded.setWorkflow("s1", "plan");
+    const next = primaryConsultDepsOf(consultRuntime(reloaded))(
+      "s1",
+      signal,
+    ) as WithPlanCalls;
+    assert.equal(countOf(next.nextPlanCall({ kind: "plan" })), 1);
+    await reloaded.flush();
+  } finally {
+    await store?.flush().catch(() => undefined);
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });

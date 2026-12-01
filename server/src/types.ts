@@ -404,6 +404,11 @@ export interface PrlWorkflowState {
   units?: Record<string, string[]>;
   /** 服务端记录的真实评审调用次数：`review_unit:<unitIndex>` / `review_integration`。 */
   rounds?: Record<string, number>;
+  /**
+   * 本轮工作流内 decompose / plan 已调用主模型的次数。plan 的修订轮次只靠
+   * 提示词约束，这里做服务端硬上限兜底；计数在调用前提交，失败/中止也计入。
+   */
+  planCalls?: number;
   /** 是否已完成需求拆解；未拆解时服务端拒绝单元/集成评审。 */
   decomposed?: boolean;
   /** 拆解出的工作单元数量；集成评审要求 1..unitCount 全部通过。 */

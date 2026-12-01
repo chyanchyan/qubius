@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  MAX_PRL_PLAN_CALLS,
   MAX_PRL_REVIEW_ROUNDS,
   PLAN_SYSTEM_PROMPT,
   PRL_DECOMPOSE_SYSTEM_PROMPT,
@@ -821,6 +822,70 @@ test("decompose 不消耗服务端评审轮次", async () => {
   assert.deepEqual(inputs, [{ kind: "review_unit", unitIndex: 1 }]);
   assert.ok(review.text.includes("第 1 轮"));
   assert.equal(calls.reviews[0]!.round, 1);
+});
+
+test("decompose / plan 有服务端调用硬上限：超限直接拒绝，不读 diff、不调主模型", async () => {
+  const planCalls: Array<{ kind: string }> = [];
+  const { deps, calls } = makeDeps({
+    consultText: JSON.stringify([{ index: 1, title: "单元一", files: ["a.ts"] }]),
+    overrides: {
+      nextPlanCall: (input) => {
+        planCalls.push(input);
+        return { count: MAX_PRL_PLAN_CALLS + 1, limit: MAX_PRL_PLAN_CALLS };
+      },
+    },
+  });
+
+  const decomposeResult = await runPrimaryConsult(
+    { kind: "decompose", context: "代码简报" },
+    deps,
+  );
+  assert.equal(decomposeResult.isError, true);
+  assert.match(decomposeResult.text, new RegExp(`最多调用 ${MAX_PRL_PLAN_CALLS} 次`));
+
+  const planResult = await runPrimaryConsult({ kind: "plan", context: "代码简报" }, deps);
+  assert.equal(planResult.isError, true);
+
+  // 两种调用都走服务端计数，且被拒绝时一不调主模型、二不读 diff、三不写记录。
+  assert.deepEqual(planCalls, [{ kind: "decompose" }, { kind: "plan" }]);
+  assert.equal(calls.consults.length, 0);
+  assert.equal(calls.diffCalls, 0);
+  assert.equal(calls.waits.length, 0);
+  assert.equal(calls.plans.length, 0);
+  assert.equal(calls.failures.length, 0);
+});
+
+test("nextPlanCall 未超限时 plan 正常调用主模型", async () => {
+  const { deps, calls } = makeDeps({
+    overrides: {
+      nextPlanCall: () => ({ count: MAX_PRL_PLAN_CALLS, limit: MAX_PRL_PLAN_CALLS }),
+    },
+  });
+
+  const result = await runPrimaryConsult({ kind: "plan", plan: "上一版计划" }, deps);
+  assert.equal(result.isError, undefined);
+  assert.equal(calls.consults.length, 1);
+  assert.equal(calls.consults[0]!.kind, "plan");
+  assert.equal(calls.plans.length, 1);
+});
+
+test("评审调用不占用 decompose / plan 的调用预算", async () => {
+  let planCalls = 0;
+  const { deps } = makeDeps({
+    overrides: {
+      nextPlanCall: () => {
+        planCalls += 1;
+        return planCalls;
+      },
+    },
+  });
+
+  await runPrimaryConsult(
+    { kind: "review_unit", unitIndex: 1, unitTitle: "单元一" },
+    deps,
+  );
+  await runPrimaryConsult({ kind: "review_integration" }, deps);
+  assert.equal(planCalls, 0);
 });
 
 test("decompose 带前后说明时仍记住单元文件", async () => {
