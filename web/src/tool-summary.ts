@@ -47,9 +47,9 @@ const MAX_SUMMARY = 80;
 const TODO_ACTIVE_LIMIT = 30;
 
 /**
- * prl 主模型协作工具：裸名，以及 in-process MCP server 暴露的完整 SDK 名
- * （与服务端 PRIMARY_CONSULT_SERVER_NAME / PRIMARY_CONSULT_TOOL_NAME 对齐）。
- * 用精确匹配，避免把第三方 server 下的同名工具误判。
+ * 主模型协作工具（prl / ser / plan）：裸名，以及 in-process MCP server 暴露的
+ * 完整 SDK 名（与服务端 PRIMARY_CONSULT_SERVER_NAME / PRIMARY_CONSULT_TOOL_NAME
+ * 对齐）。用精确匹配，避免把第三方 server 下的同名工具误判。
  */
 const PRIMARY_CONSULT_TOOLS = new Set([
   "consult_primary",
@@ -228,10 +228,15 @@ function numberValue(value: unknown): number | undefined {
   return undefined;
 }
 
-/** prl 主模型协作的调用摘要；无法识别的 kind 返回空串，交给 generic 逻辑。 */
+/** 主模型协作（prl / ser / plan）的调用摘要；无法识别的 kind 返回空串，交给 generic 逻辑。 */
 function consultSummary(record: Record<string, unknown>): string {
   const kind = stringValue(record.kind);
   if (kind === "decompose") return "拆解 · 代码探索简报";
+  if (kind === "plan") {
+    // 带上一版计划或上一轮阻塞项，说明是在修订而不是首次制定。
+    const revising = stringValue(record.issues) || stringValue(record.plan);
+    return revising ? "修订开发计划" : "制定开发计划";
+  }
   if (kind === "review_unit") {
     const index = numberValue(record.unitIndex);
     if (index === undefined) return "";

@@ -3384,6 +3384,230 @@ test("prl 协作状态：新字段 round-trip，坏数据丢弃", async () => {
   }
 });
 
+test("ser 协作状态：随 workflow.ser round-trip，prl 保持为空", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "ser"));
+    store.setWorkflow("s1", "ser");
+    store.patchWorkflow("s1", {
+      ser: {
+        units: { "1": ["src/a.ts"], "2": ["src/b.ts"] },
+        verdicts: { "1": "pass", "2": "changes" },
+        rounds: { "review_unit:1": 2, review_integration: 1 },
+        decomposed: true,
+        unitCount: 2,
+        request: { text: "做 ser", extra: [{ id: "m1", text: "补一句" }] },
+      },
+    });
+    await store.flush();
+
+    const reloaded = new Store(dataDir);
+    const workflow = reloaded.require("s1").workflow;
+    assert.equal(workflow?.skill, "ser");
+    assert.deepEqual(workflow?.ser, {
+      units: { "1": ["src/a.ts"], "2": ["src/b.ts"] },
+      rounds: { "review_unit:1": 2, review_integration: 1 },
+      verdicts: { "1": "pass", "2": "changes" },
+      unitCount: 2,
+      decomposed: true,
+      request: { text: "做 ser", extra: [{ id: "m1", text: "补一句" }] },
+    });
+    assert.equal(workflow?.prl, undefined);
+    await reloaded.flush();
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("plan 协作状态：只保存 request 快照并跨重启恢复", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "plan"));
+    store.setWorkflow("s1", "plan");
+    store.patchWorkflow("s1", {
+      plan: { request: { text: "规划", extra: [{ id: "e1", text: "补充" }] } },
+    });
+    await store.flush();
+
+    const reloaded = new Store(dataDir);
+    const workflow = reloaded.require("s1").workflow;
+    assert.equal(workflow?.skill, "plan");
+    assert.equal(workflow?.plan?.units, undefined);
+    assert.equal(workflow?.plan?.rounds, undefined);
+    assert.deepEqual(workflow?.plan, {
+      request: { text: "规划", extra: [{ id: "e1", text: "补充" }] },
+    });
+    assert.equal(workflow?.prl, undefined);
+    assert.equal(workflow?.ser, undefined);
+    await reloaded.flush();
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("ser/plan 协作状态与 skill 严格同名，其它残留字段被丢弃", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "ser"));
+    store.setWorkflow("s1", "ser");
+    // 同一轮里三个字段都写上，模拟磁盘上残留了别的 skill 的状态。
+    store.patchWorkflow("s1", {
+      prl: { units: { "1": ["src/p.ts"] }, unitCount: 1, decomposed: true },
+      ser: { units: { "1": ["src/s.ts"] }, unitCount: 1, decomposed: true },
+      plan: { request: { text: "计划" } },
+    });
+    await store.flush();
+    const raw = readSession(dataDir, "s1");
+    assert.ok(raw.workflow?.prl);
+    assert.ok(raw.workflow?.ser);
+    assert.ok(raw.workflow?.plan);
+
+    // skill 为 ser：只恢复 ser，prl/plan 残留被丢弃。
+    const asSerStore = new Store(dataDir);
+    const asSer = asSerStore.require("s1").workflow;
+    assert.equal(asSer?.skill, "ser");
+    assert.deepEqual(asSer?.ser, {
+      units: { "1": ["src/s.ts"] },
+      unitCount: 1,
+      decomposed: true,
+    });
+    assert.equal(asSer?.prl, undefined);
+    assert.equal(asSer?.plan, undefined);
+    // 先 await flush() 把清洗后的状态写回磁盘，再执行下面的 writeFileSync；
+    // 顺序保证磁盘不会被恢复时的异步落盘覆盖。
+    await asSerStore.flush();
+
+    // 改掉 skill 再加载：字段与 skill 同名才恢复，ser 残留同样被丢弃。
+    raw.workflow!.skill = "plan";
+    fs.writeFileSync(sessionFile(dataDir, "s1"), JSON.stringify(raw));
+    const asPlanStore = new Store(dataDir);
+    const asPlan = asPlanStore.require("s1").workflow;
+    assert.equal(asPlan?.skill, "plan");
+    assert.deepEqual(asPlan?.plan, { request: { text: "计划" } });
+    assert.equal(asPlan?.ser, undefined);
+    assert.equal(asPlan?.prl, undefined);
+    await asPlanStore.flush();
+
+    // 反过来，skill 为 prl 时只恢复 prl，ser/plan 残留被丢弃。
+    raw.workflow!.skill = "prl";
+    fs.writeFileSync(sessionFile(dataDir, "s1"), JSON.stringify(raw));
+    const asPrlStore = new Store(dataDir);
+    const asPrl = asPrlStore.require("s1").workflow;
+    assert.equal(asPrl?.skill, "prl");
+    assert.deepEqual(asPrl?.prl, {
+      units: { "1": ["src/p.ts"] },
+      unitCount: 1,
+      decomposed: true,
+    });
+    assert.equal(asPrl?.ser, undefined);
+    assert.equal(asPrl?.plan, undefined);
+    await asPrlStore.flush();
+
+    // 非 consult 工作流（discuss）不恢复任何协作状态，三个残留字段全丢弃。
+    raw.workflow!.skill = "discuss";
+    fs.writeFileSync(sessionFile(dataDir, "s1"), JSON.stringify(raw));
+    const asDiscussStore = new Store(dataDir);
+    const asDiscuss = asDiscussStore.require("s1").workflow;
+    assert.equal(asDiscuss?.skill, "discuss");
+    assert.equal(asDiscuss?.prl, undefined);
+    assert.equal(asDiscuss?.ser, undefined);
+    assert.equal(asDiscuss?.plan, undefined);
+    await asDiscussStore.flush();
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("summary 不下发 ser/plan 内部状态", () => {
+  const dataDir = tempDir();
+  const store = new Store(dataDir);
+  try {
+    store.create(createInput("ser", "ser"));
+    store.setWorkflow("ser", "ser");
+    store.patchWorkflow("ser", {
+      ser: { units: { "1": ["src/s.ts"] }, unitCount: 1, decomposed: true, request: { text: "做" } },
+    });
+    const serSummary = store.summary("ser", true);
+    assert.equal(serSummary.workflow?.skill, "ser");
+    assert.ok(serSummary.workflow?.startedAt);
+    assert.equal(serSummary.workflow?.ser, undefined);
+
+    store.create(createInput("plan", "plan"));
+    store.setWorkflow("plan", "plan");
+    store.patchWorkflow("plan", { plan: { request: { text: "计划" } } });
+    const planSummary = store.summary("plan", true);
+    assert.equal(planSummary.workflow?.skill, "plan");
+    assert.ok(planSummary.workflow?.startedAt);
+    assert.equal(planSummary.workflow?.plan, undefined);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("ser 协作状态：坏数据/越界仍由恢复逻辑丢弃", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "ser"));
+    store.setWorkflow("s1", "ser");
+    store.patchWorkflow("s1", {
+      ser: { units: { "1": ["src/a.ts"] }, unitCount: 1, decomposed: true },
+    });
+    await store.flush();
+
+    // 直接改磁盘数据：非法 rounds/verdicts/allowance 键和非数字单元下标被丢弃，
+    // 越界单元按 unitCount 交叉校验裁掉；request.extra 只保留合法且非空的条目
+    // 并截断到上限。
+    const extras = [
+      { id: "empty", text: "   " },
+      { id: 7, text: "坏 id" },
+      ...Array.from({ length: 33 }, (_, index) => ({ id: `e${index}`, text: `补充 ${index}` })),
+    ];
+    const raw = readSession(dataDir, "s1");
+    (raw.workflow!.ser as unknown as Record<string, unknown>) = {
+      units: { "1": ["src/a.ts"], "99": ["src/z.ts"], x: ["src/x.ts"] },
+      rounds: { "review_unit:1": 2, "review_unit:0": 3, bogus: 1 },
+      verdicts: { "1": "pass", "99": "pass", "0": "unknown", x: "pass", "2": "bogus" },
+      allowance: { "review_unit:1": 3, "review_unit:99": 5, "review_unit:0": 2, bogus: 1 },
+      unitCount: 1,
+      decomposed: true,
+      request: { text: "做", extra: extras },
+    };
+    fs.writeFileSync(sessionFile(dataDir, "s1"), JSON.stringify(raw));
+
+    const reloaded = new Store(dataDir);
+    assert.deepEqual(reloaded.require("s1").workflow?.ser, {
+      units: { "1": ["src/a.ts"] },
+      rounds: { "review_unit:1": 2 },
+      verdicts: { "1": "pass" },
+      unitCount: 1,
+      decomposed: true,
+      allowance: { "review_unit:1": 3 },
+      request: {
+        text: "做",
+        extra: Array.from({ length: 32 }, (_, index) => ({
+          id: `e${index}`,
+          text: `补充 ${index}`,
+        })),
+      },
+    });
+    await reloaded.flush();
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("patchWorkflow：没有 workflow 时不动普通对话", () => {
   const dataDir = tempDir();
   const store = new Store(dataDir);

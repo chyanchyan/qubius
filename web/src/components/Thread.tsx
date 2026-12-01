@@ -172,6 +172,9 @@ export function planningLabel(
     case "decompose":
       label = "主模型拆解中";
       break;
+    case "plan":
+      label = "主模型制定计划中";
+      break;
     case "review_unit": {
       label = planning.unitIndex === undefined
         ? "主模型评审中"
@@ -198,7 +201,9 @@ export function planningLabel(
 export function planningTitle(planning: NonNullable<Session["planning"]>): string {
   const action = planning.stage === "decompose"
     ? "拆解"
-    : planning.stage === "review_unit"
+    : planning.stage === "plan"
+      ? "制定计划"
+      : planning.stage === "review_unit"
       || planning.stage === "review_integration"
       || planning.stage === "review"
       ? "评审"
@@ -523,9 +528,11 @@ export function Thread({
             <span
               className="loading-model"
               title={session.executor
-                ? session.workflow?.skill === "prl"
+                ? session.workflow?.skill === "prl" || session.workflow?.skill === "ser"
                   ? `执行模型 ${runningModel}（主模型 ${session.model} 负责拆解与评审）`
-                  : `执行模型 ${runningModel}（主模型 ${session.model} 负责规划）`
+                  : session.workflow?.skill === "plan"
+                    ? `执行模型 ${runningModel}（主模型 ${session.model} 负责制定计划与评审）`
+                    : `执行模型 ${runningModel}（主模型 ${session.model} 负责规划）`
                 : "本轮使用的模型"}
             >
               {runningModel}

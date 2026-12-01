@@ -1454,6 +1454,128 @@ test("preparePrompt：其它 workflow 运行中显式选 prl（被 defer）时�
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+test("preparePrompt：ser + 执行模型跳过盲规划，注入串行协作说明", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    let called = false;
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: (providerId) => providerId === "exec1",
+      planner: async () => {
+        called = true;
+        return "计划";
+      },
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    store.setWorkflow("s1", "ser");
+    const prepared = await preparePromptOf(runtime)("s1", {
+      id: "p1",
+      createdAt: new Date().toISOString(),
+      text: "串行推进登录改造",
+      images: [],
+    }, "ser", new AbortController().signal);
+
+    assert.equal(called, false);
+    assert.match(prepared ?? "", /【ser 主模型协作】/);
+    assert.match(prepared ?? "", /consult_primary/);
+    assert.match(prepared ?? "", /kind="decompose"/);
+    assert.match(prepared ?? "", /kind="review_unit"/);
+    assert.match(prepared ?? "", /串行/);
+    assert.match(prepared ?? "", /\[wf:ser:i\/n:dev\]/);
+    assert.equal(store.require("s1").messages.some((item) => item.kind === "plan"), false);
+    assert.equal(store.summary("s1").planning, undefined);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("preparePrompt：plan + 执行模型跳过盲规划，注入主模型计划说明", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    let called = false;
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: (providerId) => providerId === "exec1",
+      planner: async () => {
+        called = true;
+        return "计划";
+      },
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    store.setWorkflow("s1", "plan");
+    const prepared = await preparePromptOf(runtime)("s1", {
+      id: "p1",
+      createdAt: new Date().toISOString(),
+      text: "出一份改造计划",
+      images: [],
+    }, "plan", new AbortController().signal);
+
+    assert.equal(called, false);
+    assert.match(prepared ?? "", /【plan 主模型协作】/);
+    assert.match(prepared ?? "", /kind="plan"/);
+    assert.match(prepared ?? "", /\[wf:plan:1\/1:review\]/);
+    assert.equal(store.require("s1").messages.some((item) => item.kind === "plan"), false);
+    assert.equal(store.summary("s1").planning, undefined);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("preparePrompt：ser 运行中插话（skill undefined）仍注入 ser 协作说明", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    let called = false;
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: (providerId) => providerId === "exec1",
+      planner: async () => {
+        called = true;
+        return "计划";
+      },
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    store.setWorkflow("s1", "ser");
+
+    const prepared = await preparePromptOf(runtime)("s1", {
+      id: "p2",
+      createdAt: new Date().toISOString(),
+      text: "顺便补个测试",
+      images: [],
+    }, undefined, new AbortController().signal);
+
+    assert.equal(called, false);
+    assert.match(prepared ?? "", /【ser 主模型协作】/);
+    assert.match(prepared ?? "", /consult_primary/);
+    assert.equal(store.require("s1").messages.some((item) => item.kind === "plan"), false);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 function runReviewOf(runtime: Runtime): (
   id: string,
   info: {
@@ -1634,6 +1756,37 @@ test("runReview：prl 工作流跳过逐工具评审", async () => {
     assert.equal(called, true);
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("runReview：ser 与 plan 工作流同样跳过逐工具评审", async () => {
+  for (const skill of ["ser", "plan"] as const) {
+    const dataDir = tempDir();
+    try {
+      let called = false;
+      const { store, runtime } = reviewRuntime(dataDir, {
+        reviewLevel: "all",
+        reviewer: async () => {
+          called = true;
+          return "评审建议";
+        },
+      });
+      store.setWorkflow("s1", skill);
+
+      const skipped = await runReviewOf(runtime)("s1", {
+        toolName: "Edit",
+        toolInput: { file_path: "a.ts" },
+      }, new AbortController().signal);
+      assert.equal(skipped, undefined, skill);
+      assert.equal(called, false, skill);
+      assert.equal(
+        store.require("s1").messages.some((item) => item.kind === "review"),
+        false,
+        skill,
+      );
+    } finally {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
   }
 });
 
@@ -2823,6 +2976,184 @@ test("primaryConsultDeps：服务端门禁按拆解和评审状态放行/拒绝"
     assert.deepEqual(prl()?.rounds, {});
     assert.equal(prl()?.unitCount, 1);
     assert.deepEqual(prl()?.units, { "1": ["src/c.ts"] });
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：ser 状态独立写入 workflow.ser，门禁要求串行", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    store.setWorkflow("s1", "ser");
+    const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
+    const workflow = () => store.require("s1").workflow;
+
+    assert.equal(deps.active(), true);
+    assert.equal(deps.workflow?.(), "ser");
+    // 未拆解时拒绝单元/集成评审，decompose 本身放行。
+    assert.match(
+      deps.gate!({ kind: "review_unit", unitIndex: 1, unitTitle: "单元一" }) ?? "",
+      /请先调用 consult_primary.*decompose/,
+    );
+    assert.equal(deps.gate!({ kind: "decompose", context: "代码简报" }), undefined);
+
+    deps.rememberUnits!([
+      { index: 1, title: "单元一", files: ["src/a.ts"] },
+      { index: 2, title: "单元二", files: ["src/b.ts"] },
+    ]);
+    // 状态写到 workflow.ser，不碰 workflow.prl。
+    assert.equal(workflow()?.ser?.decomposed, true);
+    assert.equal(workflow()?.ser?.unitCount, 2);
+    assert.deepEqual(workflow()?.ser?.units, { "1": ["src/a.ts"], "2": ["src/b.ts"] });
+    assert.equal(workflow()?.prl, undefined);
+
+    // 严格串行：单元一未通过时不能先评审单元二。
+    assert.match(
+      deps.gate!({ kind: "review_unit", unitIndex: 2, unitTitle: "单元二" }) ?? "",
+      /ser 工作流必须按顺序推进/,
+    );
+    assert.equal(
+      deps.gate!({ kind: "review_unit", unitIndex: 1, unitTitle: "单元一" }),
+      undefined,
+    );
+
+    deps.recordReview({
+      text: "结论：PASS",
+      toolName: "单元 1 · 单元一",
+      unit: { index: 1, title: "单元一" },
+      round: 1,
+      verdict: "pass",
+    });
+    assert.equal(workflow()?.ser?.verdicts?.["1"], "pass");
+    assert.equal(workflow()?.ser?.rounds?.["review_unit:1"], 1);
+    assert.equal(workflow()?.prl, undefined);
+    // 单元一通过后单元二放行。
+    assert.equal(
+      deps.gate!({ kind: "review_unit", unitIndex: 2, unitTitle: "单元二" }),
+      undefined,
+    );
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：plan 只允许 kind=plan，计划与 request 快照独立", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    store.setWorkflow("s1", "plan");
+    const signal = new AbortController().signal;
+    const deps = primaryConsultDepsOf(runtime)("s1", signal);
+    const workflow = () => store.require("s1").workflow;
+
+    assert.equal(deps.active(), true);
+    assert.equal(deps.workflow?.(), "plan");
+    assert.equal(deps.gate!({ kind: "plan", context: "代码简报" }), undefined);
+    assert.match(
+      deps.gate!({ kind: "review_unit", unitIndex: 1, unitTitle: "单元一" }) ?? "",
+      /plan 工作流只支持/,
+    );
+    assert.match(
+      deps.gate!({ kind: "decompose", context: "代码简报" }) ?? "",
+      /plan 工作流只支持/,
+    );
+
+    // plan 结果走 recordPlan 追加计划消息，不产生评审记录。
+    deps.recordPlan({ text: "主模型计划正文" });
+    const plan = store.require("s1").messages.filter((item) => item.kind === "plan").at(-1);
+    assert.equal(plan?.text, "主模型计划正文");
+    assert.equal(
+      store.require("s1").messages.some((item) => item.kind === "review"),
+      false,
+    );
+
+    // preparePrompt 把触发消息快照写入 workflow.plan；request() 能读到。
+    await preparePromptOf(runtime)("s1", {
+      id: "p1",
+      createdAt: new Date().toISOString(),
+      text: "给我一份改造计划",
+      images: [],
+    }, "plan", signal);
+    assert.equal(workflow()?.plan?.request?.text, "给我一份改造计划");
+    assert.equal(deps.request(), "给我一份改造计划");
+    assert.equal(workflow()?.prl, undefined);
+    assert.equal(workflow()?.ser, undefined);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：ser 的评审令牌在切到 prl 后不写状态", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+    });
+    store.create({
+      ...createInput("s1"),
+      executor: { providerId: "exec1", providerName: "执行接口", model: "exec-model" },
+    });
+    store.setWorkflow("s1", "ser");
+    const signal = new AbortController().signal;
+    const serDeps = primaryConsultDepsOf(runtime)("s1", signal);
+    serDeps.rememberUnits!([{ index: 1, title: "旧单元", files: ["src/a.ts"] }]);
+    const round = serDeps.nextReviewRound!({ kind: "review_unit", unitIndex: 1 });
+    const token = typeof round === "object" ? round.token : undefined;
+    assert.ok(token);
+
+    // 结束 ser 并开启新一轮 prl：startedAt 与 skill 都变了。
+    store.stop("s1", "停止");
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    store.setWorkflow("s1", "prl");
+    const prlDeps = primaryConsultDepsOf(runtime)("s1", signal);
+    assert.equal(prlDeps.active(), true);
+    assert.equal(store.require("s1").workflow?.skill, "prl");
+    const messagesBefore = store.require("s1").messages.length;
+
+    // ser 的旧评审令牌晚到：跨 skill，整条丢弃，不写状态也不追加消息。
+    serDeps.recordReview({
+      text: "结论：PASS",
+      toolName: "单元 1 · 旧单元",
+      unit: { index: 1, title: "旧单元" },
+      round: 1,
+      verdict: "pass",
+      token,
+    });
+    const workflow = store.require("s1").workflow;
+    assert.equal(workflow?.prl?.verdicts, undefined);
+    assert.equal(workflow?.ser, undefined);
+    assert.equal(store.require("s1").messages.length, messagesBefore);
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }

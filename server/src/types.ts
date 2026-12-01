@@ -434,6 +434,17 @@ export interface WorkflowRun {
   baseCommit?: string;
   /** prl 主模型协作的跨重启状态；其它工作流没有。 */
   prl?: PrlWorkflowState;
+  /**
+   * ser 主模型协作的拆解/单元评审状态，与 prl 同构；其它工作流没有。
+   * 状态随本轮 workflow 保存，工作流结束只写 endedAt，新一轮/切换工作流时整体替换。
+   */
+  ser?: PrlWorkflowState;
+  /**
+   * plan 主模型协作状态；目前只用 request 快照，结构与 prl 相同，便于复用
+   * 恢复逻辑。状态随本轮 workflow 保存，工作流结束只写 endedAt，新一轮/切换
+   * 工作流时整体替换。
+   */
+  plan?: PrlWorkflowState;
 }
 
 export interface Subagent {
@@ -529,10 +540,10 @@ export interface PlannerState {
 }
 
 /**
- * 主模型正在进行的节点：prl 的拆解 / 单元评审 / 集成评审，以及普通对话里
- * 动作执行后的主模型评审。
+ * 主模型正在进行的节点：prl/ser/plan 的 consult 节点（拆解 / 单元评审 /
+ * 集成评审 / plan），以及普通对话里动作执行后的主模型评审。
  */
-export type PlannerStage = "decompose" | "review_unit" | "review_integration" | "review";
+export type PlannerStage = "decompose" | "review_unit" | "review_integration" | "plan" | "review";
 
 export interface SessionCore {
   id: string;

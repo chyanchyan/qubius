@@ -86,10 +86,15 @@ import {
 import {
   createPrimaryConsultServer,
   MAX_PRL_REVIEW_ROUNDS,
+  planConsultGateError,
+  planPrimaryCollabInstruction,
   PRIMARY_CONSULT_SERVER_NAME,
   prlConsultGateError,
   prlPrimaryCollabInstruction,
   REQUEST_MAX,
+  serConsultGateError,
+  serPrimaryCollabInstruction,
+  type ConsultWorkflowSkill,
   type PrlConsultKind,
   type PrimaryConsultDeps,
   type PrimaryConsultWait,
@@ -118,6 +123,7 @@ import {
   type SessionCore,
   type TokenUsage,
   type TranscriptItem,
+  type WorkflowRun,
   type WorkflowSkill,
 } from "./types.js";
 import {
@@ -587,6 +593,45 @@ function consultWaitStage(wait: PrimaryConsultWait): {
   };
 }
 
+/**
+ * 当前 consult 工作流的 skill 和对应状态字段。
+ *
+ * prl / ser / plan 共用一套「执行模型先探索 → consult_primary 节点协作」流程，
+ * 但状态分别保存在 workflow.prl / ser / plan；工作流已结束或不是这三种 skill
+ * 时返回 undefined（consult_primary 不可用、preparePrompt 也不注入协作说明）。
+ */
+function consultStateOf(
+  workflow: WorkflowRun | undefined,
+): { skill: ConsultWorkflowSkill; state: PrlWorkflowState } | undefined {
+  if (!workflow || workflow.endedAt !== undefined) return undefined;
+  return consultStateByName(workflow);
+}
+
+/**
+ * 按 skill 取 consult 状态字段，不看 endedAt。
+ *
+ * 令牌生成和单元文件查询需要在工作流刚落定后仍能读到状态（会话重载会把
+ * 未在跑的工作流补上 endedAt）；是否允许调用由 active() / 门禁单独判断。
+ */
+function consultStateByName(
+  workflow: WorkflowRun,
+): { skill: ConsultWorkflowSkill; state: PrlWorkflowState } | undefined {
+  if (workflow.skill === "prl") return { skill: "prl", state: workflow.prl ?? {} };
+  if (workflow.skill === "ser") return { skill: "ser", state: workflow.ser ?? {} };
+  if (workflow.skill === "plan") return { skill: "plan", state: workflow.plan ?? {} };
+  return undefined;
+}
+
+/** 把 consult 状态写回对应 skill 的字段（prl / ser / plan 同构）。 */
+function consultStatePatch(
+  skill: ConsultWorkflowSkill,
+  state: PrlWorkflowState,
+): Partial<WorkflowRun> {
+  if (skill === "prl") return { prl: state };
+  if (skill === "ser") return { ser: state };
+  return { plan: state };
+}
+
 /** 把 consult 等待栈转成下发给前端的 planning 列表，保持栈顺序。 */
 function consultPlannerStates(
   waits: ReadonlyArray<PrimaryConsultWait>,
@@ -869,20 +914,24 @@ export class Runtime {
   /** 动作评审的自增序号，用来生成并发安全且唯一的 planning owner。 */
   private reviewSeq = 0;
   /**
-   * decompose 令牌 → 发起时的工作流会话和 startedAt。与 review 令牌一样用
-   * per-call 唯一令牌，rememberUnits / recordPlan / recordFailure 按令牌校验
-   * 并消费；重叠的两次 decompose 不会互相覆盖标记，晚到或已切走的结果整条丢弃。
+   * decompose / plan 令牌 → 发起时的会话、startedAt 和 skill。与 review 令牌
+   * 一样用 per-call 唯一令牌，rememberUnits / recordPlan / recordFailure 按
+   * 令牌校验并消费；重叠的两次 decompose 不会互相覆盖标记，晚到、跨 skill 或
+   * 已切走的结果整条丢弃。
    */
-  private prlPlanTokens = new Map<string, { sessionId: string; startedAt: string }>();
+  private prlPlanTokens = new Map<
+    string,
+    { sessionId: string; startedAt: string; skill: ConsultWorkflowSkill }
+  >();
   /**
-   * 评审令牌 → 发起评审时的工作流会话、startedAt 和轮次键。nextReviewRound
+   * 评审令牌 → 发起评审时的会话、startedAt、轮次键和 skill。nextReviewRound
    * 生成唯一令牌并透传给 recordReview / recordFailure；晚到的旧评审按令牌校验，
    * 不写状态也不追加消息。轮次只在 recordReview 成功后按令牌提交，失败/中止
    * 释放令牌即回退预留，不会因为一次网络错误永久吃掉轮次。
    */
   private prlReviewTokens = new Map<
     string,
-    { sessionId: string; startedAt: string; key: string }
+    { sessionId: string; startedAt: string; key: string; skill: ConsultWorkflowSkill }
   >();
   /** 当前生效的并发对话上限；设置页保存后由 setMaxConcurrent 即时更新。 */
   private maxConcurrent: number;
@@ -2839,45 +2888,47 @@ export class Runtime {
       providerName: session.providerName || session.providerId,
       model: session.model,
     };
-    // prl 不再盲规划：执行模型先探索，再通过 consult_primary 请主模型拆分。
-    // 只有当前实际 workflow 仍是 prl 时才注入协作说明，和 consult_primary 的
-    // active() 口径一致；用户在别的 workflow 进行中显式选 prl 时 setWorkflow
-    // 会 defer，当前 workflow 仍是别的，此时不注入（consult_primary 也不可用）。
-    // cursor 执行模型没有 consult_primary 这个 MCP 工具，prl 的逐步咨询会落空；
+    // prl / ser / plan 不再盲规划：执行模型先探索，再通过 consult_primary 请主模型
+    // 拆分、评审或制定计划。只有当前实际 workflow 仍是同一种 consult skill 时才
+    // 注入协作说明，和 consult_primary 的 active() 口径一致；用户在别的 workflow
+    // 进行中显式选另一种工作流时 setWorkflow 会 defer，当前 workflow 仍是原来的，
+    // 此时不注入（consult_primary 也不可用）。插话（skill undefined）沿用当前
+    // workflow 的协作说明。
+    // cursor 执行模型没有 consult_primary 这个 MCP 工具，逐步咨询会落空；
     // 这种情况下按普通执行处理，plan 仍由主模型给出。
-    const prlActive = (skill === "prl" || skill === undefined)
-      && session.workflow?.skill === "prl"
-      && !session.workflow.endedAt
+    const consult = consultStateOf(session.workflow);
+    const consultActive = consult !== undefined
+      && (skill === undefined || skill === consult.skill)
       && this.executionKind(session) !== "cursor";
-    if (prlActive) {
-      // 真正触发本轮的 prl 消息在消费时写入；prl 运行中的插话（skill undefined，
+    if (consultActive && consult) {
+      // 真正触发本轮的 consult 消息在消费时写入；运行中的插话（skill undefined，
       // 同一 startedAt）不覆盖它，而是作为「同一轮补充要求」追加，让后续主模型
-      // 评审也能看到。新一轮 prl 使用新的 workflow.prl，触发消息随之清空。
-      // 快照持久化在 workflow.prl 里：服务重启或切模型重启 query 后仍能取到，
+      // 评审也能看到。新一轮使用新的 skill 状态字段，触发消息随之清空。
+      // 快照持久化在 workflow.<skill> 里：服务重启或切模型重启 query 后仍能取到，
       // 不会退回成最后一条用户消息（比如一句「继续」）。
-      const prl = session.workflow?.prl ?? {};
-      const existing = prl.request;
+      const existing = consult.state.request;
       if (!existing) {
-        this.store.patchWorkflow(id, {
-          prl: { ...prl, request: { text: item.text, extra: [] } },
-        });
+        this.store.patchWorkflow(id, consultStatePatch(consult.skill, {
+          ...consult.state,
+          request: { text: item.text, extra: [] },
+        }));
       } else if (
         item.text.trim() &&
         !(existing.extra ?? []).some((entry) => entry.id === item.id) &&
         item.text !== existing.text
       ) {
-        this.store.patchWorkflow(id, {
-          prl: {
-            ...prl,
-            request: {
-              text: existing.text,
-              extra: [...(existing.extra ?? []), { id: item.id, text: item.text }]
-                .slice(-PRL_REQUEST_EXTRA_COUNT_MAX),
-            },
+        this.store.patchWorkflow(id, consultStatePatch(consult.skill, {
+          ...consult.state,
+          request: {
+            text: existing.text,
+            extra: [...(existing.extra ?? []), { id: item.id, text: item.text }]
+              .slice(-PRL_REQUEST_EXTRA_COUNT_MAX),
           },
-        });
+        }));
       }
-      return prlPrimaryCollabInstruction(planner);
+      if (consult.skill === "prl") return prlPrimaryCollabInstruction(planner);
+      if (consult.skill === "ser") return serPrimaryCollabInstruction(planner);
+      return planPrimaryCollabInstruction(planner);
     }
     const context = plannerContext(session.messages, item.transcriptId);
     const request = [
@@ -2957,8 +3008,12 @@ export class Runtime {
   ): Promise<string | undefined> {
     const session = this.store.get(id);
     if (!session || !this.executorUsable(session.executor?.providerId)) return undefined;
-    // prl 的评审改由 consult_primary 在单元/集成节点触发；逐工具评审会拖慢并行子 agent。
-    if (session.workflow?.skill === "prl") return undefined;
+    // prl / ser / plan 的评审改由 consult_primary 在单元/集成/计划节点触发；
+    // 逐工具评审会拖慢并行子 agent，plan 也只是只读探索。
+    const consultSkill = session.workflow?.skill;
+    if (consultSkill === "prl" || consultSkill === "ser" || consultSkill === "plan") {
+      return undefined;
+    }
     if (!shouldReviewAction(session.reviewLevel ?? "off", info.toolName)) return undefined;
     const planner = {
       providerId: session.providerId,
@@ -3047,10 +3102,11 @@ export class Runtime {
   }
 
   /**
-   * prl 主模型协作进入 decompose（流程起点）时记录当前 HEAD 作为评审基线。
+   * prl / ser 主模型协作进入 decompose（流程起点）时记录当前 HEAD 作为评审基线。
    *
-   * 只在工作流还没有 baseCommit 时写入，并且写回前再次确认 startedAt 没变，
-   * 避免等待 git 期间工作流被切换后把基线写到新一轮上。
+   * plan 只读探索、不评审 diff，不记录基线。只在工作流还没有 baseCommit 时写入，
+   * 并且写回前再次确认 startedAt 没变，避免等待 git 期间工作流被切换后把基线
+   * 写到新一轮上。
    */
   private async ensurePrlBaseCommit(id: string, kind: PrlConsultKind): Promise<void> {
     if (kind !== "decompose") return;
@@ -3065,63 +3121,77 @@ export class Runtime {
   }
 
   /**
-   * 校验 decompose 结果的 plan 令牌。
+   * 校验 decompose / plan 结果的 plan 令牌。
    *
    * 返回 valid=false 表示令牌无效（已被释放、属于其它会话或其它工作流）；
-   * 没有令牌（旧调用方/单测）时 valid=true 且 startedAt 缺省，调用方只做
-   * 工作流状态校验。consume=true 会删除令牌，用于 recordPlan 消费；rememberUnits
-   * 只校验不删除，同一次 decompose 的后续 recordPlan 仍能拿到快照。
+   * 没有令牌（旧调用方/单测）时 valid=true 且 startedAt / skill 缺省，调用方
+   * 只做工作流状态校验。consume=true 会删除令牌，用于 recordPlan 消费；
+   * rememberUnits 只校验不删除，同一次 decompose 的后续 recordPlan 仍能拿到快照。
+   * 令牌记录发起时的 skill，消费方据此丢弃跨 skill 的晚到结果。
    */
   private checkPrlPlanToken(
     id: string,
     token: string | undefined,
     consume: boolean,
-  ): { valid: boolean; startedAt?: string } {
+  ): { valid: boolean; startedAt?: string; skill?: ConsultWorkflowSkill } {
     if (token === undefined) return { valid: true };
     const snapshot = this.prlPlanTokens.get(token);
     if (consume) this.prlPlanTokens.delete(token);
     if (!snapshot || snapshot.sessionId !== id) return { valid: false };
-    return { valid: true, startedAt: snapshot.startedAt };
+    return { valid: true, startedAt: snapshot.startedAt, skill: snapshot.skill };
   }
 
   /**
-   * 只更新仍属于同一轮 prl 工作流的合作状态。评审结果可能晚到（用户已 stop
-   * 或切到新一轮），此时 startedAt 已不同，不能把结论写进新工作流。
+   * 只更新仍属于同一轮、同一 skill 工作流的 consult 合作状态。评审结果可能
+   * 晚到（用户已 stop、切到新一轮或换成别的 skill），此时 startedAt / skill
+   * 已不同，不能把结论写进新工作流。
    */
-  private patchPrlState(
+  private patchConsultState(
     id: string,
     startedAt: string | undefined,
-    prl: PrlWorkflowState,
+    skill: ConsultWorkflowSkill,
+    state: PrlWorkflowState,
   ): void {
     if (!startedAt) return;
     const current = this.store.get(id);
     const workflow = current?.workflow;
-    if (!workflow || workflow.skill !== "prl" || workflow.startedAt !== startedAt) return;
-    this.store.patchWorkflow(id, { prl });
+    if (
+      !workflow
+      || workflow.endedAt !== undefined
+      || workflow.skill !== skill
+      || workflow.startedAt !== startedAt
+    ) {
+      return;
+    }
+    this.store.patchWorkflow(id, consultStatePatch(skill, state));
   }
 
   /**
-   * prl 主模型协作工具的依赖。抽成单独方法便于测试：工具本身（MCP 包装）在
-   * prl-consult.ts，这里只负责把会话、工作区 diff 和记录写入接到运行时。
+   * prl / ser / plan 主模型协作工具的依赖。抽成单独方法便于测试：工具本身
+   * （MCP 包装）在 prl-consult.ts，这里只负责把会话、工作区 diff 和记录写入
+   * 接到运行时。三种 skill 共用同一套依赖，按当前 workflow skill 分派门禁和
+   * 状态字段。
    */
   private primaryConsultDeps(id: string, signal: AbortSignal): PrimaryConsultDeps {
+    const consultOf = () => consultStateOf(this.store.get(id)?.workflow);
     const deps: PrimaryConsultDeps = {
-      active: () => {
-        const current = this.store.get(id);
-        return current?.workflow?.skill === "prl" && !current.workflow.endedAt;
-      },
+      active: () => consultOf() !== undefined,
+      workflow: () => consultOf()?.skill,
       gate: (input) => {
-        const current = this.store.get(id);
-        const state =
-          current?.workflow?.skill === "prl" ? current.workflow.prl : undefined;
-        return prlConsultGateError(state, input);
+        const consult = consultOf();
+        if (!consult) {
+          return "consult_primary 只在 prl / ser / plan 工作流运行期间可用。";
+        }
+        if (consult.skill === "prl") return prlConsultGateError(consult.state, input);
+        if (consult.skill === "ser") return serConsultGateError(consult.state, input);
+        return planConsultGateError(input);
       },
       request: () => {
         const current = this.store.get(id);
         if (!current) return undefined;
-        // 触发消息和插话补充保存在 workflow.prl 里，同一工作流内的评审都能读取；
-        // 工作流结束后随新的 workflow 重置。
-        const stored = current.workflow?.prl?.request;
+        // 触发消息和插话补充保存在 workflow.<skill> 里，同一工作流内的评审都能
+        // 读取；工作流结束后随新的 workflow 重置。
+        const stored = consultOf()?.state.request;
         if (stored) {
           const extra = stored.extra ?? [];
           if (extra.length === 0) return capMessageText(stored.text, REQUEST_MAX);
@@ -3141,12 +3211,15 @@ export class Runtime {
       beginPlan: () => {
         const current = this.store.get(id);
         const workflow = current?.workflow;
-        // 只在进行中的 prl 工作流里发令牌；停止或切走时不生成。
-        if (!workflow || workflow.skill !== "prl" || workflow.endedAt !== undefined) {
-          return undefined;
-        }
+        const consult = consultStateOf(workflow);
+        // 只在进行中的 consult 工作流里发令牌；停止或切走时不生成。
+        if (!workflow || !consult) return undefined;
         const token = randomUUID();
-        this.prlPlanTokens.set(token, { sessionId: id, startedAt: workflow.startedAt });
+        this.prlPlanTokens.set(token, {
+          sessionId: id,
+          startedAt: workflow.startedAt,
+          skill: consult.skill,
+        });
         return token;
       },
       releasePlanToken: (token) => {
@@ -3186,16 +3259,21 @@ export class Runtime {
       },
       rememberUnits: (units, token) => {
         const current = this.store.get(id);
-        // 这次清单来自哪次 decompose：用 per-call 令牌绑定发起时的 startedAt，
-        // 重叠的两次 decompose 不会互相覆盖，晚到的旧拆解整体丢弃。令牌留给
-        // 同一次 decompose 的 recordPlan 消费（它还要校验是否仍在追加计划）。
+        // 这次清单来自哪次 decompose：用 per-call 令牌绑定发起时的 startedAt
+        // 和 skill，重叠的两次 decompose 不会互相覆盖，晚到或跨 skill 的旧拆解
+        // 整体丢弃。令牌留给同一次 decompose 的 recordPlan 消费（它还要校验
+        // 是否仍在追加计划）。
         const plan = this.checkPrlPlanToken(id, token, false);
         if (!plan.valid) return;
-        if (!current?.workflow) return;
-        // 工作流已结束（用户 stop）或已切成其它 skill 时，晚到的拆解不写状态。
-        if (current.workflow.skill !== "prl" || current.workflow.endedAt !== undefined) return;
-        if (plan.startedAt !== undefined && plan.startedAt !== current.workflow.startedAt) return;
-        // 单元文件清单持久化到 workflow.prl.units：进程重启/会话重载后仍能取到。
+        const consult = consultStateOf(current?.workflow);
+        // 工作流已结束（用户 stop）、已切成其它 skill，或当前是只读的 plan
+        // 工作流时，晚到的拆解不写状态。
+        if (!current || !consult || consult.skill === "plan") return;
+        if (plan.skill !== undefined && plan.skill !== consult.skill) return;
+        if (plan.startedAt !== undefined && plan.startedAt !== current.workflow!.startedAt) {
+          return;
+        }
+        // 单元文件清单持久化到 workflow.<skill>.units：进程重启/会话重载后仍能取到。
         // 编号与 parsePrlUnitFiles 一致，按数组位置 1..n 归一，忽略模型自报 index。
         const unitsByIndex: Record<string, string[]> = {};
         // 只保留门禁认可的单元数量，避免模型一次输出几千项时把无用清单一并落盘。
@@ -3206,37 +3284,47 @@ export class Runtime {
         // 与恢复校验保持一致：模型返回的列表兜底也不能写进超大 unitCount。
         const unitCount = Math.min(units.length, MAX_PRL_UNITS);
         // 重新拆解视为一份新计划：作废同一工作流里在途的评审令牌。令牌只绑定
-        // sessionId + startedAt，而 decompose 不会更换 startedAt；不作废的话，
-        // 旧计划晚到的结论会写进新计划的 verdicts/stale。
+        // sessionId + startedAt + skill，而 decompose 不会更换 startedAt；不作废
+        // 的话，旧计划晚到的结论会写进新计划的 verdicts/stale。
         for (const [reviewToken, snapshot] of this.prlReviewTokens) {
-          if (snapshot.sessionId === id && snapshot.startedAt === current.workflow.startedAt) {
+          if (
+            snapshot.sessionId === id
+            && snapshot.startedAt === current.workflow!.startedAt
+            && snapshot.skill === consult.skill
+          ) {
             this.prlReviewTokens.delete(reviewToken);
           }
         }
         // 清空上一轮的结论、待复审单元、评审轮次和集成回修预算；保留本轮
         // 触发消息快照（评审仍需要原始需求）。
-        this.store.patchWorkflow(id, {
-          prl: {
-            ...(current.workflow.prl ?? {}),
-            units: unitsByIndex,
-            decomposed: true,
-            unitCount,
-            verdicts: {},
-            stale: [],
-            rounds: {},
-            allowance: {},
-          },
-        });
+        this.store.patchWorkflow(id, consultStatePatch(consult.skill, {
+          ...consult.state,
+          units: unitsByIndex,
+          decomposed: true,
+          unitCount,
+          verdicts: {},
+          stale: [],
+          rounds: {},
+          allowance: {},
+        }));
       },
       filesForUnit: (index) => {
-        const current = this.store.get(id);
-        const files = current?.workflow?.prl?.units?.[String(index)];
+        // 会话重载可能给已落定的工作流补上 endedAt，这里仍按 skill 读状态。
+        const workflow = this.store.get(id)?.workflow;
+        const files = workflow
+          ? consultStateByName(workflow)?.state.units?.[String(index)]
+          : undefined;
         // 空清单不返回，避免用空路径过滤出「没有改动」。
         return files && files.length > 0 ? [...files] : undefined;
       },
       nextReviewRound: (input) => {
         const current = this.store.get(id);
-        if (!current?.workflow) return 1;
+        // 轮次预留和文件查询一样不看 endedAt：recordReview 会按 active 状态丢弃
+        // 落定后晚到的结果，这里保持与 prl 原有行为一致。
+        const consult = current?.workflow
+          ? consultStateByName(current.workflow)
+          : undefined;
+        if (!current?.workflow || !consult) return 1;
         // review_unit 缺单元序号是无效调用：不写恢复侧不认的 review_unit:0，
         // 直接返回第 1 轮交给 prl-consult 之前的参数校验处理。
         if (
@@ -3253,8 +3341,8 @@ export class Runtime {
         const key = input.kind === "review_unit"
           ? `review_unit:${input.unitIndex}`
           : "review_integration";
-        const prl = current.workflow.prl ?? {};
-        const used = prl.rounds?.[key] ?? 0;
+        const state = consult.state;
+        const used = state.rounds?.[key] ?? 0;
         // 并行评审可能有多个在途令牌：预留数要算上它们，避免同一单元拿到同一轮。
         let pending = 0;
         for (const snapshot of this.prlReviewTokens.values()) {
@@ -3262,22 +3350,25 @@ export class Runtime {
             snapshot.sessionId === id
             && snapshot.startedAt === current.workflow.startedAt
             && snapshot.key === key
+            && snapshot.skill === consult.skill
           ) {
             pending += 1;
           }
         }
         const next = used + pending + 1;
         // 集成退回会为受影响单元追加预算，初始仍是 MAX_PRL_REVIEW_ROUNDS。
-        const limit = MAX_PRL_REVIEW_ROUNDS + (prl.allowance?.[key] ?? 0);
+        const limit = MAX_PRL_REVIEW_ROUNDS + (state.allowance?.[key] ?? 0);
         // 超过上限的调用会被 prl-consult 拒绝，不会有记录回调；不生成令牌，
         // 避免反复越界调用让令牌表无限增长。
         if (next > limit) return { round: next, limit };
-        // 每次评审生成唯一令牌：旧评审晚到时按令牌比对 startedAt，不写进新一轮。
+        // 每次评审生成唯一令牌：旧评审晚到时按令牌比对 startedAt + skill，
+        // 不写进新一轮。
         const token = randomUUID();
         this.prlReviewTokens.set(token, {
           sessionId: id,
           startedAt: current.workflow.startedAt,
           key,
+          skill: consult.skill,
         });
         return { round: next, token, limit };
       },
@@ -3340,8 +3431,8 @@ export class Runtime {
       consult: async (input) => {
         const current = this.store.get(id);
         if (!current) throw new Error("会话已结束");
-        // 进入 decompose（prl 主模型协作的流程起点）时记录运行基线；这里在
-        // 任何开发写操作之前，重复调用不会覆盖已经记下的 HEAD。
+        // 进入 decompose（prl / ser 主模型协作的流程起点）时记录运行基线；这里
+        // 在任何开发写操作之前，重复调用不会覆盖已经记下的 HEAD。plan 不需要。
         await this.ensurePrlBaseCommit(id, input.kind);
         let result: { text: string; usage?: TokenUsage };
         try {
@@ -3382,12 +3473,18 @@ export class Runtime {
         const plan = this.checkPrlPlanToken(id, token, true);
         if (!plan.valid) return;
         const current = this.store.get(id);
-        if (!current?.workflow) return;
-        const workflow = current.workflow;
-        // 晚到的 decompose 可能已经跨过 stop / 新一轮：只有仍属于当前 prl
-        // 工作流（未结束、startedAt 一致）时才追加计划，否则整条丢弃。
-        if (workflow.skill !== "prl" || workflow.endedAt !== undefined) return;
-        if (plan.startedAt !== undefined && plan.startedAt !== workflow.startedAt) return;
+        const consult = consultStateOf(current?.workflow);
+        if (!current?.workflow || !consult) return;
+        // 晚到的 decompose / plan 可能已经跨过 stop / 新一轮 / 换 skill：
+        // 只有仍属于当前 consult 工作流（未结束、startedAt + skill 一致）时才
+        // 追加计划，否则整条丢弃。
+        if (plan.skill !== undefined && plan.skill !== consult.skill) return;
+        if (
+          plan.startedAt !== undefined
+          && plan.startedAt !== current.workflow.startedAt
+        ) {
+          return;
+        }
         this.store.appendPlanMessage(id, {
           text,
           providerId: current.providerId,
@@ -3399,9 +3496,13 @@ export class Runtime {
       recordReview: ({ text, toolName, unit, integration, round, verdict, token, usage }) => {
         const current = this.store.get(id);
         if (!current) return;
-        const isPrlReview = Boolean(unit || integration);
-        // 带令牌的评审必须仍属于发起时的工作流；晚到结果整条丢弃，不写状态、
-        // 不追加消息。没有令牌的旧调用方（单测/内部调用）保持原行为。
+        const consult = consultStateOf(current.workflow);
+        // plan 只制定/修订计划，不产生单元或集成评审；即使误调也直接丢弃。
+        if (consult?.skill === "plan") return;
+        const isConsultReview = Boolean(unit || integration);
+        // 带令牌的评审必须仍属于发起时的工作流（session + startedAt + skill）；
+        // 晚到或跨 skill 的结果整条丢弃，不写状态、不追加消息。没有令牌的旧
+        // 调用方（单测/内部调用）保持原行为。
         let startedAt: string | undefined;
         if (token !== undefined) {
           const snapshot = this.prlReviewTokens.get(token);
@@ -3409,14 +3510,14 @@ export class Runtime {
           if (!snapshot || snapshot.sessionId !== id) return;
           if (
             !current.workflow
-            || current.workflow.skill !== "prl"
-            || current.workflow.endedAt !== undefined
+            || !consult
+            || snapshot.skill !== consult.skill
             || current.workflow.startedAt !== snapshot.startedAt
           ) {
             return;
           }
           startedAt = snapshot.startedAt;
-        } else if (isPrlReview) {
+        } else if (isConsultReview) {
           startedAt = current.workflow?.startedAt;
         }
         this.store.appendReviewMessage(id, {
@@ -3434,7 +3535,9 @@ export class Runtime {
         });
         // 同步服务端门禁状态：评审轮次、单元结论、集成退回后的待复审单元。
         // 轮次只在这里提交：nextReviewRound 只预留不落盘，失败/中止不会吃掉轮次。
-        const prl = current.workflow?.prl ?? {};
+        // 状态写回当前 skill 自己的字段（prl / ser），不碰另一种 skill 的状态。
+        if (!consult) return;
+        const state = consult.state;
         const reviewKey = unit
           ? `review_unit:${unit.index}`
           : integration
@@ -3443,92 +3546,95 @@ export class Runtime {
         const rounds =
           reviewKey && round !== undefined
             ? {
-              ...(prl.rounds ?? {}),
-              [reviewKey]: Math.max(prl.rounds?.[reviewKey] ?? 0, round),
+              ...(state.rounds ?? {}),
+              [reviewKey]: Math.max(state.rounds?.[reviewKey] ?? 0, round),
             }
-            : prl.rounds;
+            : state.rounds;
         if (unit) {
-          const verdicts = { ...(prl.verdicts ?? {}) };
+          const verdicts = { ...(state.verdicts ?? {}) };
           verdicts[String(unit.index)] = verdict;
           // 复审通过后把该单元从待复审清单移除；changes/unknown 保留原状态。
           const stale =
             verdict === "pass"
-              ? (prl.stale ?? []).filter((value) => value !== String(unit.index))
-              : (prl.stale ?? []);
-          this.patchPrlState(id, startedAt, {
-            ...prl,
+              ? (state.stale ?? []).filter((value) => value !== String(unit.index))
+              : (state.stale ?? []);
+          this.patchConsultState(id, startedAt, consult.skill, {
+            ...state,
             ...(rounds ? { rounds } : {}),
             verdicts,
             stale,
           });
         } else if (integration) {
           if (verdict === "pass") {
-            this.patchPrlState(id, startedAt, {
-              ...prl,
+            this.patchConsultState(id, startedAt, consult.skill, {
+              ...state,
               ...(rounds ? { rounds } : {}),
               stale: [],
             });
           } else {
             // 集成退回：按阻塞项里的文件路径定位需要重新复审的单元。
-            const unitCount = prl.unitCount ?? 0;
+            const unitCount = state.unitCount ?? 0;
             const units: Array<{ index: number; title: string; files: string[] }> = [];
             for (let index = 1; index <= unitCount; index += 1) {
               units.push({
                 index,
                 title: "",
-                files: prl.units?.[String(index)] ?? [],
+                files: state.units?.[String(index)] ?? [],
               });
             }
             const affected = affectedRoleUnits(text, units).map(String);
             // 受影响单元可能已经用满初始评审轮次；给它们追加一轮完整预算，
             // 避免「单元第 5 轮刚通过 → 集成退回 → 复审第 6 轮被拒 → 集成门禁
             // 又要求先复审」的双向死锁。集成评审自身仍有轮次上限，总量有界。
-            const allowance = { ...(prl.allowance ?? {}) };
+            const allowance = { ...(state.allowance ?? {}) };
             for (const index of affected) {
               const key = `review_unit:${index}`;
               allowance[key] = (allowance[key] ?? 0) + MAX_PRL_REVIEW_ROUNDS;
             }
-            this.patchPrlState(id, startedAt, {
-              ...prl,
+            this.patchConsultState(id, startedAt, consult.skill, {
+              ...state,
               ...(rounds ? { rounds } : {}),
               stale: affected,
               ...(affected.length > 0 ? { allowance } : {}),
             });
           }
         } else {
-          this.patchPrlState(id, startedAt, { ...prl, ...(rounds ? { rounds } : {}) });
+          this.patchConsultState(id, startedAt, consult.skill, {
+            ...state,
+            ...(rounds ? { rounds } : {}),
+          });
         }
       },
       recordFailure: ({ kind, text, unit, round, token }) => {
         const current = this.store.get(id);
         if (!current) return;
-        if (kind === "decompose") {
-          // 拆解失败同样按发起令牌校验：跨轮晚到的旧拆解失败不能写进新工作流。
+        const consult = consultStateOf(current.workflow);
+        // decompose / plan 都走计划失败记录，其余按评审失败处理。
+        const planFailure = kind === "decompose" || kind === "plan";
+        if (planFailure) {
+          // 计划失败同样按发起令牌校验：跨轮、跨 skill 晚到的旧结果不能写进新工作流。
           if (token !== undefined) {
             const plan = this.checkPrlPlanToken(id, token, true);
             if (!plan.valid) return;
+            if (!consult) return;
+            if (plan.skill !== undefined && plan.skill !== consult.skill) return;
             if (
-              !current.workflow
-              || current.workflow.skill !== "prl"
-              || current.workflow.endedAt !== undefined
+              plan.startedAt !== undefined
+              && plan.startedAt !== current.workflow!.startedAt
             ) {
-              return;
-            }
-            if (plan.startedAt !== undefined && plan.startedAt !== current.workflow.startedAt) {
               return;
             }
           }
         } else if (token !== undefined) {
-          // 评审失败的记录同样按令牌校验：旧工作流的失败不能写进新一轮。
-          // 令牌在这里被消费，nextReviewRound 的预留随之回退（轮次不提交）。
+          // 评审失败的记录同样按令牌校验：旧工作流 / 其它 skill 的失败不能写进
+          // 新一轮。令牌在这里被消费，nextReviewRound 的预留随之回退（轮次不提交）。
           const snapshot = this.prlReviewTokens.get(token);
           this.prlReviewTokens.delete(token);
           if (!snapshot || snapshot.sessionId !== id) return;
           if (
-            !current.workflow
-            || current.workflow.skill !== "prl"
-            || current.workflow.endedAt !== undefined
-            || current.workflow.startedAt !== snapshot.startedAt
+            !consult
+            || snapshot.skill !== consult.skill
+            || current.workflow!.startedAt !== snapshot.startedAt
           ) {
             return;
           }
@@ -3539,8 +3645,15 @@ export class Runtime {
           model: current.model,
         };
         if (kind === "decompose") {
+          // decompose 只在 prl / ser 允许；失败时按当前 skill 注明退回的原流程。
+          const fallback = consult?.skill === "ser" ? "ser" : "prl";
           this.store.appendPlanMessage(id, {
-            text: `（主模型拆解失败：${text}）\n\n执行模型将退回原 prl 流程。`,
+            text: `（主模型拆解失败：${text}）\n\n执行模型将退回原 ${fallback} 流程。`,
+            ...planner,
+          });
+        } else if (kind === "plan") {
+          this.store.appendPlanMessage(id, {
+            text: `（主模型计划失败：${text}）\n\n执行模型将退回原 plan 流程。`,
             ...planner,
           });
         } else {
@@ -3838,7 +3951,7 @@ export class Runtime {
     const mcpServers: Record<string, McpSdkServerConfigWithInstance> = {};
     if (sessionMemory) mcpServers[SESSION_MEMORY_SERVER_NAME] = sessionMemory.server(session);
     // 执行模型可用就挂载主模型协作工具；是否真的允许调用由工具内部的 active() 决定
-    // （workflow 在启动 query 时可能还没设置，非 prl 时工具会直接返回错误）。
+    // （workflow 在启动 query 时可能还没设置，非 prl / ser / plan 时工具会直接返回错误）。
     if (executorActive) {
       mcpServers[PRIMARY_CONSULT_SERVER_NAME] = createPrimaryConsultServer(
         this.primaryConsultDeps(id, abortController.signal),

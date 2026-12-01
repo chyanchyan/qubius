@@ -1807,7 +1807,7 @@ export class Store {
   }
 
   /**
-   * 合并当前工作流的派生状态（例如 prl 的单元文件清单和评审轮次）。
+   * 合并当前工作流的派生状态（例如 prl/ser/plan 的单元文件清单和评审轮次）。
    *
    * skill / startedAt 由工作流生命周期决定，调用方不能通过 patch 改写；
    * 没有工作流时不做任何事，避免给普通对话凭空写一个 workflow。仍走
@@ -3128,7 +3128,7 @@ const PRL_ROUND_KEY_RE = /^(?:review_integration|review_unit:[1-9][0-9]*)$/;
 const PRL_UNIT_KEY_RE = /^[1-9][0-9]*$/;
 const PRL_VERDICTS = new Set(["pass", "changes", "unknown"]);
 
-/** 归一化磁盘上的 prl 协作状态；字段不合法就丢弃，坏数据不影响工作流本身。 */
+/** 归一化磁盘上的 prl/ser/plan 协作状态；字段不合法就丢弃，坏数据不影响工作流本身。 */
 function recoverPrlWorkflow(value: unknown): PrlWorkflowState | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const record = value as Record<string, unknown>;
@@ -3276,10 +3276,11 @@ function validWorkflow(value: unknown): WorkflowRun | undefined {
   };
   const baseCommit = typeof record.baseCommit === "string" ? record.baseCommit.trim() : "";
   if (BASE_COMMIT_RE.test(baseCommit)) workflow.baseCommit = baseCommit;
-  // prl 状态只属于 prl 工作流；其它工作流即使磁盘上有残留也丢弃。
-  if (workflow.skill === "prl") {
-    const prl = recoverPrlWorkflow(record.prl);
-    if (prl) workflow.prl = prl;
+  // 协作状态字段与 skill 严格同名：只恢复同名磁盘字段，prl/ser/plan 互不读取，
+  // 其它工作流即使磁盘上有残留也丢弃。
+  if (workflow.skill === "prl" || workflow.skill === "ser" || workflow.skill === "plan") {
+    const state = recoverPrlWorkflow(record[workflow.skill]);
+    if (state) workflow[workflow.skill] = state;
   }
   return workflow;
 }

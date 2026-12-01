@@ -64,6 +64,11 @@ export interface WorkflowUnit {
 export interface WorkflowView {
   skill: WorkflowSkill;
   state: WorkflowState;
+  /**
+   * 本轮是否走主模型 consult 协作（prl / ser 配置了执行模型时评审由主模型完成）。
+   * 展开视图据此复用按阶段胶囊/每单元一格的 consult 布局。
+   */
+  consult: boolean;
   /** 仍在推进（running / wait），组件据此决定是否每秒刷新用时。 */
   active: boolean;
   hasFailures: boolean;
@@ -217,10 +222,11 @@ export function deriveWorkflow(session: Session, now: number): WorkflowView | nu
     unitTotal = units.length;
   }
 
-  // prl 主模型协作时单元评审由 consult_primary 完成，不再有 review 子任务。
+  // prl / ser 主模型协作时单元评审由 consult_primary 完成，不再有 review 子任务。
+  // plan 不做单元评审（计划评审仍由执行模型启动 review 子 agent），保持旧逻辑。
   // 除了当前配置了执行模型，本轮已出现带 verdict 的单元评审也说明是协作轮次：
   // 会话跑完后用户关闭执行模型，历史进度仍要按 done 收敛。
-  const consultReviews = workflow.skill === "prl"
+  const consultReviews = workflow.skill === "prl" || workflow.skill === "ser"
     ? collectConsultReviews(session, workflow.startedAt)
     : undefined;
   const consultMode = consultReviews !== undefined
@@ -231,6 +237,9 @@ export function deriveWorkflow(session: Session, now: number): WorkflowView | nu
   // 需要按终态强制收敛单元。
   const state = workflowState(session);
   const plannings = planningsOf(session);
+  // plan 工作流由主模型制定/修订计划期间，阶段轨道停在「制定」而不是分析/整理。
+  const planPlanning = workflow.skill === "plan"
+    && plannings.some((item) => item.stage === "plan");
   if (consultMode && consultReviews) {
     applyConsultReviews(units, consultReviews.units, plannings, state === "done", now);
     // 主模型集成评审没有对应的子任务：planning 或评审消息出现时补一条虚拟 final 行。
@@ -334,6 +343,11 @@ export function deriveWorkflow(session: Session, now: number): WorkflowView | nu
   } else if (actionReviewRunning) {
     stage = "主模型评审中";
     detail = unitTotal > 0 ? `${doneUnits}/${unitTotal} 单元` : "";
+  } else if (planPlanning) {
+    // plan 在主模型制定/修订计划期间没有子任务：要排在「units 为空」和
+    // 「全部单元 done 进入整理结论」之前，避免显示成分析需求或整理结论。
+    stage = "主模型制定计划中";
+    detail = unitTotal > 0 ? `${doneUnits}/${unitTotal} 单元` : "";
   } else if (units.length === 0) {
     if (reviewUnitPlannings.length > 0) {
       // 主模型已经在评审，但子任务还没落到本地列表：阶段和 current 保持一致。
@@ -393,6 +407,7 @@ export function deriveWorkflow(session: Session, now: number): WorkflowView | nu
   return {
     skill: workflow.skill,
     state,
+    consult: consultMode,
     active: state === "running" || state === "wait",
     hasFailures,
     stage,
@@ -416,6 +431,7 @@ export function deriveWorkflow(session: Session, now: number): WorkflowView | nu
       reviewRunning,
       integrationRunning,
       actionReviewRunning,
+      planPlanning,
     }),
     focusUnit,
   };
@@ -857,9 +873,14 @@ function stageIndex(
     reviewRunning: boolean;
     integrationRunning: boolean;
     actionReviewRunning: boolean;
+    /** plan 工作流：主模型正在制定/修订开发计划。 */
+    planPlanning: boolean;
   },
 ): number {
   if (state === "done") return 5;
+  // plan 制定/修订计划时停在「制定」格，优先于其它基于单元/子任务的推导；
+  // 非 plan 工作流和 plan 的评审子任务阶段不受影响。
+  if (view.planPlanning) return 1;
   if (view.actionReviewRunning) return 2;
   if (view.units.length === 0) return 0;
   if (view.fixing) return 3;
@@ -889,6 +910,7 @@ function currentText(units: WorkflowUnit[], scoped: Subagent[], session: Session
   const planning = session.planning ?? plannings[plannings.length - 1];
   if (session.phase === "running" && planning?.stage) {
     if (planning.stage === "decompose") return "主模型拆解中";
+    if (planning.stage === "plan") return "主模型制定计划中";
     // 普通对话的动作评审：只在执行后做一次；stage 已显示「主模型评审中」，
     // current 只补充等待状态，避免 WorkflowDock 拼出重复的「主模型评审中」。
     if (planning.stage === "review") return "已等待";

@@ -138,6 +138,9 @@ export function WorkflowDock({ session }: { session: Session }) {
   if (!view) return null;
 
   const prl = view.skill === "prl";
+  /* prl 以及 ser consult 协作轮都按阶段胶囊 + 每单元一格展示；ser 非协作轮
+     仍走开发/评审两格的旧布局，plan 不使用该分支。 */
+  const consultLayout = prl || view.consult;
   const stageDefs = view.skill === "plan" ? PLAN_STAGES : prl ? PRL_STAGES : null;
   const numericUnits = view.units.filter((unit) => typeof unit.unit === "number");
   /* 还没有子任务落地的占位单元（例如 ser 队列里还没轮到的单元）只在轨道和
@@ -145,14 +148,14 @@ export function WorkflowDock({ session }: { session: Session }) {
   const listedUnits = view.units.filter((unit) => unit.dev || unit.review || unit.agent || unit.integration);
   /* 有 `[wf:...]` 标签时单元按开发/评审两格展示；无标签回退成一个子任务一格。 */
   const labeled = view.units.some((unit) => unit.agent === undefined);
-  const trackCells: WorkflowTrackState[] = prl
+  const trackCells: WorkflowTrackState[] = consultLayout
     ? prlTrackCells(view)
     : legacyTrackCells(view, labeled);
-  const trackDone = prl
+  const trackDone = consultLayout
     ? trackCells.filter((state) => state === "done").length
     : view.stepsDone;
-  const trackTotal = prl ? trackCells.length : view.stepsTotal;
-  const trackText = prl
+  const trackTotal = consultLayout ? trackCells.length : view.stepsTotal;
+  const trackText = consultLayout
     ? `已完成 ${trackDone}/${trackTotal} 个阶段`
     : trackValueText(view);
 
@@ -252,13 +255,13 @@ export function WorkflowDock({ session }: { session: Session }) {
               {listedUnits.map((unit) => {
                 const agent = runningAgent(unit);
                 const devLabel = view.skill === "plan" ? "计划" : "开发";
-                const stages = prl ? unitStages(unit, view.skill) : [];
+                const stages = consultLayout ? unitStages(unit, view.skill) : [];
                 const shownStages = stages.slice(-3);
                 return (
-                  <div className={prl ? "wf-unit wf-unit-prl" : "wf-unit"} data-state={unit.state} key={String(unit.unit)}>
+                  <div className={consultLayout ? "wf-unit wf-unit-prl" : "wf-unit"} data-state={unit.state} key={String(unit.unit)}>
                     <span className="wf-unit-id">{unitLabel(unit, view.skill)}</span>
                     <span className="wf-unit-title" title={unit.title}>{unit.title}</span>
-                    {prl ? (
+                    {consultLayout ? (
                       <>
                         <span className="wf-unit-stages" title={stages.map((stage) => stage.label).join(" → ")}>
                           {stages.length > shownStages.length && (

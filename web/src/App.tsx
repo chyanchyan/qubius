@@ -2476,13 +2476,17 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
       setExecutorProviderId(providerId);
       setExecutorModel(next?.models[0] ?? "");
     };
-    /* prl 配置了可用执行模型时，单元/集成评审由 consult_primary 的节点评审负责，
-       下面「主模型评审」的逐动作级别不生效，需要在这里提示，避免误导。
+    /* prl / ser / plan 配置了可用执行模型时，拆解/计划、单元/集成评审由
+       consult_primary 的节点评审负责，下面「主模型评审」的逐动作级别不生效，
+       需要在这里提示，避免误导。
        工作流按实际生效的取值判断：正文末尾的 token 优先于下拉。 */
     const effectiveWorkflow = detectWorkflowSkill(prompt) ?? workflowMode;
-    // cursor 执行模型没有 consult_primary，prl 会退化为普通计划 + 执行，
+    // cursor 执行模型没有 consult_primary，会退化为普通计划 + 执行，
     // 不能再按「主模型节点评审」提示。
-    const prlConsult = effectiveWorkflow === "prl" && Boolean(
+    const consultWorkflow = effectiveWorkflow === "prl"
+      || effectiveWorkflow === "ser"
+      || effectiveWorkflow === "plan";
+    const prlConsult = consultWorkflow && Boolean(
       executorProvider
       && !isTextOnlyProviderKind(executorProvider.kind)
       && executorProvider.kind !== "cursor"
@@ -2570,7 +2574,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
             <ChipSelect
               ariaLabel="主模型评审"
               title={prlConsult
-                ? "prl 模式下由主模型按单元和集成节点评审，这里的逐动作评审不生效"
+                ? "prl / ser / plan 模式下由主模型按节点协作（拆解/计划、单元/集成评审），这里的逐动作评审不生效"
                 : "主模型在执行过程中评审动作；只给建议，不会阻止工具执行（需要执行模型）"}
               value={reviewLevel}
               options={REVIEW_OPTIONS}
@@ -2625,7 +2629,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
                 value: reviewLevel,
                 options: REVIEW_OPTIONS,
                 hint: prlConsult
-                  ? "prl 模式下由主模型按单元和集成节点评审，这里的逐动作评审不生效"
+                  ? "prl / ser / plan 模式下由主模型按节点协作（拆解/计划、单元/集成评审），这里的逐动作评审不生效"
                   : undefined,
                 onChange: (next: string) => setReviewLevel(next as ReviewLevel),
               }]),
@@ -4003,19 +4007,25 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
     const mainNeedsExecutor = isTextOnlyProviderKind(mainProvider?.kind);
     const executor = session.executor;
     const executorProvider = settings?.providers.find((item) => item.id === executor?.providerId);
-    /* prl 配置了可用执行模型时，单元/集成评审由 consult_primary 的节点评审负责，
-       下面「主模型评审」的逐动作级别不生效，需要在这里提示，避免误导。
+    /* prl / ser / plan 配置了可用执行模型时，拆解/计划、单元/集成评审由
+       consult_primary 的节点评审负责，下面「主模型评审」的逐动作级别不生效，
+       需要在这里提示，避免误导。
        工作流按实际生效的取值判断：正文末尾的 token 优先于下拉；下拉为空但正在跑
-       prl 会话时，插话也会沿用 prl。 */
+       任一 consult 工作流时，插话也会沿用它。 */
     const detectedWorkflow = detectWorkflowSkill(prompt);
     const effectiveWorkflow = detectedWorkflow ?? workflowMode;
-    /* 正文末尾没有 token、下拉也为空时，插话沿用正在跑的 prl 会话。 */
-    const runningPrl = !detectedWorkflow
+    /* 正文末尾没有 token、下拉也为空时，插话沿用正在跑且未结束的 consult 工作流。 */
+    const runningSkill = session.workflow?.skill;
+    const runningConsult = !detectedWorkflow
       && !workflowMode
-      && session.workflow?.skill === "prl"
-      && !session.workflow.endedAt;
-    // cursor 执行模型没有 consult_primary，prl 会退化为普通计划 + 执行。
-    const prlConsult = (effectiveWorkflow === "prl" || runningPrl) && Boolean(
+      && (runningSkill === "prl" || runningSkill === "ser" || runningSkill === "plan")
+      && !session.workflow?.endedAt;
+    // cursor 执行模型没有 consult_primary，会退化为普通计划 + 执行。
+    const consultWorkflow = effectiveWorkflow === "prl"
+      || effectiveWorkflow === "ser"
+      || effectiveWorkflow === "plan"
+      || runningConsult;
+    const prlConsult = consultWorkflow && Boolean(
       executor
       && executorProvider
       && !isTextOnlyProviderKind(executorProvider.kind)
@@ -4127,7 +4137,7 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
             <ChipSelect
               ariaLabel="主模型评审"
               title={prlConsult
-                ? "prl 模式下由主模型按单元和集成节点评审，这里的逐动作评审不生效"
+                ? "prl / ser / plan 模式下由主模型按节点协作（拆解/计划、单元/集成评审），这里的逐动作评审不生效"
                 : "主模型在执行过程中评审动作；只给建议，不会阻止工具执行（需要执行模型）"}
               value={session.reviewLevel ?? "off"}
               options={REVIEW_OPTIONS}
@@ -4173,7 +4183,7 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
                 value: session.reviewLevel ?? "off",
                 options: REVIEW_OPTIONS,
                 hint: prlConsult
-                  ? "prl 模式下由主模型按单元和集成节点评审，这里的逐动作评审不生效"
+                  ? "prl / ser / plan 模式下由主模型按节点协作（拆解/计划、单元/集成评审），这里的逐动作评审不生效"
                   : undefined,
                 onChange: (next: string) => void onReviewLevelChange(next as ReviewLevel),
               }]),

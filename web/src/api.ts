@@ -398,10 +398,11 @@ export interface PlannerState {
   providerName: string;
   model: string;
   /**
-   * 主模型正在进行的节点；普通规划没有这个字段。前端据此显示拆解 / 单元评审 /
-   * 集成评审 / 动作评审等更具体的等待提示。
+   * 主模型正在进行的节点；普通规划没有这个字段。前端据此显示拆解 / 制定计划 /
+   * 单元评审 / 集成评审 / 动作评审等更具体的等待提示。
+   * plan 工作流在制定或修订开发计划时下发 "plan"。
    */
-  stage?: "decompose" | "review_unit" | "review_integration" | "review";
+  stage?: "decompose" | "plan" | "review_unit" | "review_integration" | "review";
   /** review_unit：工作单元序号。 */
   unitIndex?: number;
   /** review_unit：工作单元标题。 */
