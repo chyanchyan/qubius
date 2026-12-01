@@ -3212,8 +3212,8 @@ function recoverPrlWorkflow(value: unknown): PrlWorkflowState | undefined {
       if (match && Number(match[1]) > unitCount) delete allowance[key];
     }
   }
-  // 触发消息快照：保存在本轮 workflow.prl 里，供同一工作流内的评审读取；
-  // 工作流结束后不会再用于新的 prl 轮次。
+  // 触发消息快照：保存在本轮 workflow.prl / ser / plan 里，供同一工作流内的
+  // 评审或计划修订读取；工作流结束后不会再用于新的轮次。
   let request: PrlWorkflowState["request"];
   const rawRequest = record.request;
   if (rawRequest && typeof rawRequest === "object" && !Array.isArray(rawRequest)) {
@@ -3351,8 +3351,9 @@ export function toSummary(session: SessionCore, detail: boolean): SessionSummary
     updatedAt: session.updatedAt,
     lastUserMessageAt: lastUserMessageAtOf(session),
   };
-  // workflow 只下发展示需要的生命周期字段；prl 的 units/rounds/verdicts/stale
-  // 和 baseCommit 是服务端内部状态，体积大且前端不读，任何帧都不下发。
+  // workflow 只下发展示需要的生命周期字段；prl / ser / plan 的协作状态
+  // （units/rounds/verdicts/stale）和 baseCommit 是服务端内部状态，体积大且
+  // 前端不读，任何帧都不下发。
   if (session.workflow) {
     const { skill, startedAt, endedAt } = session.workflow;
     summary.workflow = {

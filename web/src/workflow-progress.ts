@@ -910,7 +910,9 @@ function currentText(units: WorkflowUnit[], scoped: Subagent[], session: Session
   const planning = session.planning ?? plannings[plannings.length - 1];
   if (session.phase === "running" && planning?.stage) {
     if (planning.stage === "decompose") return "主模型拆解中";
-    if (planning.stage === "plan") return "主模型制定计划中";
+    // plan 的 stage 已经显示「主模型制定计划中」，current 只补充等待状态，
+    // 避免 WorkflowDock 把同一句文案显示两遍。
+    if (planning.stage === "plan") return "已等待";
     // 普通对话的动作评审：只在执行后做一次；stage 已显示「主模型评审中」，
     // current 只补充等待状态，避免 WorkflowDock 拼出重复的「主模型评审中」。
     if (planning.stage === "review") return "已等待";

@@ -654,7 +654,8 @@ test("deriveWorkflow：plan 主模型制定/修订计划时优先显示制定计
   }), Date.parse(STARTED));
   assert.ok(drafting);
   assert.equal(drafting.units.length, 0);
-  assert.equal(drafting.current, "主模型制定计划中");
+  // stage 已经是「主模型制定计划中」，current 只补等待状态，避免重复。
+  assert.equal(drafting.current, "已等待");
   assert.equal(drafting.stage, "主模型制定计划中");
   assert.notEqual(drafting.stage, "分析需求");
   assert.equal(drafting.detail, "");
@@ -673,7 +674,7 @@ test("deriveWorkflow：plan 主模型制定/修订计划时优先显示制定计
   }), Date.parse(STARTED));
   assert.ok(revising);
   assert.equal(revising.stage, "主模型制定计划中");
-  assert.equal(revising.current, "主模型制定计划中");
+  assert.equal(revising.current, "已等待");
   assert.equal(revising.detail, "1/1 单元");
   // 单元全部 done 也不能高亮「整理」，计划修订期间仍停在「制定」。
   assert.equal(revising.stageIndex, 1);

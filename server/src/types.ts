@@ -395,9 +395,9 @@ export interface RoleMessageMeta {
 }
 
 /**
- * prl 主模型协作跨重启保留的状态。正常工作流结束时只写 endedAt，这些字段
- * 会保留到同一会话下一次新建 workflow；切换工作流或开启新一轮时整体替换。
- * 旧会话没有这个字段。
+ * prl / ser / plan 主模型协作跨重启保留的状态。正常工作流结束时只写 endedAt，
+ * 这些字段会保留到同一会话下一次新建 workflow；切换工作流或开启新一轮时整体
+ * 替换。旧会话没有这个字段。
  */
 export interface PrlWorkflowState {
   /** 拆解得到的单元文件清单：unitIndex（从 1 开始）→ 文件路径。 */
@@ -417,7 +417,10 @@ export interface PrlWorkflowState {
    * 单元先用满 5 轮再被集成退回时，不能再和初始上限冲突导致死锁。
    */
   allowance?: Record<string, number>;
-  /** 本轮 prl 的触发消息和同轮插话补充；随 workflow.prl 保存，工作流结束或新一轮 prl 时重置。 */
+  /**
+   * 本轮协作工作流（prl / ser / plan）的触发消息和同轮插话补充；随对应
+   * skill 的 workflow 字段保存，工作流结束或开启新一轮时重置。
+   */
   request?: { text: string; extra?: Array<{ id: string; text: string }> };
 }
 
@@ -428,7 +431,7 @@ export interface WorkflowRun {
   /** 本轮落定（成功/失败/停止）的时间；仍在跑时缺省。 */
   endedAt?: string;
   /**
-   * 本轮工作流起点的 HEAD。prl / prl-role 的评审 diff 以它为基线，
+   * 本轮工作流起点的 HEAD。prl / ser / prl-role 的评审 diff 以它为基线，
    * 避免执行者在流程中途 git commit 后评审看不到改动。旧会话没有。
    */
   baseCommit?: string;
