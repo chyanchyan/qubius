@@ -1340,7 +1340,7 @@ test("deriveWorkflow：动作评审期间 current 与 stage 显示等待状态",
     subagents: [],
   }), Date.parse(STARTED));
   assert.ok(view);
-  assert.equal(view.current, "主模型评审中 · 已等待");
+  assert.equal(view.current, "已等待");
   assert.equal(view.stage, "主模型评审中");
   assert.equal(view.stageIndex, 2);
 
@@ -1353,7 +1353,7 @@ test("deriveWorkflow：动作评审期间 current 与 stage 显示等待状态",
   }), Date.parse(STARTED));
   assert.ok(withUnit);
   assert.equal(withUnit.units.length, 1);
-  assert.equal(withUnit.current, "主模型评审中 · 已等待");
+  assert.equal(withUnit.current, "已等待");
   assert.equal(withUnit.stage, "主模型评审中");
   assert.equal(withUnit.stageIndex, 2);
 });

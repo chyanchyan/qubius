@@ -30,7 +30,8 @@
   background: var(--elev);
 }
 
-.sched-item[data-off="true"] {
+/* 停用时只压低普通内容；暂停原因等 Notice 警示条保持原样，避免把原因一起压暗。 */
+.sched-item[data-off="true"] > *:not(.notice) {
   opacity: 0.6;
 }
 
@@ -110,6 +111,22 @@
   background: var(--elev);
 }
 
+.sched-form-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(8px * var(--control-scale));
+  flex-wrap: wrap;
+}
+
+/* 编辑态下接口/模型/effort 只读，用提示条说明为什么不能改。 */
+.sched-edit-locked {
+  padding: calc(6px * var(--control-scale)) calc(8px * var(--control-scale));
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--input);
+}
+
 .sched-form .field textarea,
 .sched-form .field input,
 .sched-form .field select {
@@ -172,12 +189,44 @@
   color: var(--muted);
 }
 
+/* 报错默认最多两行，点击展开完整文本；用 button 让触屏也能点。 */
 .sched-history-error {
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  min-height: 0;
   max-width: 40ch;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  text-align: left;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  cursor: pointer;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.sched-history-error[data-expanded="true"] {
+  display: block;
+  overflow: visible;
+  max-width: none;
+  -webkit-line-clamp: unset;
+}
+
+.sched-history-link {
+  min-height: 0;
+  padding: 0 2px;
+  color: var(--blue);
+  text-decoration: underline;
+}
+
+.sched-copied {
+  flex: none;
+  color: var(--green);
+  font-size: var(--fs-12);
 }
 
 .sched-skip {
@@ -227,4 +276,30 @@
 .sched-webhook-url .btn,
 .sched-webhook-url .text-btn {
   flex: none;
+}
+
+/* 本文件晚于 styles.css 加载，会把移动端 .btn 的 40px 触控高度盖回 28px；这里补回来。 */
+@media (pointer: coarse) {
+  .sched-preset {
+    min-height: calc(40px * var(--control-scale));
+  }
+
+  /* 历史报错仍然保持紧凑，靠两行文本本身提供点击区域。 */
+  .sched-history-error,
+  .sched-history-link {
+    min-height: 0;
+  }
+}
+
+/* 窄屏下 webhook URL 折行显示，避免长 token 把操作按钮挤出屏幕。 */
+@media (max-width: 640px) {
+  .sched-webhook-url {
+    flex-wrap: wrap;
+  }
+
+  .sched-webhook-url code {
+    flex-basis: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }

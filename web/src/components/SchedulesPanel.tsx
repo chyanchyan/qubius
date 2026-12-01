@@ -55,6 +55,15 @@ const CRON_TIMEZONES = [
   "America/New_York",
 ];
 
+/** 常用 cron 预设；点击后直接写入表单。 */
+const CRON_PRESETS: Array<{ expr: string; label: string }> = [
+  { expr: "0 9 * * 1-5", label: "工作日 9:00" },
+  { expr: "0 9 * * *", label: "每天 9:00" },
+  { expr: "*/30 * * * *", label: "每 30 分钟" },
+  { expr: "0 * * * *", label: "每小时" },
+  { expr: "0 9 * * 1", label: "每周一 9:00" },
+];
+
 /** 常用间隔预设；写入的是分钟数，展示交给 formatIntervalMinutes。 */
 const INTERVAL_PRESETS: Array<{ minutes: number; label: string }> = [
   { minutes: 5, label: "5 分钟" },
@@ -80,6 +89,23 @@ interface FormState {
 function errorText(reason: unknown, fallback: string): string {
   if (reason instanceof Error && reason.message.trim()) return reason.message;
   return fallback;
+}
+
+/** 运行历史里的报错默认压到两行；点一下展开，触屏也能看完整文本。 */
+function HistoryError({ text }: { text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <button
+      type="button"
+      className="text-btn sched-history-error"
+      data-expanded={expanded}
+      aria-expanded={expanded}
+      title={expanded ? undefined : text}
+      onClick={() => setExpanded((current) => !current)}
+    >
+      {text}
+    </button>
+  );
 }
 
 /** webhook URL 固定在当前页面 origin 下；token 只在开启后返回。 */
@@ -119,9 +145,23 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
     autoPauseAfter: String(DEFAULT_AUTO_PAUSE),
   });
   const effortTouched = useRef(false);
+  /** 用户是否在当前表单里手动改过内容；切换编辑对象前据此确认。 */
+  const formDirty = useRef(false);
   const mounted = useRef(true);
   // 旧请求返回时如果已经有更新的请求发出，就不要用旧数据覆盖新列表。
   const seqRef = useRef(0);
+  /** 正在编辑的任务 id；null 表示新增。 */
+  const [editingId, setEditingId] = useState<string | null>(null);
+  /** 哪些任务的 webhook URL 被临时展开显示。 */
+  const [revealedWebhooks, setRevealedWebhooks] = useState<Set<string>>(() => new Set());
+  /** 刚复制过的任务 id，用于在该行原地反馈「已复制」。 */
+  const [copiedWebhookId, setCopiedWebhookId] = useState<string | null>(null);
+  const copyTimer = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+    };
+  }, []);
 
   const refresh = useCallback(async () => {
     const seq = ++seqRef.current;
@@ -189,6 +229,9 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
   const currentProvider = providers.find((item) => item.id === form.providerId);
   const intervalMinutesValue = Number(form.intervalMinutes);
   const intervalLabel = formatIntervalMinutes(intervalMinutesValue);
+  const editingSchedule = editingId ? schedules?.find((item) => item.id === editingId) ?? null : null;
+  /** 当前时区不在常用列表里时，select 走「自定义」分支并显示文本输入。 */
+  const timezoneIsCustom = !CRON_TIMEZONES.includes(form.cronTimezone);
 
   // Cron 表单实时预览：本地解析并算出下一次运行时间，不依赖服务端往返。
   // local 必须按服务器时区解释；旧服务端没有 timeZone 字段时降级为浏览器时区并明确标注。
@@ -240,19 +283,66 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
     setForm((current) => ({ ...current, providerId, model: provider?.models[0] ?? "" }));
   }
 
-  async function onCreate(event: FormEvent<HTMLFormElement>): Promise<void> {
+  /** 恢复成「新增」时的默认表单；编辑取消或保存后调用。 */
+  function resetForm(): void {
+    effortTouched.current = false;
+    formDirty.current = false;
+    const provider = providers[0];
+    setForm({
+      prompt: "",
+      providerId: provider?.id ?? "",
+      model: provider?.models[0] ?? "",
+      effort: settings?.effort ?? "high",
+      trigger: "interval",
+      intervalMinutes: String(DEFAULT_INTERVAL),
+      cron: DEFAULT_CRON,
+      cronTimezone: DEFAULT_CRON_TIMEZONE,
+      skipIfRunning: false,
+      autoPauseAfter: String(DEFAULT_AUTO_PAUSE),
+    });
+  }
+
+  /** 把已有任务的配置填进表单并进入编辑态；接口/模型/effort 只读展示，不进 patch。 */
+  async function beginEdit(schedule: Schedule): Promise<void> {
+    // 正在改 A 又点 B 的「编辑」时，先确认放弃未保存内容，避免静默覆盖。
+    if (formDirty.current) {
+      const confirmed = await dialogs.confirm({
+        title: "放弃未保存的修改",
+        message: `当前表单有未保存的修改，切换编辑「${schedule.prompt.split("\n")[0] || "这条定时任务"}」会丢弃它们。`,
+        confirmLabel: "放弃修改",
+        danger: true,
+      });
+      if (!confirmed || !mounted.current) return;
+    }
+    formDirty.current = false;
+    effortTouched.current = true;
+    setEditingId(schedule.id);
+    setForm({
+      prompt: schedule.prompt,
+      providerId: schedule.providerId,
+      model: schedule.model,
+      effort: schedule.effort,
+      trigger: schedule.cron ? "cron" : "interval",
+      intervalMinutes: String(schedule.intervalMinutes ?? DEFAULT_INTERVAL),
+      cron: schedule.cron ?? DEFAULT_CRON,
+      cronTimezone: schedule.cronTimezone ?? (schedule.cron ? "local" : DEFAULT_CRON_TIMEZONE),
+      skipIfRunning: schedule.skipIfRunning === true,
+      autoPauseAfter: String(schedule.autoPauseAfter ?? DEFAULT_AUTO_PAUSE),
+    });
+    setError("");
+    setNote("");
+  }
+
+  function cancelEdit(): void {
+    setEditingId(null);
+    resetForm();
+    setError("");
+    setNote("");
+  }
+
+  async function onSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     if (busyAnywhere) return;
-    const provider = providers.find((item) => item.id === form.providerId);
-    if (!provider) {
-      setError("先在设置里添加一套接口配置");
-      return;
-    }
-    const model = form.model || provider.models[0] || "";
-    if (!model) {
-      setError("这套配置还没有模型，先在设置里添加");
-      return;
-    }
     const prompt = form.prompt.trim();
     if (!prompt) {
       setError("prompt 不能为空");
@@ -276,6 +366,55 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
     } else if (cron.split(/\s+/).length !== 5) {
       setError("cron 表达式必须是 5 段：分 时 日 月 周");
       return;
+    } else if (cronPreview?.error) {
+      // 本地预览已经解析失败；直接拦住，避免提交到服务端才报错。
+      setError(cronPreview.text);
+      return;
+    }
+
+    if (editingId) {
+      // 只提交 SchedulePatch 支持的字段；接口/模型/effort 不在 patch 里。
+      // cron 切回固定间隔时显式传 null，服务端才会清掉旧的 cron。
+      const patch: SchedulePatch = {
+        prompt,
+        skipIfRunning: form.skipIfRunning,
+        autoPauseAfter,
+        ...(form.trigger === "cron"
+          ? { cron, cronTimezone: form.cronTimezone.trim() || "local" }
+          : { cron: null, intervalMinutes }),
+      };
+      const key = `${editingId}:edit`;
+      // 让所有在途 GET 失效，避免它们稍后覆盖这次写操作的结果。
+      seqRef.current += 1;
+      markBusy(key);
+      setError("");
+      setNote("");
+      try {
+        const data = await updateSchedule(projectId, editingId, patch);
+        // 写期间可能又发起了轮询 GET；响应回来再推进序号，作废那次旧快照。
+        seqRef.current += 1;
+        setSchedules((current) => current?.map((item) => (item.id === editingId ? data.schedule : item)) ?? null);
+        setEditingId(null);
+        resetForm();
+        setNote("已保存修改");
+        await refresh();
+      } catch (reason) {
+        setError(errorText(reason, "保存定时任务失败"));
+      } finally {
+        clearBusy(key);
+      }
+      return;
+    }
+
+    const provider = providers.find((item) => item.id === form.providerId);
+    if (!provider) {
+      setError("先在设置里添加一套接口配置");
+      return;
+    }
+    const model = form.model || provider.models[0] || "";
+    if (!model) {
+      setError("这套配置还没有模型，先在设置里添加");
+      return;
     }
     const payload: CreateScheduleInput = {
       prompt,
@@ -295,6 +434,7 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
     try {
       await createSchedule(projectId, payload);
       setForm((current) => ({ ...current, prompt: "" }));
+      formDirty.current = false;
       setNote("已添加定时任务");
       await refresh();
     } catch (reason) {
@@ -313,6 +453,8 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
     setError("");
     try {
       const data = await updateSchedule(projectId, schedule.id, { enabled: !schedule.enabled });
+      // 作废写期间发起的轮询 GET，避免旧快照把开关状态回滚。
+      seqRef.current += 1;
       setSchedules((current) => current?.map((item) => (item.id === schedule.id ? data.schedule : item)) ?? null);
     } catch (reason) {
       setError(errorText(reason, "更新定时任务失败"));
@@ -339,7 +481,14 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
     setError("");
     try {
       await deleteSchedule(projectId, schedule.id);
+      // 作废写期间发起的轮询 GET，避免旧快照把已删除的条目写回列表。
+      seqRef.current += 1;
       setSchedules((current) => current?.filter((item) => item.id !== schedule.id) ?? null);
+      // 正在编辑这条任务时删掉它，就退回新增表单，避免继续提交到已不存在的 id。
+      if (editingId === schedule.id) {
+        setEditingId(null);
+        resetForm();
+      }
     } catch (reason) {
       setError(errorText(reason, "删除定时任务失败"));
     } finally {
@@ -383,6 +532,8 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
     setError("");
     try {
       const data = await updateSchedule(projectId, schedule.id, patch);
+      // 作废写期间发起的轮询 GET，避免旧快照覆盖本次写结果。
+      seqRef.current += 1;
       setSchedules((current) => current?.map((item) => (item.id === schedule.id ? data.schedule : item)) ?? null);
       return true;
     } catch (reason) {
@@ -416,8 +567,27 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
     if (!token) return;
     const ok = await writeClipboard(webhookUrl(token));
     if (!mounted.current) return;
-    if (ok) setNote("已复制 webhook URL");
-    else setError("复制失败，请手动选中复制");
+    if (!ok) {
+      setError("复制失败，请手动选中复制");
+      return;
+    }
+    setNote("已复制 webhook URL");
+    // 在该行原地反馈 2 秒，避免只依赖面板顶部的提示。
+    setCopiedWebhookId(schedule.id);
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+    copyTimer.current = window.setTimeout(() => {
+      copyTimer.current = null;
+      if (mounted.current) setCopiedWebhookId(null);
+    }, 2_000);
+  }
+
+  function toggleWebhookVisibility(id: string): void {
+    setRevealedWebhooks((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
   }
 
   async function onRotateWebhook(schedule: Schedule): Promise<void> {
@@ -495,13 +665,19 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
                   )}
                 </p>
                 <p className="sched-meta">
-                  下次运行：
-                  <time
-                    dateTime={schedule.nextRunAt || undefined}
-                    title={formatMessageFullTime(schedule.nextRunAt) || schedule.nextRunAt}
-                  >
-                    {formatRelativeTime(schedule.nextRunAt, now) || schedule.nextRunAt}
-                  </time>
+                  {schedule.enabled ? (
+                    <>
+                      下次运行：
+                      <time
+                        dateTime={schedule.nextRunAt || undefined}
+                        title={formatMessageFullTime(schedule.nextRunAt) || schedule.nextRunAt}
+                      >
+                        {formatRelativeTime(schedule.nextRunAt, now) || schedule.nextRunAt}
+                      </time>
+                    </>
+                  ) : (
+                    <span>已暂停，不再按计划运行</span>
+                  )}
                   {schedule.lastRunAt && (
                     <>
                       {" · 上次运行："}
@@ -518,7 +694,17 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
                   <Notice tone="error" className="sched-error">上次失败：{schedule.lastError}</Notice>
                 )}
                 {schedule.pausedReason && (
-                  <Notice tone="warn" className="sched-error">{schedule.pausedReason}</Notice>
+                  <Notice
+                    tone="warn"
+                    className="sched-error"
+                    action={{
+                      label: schedule.enabled ? "停用" : "重新启用",
+                      busy: busy.has(`${schedule.id}:toggle`),
+                      onClick: () => void onToggle(schedule),
+                    }}
+                  >
+                    {schedule.pausedReason}
+                  </Notice>
                 )}
                 {schedule.history && schedule.history.length > 0 && (
                   <div className="sched-history" aria-label="最近运行历史">
@@ -535,8 +721,15 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
                           <time dateTime={run.at} title={formatMessageFullTime(run.at) || run.at}>
                             {formatRelativeTime(run.at, now) || run.at}
                           </time>
-                          {run.error && (
-                            <span className="sched-history-error" title={run.error}>{run.error}</span>
+                          {run.error && <HistoryError text={run.error} />}
+                          {run.sessionId && go && (
+                            <button
+                              type="button"
+                              className="text-btn sched-history-link"
+                              onClick={() => go(`/sessions/${run.sessionId}`)}
+                            >
+                              查看对话
+                            </button>
                           )}
                         </li>
                       ))}
@@ -556,17 +749,35 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
                   {schedule.webhookEnabled === true && schedule.webhookToken && (
                     <>
                       <div className="sched-webhook-url">
-                        <code title={webhookUrl(schedule.webhookToken)}>
-                          {webhookUrl(schedule.webhookToken)}
+                        <code
+                          title={
+                            revealedWebhooks.has(schedule.id)
+                              ? webhookUrl(schedule.webhookToken)
+                              : "点击「显示」查看完整 URL"
+                          }
+                        >
+                          {revealedWebhooks.has(schedule.id)
+                            ? webhookUrl(schedule.webhookToken)
+                            : `…/api/hooks/schedules/…${schedule.webhookToken.slice(-6)}`}
                         </code>
                         <button
                           type="button"
+                          className="text-btn"
+                          aria-pressed={revealedWebhooks.has(schedule.id)}
+                          onClick={() => toggleWebhookVisibility(schedule.id)}
+                        >
+                          {revealedWebhooks.has(schedule.id) ? "隐藏" : "显示"}
+                        </button>
+                        <button
+                          type="button"
                           className="btn"
-                          disabled={busyAnywhere}
                           onClick={() => void onCopyWebhook(schedule)}
                         >
                           复制
                         </button>
+                        {copiedWebhookId === schedule.id && (
+                          <span className="sched-copied" role="status">已复制</span>
+                        )}
                         <button
                           type="button"
                           className="text-btn"
@@ -589,7 +800,9 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
                   )}
                   <p className="sched-meta">
                     {schedule.webhookEnabled === true
-                      ? "外部 POST 到这个 URL 会触发一次运行；关闭后 URL 不再可用。"
+                      ? schedule.enabled
+                        ? "外部 POST 到这个 URL 会触发一次运行；关闭后 URL 不再可用。"
+                        : "当前任务已暂停，Webhook 暂不生效；重新启用后才会触发运行。"
                       : "开启后生成一个只属于这条任务的 webhook URL。"}
                   </p>
                 </div>
@@ -603,6 +816,14 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
                   >
                     立即运行
                   </button>
+                  <button
+                    type="button"
+                    className="text-btn"
+                    disabled={busyAnywhere}
+                    onClick={() => void beginEdit(schedule)}
+                  >
+                    编辑
+                  </button>
                   <button type="button" className="text-btn danger" disabled={busyAnywhere} onClick={() => void onRemove(schedule)}>
                     删除
                   </button>
@@ -614,8 +835,27 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
       )}
 
       {settings && providers.length > 0 && (
-        <form className="stack sched-form" onSubmit={(event) => void onCreate(event)}>
-          <strong>新增定时任务</strong>
+        <form
+          className="stack sched-form"
+          onSubmit={(event) => void onSubmit(event)}
+          // 任何输入/选择都算手动修改；用于切换编辑对象前确认放弃。
+          onInput={() => {
+            formDirty.current = true;
+          }}
+        >
+          <div className="sched-form-head">
+            <strong>{editingId ? "编辑定时任务" : "新增定时任务"}</strong>
+            {editingId && (
+              <button
+                type="button"
+                className="text-btn"
+                disabled={busyAnywhere}
+                onClick={cancelEdit}
+              >
+                取消编辑
+              </button>
+            )}
+          </div>
           <label className="field">
             prompt
             <textarea
@@ -627,36 +867,52 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
               onChange={(event) => setForm((current) => ({ ...current, prompt: event.target.value }))}
             />
           </label>
-          <label className="field">
-            接口
-            <select value={form.providerId} onChange={(event) => chooseProvider(event.target.value)}>
-              {providers.map((provider) => (
-                <option key={provider.id} value={provider.id}>{provider.name}</option>
-              ))}
-            </select>
-          </label>
-          <label className="field">
-            模型
-            <select value={form.model} onChange={(event) => setForm((current) => ({ ...current, model: event.target.value }))}>
-              {(currentProvider?.models ?? []).map((model) => (
-                <option key={model} value={model}>{model}</option>
-              ))}
-            </select>
-          </label>
-          <label className="field">
-            effort
-            <select
-              value={form.effort}
-              onChange={(event) => {
-                effortTouched.current = true;
-                setForm((current) => ({ ...current, effort: event.target.value as ScheduleEffort }));
-              }}
-            >
-              {SCHEDULE_EFFORTS.map((item) => (
-                <option key={item} value={item}>{effortOptionLabel(item)}</option>
-              ))}
-            </select>
-          </label>
+          {editingId ? (
+            <p className="sched-meta sched-edit-locked">
+              接口 {providers.find((item) => item.id === (editingSchedule?.providerId ?? form.providerId))?.name
+                ?? editingSchedule?.providerId
+                ?? form.providerId}
+              {" · "}
+              模型 {editingSchedule?.model ?? form.model}
+              {" · "}
+              {effortLabel(editingSchedule?.effort ?? form.effort)}
+              <br />
+              接口、模型和 effort 需删除重建后修改。
+            </p>
+          ) : (
+            <>
+              <label className="field">
+                接口
+                <select value={form.providerId} onChange={(event) => chooseProvider(event.target.value)}>
+                  {providers.map((provider) => (
+                    <option key={provider.id} value={provider.id}>{provider.name}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                模型
+                <select value={form.model} onChange={(event) => setForm((current) => ({ ...current, model: event.target.value }))}>
+                  {(currentProvider?.models ?? []).map((model) => (
+                    <option key={model} value={model}>{model}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                effort
+                <select
+                  value={form.effort}
+                  onChange={(event) => {
+                    effortTouched.current = true;
+                    setForm((current) => ({ ...current, effort: event.target.value as ScheduleEffort }));
+                  }}
+                >
+                  {SCHEDULE_EFFORTS.map((item) => (
+                    <option key={item} value={item}>{effortOptionLabel(item)}</option>
+                  ))}
+                </select>
+              </label>
+            </>
+          )}
           <div className="field">
             触发方式
             <div className="sched-presets" role="group" aria-label="触发方式">
@@ -665,7 +921,10 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
                 className="btn sched-preset"
                 data-on={form.trigger === "interval"}
                 aria-pressed={form.trigger === "interval"}
-                onClick={() => setForm((current) => ({ ...current, trigger: "interval" }))}
+                onClick={() => {
+                  formDirty.current = true;
+                  setForm((current) => ({ ...current, trigger: "interval" }));
+                }}
               >
                 固定间隔
               </button>
@@ -674,7 +933,10 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
                 className="btn sched-preset"
                 data-on={form.trigger === "cron"}
                 aria-pressed={form.trigger === "cron"}
-                onClick={() => setForm((current) => ({ ...current, trigger: "cron" }))}
+                onClick={() => {
+                  formDirty.current = true;
+                  setForm((current) => ({ ...current, trigger: "cron" }));
+                }}
               >
                 Cron
               </button>
@@ -701,7 +963,10 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
                     className="btn sched-preset"
                     data-on={intervalMinutesValue === preset.minutes}
                     aria-pressed={intervalMinutesValue === preset.minutes}
-                    onClick={() => setForm((current) => ({ ...current, intervalMinutes: String(preset.minutes) }))}
+                    onClick={() => {
+                      formDirty.current = true;
+                      setForm((current) => ({ ...current, intervalMinutes: String(preset.minutes) }));
+                    }}
                   >
                     {preset.label}
                   </button>
@@ -724,20 +989,55 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
                   onChange={(event) => setForm((current) => ({ ...current, cron: event.target.value }))}
                 />
               </label>
-              <label className="field">
-                时区（IANA 名称或 local）
-                <input
-                  list="sched-timezones"
-                  value={form.cronTimezone}
-                  spellCheck={false}
-                  onChange={(event) => setForm((current) => ({ ...current, cronTimezone: event.target.value }))}
-                />
-              </label>
-              <datalist id="sched-timezones">
-                {CRON_TIMEZONES.map((timeZone) => (
-                  <option key={timeZone} value={timeZone} />
+              <div className="sched-presets" role="group" aria-label="常用 cron">
+                {CRON_PRESETS.map((preset) => (
+                  <button
+                    key={preset.expr}
+                    type="button"
+                    className="btn sched-preset"
+                    data-on={form.cron.trim() === preset.expr}
+                    aria-pressed={form.cron.trim() === preset.expr}
+                    onClick={() => {
+                      formDirty.current = true;
+                      setForm((current) => ({ ...current, cron: preset.expr }));
+                    }}
+                  >
+                    {preset.label}
+                  </button>
                 ))}
-              </datalist>
+              </div>
+              <label className="field">
+                时区
+                <select
+                  value={timezoneIsCustom ? "__custom" : form.cronTimezone}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    // 选「自定义」时清空当前值，让下面的文本输入成为实际来源。
+                    setForm((current) => ({
+                      ...current,
+                      cronTimezone: value === "__custom" ? "" : value,
+                    }));
+                  }}
+                >
+                  {CRON_TIMEZONES.map((timeZone) => (
+                    <option key={timeZone} value={timeZone}>{timeZone}</option>
+                  ))}
+                  <option value="__custom">
+                    {timezoneIsCustom ? `自定义（${form.cronTimezone || "输入 IANA 名称"}）` : "自定义…"}
+                  </option>
+                </select>
+              </label>
+              {timezoneIsCustom && (
+                <label className="field">
+                  时区名称（IANA 或 local）
+                  <input
+                    value={form.cronTimezone}
+                    placeholder="Asia/Shanghai"
+                    spellCheck={false}
+                    onChange={(event) => setForm((current) => ({ ...current, cronTimezone: event.target.value }))}
+                  />
+                </label>
+              )}
               <p
                 className={`sched-meta sched-interval-hint${cronPreview?.error ? " sched-preview-error" : ""}`}
                 role="status"
@@ -767,7 +1067,13 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
           </label>
           <div className="actions">
             <button className="btn-primary" disabled={busyAnywhere}>
-              {busy.has("create") ? "添加中…" : "添加"}
+              {editingId
+                ? busy.has(`${editingId}:edit`)
+                  ? "保存中…"
+                  : "保存修改"
+                : busy.has("create")
+                  ? "添加中…"
+                  : "添加"}
             </button>
           </div>
         </form>

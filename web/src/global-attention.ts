@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Session } from "./api";
 import { listAllSessions } from "./api-sessions";
-import { setAttentionCount } from "./title";
 import { useEventStream } from "./useEventStream";
 
 /**
  * 全局待处理会话：等待确认，或 24 小时内失败的对话。
- * 顶栏 badge 和标签页标题共用同一份计数；SSE 只更新内部的 ref，
- * 计数不变时不会触发 App 重渲染（流式输出期间每帧都会来一个 session 事件）。
+ * 供运行指标等使用；顶栏 badge 与标签页标题现在统一以收件箱未读数为准，
+ * 避免两个计数在已读/稍后/归档后出现不一致。
+ * SSE 只更新内部的 ref，计数不变时不会触发 App 重渲染（流式输出期间每帧都会来一个 session 事件）。
  */
 
 export const ATTENTION_FAILED_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -410,10 +410,6 @@ export function useGlobalAttention(): GlobalAttention {
     document.addEventListener("visibilitychange", onVisibility);
     return () => document.removeEventListener("visibilitychange", onVisibility);
   }, [refresh]);
-
-  useEffect(() => {
-    setAttentionCount(count);
-  }, [count]);
 
   useEffect(() => () => {
     if (expiryTimer.current) window.clearTimeout(expiryTimer.current);

@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import {
   addProject,
   createRepo,
@@ -27,7 +27,17 @@ function errorText(reason: unknown, fallback: string): string {
  * 单个项目的持久上下文编辑：一段文本加一组资料路径/链接，保存后每次对话自动注入
  * 系统提示。资料只作为路径提示交给模型，服务端不读取文件内容。
  */
-function ProjectContextEditor({ projectId }: { projectId: string }) {
+function ProjectContextEditor({
+  projectId,
+  onDirtyChange,
+  onSaved,
+}: {
+  projectId: string;
+  onDirtyChange?: (dirty: boolean) => void;
+  /** 保存/清空成功后回报当前是否已有配置，用于更新列表徽标。 */
+  onSaved?: (configured: boolean) => void;
+}) {
+  const dialogs = useDialogs();
   const [text, setText] = useState("");
   const [resources, setResources] = useState("");
   const [updatedAt, setUpdatedAt] = useState("");
@@ -40,6 +50,8 @@ function ProjectContextEditor({ projectId }: { projectId: string }) {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
+  // 加载成功（或保存成功）时的原始值，用来判断有没有未保存的修改。
+  const [snapshot, setSnapshot] = useState<{ text: string; resources: string } | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -47,8 +59,11 @@ function ProjectContextEditor({ projectId }: { projectId: string }) {
     getProjectContext(projectId, controller.signal)
       .then((data) => {
         if (controller.signal.aborted) return;
-        setText(data.context.text);
-        setResources(data.context.resources.join("\n"));
+        const nextText = data.context.text;
+        const nextResources = data.context.resources.join("\n");
+        setText(nextText);
+        setResources(nextResources);
+        setSnapshot({ text: nextText, resources: nextResources });
         setUpdatedAt(data.context.updatedAt);
         setLoadError("");
         setLoaded(true);
@@ -63,6 +78,13 @@ function ProjectContextEditor({ projectId }: { projectId: string }) {
     return () => controller.abort();
   }, [projectId, retryToken]);
 
+  const dirty = snapshot !== null && (text !== snapshot.text || resources !== snapshot.resources);
+
+  // 把未保存状态上报给管理者，收起/切换/关闭时据此确认。
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+
   async function save(next: { text: string; resources: string[] }) {
     // 守卫按本次要发送的负载判断：清空发的是空内容，不受当前表单超限影响。
     const limit = projectContextLimitError(next);
@@ -75,9 +97,14 @@ function ProjectContextEditor({ projectId }: { projectId: string }) {
     setNotice("");
     try {
       const { context } = await saveProjectContext(projectId, next);
+      const savedResources = context.resources.join("\n");
       setText(context.text);
-      setResources(context.resources.join("\n"));
+      setResources(savedResources);
+      // 保存后以服务端返回的内容为新快照，并让上层知道已经没有未保存修改。
+      setSnapshot({ text: context.text, resources: savedResources });
       setUpdatedAt(context.updatedAt);
+      // 列表里的「已配置上下文」徽标跟着保存结果即时更新。
+      onSaved?.(Boolean(context.text.trim() || context.resources.length > 0));
       // 下一轮对话才会读到新内容：进行中的那一轮用的是启动时的系统提示。
       setNotice(context.updatedAt ? "已保存，下一轮对话生效。" : "已清空上下文。");
     } catch (reason) {
@@ -85,6 +112,18 @@ function ProjectContextEditor({ projectId }: { projectId: string }) {
     } finally {
       setBusy(false);
     }
+  }
+
+  async function clearContext() {
+    if (!canReplaceProjectContext({ loaded, busy })) return;
+    const confirmed = await dialogs.confirm({
+      title: "清空上下文",
+      message: "清空这个项目的上下文和资料？清空后无法恢复。",
+      confirmLabel: "清空",
+      danger: true,
+    });
+    if (!confirmed) return;
+    await save({ text: "", resources: [] });
   }
 
   if (loading) {
@@ -129,7 +168,10 @@ function ProjectContextEditor({ projectId }: { projectId: string }) {
           value={text}
           rows={5}
           placeholder="这个项目的长期背景：技术栈、约定、注意事项…"
-          onChange={(event) => setText(event.target.value)}
+          onChange={(event) => {
+            setText(event.target.value);
+            setNotice("");
+          }}
         />
       </label>
       <label className="field">
@@ -139,7 +181,10 @@ function ProjectContextEditor({ projectId }: { projectId: string }) {
           value={resources}
           rows={4}
           placeholder={"docs/architecture.md\nhttps://example.com/wiki"}
-          onChange={(event) => setResources(event.target.value)}
+          onChange={(event) => {
+            setResources(event.target.value);
+            setNotice("");
+          }}
         />
       </label>
       <p className="project-manage-add-hint">
@@ -162,7 +207,7 @@ function ProjectContextEditor({ projectId }: { projectId: string }) {
           className="btn"
           type="button"
           disabled={!canReplaceProjectContext({ loaded, busy }) || empty}
-          onClick={() => void save({ text: "", resources: [] })}
+          onClick={() => void clearContext()}
         >
           清空
         </button>
@@ -176,7 +221,17 @@ function ProjectContextEditor({ projectId }: { projectId: string }) {
  * 也可以在机器上新建 git 仓库并直接加入列表。
  * 只增删运行期项目文件里的条目；config.yaml 项目和内置项目只展示，不能在这里删。
  */
-export function ProjectManager({ onChange }: { onChange?: () => void }) {
+export function ProjectManager({
+  onChange,
+  initialContextId = "",
+  onContextDirtyChange,
+}: {
+  onChange?: () => void;
+  /** 从看板入口带过来的项目 id：直接展开该项目的上下文编辑。 */
+  initialContextId?: string;
+  /** 上下文的未保存状态：关闭管理弹窗时据此确认。 */
+  onContextDirtyChange?: (dirty: boolean) => void;
+}) {
   const dialogs = useDialogs();
   const [projects, setProjects] = useState<Project[] | null>(null);
   const [loadError, setLoadError] = useState("");
@@ -192,7 +247,44 @@ export function ProjectManager({ onChange }: { onChange?: () => void }) {
   const [error, setError] = useState("");
   const [removingId, setRemovingId] = useState<string | null>(null);
   // 一次只展开一个项目的上下文编辑，避免同时拉多份请求、也省纵向空间。
-  const [contextId, setContextId] = useState<string | null>(null);
+  // 初始值可以是列表里还没有的项目 id：渲染时只有匹配的项目才会展开。
+  const [contextId, setContextId] = useState<string | null>(initialContextId || null);
+  const [contextDirty, setContextDirty] = useState(false);
+  // 已保存过上下文（文本或资料非空）的项目，用来在列表里一眼看出来。
+  const [contextConfigured, setContextConfigured] = useState<ReadonlySet<string>>(() => new Set());
+
+  const handleContextDirty = useCallback(
+    (dirty: boolean) => {
+      setContextDirty(dirty);
+      onContextDirtyChange?.(dirty);
+    },
+    [onContextDirtyChange],
+  );
+
+  const handleContextSaved = useCallback((projectId: string, configured: boolean) => {
+    setContextConfigured((current) => {
+      if (current.has(projectId) === configured) return current;
+      const next = new Set(current);
+      if (configured) next.add(projectId);
+      else next.delete(projectId);
+      return next;
+    });
+  }, []);
+
+  async function loadContextConfigured(list: Project[], signal: AbortSignal) {
+    // 项目数量少，一次性并发读取；单个失败静默忽略，不打断项目列表。
+    const results = await Promise.allSettled(
+      list.map((project) => getProjectContext(project.id, signal)),
+    );
+    if (signal.aborted) return;
+    const configured = new Set<string>();
+    results.forEach((result, index) => {
+      if (result.status !== "fulfilled") return;
+      const { text, resources } = result.value.context;
+      if (text.trim() || resources.length > 0) configured.add(list[index].id);
+    });
+    setContextConfigured(configured);
+  }
 
   useEffect(() => {
     const controller = new AbortController();
@@ -201,6 +293,7 @@ export function ProjectManager({ onChange }: { onChange?: () => void }) {
         if (controller.signal.aborted) return;
         setProjects(data.projects);
         setLoadError("");
+        void loadContextConfigured(data.projects, controller.signal);
       })
       .catch((reason: unknown) => {
         if (controller.signal.aborted) return;
@@ -208,6 +301,25 @@ export function ProjectManager({ onChange }: { onChange?: () => void }) {
       });
     return () => controller.abort();
   }, [reloadToken]);
+
+  async function toggleContext(projectId: string) {
+    const open = contextId === projectId;
+    if (!open && !contextDirty) {
+      setContextId(projectId);
+      return;
+    }
+    if (contextDirty) {
+      const confirmed = await dialogs.confirm({
+        title: "放弃未保存的修改",
+        message: "放弃未保存的上下文修改？",
+        confirmLabel: "放弃",
+        danger: true,
+      });
+      if (!confirmed) return;
+    }
+    handleContextDirty(false);
+    setContextId(open ? null : projectId);
+  }
 
   async function onAdd(event: FormEvent) {
     event.preventDefault();
@@ -270,6 +382,18 @@ export function ProjectManager({ onChange }: { onChange?: () => void }) {
     try {
       await deleteProject(project.id);
       setProjects((current) => (current ? current.filter((item) => item.id !== project.id) : current));
+      setContextConfigured((current) => {
+        if (!current.has(project.id)) return current;
+        const next = new Set(current);
+        next.delete(project.id);
+        return next;
+      });
+      // 被移除的项目如果正展开着上下文编辑器，编辑器会随列表一起消失；
+      // 同步清掉选中和 dirty 状态，避免之后关闭弹窗时弹出无意义的放弃确认。
+      if (contextId === project.id) {
+        setContextId(null);
+        handleContextDirty(false);
+      }
       setNotice(`已移除「${project.name}」。`);
       onChange?.();
     } catch (reason) {
@@ -289,6 +413,7 @@ export function ProjectManager({ onChange }: { onChange?: () => void }) {
   return (
     <div className="project-manage">
       <p className="project-manage-lead">
+        每个项目可以配置长期上下文和资料，保存后每次新开的对话都会注入；展开列表里的「上下文」编辑。
         config.yaml 里定义的项目和内置项目需要改配置后重启。
       </p>
       {notice && <Notice tone="success" onDismiss={() => setNotice("")}>{notice}</Notice>}
@@ -460,6 +585,9 @@ export function ProjectManager({ onChange }: { onChange?: () => void }) {
                     <div className="project-manage-title">
                       <strong>{project.name}</strong>
                       <span className="mono muted">{project.id}</span>
+                      {contextConfigured.has(project.id) && (
+                        <span className="project-manage-badge project-context-badge">已配置上下文</span>
+                      )}
                       {!project.available && <span className="project-manage-badge">不可用</span>}
                     </div>
                     <span className="project-manage-path mono" title={project.path}>{project.path}</span>
@@ -473,7 +601,7 @@ export function ProjectManager({ onChange }: { onChange?: () => void }) {
                       className="text-btn"
                       aria-expanded={contextOpen}
                       title="编辑每次对话注入的项目上下文"
-                      onClick={() => setContextId(contextOpen ? null : project.id)}
+                      onClick={() => void toggleContext(project.id)}
                     >
                       {contextOpen ? "收起上下文" : "上下文"}
                     </button>
@@ -488,7 +616,13 @@ export function ProjectManager({ onChange }: { onChange?: () => void }) {
                     </button>
                   </div>
                   </div>
-                  {contextOpen && <ProjectContextEditor projectId={project.id} />}
+                  {contextOpen && (
+                    <ProjectContextEditor
+                      projectId={project.id}
+                      onDirtyChange={handleContextDirty}
+                      onSaved={(configured) => handleContextSaved(project.id, configured)}
+                    />
+                  )}
                 </li>
               );
             })}

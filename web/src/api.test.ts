@@ -353,6 +353,30 @@ test("401 在 reject 前派发 qubius:unauthorized", async () => {
   }
 });
 
+test("writeApiToken 区分令牌被明确拒绝与暂时不可用", async () => {
+  const failWith = (status: number): void => {
+    globalThis.fetch = (async () => new Response(JSON.stringify({ error: "x" }), {
+      status,
+      headers: { "content-type": "application/json" },
+    })) as typeof fetch;
+  };
+  const kinds: string[] = [];
+
+  // 401/403 是令牌被拒绝，迁移逻辑可以删除本地残留。
+  failWith(401);
+  assert.equal(await writeApiToken("bad", (kind) => kinds.push(kind)), false);
+  failWith(403);
+  assert.equal(await writeApiToken("bad", (kind) => kinds.push(kind)), false);
+
+  // 408/429/5xx 只是暂时失败，令牌可能仍然有效，必须保留。
+  for (const status of [408, 429, 500, 503]) {
+    failWith(status);
+    assert.equal(await writeApiToken("maybe", (kind) => kinds.push(kind)), false);
+  }
+
+  assert.deepEqual(kinds, ["rejected", "rejected", "unreachable", "unreachable", "unreachable", "unreachable"]);
+});
+
 test("writeApiToken 不再写 localStorage 或 document.cookie", async () => {
   const globalRecord = globalThis as unknown as { window?: unknown; document?: unknown; localStorage?: unknown };
   const previousWindow = globalRecord.window;

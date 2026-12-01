@@ -9,7 +9,8 @@ import {
   type AgentDraft,
   type AgentProfile,
 } from "../api-agents";
-import { InlineLoading, Notice } from "../ui";
+import { writeClipboard } from "../clipboard";
+import { InlineLoading, Notice, useDialogs } from "../ui";
 import "./AgentsPage.css";
 
 function errorText(reason: unknown, fallback: string): string {
@@ -36,11 +37,14 @@ function AgentForm({
   providers,
   onSaved,
   onCancel,
+  onDirtyChange,
 }: {
   agent?: AgentProfile;
   providers: Provider[];
   onSaved: (agent: AgentProfile) => void;
   onCancel: () => void;
+  /** 表单内容与初始值不同（dirty）时通知父组件，用于父级取消按钮的放弃确认。 */
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const [name, setName] = useState(agent?.name ?? "");
   const [description, setDescription] = useState(agent?.description ?? "");
@@ -51,6 +55,16 @@ function AgentForm({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const mounted = useRef(true);
+  const dialogs = useDialogs();
+  /* 编辑时以打开表单时的值为基准；创建时基准为空。 */
+  const initial = useRef({
+    name: agent?.name ?? "",
+    description: agent?.description ?? "",
+    instructions: agent?.instructions ?? "",
+    providerId: agent?.providerId ?? "",
+    model: agent?.model ?? "",
+    effort: agent?.effort ?? "",
+  });
 
   useEffect(() => {
     mounted.current = true;
@@ -58,6 +72,18 @@ function AgentForm({
       mounted.current = false;
     };
   }, []);
+
+  const dirty =
+    name !== initial.current.name ||
+    description !== initial.current.description ||
+    instructions !== initial.current.instructions ||
+    providerId !== initial.current.providerId ||
+    model !== initial.current.model ||
+    effort !== initial.current.effort;
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
 
   const provider = providers.find((item) => item.id === providerId);
   const models = provider?.models ?? [];
@@ -113,6 +139,20 @@ function AgentForm({
     } finally {
       if (mounted.current) setBusy(false);
     }
+  }
+
+  async function cancel(): Promise<void> {
+    if (busy) return;
+    if (dirty) {
+      const confirmed = await dialogs.confirm({
+        title: "放弃未保存的修改？",
+        confirmLabel: "放弃",
+        cancelLabel: "继续编辑",
+        danger: true,
+      });
+      if (!confirmed) return;
+    }
+    onCancel();
   }
 
   const instructionsLength = charCount(instructions);
@@ -200,7 +240,7 @@ function AgentForm({
         <button type="submit" className="btn-primary" disabled={busy}>
           {busy ? "保存中…" : agent ? "保存" : "创建"}
         </button>
-        <button type="button" className="btn" disabled={busy} onClick={onCancel}>取消</button>
+        <button type="button" className="btn" disabled={busy} onClick={() => void cancel()}>取消</button>
       </div>
       {error && <Notice tone="error" onDismiss={() => setError("")}>{error}</Notice>}
     </form>
@@ -235,6 +275,21 @@ function AgentItem({
   const providerName = agent.providerId
     ? providers.find((item) => item.id === agent.providerId)?.name ?? `${agent.providerId}（已不存在）`
     : undefined;
+  const [copyState, setCopyState] = useState<"" | "copied" | "failed">("");
+  const copyTimer = useRef<number | undefined>(undefined);
+  const [expanded, setExpanded] = useState(false);
+  const longInstructions =
+    Array.from(agent.instructions).length > 120 || agent.instructions.includes("\n");
+
+  useEffect(() => () => window.clearTimeout(copyTimer.current), []);
+
+  async function copyInstructions(): Promise<void> {
+    const ok = await writeClipboard(agent.instructions);
+    setCopyState(ok ? "copied" : "failed");
+    window.clearTimeout(copyTimer.current);
+    copyTimer.current = window.setTimeout(() => setCopyState(""), 2000);
+  }
+
   return (
     <li className="agent-item">
       <div className="agent-head">
@@ -244,7 +299,7 @@ function AgentItem({
         </div>
         {confirming ? (
           <>
-            <button type="button" className="btn" disabled={busy} onClick={onDelete}>
+            <button type="button" className="btn btn-danger" disabled={busy} onClick={onDelete}>
               {busy ? "删除中…" : "确认删除"}
             </button>
             <button type="button" className="btn" disabled={busy} onClick={onCancelDelete}>取消</button>
@@ -252,6 +307,9 @@ function AgentItem({
         ) : (
           <>
             <button type="button" className="btn" onClick={onEdit}>编辑</button>
+            <button type="button" className="btn" onClick={() => void copyInstructions()}>
+              {copyState === "copied" ? "已复制" : copyState === "failed" ? "复制失败" : "复制"}
+            </button>
             <button type="button" className="btn" onClick={onAskDelete}>删除</button>
           </>
         )}
@@ -262,7 +320,19 @@ function AgentItem({
         {agent.effort && <span>思考强度：{EFFORT_LABEL[agent.effort]}</span>}
         {!providerName && !agent.effort && <span>未设置默认配置</span>}
       </div>
-      <p className="agent-preview">{agent.instructions}</p>
+      <p className="agent-preview" data-expanded={expanded && longInstructions ? "true" : undefined}>
+        {agent.instructions}
+      </p>
+      {longInstructions && (
+        <button
+          type="button"
+          className="text-btn agent-preview-toggle"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((current) => !current)}
+        >
+          {expanded ? "收起" : "展开"}
+        </button>
+      )}
       {confirming && (
         <p className="muted">删除后，已经用它创建的对话不会报错，只是不再注入这些指令。</p>
       )}
@@ -280,7 +350,50 @@ export function AgentsPage() {
   const [editing, setEditing] = useState<string | null>(null);
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  /* 当前打开的表单是否有未保存的修改；父级「取消新建」也据此确认。 */
+  const [formDirty, setFormDirty] = useState(false);
+  const dialogs = useDialogs();
   const mounted = useRef(true);
+
+  const handleDirtyChange = useCallback((dirty: boolean) => setFormDirty(dirty), []);
+
+  function closeForm(): void {
+    setFormDirty(false);
+    setEditing(null);
+  }
+
+  /* 从一条 agent 切到编辑另一条时也要放弃当前表单；和工具栏切换共用同一套确认。 */
+  async function startEdit(id: string): Promise<void> {
+    if (editing !== null && formDirty) {
+      const confirmed = await dialogs.confirm({
+        title: "放弃未保存的修改？",
+        confirmLabel: "放弃",
+        cancelLabel: "继续编辑",
+        danger: true,
+      });
+      if (!confirmed) return;
+    }
+    setMessage("");
+    setConfirmId(null);
+    setFormDirty(false);
+    setEditing(id);
+  }
+
+  /* 工具栏按钮同时负责关闭新建表单和从编辑切到新建，都会丢弃当前表单内容。 */
+  async function toggleNew(): Promise<void> {
+    if (editing !== null && formDirty) {
+      const confirmed = await dialogs.confirm({
+        title: "放弃未保存的修改？",
+        confirmLabel: "放弃",
+        cancelLabel: "继续编辑",
+        danger: true,
+      });
+      if (!confirmed) return;
+    }
+    setMessage("");
+    setFormDirty(false);
+    setEditing((current) => (current === "new" ? null : "new"));
+  }
 
   useEffect(() => {
     mounted.current = true;
@@ -316,6 +429,7 @@ export function AgentsPage() {
   }, []);
 
   function saved(agent: AgentProfile, created: boolean): void {
+    setFormDirty(false);
     setEditing(null);
     setMessage(created ? `已创建 agent ${agent.name}。` : `已保存 agent ${agent.name}。`);
     void refresh();
@@ -386,10 +500,7 @@ export function AgentsPage() {
         <button
           type="button"
           className="btn-primary"
-          onClick={() => {
-            setMessage("");
-            setEditing((current) => (current === "new" ? null : "new"));
-          }}
+          onClick={() => void toggleNew()}
         >
           {editing === "new" ? "取消新建" : "新建 agent"}
         </button>
@@ -398,7 +509,8 @@ export function AgentsPage() {
         <AgentForm
           providers={providerChoices}
           onSaved={(agent) => saved(agent, true)}
-          onCancel={() => setEditing(null)}
+          onCancel={closeForm}
+          onDirtyChange={handleDirtyChange}
         />
       )}
       {agents.length === 0 && editing !== "new" ? (
@@ -412,7 +524,8 @@ export function AgentsPage() {
                   agent={agent}
                   providers={providerChoices}
                   onSaved={(next) => saved(next, false)}
-                  onCancel={() => setEditing(null)}
+                  onCancel={closeForm}
+                  onDirtyChange={handleDirtyChange}
                 />
               </li>
             ) : (
@@ -422,11 +535,7 @@ export function AgentsPage() {
                 providers={providers}
                 confirming={confirmId === agent.id}
                 busy={deletingId === agent.id}
-                onEdit={() => {
-                  setMessage("");
-                  setConfirmId(null);
-                  setEditing(agent.id);
-                }}
+                onEdit={() => void startEdit(agent.id)}
                 onAskDelete={() => setConfirmId(agent.id)}
                 onCancelDelete={() => setConfirmId(null)}
                 onDelete={() => void remove(agent)}

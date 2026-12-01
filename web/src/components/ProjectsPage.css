@@ -264,6 +264,12 @@
   white-space: nowrap;
 }
 
+/* 「已配置上下文」是正常状态，用绿色和红色的「不可用」区分开。 */
+.project-context-badge {
+  border-color: color-mix(in srgb, var(--green) 45%, var(--line));
+  color: var(--green);
+}
+
 .project-manage-loading {
   display: flex;
   flex-direction: column;
@@ -278,4 +284,13 @@
 
 @media (max-width: 720px) {
   .project-manage-add-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* 资料框的 .mono 字号特异性更高，会压过全局触屏 16px 下限；这里显式补回，
+   避免 iOS 聚焦时自动放大页面。 */
+@media (pointer: coarse) {
+  .project-context-text,
+  .project-context-text.mono {
+    font-size: max(16px, calc(16px * var(--font-scale)));
+  }
 }

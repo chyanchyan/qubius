@@ -93,6 +93,8 @@ interface EditableProvider {
   baseUrl: string;
   apiKey: string;
   hasApiKey: boolean;
+  /** 用户点了「清除已配置密钥」且尚未重新输入密钥：保存时让服务端清空旧 key。 */
+  clearApiKey: boolean;
   models: string[];
   /** 和 models 一一对应的本地 id：删除中间模型时保持输入框身份，避免焦点错位。 */
   modelKeys: string[];
@@ -143,6 +145,7 @@ function blankProvider(): EditableProvider {
     baseUrl: DEFAULT_BASE_URL.anthropic,
     apiKey: "",
     hasApiKey: false,
+    clearApiKey: false,
     models: [""],
     modelKeys: [localId("model")],
     pricing: emptyPricing(),
@@ -161,6 +164,7 @@ function fromSettings(data: SettingsWithPricing): EditableProvider[] {
       // 服务端不再回发明文密钥；输入框留空表示沿用已保存的密钥。
       apiKey: provider.apiKey ?? "",
       hasApiKey: provider.hasApiKey,
+      clearApiKey: false,
       models,
       modelKeys: models.map(() => localId("model")),
       pricing: pricingToDraft(provider.pricing),
@@ -359,7 +363,13 @@ export function SettingsPage() {
   const [sessionMemory, setSessionMemory] = useState(false);
   /* 访问令牌只保存在本机浏览器，独立于上面的服务端设置表单。 */
   const [apiToken, setApiToken] = useState(() => readApiToken());
-  const [tokenMessage, setTokenMessage] = useState("");
+  /** 令牌提示要区分成功/失败/部分成功，不能一律渲染成绿色成功条。 */
+  const [tokenMessage, setTokenMessage] = useState<
+    { tone: "success" | "error" | "warn"; text: string } | null
+  >(null);
+  /** 令牌保存/清除在途时禁用按钮，防止慢网络下连点重复提交。 */
+  const [savingToken, setSavingToken] = useState(false);
+  const [clearingToken, setClearingToken] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   /** 初次读取设置的状态；加载成功前禁止保存，避免用默认值覆盖已保存配置。 */
@@ -715,6 +725,9 @@ export function SettingsPage() {
     setSaving(true);
     try {
       const previousProviders = providers;
+      // 本次是否真的要清掉某套 Cursor 密钥（用户点了清除且没再输入新 key），测完给专门提示。
+      const clearingCursorKey = providers.some((provider) =>
+        provider.kind === "cursor" && provider.clearApiKey && !provider.apiKey.trim());
       const body: ProviderDraftWithPricing[] = providers.map((provider) => {
         const draft: ProviderDraftWithPricing = {
           id: provider.id,
@@ -724,6 +737,9 @@ export function SettingsPage() {
           models: provider.models.map((model) => model.trim()).filter(Boolean),
         };
         if (provider.apiKey.trim()) draft.apiKey = provider.apiKey.trim();
+        if (provider.kind === "cursor" && provider.clearApiKey && !provider.apiKey.trim()) {
+          draft.clearApiKey = true;
+        }
         const pricing = pricingFromDraft(provider.pricing);
         if (pricing) draft.pricing = pricing;
         return draft;
@@ -778,7 +794,9 @@ export function SettingsPage() {
         });
         return next;
       });
-      setMessage("已保存。");
+      setMessage(clearingCursorKey
+        ? "已清除 Cursor 密钥，将回退到 CLI 登录或环境变量 CURSOR_API_KEY。"
+        : "已保存。");
     } catch (reason) {
       if (mounted.current) setError(readableError(reason, "保存失败"));
     } finally {
@@ -912,21 +930,42 @@ export function SettingsPage() {
 
   /* 通过 /api/auth/login|logout 换取/清除 HttpOnly Cookie，不参与 PUT /api/settings。 */
   async function onSaveToken() {
-    const saved = await writeApiToken(apiToken);
-    if (!saved) {
-      setTokenMessage("令牌校验失败或服务不可达，未保存；请确认令牌后重试。");
-      return;
+    if (savingToken || clearingToken) return;
+    setSavingToken(true);
+    try {
+      const saved = await writeApiToken(apiToken);
+      if (!saved) {
+        setTokenMessage({
+          tone: "error",
+          text: "令牌校验失败或服务不可达，未保存；请确认令牌后重试。",
+        });
+        return;
+      }
+      setApiToken(apiToken.trim());
+      setTokenMessage({
+        tone: "success",
+        text: "已保存，请刷新页面让实时连接使用新令牌。",
+      });
+    } finally {
+      setSavingToken(false);
     }
-    setApiToken(apiToken.trim());
-    setTokenMessage("已保存，请刷新页面让实时连接使用新令牌。");
   }
 
   async function onClearToken() {
-    const cleared = await writeApiToken("");
-    setApiToken("");
-    setTokenMessage(cleared
-      ? "已清除访问令牌，请刷新页面。"
-      : "本地令牌已清空，但退出登录请求失败；刷新后可能仍凭浏览器 Cookie 保持登录。");
+    if (savingToken || clearingToken) return;
+    setClearingToken(true);
+    try {
+      const cleared = await writeApiToken("");
+      setApiToken("");
+      setTokenMessage(cleared
+        ? { tone: "success", text: "已清除访问令牌，请刷新页面。" }
+        : {
+          tone: "warn",
+          text: "本地令牌已清空，但退出登录请求失败；刷新后可能仍凭浏览器 Cookie 保持登录。",
+        });
+    } finally {
+      setClearingToken(false);
+    }
   }
 
   /* 用户主动切换分类时回到内容顶部；保存校验失败自动切换的情况走 setTab，
@@ -1103,7 +1142,11 @@ export function SettingsPage() {
                           : provider.kind === "cursor"
                             ? "粘贴 Cursor API key（可选）"
                             : "粘贴 API key"}
-                      onChange={(event) => update(provider.key, { apiKey: event.target.value })}
+                      onChange={(event) => update(provider.key, {
+                        apiKey: event.target.value,
+                        // 重新输入密钥就撤销「清除」标记，留空仍按旧密钥沿用。
+                        clearApiKey: false,
+                      })}
                     />
                     {showReveal && (
                       <button
@@ -1138,10 +1181,32 @@ export function SettingsPage() {
                 <p className="muted">
                   {provider.kind === "cursor"
                     ? (provider.hasApiKey
-                      ? "当前已配置密钥，留空则不修改；也可以留空使用服务环境里的 CURSOR_API_KEY。"
+                      ? "当前已配置密钥；留空表示不修改。要改用 CLI 登录或环境变量 CURSOR_API_KEY，请点「清除已配置密钥」。"
                       : "可选：留空则使用服务环境里的 CURSOR_API_KEY。")
                     : provider.hasApiKey ? "当前已配置密钥，留空则不修改" : "当前未配置密钥"}
                 </p>
+                {provider.kind === "cursor" && provider.hasApiKey && (
+                  provider.clearApiKey ? (
+                    <p className="muted">已标记清除，保存后生效；重新输入密钥可撤销。</p>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={async () => {
+                        const confirmed = await dialogs.confirm({
+                          title: "清除 Cursor 密钥",
+                          message: "清除并保存后，将删除已配置的 Cursor API key，改用 CLI 登录或环境变量 CURSOR_API_KEY。",
+                          confirmLabel: "清除",
+                          danger: true,
+                        });
+                        if (!confirmed || !mounted.current) return;
+                        update(provider.key, { apiKey: "", clearApiKey: true });
+                      }}
+                    >
+                      清除已配置密钥
+                    </button>
+                  )
+                )}
               </>
             )}
             <div className="stack">
@@ -1190,9 +1255,9 @@ export function SettingsPage() {
                 {provider.kind === "gemini"
                   ? "例如 gemini-2.5-pro、gemini-2.5-flash。"
                   : provider.kind === "agy"
-                    ? "先在下方「Antigravity（agy）登录」里登录；模型 ID 以 agy 中可用的为准。agy 可作为普通对话的主模型（此时必须再选一个执行模型），也可用于 prl-role 只读角色和多模型讨论；它本身不能调用工具，不能作为执行模型。"
+                    ? "先在本页顶部「本机 CLI 登录」Tab 里登录；模型 ID 以 agy 中可用的为准。agy 可作为普通对话的主模型（此时必须再选一个执行模型），也可用于 prl-role 只读角色和多模型讨论；它本身不能调用工具，不能作为执行模型。"
                     : provider.kind === "cursor"
-                      ? "本机 cursor-agent 的模型 ID。可以在下方「Cursor 登录」里登录，或填 Cursor API key（这里或服务环境变量 CURSOR_API_KEY）；cursor 可以像普通模型一样作为主模型或执行模型，在自己的会话工作区里读写文件、执行命令，也可用于 prl-role 只读角色和多模型讨论。"
+                      ? "本机 cursor-agent 的模型 ID。可以在本页顶部「本机 CLI 登录」Tab 的「Cursor 登录」里登录，或填 Cursor API key（这里或服务环境变量 CURSOR_API_KEY）；cursor 可以像普通模型一样作为主模型或执行模型，在自己的会话工作区里读写文件、执行命令，也可用于 prl-role 只读角色和多模型讨论。"
                       : "模型名会原样传给接口。"}
               </p>
             </div>
@@ -1637,7 +1702,7 @@ export function SettingsPage() {
             placeholder="粘贴访问令牌"
             onChange={(event) => {
               setApiToken(event.target.value);
-              setTokenMessage("");
+              setTokenMessage(null);
             }}
           />
         </label>
@@ -1645,22 +1710,25 @@ export function SettingsPage() {
           <button
             type="button"
             className="btn-primary"
-            disabled={!apiToken.trim()}
+            disabled={!apiToken.trim() || savingToken || clearingToken}
             onClick={onSaveToken}
           >
-            保存令牌
+            {savingToken ? "保存中…" : "保存令牌"}
           </button>
           {/* 登出本身不需要令牌：刷新后内存为空但 HttpOnly Cookie 仍有效，按钮必须始终可用。 */}
           <button
             type="button"
             className="btn"
+            disabled={savingToken || clearingToken}
             onClick={onClearToken}
           >
-            清除令牌
+            {clearingToken ? "清除中…" : "清除令牌"}
           </button>
         </div>
         {tokenMessage && (
-          <Notice tone="success" onDismiss={() => setTokenMessage("")}>{tokenMessage}</Notice>
+          <Notice tone={tokenMessage.tone} onDismiss={() => setTokenMessage(null)}>
+            {tokenMessage.text}
+          </Notice>
         )}
       </article>
       {/* 推送通知：本机订阅开关，和上面的服务端设置分开；部署页里保留同一个组件的实例。 */}

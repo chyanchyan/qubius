@@ -2416,6 +2416,7 @@ h1 { font-size: var(--fs-15); font-weight: 600; margin: calc(4px * var(--control
 .field { display: flex; flex-direction: column; gap: calc(4px * var(--control-scale)); color: var(--muted); }
 
 .field input,
+.field textarea,
 .field select,
 .model-row input {
   width: 100%;
@@ -2423,6 +2424,13 @@ h1 { font-size: var(--fs-15); font-weight: 600; margin: calc(4px * var(--control
   border-radius: 6px;
   background: var(--input);
   padding: calc(6px * var(--control-scale)) calc(8px * var(--control-scale));
+}
+
+/* textarea 和单行输入框保持同样的字体/颜色，并给多行内容留出可读行高。 */
+.field textarea {
+  font-family: inherit;
+  color: var(--input-fg);
+  line-height: 1.4;
 }
 
 .model-row { display: flex; gap: calc(6px * var(--control-scale)); align-items: center; }

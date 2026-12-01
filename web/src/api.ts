@@ -862,6 +862,8 @@ export interface ProviderDraft {
   kind?: ProviderKind;
   baseUrl: string;
   apiKey?: string;
+  /** 仅 cursor：显式清空已保存的 API key（留空密钥默认表示沿用旧值）。 */
+  clearApiKey?: boolean;
   models: string[];
 }
 
@@ -908,17 +910,30 @@ export function readApiToken(): string {
 const AUTH_COOKIE_TIMEOUT_MS = 10_000;
 
 /**
+ * 写入令牌失败的两种性质：
+ * - rejected：服务端明确拒绝令牌（4xx，排除超时/限速），重试同一个令牌不会成功；
+ * - unreachable：网络错误、超时、429 或 5xx，令牌本身可能仍然有效。
+ * 旧令牌迁移据此决定是否删除 localStorage 里的残留。
+ */
+export type AuthCookieFailure = "rejected" | "unreachable";
+
+/**
  * 保存或清除访问令牌：只更新内存，并异步让服务端写入/清除 HttpOnly Cookie。
  * 空字符串表示登出（POST /api/auth/logout）。
  * 返回是否成功（HTTP 2xx）；网络失败/超时返回 false，不抛出。
  * 失败时会清空内存令牌：否则错误的 X-Qubius-Token 头会遮住仍然有效的 Cookie。
  * 同步调用方可以忽略返回值，需要刷新页面时则应 await。
+ * onFailure 可选地给出失败性质，供迁移逻辑区分「令牌失效」和「暂时连不上」。
  */
-export async function writeApiToken(token: string): Promise<boolean> {
+export async function writeApiToken(
+  token: string,
+  onFailure?: (kind: AuthCookieFailure) => void,
+): Promise<boolean> {
   const value = token.trim();
   memoryApiToken = value;
   if (typeof fetch !== "function") {
     memoryApiToken = "";
+    onFailure?.("unreachable");
     return false;
   }
   const controller = new AbortController();
@@ -934,6 +949,13 @@ export async function writeApiToken(token: string): Promise<boolean> {
     });
     if (!response.ok) {
       memoryApiToken = "";
+      // 4xx 表示令牌被明确拒绝；408/429 与 5xx 只是暂时失败，不能据此删掉
+      // 本地残留（Cookie 还没种上，删了就再也找不回来）。
+      const rejected = response.status >= 400
+        && response.status < 500
+        && response.status !== 408
+        && response.status !== 429;
+      onFailure?.(rejected ? "rejected" : "unreachable");
       return false;
     }
     if (value && typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
@@ -943,8 +965,9 @@ export async function writeApiToken(token: string): Promise<boolean> {
     }
     return true;
   } catch {
-    // 认证关闭（401）、超时或网络失败：清空内存，交给调用方决定是否提示。
+    // 超时、断网或请求被中止：令牌可能仍然有效，交给调用方决定是否提示/保留。
     memoryApiToken = "";
+    onFailure?.("unreachable");
     return false;
   } finally {
     clearTimeout(timer);
