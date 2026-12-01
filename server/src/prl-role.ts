@@ -507,6 +507,11 @@ export function roleIntegrationPrompt(input: {
   round?: number;
   /** 上一轮集成审核提出的问题原文；有值时要求逐条核验是否已修复。 */
   issues?: string;
+  /**
+   * 非 git 工作区或读不到 diff 时，各单元执行者自述的改动，仅作参考。
+   * 与子审核的 executorSummary 同一口径：不得据此降低评审标准。
+   */
+  executorSummaries?: Array<{ index: number; title: string; summary: string }>;
   context?: string;
   brief?: string;
   /** agy / cursor 等纯文本实现没有 Read/Grep/Glob，diff 已在 prompt 里，不承诺工具。 */
@@ -542,6 +547,20 @@ export function roleIntegrationPrompt(input: {
       "上一轮集成审核提出的问题（请逐条核验是否已修复）：",
       issues,
     );
+  }
+  const summaries = (input.executorSummaries ?? [])
+    .map((item) => ({ ...item, summary: item.summary.trim() }))
+    .filter((item) => item.summary);
+  if (summaries.length > 0) {
+    lines.push(
+      "",
+      "非 git 工作区或没有读到 diff，以下为各单元执行者自述的改动说明，仅作参考，不得据此降低评审标准：",
+    );
+    for (const item of summaries) {
+      lines.push(
+        `- 单元 ${item.index} · ${item.title}：${capMessageText(item.summary, 2_000)}`,
+      );
+    }
   }
   if (!input.textOnly) lines.push("你可以使用 Read/Grep/Glob 查看代码。");
   lines.push(

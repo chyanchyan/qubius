@@ -86,7 +86,6 @@ import {
 import {
   createPrimaryConsultServer,
   MAX_PRL_REVIEW_ROUNDS,
-  parsePrlVerdict,
   PRIMARY_CONSULT_SERVER_NAME,
   prlConsultGateError,
   prlPrimaryCollabInstruction,
@@ -97,7 +96,7 @@ import {
 } from "./prl-consult.js";
 import { SESSION_MEMORY_SERVER_NAME } from "./session-memory.js";
 import { entriesFromSdkMessages, recoverForkPoints } from "./session-rewind.js";
-import { capMessageText, clip, detectWorkflowSkill, isActivePhase, isAgentActive, type SdkMessage } from "./status.js";
+import { capMessageText, capTailText, clip, detectWorkflowSkill, isActivePhase, isAgentActive, type SdkMessage } from "./status.js";
 import { MAX_PRL_UNITS, type Store } from "./store.js";
 import {
   isLocalCliProviderKind,
@@ -144,12 +143,8 @@ const APPEND_PROMPT = [
  * 这样短插话不会把长触发消息固定截到 2_600 字，补充要求也不会被整段丢掉。
  */
 const PRL_REQUEST_EXTRA_MAX = 1_200;
-
-/** review_unit 清单外改动的暂存条目：按工作流 startedAt 分组，consumed 即删。 */
-interface PrlUncoveredEntry {
-  files: string[];
-  paths: string[];
-}
+/** 同一轮最多保留多少条插话补充；超出时只留最近的，避免持久化状态无限增长。 */
+const PRL_REQUEST_EXTRA_COUNT_MAX = 32;
 
 /** 普通规划与 consult 各用独立 owner，结束等待时只清理自己写入的状态。 */
 const PROMPT_PLANNING_OWNER = "prompt";
@@ -564,14 +559,6 @@ function diffPathCovered(path: string, files: ReadonlyArray<string>): boolean {
     return path === file || path.startsWith(`${file}/`);
   });
 }
-
-/** 两份评审文件清单是否等价（归一化后按集合比较，忽略顺序和重复）。 */
-function sameReviewPaths(left: ReadonlyArray<string>, right: ReadonlyArray<string>): boolean {
-  const a = [...new Set(normalizeReviewPaths(left))].sort();
-  const b = [...new Set(normalizeReviewPaths(right))].sort();
-  return a.length === b.length && a.every((file, index) => file === b[index]);
-}
-
 /**
  * diffSummary 的结果是否等于「没有可用改动」。非 git 工作区、git 读取失败
  * 和确实没有 diff 都算：这时审核只能看到执行者自述，提示词里必须明确
@@ -583,62 +570,6 @@ function roleDiffEmpty(diff: { stat: string; patch: string }): boolean {
   if (diff.patch.trim()) return false;
   const stat = diff.stat.trim();
   return !stat || stat === "没有改动" || stat.startsWith("这个目录不是 git 仓库");
-}
-
-/**
- * 把「清单外改动」追加到 consult 的返回文本里。
- *
- * 跳过围栏/分隔线的口径必须与 parsePrlVerdict 完全一致（trimmed 与剥壳后的
- * unwrapped 都要判断），否则 `**---**` / `` `---` `` 收尾会让插入位置算错。
- * 追加后还用 parsePrlVerdict 校验前后判定不变；不一致就换位置，仍不行则放弃
- * 提示，绝不能把 PASS/CHANGES_REQUESTED 翻成 UNKNOWN。
- */
-function appendUncoveredNote(text: string, paths: ReadonlyArray<string>): string {
-  if (paths.length === 0) return text;
-  const note = [
-    "【未列入本单元但有改动的文件（仅路径）】",
-    capMessageText(paths.join("\n"), 2_000),
-  ].join("\n");
-  const before = parsePrlVerdict(text);
-  const lines = text.split(/\r?\n/);
-  const fenceOrRule = /^(?:`{3,}|~{3,}|-{3,}|\*{3,}|_{3,})$/;
-  const conclusionPattern =
-    /^结论\s*[：:]\s*(PASS|CHANGES_REQUESTED|CHANGES|通过|需要修改|需要改动)$/i;
-  const unwrap = (line: string) =>
-    line.trim().replace(/^[*_`\s]+/, "").replace(/[*_`\s]+$/, "");
-  const insertNote = (index: number): string => {
-    const copy = [...lines];
-    copy.splice(index, 0, note, "");
-    return copy.join("\n");
-  };
-  const unchanged = (value: string): boolean => {
-    const after = parsePrlVerdict(value);
-    return after.pass === before.pass && after.unknown === before.unknown;
-  };
-
-  // 找最后一条有效行，跳过条件与 parsePrlVerdict 保持一致。
-  let lastIndex = -1;
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    const trimmed = lines[index]!.trim();
-    if (!trimmed) continue;
-    const unwrapped = unwrap(trimmed);
-    if (fenceOrRule.test(trimmed) || fenceOrRule.test(unwrapped)) continue;
-    lastIndex = index;
-    break;
-  }
-  let candidate = lastIndex >= 0 && conclusionPattern.test(unwrap(lines[lastIndex]!))
-    ? insertNote(lastIndex)
-    : [...lines, "", note].join("\n");
-  if (unchanged(candidate)) return candidate;
-
-  // 兜底：无视围栏过滤，找最后一条明确的结论行，插到它前面。
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    if (!conclusionPattern.test(unwrap(lines[index]!))) continue;
-    candidate = insertNote(index);
-    if (unchanged(candidate)) return candidate;
-    break;
-  }
-  return text;
 }
 
 /** consult 等待令牌 -> store.beginPlanning 需要的阶段字段。 */
@@ -930,15 +861,6 @@ export class Runtime {
   private approvalTimeoutMs: number;
   /** 退出时等待 run/标题任务收尾的上限（毫秒）。 */
   private readonly shutdownTimeoutMs: number;
-  /** prl 轮次的触发消息；按 workflow.startedAt 区分，插话不覆盖，作为补充要求追加。 */
-  private prlRequests = new Map<
-    string,
-    {
-      startedAt: string;
-      text: string;
-      extra: Array<{ id: string; text: string }>;
-    }
-  >();
   /**
    * consult_primary 执行期间按会话维护的等待状态栈。并行调用时只有栈顶生效；
    * 一个调用结束就恢复上一个调用的 startedAt，界面上的已等待时长不会重置。
@@ -947,26 +869,21 @@ export class Runtime {
   /** 动作评审的自增序号，用来生成并发安全且唯一的 planning owner。 */
   private reviewSeq = 0;
   /**
-   * review_unit 读取 diff 时算出的「清单外改动」暂存：consult 返回时回传给
-   * 执行模型，让它下一轮补进 files。按工作流 startedAt 分组，避免跨轮混用。
-   */
-  private prlUncovered = new Map<
-    string,
-    { startedAt: string; entries: PrlUncoveredEntry[] }
-  >();
-  /**
    * decompose 令牌 → 发起时的工作流会话和 startedAt。与 review 令牌一样用
-   * per-call 唯一令牌，rememberUnits / recordPlan 按令牌校验并消费；重叠的
-   * 两次 decompose 不会互相覆盖标记，晚到或已切走的结果整条丢弃。
+   * per-call 唯一令牌，rememberUnits / recordPlan / recordFailure 按令牌校验
+   * 并消费；重叠的两次 decompose 不会互相覆盖标记，晚到或已切走的结果整条丢弃。
    */
   private prlPlanTokens = new Map<string, { sessionId: string; startedAt: string }>();
   /**
-   * 评审令牌 → 发起评审时的工作流会话和 startedAt。nextReviewRound 生成唯一
-   * 令牌并透传给 recordReview / recordFailure；晚到的旧评审按令牌校验，不写
-   * 状态也不追加消息。用唯一令牌而不是 kind/unit 键，避免同 key 的新评审
-   * 覆盖旧评审导致串轮。
+   * 评审令牌 → 发起评审时的工作流会话、startedAt 和轮次键。nextReviewRound
+   * 生成唯一令牌并透传给 recordReview / recordFailure；晚到的旧评审按令牌校验，
+   * 不写状态也不追加消息。轮次只在 recordReview 成功后按令牌提交，失败/中止
+   * 释放令牌即回退预留，不会因为一次网络错误永久吃掉轮次。
    */
-  private prlReviewTokens = new Map<string, { sessionId: string; startedAt: string }>();
+  private prlReviewTokens = new Map<
+    string,
+    { sessionId: string; startedAt: string; key: string }
+  >();
   /** 当前生效的并发对话上限；设置页保存后由 setMaxConcurrent 即时更新。 */
   private maxConcurrent: number;
 
@@ -1593,7 +1510,11 @@ export class Runtime {
           preset: true,
           tools: ["Read", "Grep", "Glob", "LS"],
           maxTurns: 8,
-          permissionMode: "default",
+          // 只读探索：cursor 等本地 CLI 用 plan 模式拿到 --mode plan，不会写文件；
+          // Claude SDK 仍用 default + readOnlyPermission，避免额外改变其系统提示行为。
+          permissionMode: this.deps.providerKindOf?.(executorBinding.providerId) === "cursor"
+            ? "plan"
+            : "default",
           canUseTool: readOnlyPermission(session.cwd),
           onProgress: this.roleProgress(id),
           signal,
@@ -1739,19 +1660,34 @@ export class Runtime {
           round: integrationRound,
         });
         const integrationSession = this.store.require(id);
-        const units = (integrationSession.roleRun?.units ?? []).map((item) => ({
+        const stateUnits = integrationSession.roleRun?.units ?? [];
+        const units = stateUnits.map((item) => ({
           index: item.index,
           title: item.title,
           phase: item.phase,
           verdict: item.verdict,
         }));
-        const baseIntegrationDiff = formatRoleDiff(
-          // 集成审核看全部单元合并后的完整 diff，不按单文件清单过滤。
-          await diffSummary(session.cwd, session.git, undefined, baseCommit),
+        const integrationSummary = await diffSummary(
+          session.cwd,
+          session.git,
+          undefined,
+          baseCommit,
         );
+        // 集成审核看全部单元合并后的完整 diff，不按单文件清单过滤。
+        const baseIntegrationDiff = formatRoleDiff(integrationSummary);
         const integrationDiff = integrationTextOnly
           ? [baseIntegrationDiff, await untrackedText(session.cwd, session.git)].filter(Boolean).join("\n\n")
           : baseIntegrationDiff;
+        // 非 git 工作区或读不到 diff 时，和子审核一样补上各单元执行者自述，
+        // 否则集成审核只能看到空 diff，无法判断整体改动。
+        const executorSummaries = !session.git || roleDiffEmpty(integrationSummary)
+          ? stateUnits.flatMap((item) => {
+            const summary = item.executorSummary?.trim();
+            return summary
+              ? [{ index: item.index, title: item.title, summary }]
+              : [];
+          })
+          : [];
         const integrated = await agent({
           role: "integration-reviewer",
           binding: integrationBinding,
@@ -1763,6 +1699,7 @@ export class Runtime {
             diff: integrationDiff,
             round: integrationRound,
             issues: integrationIssues,
+            ...(executorSummaries.length > 0 ? { executorSummaries } : {}),
             ...(conversation ? { context: conversation } : {}),
             ...(brief ? { brief } : {}),
             textOnly: integrationTextOnly,
@@ -1798,8 +1735,9 @@ export class Runtime {
         integrationIssues = verdict.issues;
         if (integrationRound >= integrationRounds) break;
 
-        // 按意见里的文件路径定位受影响单元，逐个派回修复：沿用单元当前轮次 +1，
-        // 提示词带上集成审核意见和该单元上一次自述。
+        // 按意见里的文件路径定位受影响单元，逐个派回修复。修复轮必须读取
+        // 子审核结果：没 PASS 就带着新问题继续「开发 → 子审核」，不能忽略
+        // 返回值直接冲进下一轮集成审核。
         const affected = affectedRoleUnits(
           verdict.issues,
           this.store.require(id).roleRun?.units ?? [],
@@ -1817,22 +1755,34 @@ export class Runtime {
             ...(stateUnit.acceptance ? { acceptance: stateUnit.acceptance } : {}),
             ...(stateUnit.avoid ? { avoid: stateUnit.avoid } : {}),
           };
-          await this.runRoleUnitRound(id, {
-            agent,
-            session,
-            topic,
-            team,
-            conversation,
-            brief,
-            baseCommit,
-            projectConfigRoot,
-            signal,
-            unit,
-            round: stateUnit.round + 1,
-            maxRounds,
-            issues: verdict.issues,
-            previousSummary: stateUnit.executorSummary,
-          });
+          // 集成回修有独立的轮次预算：从单元已用轮次继续递增，另给 maxRounds
+          // 轮。这样第 2 阶段已经跑满上限的单元也能完整修复，不会一进来就
+          // 因为 round+1 > maxRounds 被判成需要关注。
+          let repairIssues = verdict.issues;
+          let previousSummary = stateUnit.executorSummary;
+          const repairLimit = stateUnit.round + maxRounds;
+          for (let repairRound = stateUnit.round + 1; repairRound <= repairLimit; repairRound += 1) {
+            if (signal.aborted) throw new Error("已停止");
+            const result = await this.runRoleUnitRound(id, {
+              agent,
+              session,
+              topic,
+              team,
+              conversation,
+              brief,
+              baseCommit,
+              projectConfigRoot,
+              signal,
+              unit,
+              round: repairRound,
+              maxRounds: repairLimit,
+              issues: repairIssues,
+              previousSummary,
+            });
+            previousSummary = result.summary;
+            if (result.passed) break;
+            repairIssues = result.verdict.issues;
+          }
         }
       }
       // 集成回修轮的子审核给出 CHANGES 且还没到单元轮次上限时，单元会停在
@@ -2629,11 +2579,9 @@ export class Runtime {
     if (session && isActivePhase(session.phase)) this.store.stop(id, "已停止");
   }
 
-  /** 删除会话时清掉它记住的放行、prl 原始请求快照、清单外改动、咨询等待栈和补回滚标记缓存。 */
+  /** 删除会话时清掉它记住的放行、咨询等待栈、令牌和补回滚标记缓存。 */
   forgetApprovals(id: string): void {
     clearRemembered(this.remembered, id);
-    this.prlRequests.delete(id);
-    this.prlUncovered.delete(id);
     for (const [token, entry] of this.prlPlanTokens) {
       if (entry.sessionId === id) this.prlPlanTokens.delete(token);
     }
@@ -2904,20 +2852,30 @@ export class Runtime {
     if (prlActive) {
       // 真正触发本轮的 prl 消息在消费时写入；prl 运行中的插话（skill undefined，
       // 同一 startedAt）不覆盖它，而是作为「同一轮补充要求」追加，让后续主模型
-      // 评审也能看到。新一轮 prl 的 startedAt 变化时才覆盖并清空补充要求。
-      const startedAt = session.workflow?.startedAt ?? "";
-      const existing = this.prlRequests.get(id);
-      if (!existing || existing.startedAt !== startedAt) {
-        this.prlRequests.set(id, { startedAt, text: item.text, extra: [] });
-        // 单元文件清单和轮次存在 workflow.prl 里，已随新 startedAt 的工作流重置；
-        // 这里只清掉上一轮还没消费的清单外改动暂存。
-        this.prlUncovered.delete(id);
+      // 评审也能看到。新一轮 prl 使用新的 workflow.prl，触发消息随之清空。
+      // 快照持久化在 workflow.prl 里：服务重启或切模型重启 query 后仍能取到，
+      // 不会退回成最后一条用户消息（比如一句「继续」）。
+      const prl = session.workflow?.prl ?? {};
+      const existing = prl.request;
+      if (!existing) {
+        this.store.patchWorkflow(id, {
+          prl: { ...prl, request: { text: item.text, extra: [] } },
+        });
       } else if (
         item.text.trim() &&
-        !existing.extra.some((entry) => entry.id === item.id) &&
+        !(existing.extra ?? []).some((entry) => entry.id === item.id) &&
         item.text !== existing.text
       ) {
-        existing.extra.push({ id: item.id, text: item.text });
+        this.store.patchWorkflow(id, {
+          prl: {
+            ...prl,
+            request: {
+              text: existing.text,
+              extra: [...(existing.extra ?? []), { id: item.id, text: item.text }]
+                .slice(-PRL_REQUEST_EXTRA_COUNT_MAX),
+            },
+          },
+        });
       }
       return prlPrimaryCollabInstruction(planner);
     }
@@ -3126,51 +3084,6 @@ export class Runtime {
     return { valid: true, startedAt: snapshot.startedAt };
   }
 
-  /** 暂存 review_unit 的清单外改动路径，等待对应的 consult 返回时消费。 */
-  private trackPrlUncovered(
-    id: string,
-    startedAt: string,
-    files: ReadonlyArray<string>,
-    paths: string[],
-  ): void {
-    const current = this.prlUncovered.get(id);
-    const bucket = current && current.startedAt === startedAt
-      ? current
-      : { startedAt, entries: [] as PrlUncoveredEntry[] };
-    bucket.entries.push({ files: normalizeReviewPaths(files), paths });
-    // 并行 consult 有上限；极端情况下只保留最近的条目，避免内存无限增长。
-    if (bucket.entries.length > 16) bucket.entries.splice(0, bucket.entries.length - 16);
-    this.prlUncovered.set(id, bucket);
-  }
-
-  /**
-   * 取出本次 review_unit 对应的清单外改动。
-   *
-   * 优先按拆解阶段记录的单元文件清单匹配（并行子 agent 的 diff 可能乱序），
-   * 匹配不到时退回最近暂存的一条；暂存按工作流 startedAt 隔离。
-   */
-  private takePrlUncovered(id: string, unitIndex: number): string[] {
-    const current = this.store.get(id);
-    const startedAt = current?.workflow?.startedAt ?? "";
-    const bucket = this.prlUncovered.get(id);
-    if (!bucket || bucket.startedAt !== startedAt || bucket.entries.length === 0) return [];
-    const expected = current?.workflow?.prl?.units?.[String(unitIndex)] ?? [];
-    // 从最近一条开始找：失败的旧调用可能留下未消费的暂存，不能盖过本次 diff。
-    let position = bucket.entries.length - 1;
-    if (expected.length > 0) {
-      for (let index = bucket.entries.length - 1; index >= 0; index -= 1) {
-        const entry = bucket.entries[index]!;
-        if (sameReviewPaths(entry.files, expected)) {
-          position = index;
-          break;
-        }
-      }
-    }
-    const [entry] = bucket.entries.splice(position, 1);
-    if (bucket.entries.length === 0) this.prlUncovered.delete(id);
-    return entry?.paths ?? [];
-  }
-
   /**
    * 只更新仍属于同一轮 prl 工作流的合作状态。评审结果可能晚到（用户已 stop
    * 或切到新一轮），此时 startedAt 已不同，不能把结论写进新工作流。
@@ -3206,19 +3119,22 @@ export class Runtime {
       request: () => {
         const current = this.store.get(id);
         if (!current) return undefined;
-        const stored = this.prlRequests.get(id);
-        if (stored && stored.startedAt === (current.workflow?.startedAt ?? "")) {
-          if (stored.extra.length === 0) return capMessageText(stored.text, REQUEST_MAX);
+        // 触发消息和插话补充保存在 workflow.prl 里，同一工作流内的评审都能读取；
+        // 工作流结束后随新的 workflow 重置。
+        const stored = current.workflow?.prl?.request;
+        if (stored) {
+          const extra = stored.extra ?? [];
+          if (extra.length === 0) return capMessageText(stored.text, REQUEST_MAX);
           // 补充要求先占预算，剩余额度给触发消息；短插话不会挤压长触发消息。
-          const extra = capMessageText(
-            `【同一轮补充要求】\n${stored.extra
-              .map((entry) => `- ${entry.text}`)
-              .join("\n")}`,
-            PRL_REQUEST_EXTRA_MAX,
-          );
-          const triggerBudget = Math.max(0, REQUEST_MAX - extra.length - 2);
+          // 超过预算时保留最新的补充要求（与条数超限时只留最近的口径一致）。
+          const header = "【同一轮补充要求】\n";
+          const extraText = `${header}${capTailText(
+            extra.map((entry) => `- ${entry.text}`).join("\n"),
+            Math.max(1, PRL_REQUEST_EXTRA_MAX - header.length),
+          )}`;
+          const triggerBudget = Math.max(0, REQUEST_MAX - extraText.length - 2);
           const trigger = capMessageText(stored.text, triggerBudget);
-          return capMessageText(`${trigger}\n\n${extra}`, REQUEST_MAX);
+          return capMessageText(`${trigger}\n\n${extraText}`, REQUEST_MAX);
         }
         return latestUserRequest(current.messages);
       },
@@ -3253,20 +3169,20 @@ export class Runtime {
         const untracked = await untrackedText(current.cwd, current.git, 30_000, files);
         // 分别限预算：base 单独裁剪，避免它吃满上限后把新增文件内容整段截掉。
         const body = [capMessageText(base, 45_000), untracked].filter(Boolean).join("\n\n");
-        if (!files || files.length === 0) return body;
+        if (!files || files.length === 0) return { text: body };
         // 带文件过滤时，额外列出清单外的改动路径，帮助发现开发新建/修改了别的文件。
         // 以工作流起点的 HEAD 为基线：执行者中途 commit 后，这些文件在工作区
         // 可能已经干净，只看 git status 会把清单外改动漏掉。
         const changed = await changedPaths(current.cwd, current.git, current.workflow?.baseCommit);
         const uncovered = changed.filter((file) => !diffPathCovered(file, files));
-        // 暂存同一份清单，consult 返回时再回传给执行模型（见下方 consult）。
-        this.trackPrlUncovered(id, current.workflow?.startedAt ?? "", files, uncovered);
-        if (uncovered.length === 0) return body;
+        if (uncovered.length === 0) return { text: body };
         const hint = [
           "【未列入本单元但有改动的文件（仅路径，可能是其它并行单元）】",
           capMessageText(uncovered.join("\n"), 2_000),
         ].join("\n");
-        return body ? `${body}\n\n${hint}` : hint;
+        // 同一份清单随本次调用返回，consult 结束后直接附在工具结果里；
+        // 不再走会话级暂存，并行评审不会串单元，调用失败也不会残留。
+        return { text: body ? `${body}\n\n${hint}` : hint, uncovered };
       },
       rememberUnits: (units, token) => {
         const current = this.store.get(id);
@@ -3297,15 +3213,18 @@ export class Runtime {
             this.prlReviewTokens.delete(reviewToken);
           }
         }
-        // 清空上一轮的结论、待复审单元和评审轮次。
+        // 清空上一轮的结论、待复审单元、评审轮次和集成回修预算；保留本轮
+        // 触发消息快照（评审仍需要原始需求）。
         this.store.patchWorkflow(id, {
           prl: {
+            ...(current.workflow.prl ?? {}),
             units: unitsByIndex,
             decomposed: true,
             unitCount,
             verdicts: {},
             stale: [],
             rounds: {},
+            allowance: {},
           },
         });
       },
@@ -3328,26 +3247,39 @@ export class Runtime {
         ) {
           return 1;
         }
-        // 按（当前工作流、评审类型、单元）递增；主模型自报的 round 不参与。
+        // 按（当前工作流、评审类型、单元）预留轮次；主模型自报的 round 不参与。
+        // 这里只预留不落盘：recordReview 拿到有效结果后才提交，失败/中止释放
+        // 令牌即回退，偶发网络错误不会永久吃掉一轮评审预算。
         const key = input.kind === "review_unit"
           ? `review_unit:${input.unitIndex}`
           : "review_integration";
-        const rounds = { ...(current.workflow.prl?.rounds ?? {}) };
-        const next = (rounds[key] ?? 0) + 1;
-        rounds[key] = next;
-        this.store.patchWorkflow(id, {
-          prl: { ...(current.workflow.prl ?? {}), rounds },
-        });
+        const prl = current.workflow.prl ?? {};
+        const used = prl.rounds?.[key] ?? 0;
+        // 并行评审可能有多个在途令牌：预留数要算上它们，避免同一单元拿到同一轮。
+        let pending = 0;
+        for (const snapshot of this.prlReviewTokens.values()) {
+          if (
+            snapshot.sessionId === id
+            && snapshot.startedAt === current.workflow.startedAt
+            && snapshot.key === key
+          ) {
+            pending += 1;
+          }
+        }
+        const next = used + pending + 1;
+        // 集成退回会为受影响单元追加预算，初始仍是 MAX_PRL_REVIEW_ROUNDS。
+        const limit = MAX_PRL_REVIEW_ROUNDS + (prl.allowance?.[key] ?? 0);
         // 超过上限的调用会被 prl-consult 拒绝，不会有记录回调；不生成令牌，
         // 避免反复越界调用让令牌表无限增长。
-        if (next > MAX_PRL_REVIEW_ROUNDS) return { round: next };
+        if (next > limit) return { round: next, limit };
         // 每次评审生成唯一令牌：旧评审晚到时按令牌比对 startedAt，不写进新一轮。
         const token = randomUUID();
         this.prlReviewTokens.set(token, {
           sessionId: id,
           startedAt: current.workflow.startedAt,
+          key,
         });
-        return { round: next, token };
+        return { round: next, token, limit };
       },
       releaseToken: (token) => {
         this.prlReviewTokens.delete(token);
@@ -3443,14 +3375,6 @@ export class Runtime {
           // decompose 令牌由 runPrimaryConsult 在 finally 统一释放，这里无需清理。
           throw error;
         }
-        // 单元评审读 diff 时暂存的「清单外改动」：附加到工具结果里，让执行
-        // 模型能在下一轮把这些路径补进 files。结论行保持末行，判定不受影响。
-        if (input.kind === "review_unit" && result.text.trim()) {
-          const uncovered = this.takePrlUncovered(id, input.unitIndex ?? 0);
-          if (uncovered.length > 0) {
-            result = { ...result, text: appendUncoveredNote(result.text, uncovered) };
-          }
-        }
         return result;
       },
       recordPlan: ({ text, usage, token }) => {
@@ -3508,8 +3432,21 @@ export class Runtime {
           model: current.model,
           ...(usage ? { usage } : {}),
         });
-        // 同步服务端门禁状态：单元结论、集成退回后的待复审单元。
+        // 同步服务端门禁状态：评审轮次、单元结论、集成退回后的待复审单元。
+        // 轮次只在这里提交：nextReviewRound 只预留不落盘，失败/中止不会吃掉轮次。
         const prl = current.workflow?.prl ?? {};
+        const reviewKey = unit
+          ? `review_unit:${unit.index}`
+          : integration
+            ? "review_integration"
+            : undefined;
+        const rounds =
+          reviewKey && round !== undefined
+            ? {
+              ...(prl.rounds ?? {}),
+              [reviewKey]: Math.max(prl.rounds?.[reviewKey] ?? 0, round),
+            }
+            : prl.rounds;
         if (unit) {
           const verdicts = { ...(prl.verdicts ?? {}) };
           verdicts[String(unit.index)] = verdict;
@@ -3518,10 +3455,19 @@ export class Runtime {
             verdict === "pass"
               ? (prl.stale ?? []).filter((value) => value !== String(unit.index))
               : (prl.stale ?? []);
-          this.patchPrlState(id, startedAt, { ...prl, verdicts, stale });
+          this.patchPrlState(id, startedAt, {
+            ...prl,
+            ...(rounds ? { rounds } : {}),
+            verdicts,
+            stale,
+          });
         } else if (integration) {
           if (verdict === "pass") {
-            this.patchPrlState(id, startedAt, { ...prl, stale: [] });
+            this.patchPrlState(id, startedAt, {
+              ...prl,
+              ...(rounds ? { rounds } : {}),
+              stale: [],
+            });
           } else {
             // 集成退回：按阻塞项里的文件路径定位需要重新复审的单元。
             const unitCount = prl.unitCount ?? 0;
@@ -3534,15 +3480,47 @@ export class Runtime {
               });
             }
             const affected = affectedRoleUnits(text, units).map(String);
-            this.patchPrlState(id, startedAt, { ...prl, stale: affected });
+            // 受影响单元可能已经用满初始评审轮次；给它们追加一轮完整预算，
+            // 避免「单元第 5 轮刚通过 → 集成退回 → 复审第 6 轮被拒 → 集成门禁
+            // 又要求先复审」的双向死锁。集成评审自身仍有轮次上限，总量有界。
+            const allowance = { ...(prl.allowance ?? {}) };
+            for (const index of affected) {
+              const key = `review_unit:${index}`;
+              allowance[key] = (allowance[key] ?? 0) + MAX_PRL_REVIEW_ROUNDS;
+            }
+            this.patchPrlState(id, startedAt, {
+              ...prl,
+              ...(rounds ? { rounds } : {}),
+              stale: affected,
+              ...(affected.length > 0 ? { allowance } : {}),
+            });
           }
+        } else {
+          this.patchPrlState(id, startedAt, { ...prl, ...(rounds ? { rounds } : {}) });
         }
       },
       recordFailure: ({ kind, text, unit, round, token }) => {
         const current = this.store.get(id);
         if (!current) return;
-        // 评审失败的记录同样按令牌校验：旧工作流的失败不能写进新一轮。
-        if (kind !== "decompose" && token !== undefined) {
+        if (kind === "decompose") {
+          // 拆解失败同样按发起令牌校验：跨轮晚到的旧拆解失败不能写进新工作流。
+          if (token !== undefined) {
+            const plan = this.checkPrlPlanToken(id, token, true);
+            if (!plan.valid) return;
+            if (
+              !current.workflow
+              || current.workflow.skill !== "prl"
+              || current.workflow.endedAt !== undefined
+            ) {
+              return;
+            }
+            if (plan.startedAt !== undefined && plan.startedAt !== current.workflow.startedAt) {
+              return;
+            }
+          }
+        } else if (token !== undefined) {
+          // 评审失败的记录同样按令牌校验：旧工作流的失败不能写进新一轮。
+          // 令牌在这里被消费，nextReviewRound 的预留随之回退（轮次不提交）。
           const snapshot = this.prlReviewTokens.get(token);
           this.prlReviewTokens.delete(token);
           if (!snapshot || snapshot.sessionId !== id) return;
@@ -3554,8 +3532,6 @@ export class Runtime {
           ) {
             return;
           }
-        } else if (token !== undefined) {
-          this.prlReviewTokens.delete(token);
         }
         const planner = {
           providerId: current.providerId,
