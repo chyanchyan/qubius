@@ -1304,6 +1304,26 @@ export function createSession(projectId: string, body: {
   return request(`/api/projects/${projectId}/sessions`, { method: "POST", body: JSON.stringify(body) }, signal, UPLOAD_TIMEOUT_MS);
 }
 
+/**
+ * 新建会话和 worktree，把粘贴的 diff 应用到工作区；服务端随后在会话里
+ * 发送「应用diff成功」和修改文件概要。
+ *
+ * diff 较大、且要等 worktree 建立并应用补丁，沿用上传级超时。
+ */
+export function applyProjectDiff(projectId: string, body: {
+  diff: string;
+  providerId: string;
+  model: string;
+  effort?: Effort;
+}, signal?: AbortSignal): Promise<{ session: Session }> {
+  return request(
+    `/api/projects/${projectId}/apply-diff`,
+    { method: "POST", body: JSON.stringify(body) },
+    signal,
+    UPLOAD_TIMEOUT_MS,
+  );
+}
+
 export function getSession(id: string, signal?: AbortSignal): Promise<{ session: Session }> {
   return request(`/api/sessions/${id}`, undefined, signal);
 }

@@ -40,6 +40,9 @@ import {
   effortOptionLabel,
   formatMessageFullTime,
 } from "./format";
+import { ApplyDiffPanel } from "./components/ApplyDiffPanel";
+/* 组件本身保持无副作用，便于用 react-dom/server 静态渲染测试；样式在这里随应用加载。 */
+import "./components/ApplyDiffPanel.css";
 import { Approval } from "./components/Approval";
 import { BatchWatchPanel } from "./components/BatchWatchPanel";
 import { BranchBadge } from "./components/BranchBadge";
@@ -1577,6 +1580,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   const [sweeping, setSweeping] = useState(false);
   const [showSchedules, setShowSchedules] = useState(false);
   const [showBatchWatch, setShowBatchWatch] = useState(false);
+  const [showApplyDiff, setShowApplyDiff] = useState(false);
   /* 监听任务由项目页统一轮询：整合面板和列表条目共用同一份数据。 */
   const [batchWatches, setBatchWatches] = useState<BatchWatch[] | null>(null);
   const [batchWatchError, setBatchWatchError] = useState("");
@@ -1606,6 +1610,13 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
             : "监听任务已创建，正在脚本监听所选会话",
     );
   }, []);
+  /* 应用 diff 成功：收起面板，把新会话并入列表并跳到详情。 */
+  const onApplyDiffCreated = useCallback((session: Session) => {
+    sseTouchedAt.current.set(session.id, Date.now());
+    setSessions((current) => upsertSession(current, windowSessionSnapshot(session)));
+    setShowApplyDiff(false);
+    go(`/sessions/${session.id}`);
+  }, [go]);
   const archiveSeq = useRef(0);
 
   const refreshArchive = useCallback(async () => {
@@ -2719,6 +2730,15 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
       label: showSchedules ? "收起定时任务" : "定时任务",
       onSelect: () => setShowSchedules((value) => !value),
     },
+    ...(project?.git
+      ? [
+          {
+            id: "apply-diff",
+            label: showApplyDiff ? "收起应用diff" : "应用diff",
+            onSelect: () => setShowApplyDiff((value) => !value),
+          },
+        ]
+      : []),
   ];
 
   /* 真实会话、「创建中」占位行和监听任务一起排序：置顶优先，其余按创建时间倒序。 */
@@ -2937,6 +2957,16 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         >
           {showSchedules ? "收起定时任务" : "定时任务"}
         </button>
+        {project?.git && (
+          <button
+            className="text-btn panel-toggle"
+            aria-expanded={showApplyDiff}
+            data-tooltip="创建新会话和 worktree，把粘贴的 diff 应用到工作区"
+            onClick={() => setShowApplyDiff((value) => !value)}
+          >
+            {showApplyDiff ? "收起应用diff" : "应用diff"}
+          </button>
+        )}
       </div>
       {showBatchWatch && (
         <BatchWatchPanel
@@ -2957,6 +2987,17 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         />
       )}
       {showSchedules && <SchedulesPanel projectId={projectId} go={go} />}
+      {showApplyDiff && project?.git && (
+        <ApplyDiffPanel
+          projectId={projectId}
+          providers={settings?.providers?.filter((item) => !isTextOnlyProviderKind(item.kind)) ?? []}
+          defaultProviderId={providerId}
+          defaultModel={model}
+          defaultEffort={effort}
+          go={go}
+          onCreated={onApplyDiffCreated}
+        />
+      )}
       {selectMode && (
         <div className="archive-bar select-bar">
           <span className="archive-path">已选 {selectedIds.size} 个</span>

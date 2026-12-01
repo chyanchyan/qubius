@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { constants as zlibConstants, createGzip } from "node:zlib";
 import { readAccessEntries } from "./access-entries.js";
+import { applyUnifiedDiff, MAX_APPLY_DIFF_CHARS } from "./apply-diff.js";
 import { ArchiveError, type ArchiveStore } from "./archive.js";
 import { tokenFromRequest, tokenMatches } from "./auth.js";
 import type { BatchWatchManager } from "./batch-watch.js";
@@ -171,6 +172,10 @@ import {
 import { prepareWorktree } from "./worktree-prep.js";
 
 const ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** 应用 diff 后发进新会话的第一条消息；服务端会在这行后面补修改文件概要。 */
+const APPLY_DIFF_PROMPT = "应用diff成功";
+/** 文件概要进会话消息的上限；超大补丁不该把首条消息撑到几十万字符。 */
+const MAX_APPLIED_STAT_CHARS = 20_000;
 const IMMUTABLE_CACHE = "public, max-age=31536000, immutable";
 const NO_CACHE = "no-cache";
 
@@ -1972,6 +1977,33 @@ export function createAppServer(options: {
       sendJson(res, 201, { session: withQueue(store.summary(session.id, true)) });
       return;
     }
+    // 应用 diff：先建会话和 worktree，再把粘贴的补丁写进工作区，最后把
+    // 「应用diff成功」和修改文件概要作为首条消息发给 agent。
+    const projectApplyDiff = url.pathname.match(
+      /^\/api\/projects\/([a-z0-9][a-z0-9-]{0,62})\/apply-diff$/,
+    );
+    if (projectApplyDiff) {
+      if (method !== "POST") throw new HttpError(405, "不支持的方法");
+      const project = findProject(config, projectApplyDiff[1] || "");
+      if (ctx.runtime.isShuttingDown()) throw new HttpError(503, "服务正在退出");
+      const body = asRecord(await readJson(req));
+      const diff = typeof body.diff === "string" ? body.diff : "";
+      if (!diff.trim()) throw new HttpError(400, "请先粘贴 diff 内容");
+      if (diff.length > MAX_APPLY_DIFF_CHARS) {
+        throw new HttpError(400, `diff 过大：上限 ${MAX_APPLY_DIFF_CHARS} 字符`);
+      }
+      const session = await createSession(project, {
+        prompt: APPLY_DIFF_PROMPT,
+        providerId: body.providerId,
+        model: body.model,
+        effort: body.effort,
+        ...(body.executor !== undefined ? { executor: body.executor } : {}),
+        ...(body.reviewLevel !== undefined ? { reviewLevel: body.reviewLevel } : {}),
+        ...(body.agentId !== undefined ? { agentId: body.agentId } : {}),
+      }, ctx, { applyDiff: diff });
+      sendJson(res, 201, { session: withQueue(store.summary(session.id, true)) });
+      return;
+    }
     // 会话列表用来显示分支是否已合入 main，也供「全部归档」过滤未合入的会话。
     const projectMergeStatus = url.pathname.match(
       /^\/api\/projects\/([a-z0-9][a-z0-9-]{0,62})\/merge-status$/,
@@ -2842,11 +2874,19 @@ export async function createSession(
     settings: { current: StoredSettings };
     agents?: AgentStore;
   },
+  options: {
+    /** 在 worktree 建好后、会话落库前应用这段 diff；失败则回滚工作区。 */
+    applyDiff?: string;
+  } = {},
 ) {
   const info = await describeProject(project);
   if (!info.available) throw new HttpError(400, "项目目录不存在");
+  // 应用 diff 依赖 git worktree：只有 git 项目才有可写的工作区。
+  if (options.applyDiff !== undefined && !info.git) {
+    throw new HttpError(400, "应用 diff 需要 git 项目");
+  }
   const input = readPrompt(body);
-  const prompt = input.text;
+  let prompt = input.text;
   const record = asRecord(body);
   // agent 档案：先校验存在，再把它的默认配置当作「请求没给时」的回退值。
   if (record.agentId !== undefined && record.agentId !== null && typeof record.agentId !== "string") {
@@ -2961,12 +3001,33 @@ export async function createSession(
       );
     }
   }
+  // 应用 diff 必须在会话落库、agent 启动之前完成：agent 一启动就应该看到
+  // 已经写入工作区的改动。补丁无法应用时连同新建的 worktree 一起回滚。
+  let appliedFiles: string[] = [];
+  if (options.applyDiff !== undefined) {
+    try {
+      const applied = await applyUnifiedDiff(cwd, options.applyDiff);
+      appliedFiles = applied.files;
+      const stat = applied.stat.trim();
+      const shown = stat.length > MAX_APPLIED_STAT_CHARS
+        ? `${stat.slice(0, MAX_APPLIED_STAT_CHARS)}\n…（文件概要保持前 ${MAX_APPLIED_STAT_CHARS} 字符）`
+        : stat;
+      prompt = `${APPLY_DIFF_PROMPT}\n\n修改文件概要：\n${shown}`;
+    } catch (error) {
+      await discardWorkspace();
+      const message = error instanceof Error ? error.message : "未知错误";
+      throw new HttpError(400, `应用 diff 失败：${message}`);
+    }
+  }
   // 调用方（定时任务/API）显式给标题时直接采用；否则先用用户首条消息的原文
   // 做标题，首个成功轮次结束后再由 agent 总结成更贴合实际的标题。
+  // 应用 diff 的会话标题先说明来源，不让 agent 首轮把它改成泛泛的总结。
   const explicitTitle = typeof record.title === "string" && record.title.trim()
     ? record.title.trim()
     : undefined;
-  const title = explicitTitle ?? titleFromPrompt(prompt);
+  const title = explicitTitle ?? (options.applyDiff !== undefined
+    ? `应用 diff · ${appliedFiles.length} 个文件`
+    : titleFromPrompt(prompt));
   let images;
   try {
     images = saveImages(ctx.config.dataDir, id, input.images);
@@ -2980,7 +3041,7 @@ export async function createSession(
     projectId: project.id,
     projectPath: project.path,
     title,
-    titlePending: explicitTitle === undefined,
+    titlePending: explicitTitle === undefined && options.applyDiff === undefined,
     providerId: provider.id,
     providerName: provider.name,
     model,
@@ -2996,8 +3057,9 @@ export async function createSession(
     sdkUuid,
     workflow: input.workflow,
   });
+  // 工作流只看用户原始输入；应用 diff 追加的文件概要不能触发工作流。
+  const skill = input.workflow ?? detectWorkflowSkill(input.text) ?? undefined;
   // 讨论模式先停在配置阶段：用户添加参与模型并点「开始讨论」后才调用模型。
-  const skill = input.workflow ?? detectWorkflowSkill(prompt) ?? undefined;
   if (skill === "discuss" || skill === "dis-prl") {
     return ctx.store.prepareDiscussion(session.id, undefined, skill);
   }
@@ -3005,7 +3067,11 @@ export async function createSession(
   if (skill === "prl-role") {
     return ctx.store.prepareRoleRun(session.id);
   }
-  ctx.runtime.submit(session.id, toRuntimePrompt(input, sdkUuid, images));
+  ctx.runtime.submit(session.id, toRuntimePrompt(
+    options.applyDiff === undefined ? input : { ...input, text: prompt },
+    sdkUuid,
+    images,
+  ));
   return session;
 }
 
