@@ -23,6 +23,11 @@ test("planningLabel：decompose 显示拆解并拼接等待时长", () => {
   assert.equal(planningLabel(planning({ stage: "decompose" }), "5s"), "主模型拆解中 · 5s");
 });
 
+test("planningLabel：plan 显示制定计划并拼接等待时长", () => {
+  assert.equal(planningLabel(planning({ stage: "plan" })), "主模型制定计划中");
+  assert.equal(planningLabel(planning({ stage: "plan" }), "5s"), "主模型制定计划中 · 5s");
+});
+
 test("planningLabel：review_unit 显示单元号，round=1 不显示轮次", () => {
   assert.equal(
     planningLabel(planning({ stage: "review_unit", unitIndex: 2, round: 1 })),
@@ -72,6 +77,7 @@ test("planningTitle：动作与可见文案一致，并带上主模型信息", (
   const base = "主模型 主模型接口 / main-model 正在";
   assert.equal(planningTitle(planning()), `${base}规划，完成后交给执行模型`);
   assert.equal(planningTitle(planning({ stage: "decompose" })), `${base}拆解，完成后交给执行模型`);
+  assert.equal(planningTitle(planning({ stage: "plan" })), `${base}制定计划，完成后交给执行模型`);
   assert.equal(
     planningTitle(planning({ stage: "review_unit", unitIndex: 2, round: 2 })),
     `${base}评审，完成后交给执行模型`,

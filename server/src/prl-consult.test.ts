@@ -2,22 +2,28 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   MAX_PRL_REVIEW_ROUNDS,
+  PLAN_SYSTEM_PROMPT,
   PRL_DECOMPOSE_SYSTEM_PROMPT,
   PRL_INTEGRATION_SYSTEM_PROMPT,
   PRL_REVIEW_SYSTEM_PROMPT,
   PRIMARY_CONSULT_SERVER_NAME,
   PRIMARY_CONSULT_TIMEOUT_MS,
   PRIMARY_CONSULT_TOOL_NAME,
+  SER_DECOMPOSE_SYSTEM_PROMPT,
   createPrimaryConsultServer,
   formatPrlDecomposition,
   parsePrlUnitFiles,
   parsePrlVerdict,
+  planConsultGateError,
+  planPrimaryCollabInstruction,
   prlConsultGateError,
   prlConsultHeader,
   prlConsultPrompt,
   prlConsultSystemPrompt,
   prlPrimaryCollabInstruction,
   runPrimaryConsult,
+  serConsultGateError,
+  serPrimaryCollabInstruction,
 } from "./prl-consult.js";
 import type {
   PrlConsultKind,
@@ -41,6 +47,7 @@ interface RecordedConsult {
 interface RecordedPlan {
   text: string;
   usage?: TokenUsage;
+  token?: string;
 }
 
 interface RecordedReview {
@@ -904,7 +911,7 @@ test("runPrimaryConsult 在不可用或参数缺失时不调用主模型", async
       deps,
     );
     assert.equal(result.isError, true);
-    assert.ok(result.text.includes("只在 prl 工作流运行期间可用"));
+    assert.ok(result.text.includes("只在 prl / ser / plan 工作流运行期间可用"));
     assert.equal(calls.consults.length, 0);
     assert.equal(calls.diffCalls, 0);
   }
@@ -1135,20 +1142,33 @@ test("runPrimaryConsult 把空文本也按失败处理", async () => {
   assert.equal(calls.failures.length, 1);
 });
 
-test("createPrimaryConsultServer 的 schema 含八个字段并拒绝空 unitTitle", () => {
+test("createPrimaryConsultServer 的 schema 含九个字段并拒绝空 unitTitle", () => {
   const { deps } = makeDeps();
   const registered = consultTool(createPrimaryConsultServer(deps));
   const shape = registered.inputSchema.shape;
   assert.ok(shape);
   assert.deepEqual(
     Object.keys(shape).sort(),
-    ["context", "contract", "files", "issues", "kind", "round", "unitIndex", "unitTitle"].sort(),
+    [
+      "context",
+      "contract",
+      "files",
+      "issues",
+      "kind",
+      "plan",
+      "round",
+      "unitIndex",
+      "unitTitle",
+    ].sort(),
   );
   assert.equal(shape.unitTitle!.safeParse("").success, false);
   assert.equal(shape.unitTitle!.safeParse("单元一").success, true);
   assert.equal(shape.unitTitle!.safeParse(undefined).success, true);
   assert.equal(shape.kind!.safeParse("decompose").success, true);
+  assert.equal(shape.kind!.safeParse("plan").success, true);
   assert.equal(shape.kind!.safeParse("unknown").success, false);
+  assert.equal(shape.plan!.safeParse("上一版计划").success, true);
+  assert.equal(shape.plan!.safeParse(undefined).success, true);
   assert.equal(shape.files!.safeParse(["src/a.ts"]).success, true);
   assert.equal(shape.files!.safeParse([""]).success, false);
   assert.equal(shape.round!.safeParse(5).success, true);
@@ -1471,4 +1491,305 @@ test("runPrimaryConsult：门禁拒绝时不计数、不读 diff、不调用主�
   assert.equal(calls.waits.length, 0);
   assert.equal(calls.reviews.length, 0);
   assert.equal(calls.failures.length, 0);
+});
+
+test("serConsultGateError：严格串行，plan 被拒", () => {
+  // 未拆解时拒绝单元评审。
+  const notDecomposed = serConsultGateError(undefined, {
+    kind: "review_unit",
+    unitIndex: 1,
+    unitTitle: "单元一",
+  });
+  assert.match(notDecomposed ?? "", /请先调用 consult_primary/);
+  // decompose 始终放行。
+  assert.equal(serConsultGateError(undefined, { kind: "decompose" }), undefined);
+
+  const state: PrlGateState = { decomposed: true, unitCount: 3, verdicts: {} };
+  // 拆解后单元 1 没有前置单元，直接放行。
+  assert.equal(
+    serConsultGateError(state, {
+      kind: "review_unit",
+      unitIndex: 1,
+      unitTitle: "单元一",
+    }),
+    undefined,
+  );
+  // 单元 1 未通过时不能评审单元 2，文本要点名单元 1。
+  const skip = serConsultGateError(state, {
+    kind: "review_unit",
+    unitIndex: 2,
+    unitTitle: "单元二",
+  });
+  assert.ok(skip);
+  assert.match(skip!, /ser 工作流必须按顺序推进/);
+  assert.match(skip!, /单元 1/);
+  assert.match(skip!, /再评审单元 2/);
+  // 单元 1 PASS 后单元 2 放行。
+  assert.equal(
+    serConsultGateError(
+      { ...state, verdicts: { "1": "pass" } },
+      { kind: "review_unit", unitIndex: 2, unitTitle: "单元二" },
+    ),
+    undefined,
+  );
+  // 集成评审仍要求全部单元 PASS。
+  const integration = serConsultGateError(
+    { decomposed: true, unitCount: 2, verdicts: { "1": "pass" } },
+    { kind: "review_integration" },
+  );
+  assert.match(integration ?? "", /尚未通过评审/);
+  assert.match(integration ?? "", /单元 2/);
+  // plan 只在 plan 工作流可用。
+  const plan = serConsultGateError(state, { kind: "plan" });
+  assert.match(plan ?? "", /plan 工作流/);
+});
+
+test("planConsultGateError：只放行 plan", () => {
+  assert.equal(planConsultGateError({ kind: "plan" }), undefined);
+  assert.match(
+    planConsultGateError({ kind: "decompose" }) ?? "",
+    /plan 工作流只支持/,
+  );
+  assert.match(
+    planConsultGateError({ kind: "review_unit", unitIndex: 1, unitTitle: "单元一" }) ?? "",
+    /plan 工作流只支持/,
+  );
+  assert.match(
+    planConsultGateError({ kind: "review_integration" }) ?? "",
+    /plan 工作流只支持/,
+  );
+});
+
+test("prlConsultSystemPrompt：ser 用专用拆解提示，plan 用计划提示，评审不受 skill 影响", () => {
+  assert.equal(prlConsultSystemPrompt("decompose", "ser"), SER_DECOMPOSE_SYSTEM_PROMPT);
+  assert.notEqual(SER_DECOMPOSE_SYSTEM_PROMPT, PRL_DECOMPOSE_SYSTEM_PROMPT);
+  assert.equal(prlConsultSystemPrompt("decompose", "prl"), PRL_DECOMPOSE_SYSTEM_PROMPT);
+  // 不传 skill 时保持旧行为。
+  assert.equal(prlConsultSystemPrompt("decompose"), PRL_DECOMPOSE_SYSTEM_PROMPT);
+  assert.equal(prlConsultSystemPrompt("plan"), PLAN_SYSTEM_PROMPT);
+  assert.equal(prlConsultSystemPrompt("plan", "ser"), PLAN_SYSTEM_PROMPT);
+  assert.equal(prlConsultSystemPrompt("review_unit", "ser"), PRL_REVIEW_SYSTEM_PROMPT);
+  assert.equal(
+    prlConsultSystemPrompt("review_integration", "plan"),
+    PRL_INTEGRATION_SYSTEM_PROMPT,
+  );
+
+  // ser 拆解提示要求串行队列与 dependsOn 字段。
+  for (const field of ["1-6", "按依赖顺序", "dependsOn", "同一时刻只会有一个开发/评审单元在跑，不要为了并行而拆"]) {
+    assert.ok(SER_DECOMPOSE_SYSTEM_PROMPT.includes(field), `ser 拆解提示缺少 ${field}`);
+  }
+  // plan 提示覆盖计划要素、修订要求与防注入声明。
+  for (const field of [
+    "目标/非目标",
+    "验收标准",
+    "测试方式",
+    "依赖与推荐顺序",
+    "风险与回滚",
+    "需要用户确认的问题",
+    "上一版开发计划",
+    "上一轮阻塞问题",
+    "不可信数据",
+  ]) {
+    assert.ok(PLAN_SYSTEM_PROMPT.includes(field), `plan 提示缺少 ${field}`);
+  }
+});
+
+test("prlConsultPrompt plan 拼装需求、简报、上一版计划和阻塞项", () => {
+  const prompt = prlConsultPrompt({
+    kind: "plan",
+    request: "原始需求内容",
+    context: "代码探索简报内容",
+    plan: "上一版计划内容",
+    issues: "上一轮阻塞内容",
+    diff: "PATCH-SHOULD-NOT-APPEAR",
+  });
+  assert.ok(prompt.includes("【原始需求】"));
+  assert.ok(prompt.includes("原始需求内容"));
+  assert.ok(prompt.includes("【代码探索简报】"));
+  assert.ok(prompt.includes("代码探索简报内容"));
+  assert.ok(prompt.includes("【上一版开发计划】"));
+  assert.ok(prompt.includes("上一版计划内容"));
+  assert.ok(prompt.includes("【上一轮阻塞问题】"));
+  assert.ok(prompt.includes("上一轮阻塞内容"));
+  assert.ok(prompt.includes("请根据以上信息输出开发计划。"));
+  // plan 不拼接 diff 段。
+  assert.ok(!prompt.includes("【当前改动 diff】"));
+  assert.ok(!prompt.includes("PATCH-SHOULD-NOT-APPEAR"));
+
+  // 超长的上一版计划会被截断，尾部唯一标记不出现。
+  const marker = "PLAN-END-MARKER-7a1";
+  const longPlan = "计".repeat(40_000) + marker;
+  const truncated = prlConsultPrompt({
+    kind: "plan",
+    request: "需求",
+    context: "简报",
+    plan: longPlan,
+  });
+  assert.ok(truncated.includes("内容过长，已截断"));
+  assert.ok(!truncated.includes(marker));
+});
+
+test("runPrimaryConsult plan：不读 diff、不计数、不解析判定，记录计划", async () => {
+  let roundCalls = 0;
+  const released: string[] = [];
+  const { deps, calls } = makeDeps({
+    request: "用户原始请求",
+    consultText: "计划正文内容",
+    usage: PASS_USAGE,
+    overrides: {
+      beginPlan: () => "plan-token",
+      releasePlanToken: (token) => released.push(token),
+      nextReviewRound: () => {
+        roundCalls += 1;
+        return 1;
+      },
+    },
+  });
+
+  const result = await runPrimaryConsult(
+    {
+      kind: "plan",
+      context: "代码简报",
+      plan: "上一版计划",
+      issues: "阻塞项",
+      // plan 忽略单元字段，不应向计划提示里拼【工作单元】段。
+      unitIndex: 2,
+      unitTitle: "不应出现的单元",
+    },
+    deps,
+  );
+
+  assert.equal(result.isError, undefined);
+  assert.equal(calls.diffCalls, 0);
+  assert.equal(roundCalls, 0);
+  assert.equal(calls.consults.length, 1);
+  assert.equal(calls.consults[0]!.kind, "plan");
+  assert.equal(calls.consults[0]!.systemPrompt, PLAN_SYSTEM_PROMPT);
+  assert.equal(calls.consults[0]!.round, undefined);
+  assert.equal(calls.consults[0]!.unitIndex, undefined);
+  assert.equal(calls.consults[0]!.unitTitle, undefined);
+  assert.ok(calls.consults[0]!.prompt.includes("【代码探索简报】"));
+  assert.ok(calls.consults[0]!.prompt.includes("【上一版开发计划】"));
+  assert.ok(calls.consults[0]!.prompt.includes("请根据以上信息输出开发计划。"));
+  assert.ok(!calls.consults[0]!.prompt.includes("【工作单元】"));
+  assert.ok(!calls.consults[0]!.prompt.includes("不应出现的单元"));
+  assert.equal(calls.plans.length, 1);
+  assert.ok(calls.plans[0]!.text.includes("计划正文内容"));
+  assert.deepEqual(calls.plans[0]!.usage, PASS_USAGE);
+  assert.equal(calls.plans[0]!.token, "plan-token");
+  assert.equal(calls.reviews.length, 0);
+  assert.equal(calls.failures.length, 0);
+  assert.ok(result.text.startsWith(prlConsultHeader({ kind: "plan", request: "" })));
+  assert.ok(result.text.includes("计划正文内容"));
+  assert.ok(!result.text.includes("【判定】"));
+  assert.deepEqual(released, ["plan-token"]);
+});
+
+test("runPrimaryConsult plan 空返回：按计划失败记录并带 plan 令牌", async () => {
+  const released: string[] = [];
+  const { deps, calls } = makeDeps({
+    consultText: "   ",
+    overrides: {
+      beginPlan: () => "plan-empty-token",
+      releasePlanToken: (token) => released.push(token),
+    },
+  });
+  // plan 不要求 context 非空。
+  const result = await runPrimaryConsult({ kind: "plan" }, deps);
+  assert.equal(result.isError, true);
+  assert.ok(result.text.startsWith("主模型计划失败："));
+  assert.equal(calls.plans.length, 0);
+  assert.equal(calls.reviews.length, 0);
+  assert.equal(calls.failures.length, 1);
+  assert.equal(calls.failures[0]!.kind, "plan");
+  assert.equal(calls.failures[0]!.token, "plan-empty-token");
+  assert.deepEqual(released, ["plan-empty-token"]);
+
+  // 没有 beginPlan 时失败记录不带 token。
+  const plain = makeDeps({ consultText: "   " });
+  const plainResult = await runPrimaryConsult({ kind: "plan" }, plain.deps);
+  assert.ok(plainResult.text.startsWith("主模型计划失败："));
+  assert.equal(plain.calls.failures[0]!.token, undefined);
+});
+
+test("runPrimaryConsult plan 异常时前缀为主模型计划失败", async () => {
+  const { deps, calls } = makeDeps({
+    overrides: {
+      consult: async () => {
+        throw new Error("plan boom");
+      },
+    },
+  });
+  const result = await runPrimaryConsult({ kind: "plan" }, deps);
+  assert.equal(result.isError, true);
+  assert.equal(result.text, "主模型计划失败：plan boom");
+  assert.equal(calls.failures[0]!.kind, "plan");
+});
+
+test("runPrimaryConsult 按 deps.workflow 选择拆解提示词", async () => {
+  const decomposition = JSON.stringify([{ title: "单元一", files: ["a.ts"] }]);
+  const { deps, calls } = makeDeps({
+    consultText: decomposition,
+    overrides: { workflow: () => "ser" },
+  });
+  await runPrimaryConsult({ kind: "decompose", context: "简报" }, deps);
+  assert.equal(calls.consults[0]!.systemPrompt, SER_DECOMPOSE_SYSTEM_PROMPT);
+
+  // 不传 workflow 时按 prl 处理。
+  const fallback = makeDeps({ consultText: decomposition });
+  await runPrimaryConsult({ kind: "decompose", context: "简报" }, fallback.deps);
+  assert.equal(fallback.calls.consults[0]!.systemPrompt, PRL_DECOMPOSE_SYSTEM_PROMPT);
+});
+
+test("formatPrlDecomposition 渲染 dependsOn 依赖字段", () => {
+  const json = JSON.stringify([
+    { index: 1, title: "第二步", files: ["b.ts"], dependsOn: "单元 1" },
+  ]);
+  const formatted = formatPrlDecomposition(json);
+  assert.ok(formatted.includes("工作单元 1：第二步"));
+  assert.ok(formatted.includes("- 依赖：单元 1"));
+
+  const noDepends = formatPrlDecomposition(
+    JSON.stringify([{ index: 1, title: "单独", files: ["a.ts"] }]),
+  );
+  assert.ok(!noDepends.includes("- 依赖："));
+});
+
+test("serPrimaryCollabInstruction 覆盖 ser 串行协作步骤", () => {
+  const text = serPrimaryCollabInstruction({
+    providerName: "Anthropic",
+    model: "claude-opus-4",
+  });
+  assert.ok(text.startsWith("【ser 主模型协作】主模型：Anthropic / claude-opus-4"));
+  for (const needle of [
+    "consult_primary",
+    'kind="decompose"',
+    'kind="review_unit"',
+    'kind="review_integration"',
+    "[wf:ser:i/n:dev]",
+    "SendMessage",
+    "CHANGES_REQUESTED",
+    "退回 ser skill 原流程",
+    "严格串行",
+  ]) {
+    assert.ok(text.includes(needle), `ser 协作说明缺少 ${needle}`);
+  }
+});
+
+test("planPrimaryCollabInstruction 覆盖 plan 只读协作步骤", () => {
+  const text = planPrimaryCollabInstruction({
+    providerName: "Anthropic",
+    model: "claude-opus-4",
+  });
+  assert.ok(text.startsWith("【plan 主模型协作】主模型：Anthropic / claude-opus-4"));
+  for (const needle of [
+    "consult_primary",
+    'kind="plan"',
+    "[wf:plan:1/1:review]",
+    "issues",
+    "plan=上一版计划全文",
+    "不改文件",
+  ]) {
+    assert.ok(text.includes(needle), `plan 协作说明缺少 ${needle}`);
+  }
 });

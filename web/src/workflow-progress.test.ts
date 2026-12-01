@@ -174,6 +174,8 @@ test("deriveWorkflow：ser 串行队列保留还没轮到的占位单元", () =>
   assert.equal(view.unitTotal, 3);
   assert.equal(view.units.length, 3);
   assert.equal(view.units[2]?.state, "pending");
+  // 没有执行模型：ser 不走主模型 consult 协作。
+  assert.equal(view.consult, false);
 });
 
 test("deriveWorkflow：评审完成后开发又跑起来是修复轮", () => {
@@ -602,7 +604,7 @@ test("deriveWorkflow：上一轮 prl 的评审早于本轮 startedAt 时不误�
   assert.equal(view.stage, "并行推进");
 });
 
-test("deriveWorkflow：ser / plan 搭配执行模型仍走旧逻辑", () => {
+test("deriveWorkflow：ser 搭配执行模型走 consult 协作，plan 仍走旧逻辑", () => {
   const ser = deriveWorkflow(session({
     executor: EXECUTOR,
     workflow: { skill: "ser", startedAt: STARTED },
@@ -610,9 +612,10 @@ test("deriveWorkflow：ser / plan 搭配执行模型仍走旧逻辑", () => {
     messages: [reviewMessage({ index: 1, title: "单元1" }, "pass")],
   }), Date.parse(STARTED));
   assert.ok(ser);
-  assert.equal(ser.units[0]?.state, "waiting-review");
-  assert.equal(ser.doneUnits, 0);
-  assert.equal(ser.stepsDone, 1);
+  // ser 的单元评审也由 consult_primary 完成：带 verdict 的评审直接推进单元完成。
+  assert.equal(ser.units[0]?.state, "done");
+  assert.equal(ser.doneUnits, 1);
+  assert.equal(ser.stepsDone, 2);
 
   const plan = deriveWorkflow(session({
     executor: EXECUTOR,
@@ -621,8 +624,59 @@ test("deriveWorkflow：ser / plan 搭配执行模型仍走旧逻辑", () => {
     messages: [reviewMessage({ index: 1, title: "计划" }, "pass")],
   }), Date.parse(STARTED));
   assert.ok(plan);
+  // plan 的计划评审仍由执行模型启动 review 子 agent，没有 review 子任务就算待评审。
   assert.equal(plan.units[0]?.state, "waiting-review");
   assert.equal(plan.doneUnits, 0);
+});
+
+test("deriveWorkflow：ser consult 协作按 planning 进入单元评审，不卡在待评审", () => {
+  const view = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "ser", startedAt: STARTED },
+    planning: planning({ stage: "review_unit", unitIndex: 1, round: 1 }),
+    subagents: [scoped("[wf:ser:1/2:dev] 单元1", "completed", { taskId: "d1" })],
+  }), Date.parse(STARTED));
+  assert.ok(view);
+  // 没有 review 子任务时，主模型正在评审也要以 planning 为准。
+  assert.equal(view.consult, true);
+  assert.equal(view.units[0]?.state, "review-running");
+  assert.equal(view.units[1]?.state, "pending");
+  assert.equal(view.stage, "评审单元");
+  assert.equal(view.detail, "1/2 单元");
+  assert.equal(view.current, "主模型评审中 · 单元 1");
+});
+
+test("deriveWorkflow：plan 主模型制定/修订计划时优先显示制定计划中", () => {
+  const drafting = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "plan", startedAt: STARTED },
+    planning: planning({ stage: "plan" }),
+  }), Date.parse(STARTED));
+  assert.ok(drafting);
+  assert.equal(drafting.units.length, 0);
+  assert.equal(drafting.current, "主模型制定计划中");
+  assert.equal(drafting.stage, "主模型制定计划中");
+  assert.notEqual(drafting.stage, "分析需求");
+  assert.equal(drafting.detail, "");
+  // 轨道停在 PLAN_STAGES 的「制定」格，而不是「分析」。
+  assert.equal(drafting.stageIndex, 1);
+
+  // 修订计划时计划/评审子任务都已完成，不能被推导成「整理结论」。
+  const revising = deriveWorkflow(session({
+    executor: EXECUTOR,
+    workflow: { skill: "plan", startedAt: STARTED },
+    planning: planning({ stage: "plan" }),
+    subagents: [
+      scoped("[wf:plan:1/1:dev] 开发计划", "completed", { taskId: "d1" }),
+      scoped("[wf:plan:1/1:review] 开发计划", "completed", { taskId: "r1" }),
+    ],
+  }), Date.parse(STARTED));
+  assert.ok(revising);
+  assert.equal(revising.stage, "主模型制定计划中");
+  assert.equal(revising.current, "主模型制定计划中");
+  assert.equal(revising.detail, "1/1 单元");
+  // 单元全部 done 也不能高亮「整理」，计划修订期间仍停在「制定」。
+  assert.equal(revising.stageIndex, 1);
 });
 
 test("deriveWorkflow：prl 没有执行模型且无本轮评审时不启用主模型协作推导", () => {

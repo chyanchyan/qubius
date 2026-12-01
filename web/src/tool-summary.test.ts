@@ -320,6 +320,21 @@ test("summarizeTool：主模型协作按 kind 生成摘要", () => {
   );
 });
 
+test("summarizeTool：plan 协作按是否带上一版计划/阻塞项区分制定与修订", () => {
+  assert.equal(
+    summarizeTool("consult_primary", json({ kind: "plan", context: "代码探索简报" })),
+    "制定开发计划",
+  );
+  assert.equal(
+    summarizeTool("consult_primary", json({ kind: "plan", issues: "缺少回滚方案" })),
+    "修订开发计划",
+  );
+  assert.equal(
+    summarizeTool("consult_primary", json({ kind: "plan", plan: "上一版计划全文" })),
+    "修订开发计划",
+  );
+});
+
 test("summarizeTool：主模型协作输入坏掉或未知 kind 时回退 generic", () => {
   // 坏 JSON 沿用通用的首个非空行回退，不会因为 consult 特判变成空摘要。
   assert.equal(
