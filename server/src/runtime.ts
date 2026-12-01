@@ -96,6 +96,7 @@ import {
   REQUEST_MAX,
   serConsultGateError,
   serPrimaryCollabInstruction,
+  summarizePrlUsage,
   type ConsultWorkflowSkill,
   type PrlConsultKind,
   type PrimaryConsultDeps,
@@ -135,6 +136,22 @@ import {
   normalizeReviewPaths,
   untrackedText,
 } from "./worktree.js";
+import {
+  appendFieldGuide,
+  fieldGuidePath,
+  injectFieldGuide,
+  readFieldGuide,
+  writeFieldGuideMirror,
+} from "./field-guide.js";
+import {
+  createUnitWorkspace,
+  listUnitWorkspaces,
+  mergeUnitWorkspace,
+  readUnitDiff,
+  removeUnitWorkspace,
+  UnitWorkspaceUnavailableError,
+  type UnitWorkspace,
+} from "./unit-workspace.js";
 
 const APPEND_PROMPT = [
   "你在远程开发控制台中工作。",
@@ -941,6 +958,16 @@ export class Runtime {
     string,
     { sessionId: string; startedAt: string; key: string; skill: ConsultWorkflowSkill }
   >();
+  /**
+   * prl 单元独立工作区的内存句柄：sessionId → unitIndex → { ws, startedAt }。
+   * 规范状态同时写进 workflow.prl.unitWorkspaces，进程重启后由 state 重建。
+   */
+  private unitWorkspaces = new Map<
+    string,
+    Map<number, { ws: UnitWorkspace; startedAt: string }>
+  >();
+  /** 正在创建的 `<sessionId>:<unitIndex>`：避免并发 create 回滚误删彼此。 */
+  private creatingUnits = new Set<string>();
   /** 当前生效的并发对话上限；设置页保存后由 setMaxConcurrent 即时更新。 */
   private maxConcurrent: number;
 
@@ -1028,6 +1055,8 @@ export class Runtime {
       providerApiKey?: (providerId: string) => string | undefined;
       /** cursor 执行模型的 runner/查找函数；测试可注入假实现，缺省用真实 CLI。 */
       cursorAgent?: CursorAgentDeps;
+      /** qubius 数据目录；prl 单元独立工作区和共享决策镜像用它做根目录。 */
+      dataDir?: string;
     },
   ) {
     const minutes = deps.approvalTimeoutMinutes ?? DEFAULT_APPROVAL_TIMEOUT_MINUTES;
@@ -2619,6 +2648,12 @@ export class Runtime {
       }
       this.stopping.delete(id);
     }
+    // run 已收尾：清理这一轮 prl 单元独立工作区，避免 worktree/分支残留。
+    try {
+      await this.cleanupUnitWorkspaces(id);
+    } catch (error) {
+      console.warn(`[runtime] 停止时清理单元工作区失败（${id}）:`, error);
+    }
     // 停止会丢掉还没回显的 user 消息的 forkPoint；先按 transcript 补回来，
     // 让停止响应里的消息马上还能被回滚/重发。
     await this.repairForkPoints(id, { force: true });
@@ -2648,6 +2683,37 @@ export class Runtime {
     this.consultPlanning.delete(id);
     // 会话已经删除：补回滚标记的失败指纹不能留在运行时里。
     this.repairAttempts.delete(id);
+    // 会话删除后单元工作区不再有任何入口可用：后台尽力清理并清空内存表。
+    // cleanupUnitWorkspaces 在第一个 await 前同步捕获内存条目，随后删表安全。
+    void this.cleanupUnitWorkspaces(id).catch((error) => {
+      console.warn(`[runtime] 删除会话时清理单元工作区失败（${id}）:`, error);
+    });
+    // 删除前的 session 快照：store 随后会移除会话，扫描清理必须提前拿到
+    // projectId / projectPath。内存句柄可能已因重启丢失，目录扫描是兜底。
+    const snapshot = this.store.get(id);
+    this.unitWorkspaces.delete(id);
+    void this.cleanupOrphanUnitWorkspaces(
+      id,
+      snapshot
+        ? {
+          projectId: snapshot.projectId,
+          projectPath: snapshot.projectPath,
+          ...(this.deps.dataDir ? { dataDir: this.deps.dataDir } : {}),
+        }
+        : undefined,
+    ).catch((error) => {
+      console.warn(`[runtime] 删除会话时清扫孤儿单元工作区失败（${id}）:`, error);
+    });
+    // 共享决策镜像只是给人看的副本，会话删除时顺手清掉；失败不影响删除。
+    if (this.deps.dataDir) {
+      try {
+        fs.rmSync(fieldGuidePath({ dataDir: this.deps.dataDir, sessionId: id }), {
+          force: true,
+        });
+      } catch (error) {
+        console.warn(`[runtime] 删除共享决策镜像失败（${id}）:`, error);
+      }
+    }
   }
 
   /** 收到退出信号后立即停止接收新工作，具体清理由 shutdown() 完成。 */
@@ -2818,6 +2884,28 @@ export class Runtime {
     // 第一条立即开跑；同一批里后面提交的按排队处理，逐轮放行，避免被 SDK
     // 合并进同一轮。
     buffered.forEach((prompt, index) => queue.push(prompt, index > 0));
+    // 消息真正被 agent 取走前先做两类清理，放在队列建立之后（而不是 start
+    // 开头）可以避免 submit 因 active 尚未置位而重复启动同一会话的 run。
+    // 1) 内存/state 里记录的旧工作区（不属于当前 workflow 的）必须 await，
+    //    否则紧接着的 create 可能撞上还没删完的目录/分支；失败只 warn。
+    const startWorkflow = this.store.get(id)?.workflow;
+    const keepWorkflow =
+      startWorkflow && startWorkflow.endedAt === undefined ? startWorkflow : undefined;
+    try {
+      await this.cleanupUnitWorkspaces(
+        id,
+        keepWorkflow ? { keepStartedAt: keepWorkflow.startedAt } : {},
+      );
+    } catch (error) {
+      console.warn(`[runtime] 清理旧单元工作区失败（${id}）:`, error);
+    }
+    // 2) 规范目录里没有句柄的孤儿工作区：服务重启后内存表为空、旧 workflow
+    //    又被新消息替换时，只能靠目录扫描找回并删除。dataDir 缺失时跳过。
+    try {
+      await this.cleanupOrphanUnitWorkspaces(id);
+    } catch (error) {
+      console.warn(`[runtime] 清扫孤儿单元工作区失败（${id}）:`, error);
+    }
     try {
       if (!this.store.require(id).pending) this.store.beginTurn(id);
       if (this.deps.fake) await this.runFake(id, queue, abort.signal);
@@ -2934,7 +3022,13 @@ export class Runtime {
           },
         }));
       }
-      if (consult.skill === "prl") return prlPrimaryCollabInstruction(planner);
+      if (consult.skill === "prl") {
+        // 共享决策文件随协作说明注入执行模型；readFieldGuide 负责截断和空值。
+        return injectFieldGuide(
+          prlPrimaryCollabInstruction(planner),
+          readFieldGuide(consult.state),
+        );
+      }
       if (consult.skill === "ser") return serPrimaryCollabInstruction(planner);
       return planPrimaryCollabInstruction(planner);
     }
@@ -3175,6 +3269,210 @@ export class Runtime {
   }
 
   /**
+   * 查找会话某个单元的工作区句柄：优先内存表，进程重启后从
+   * workflow.prl.unitWorkspaces 重建并回填内存。找不到返回 undefined。
+   */
+  private unitWorkspaceEntry(
+    id: string,
+    unitIndex: number,
+  ): { ws: UnitWorkspace; startedAt: string } | undefined {
+    const cached = this.unitWorkspaces.get(id)?.get(unitIndex);
+    if (cached) return cached;
+    const current = this.store.get(id);
+    const state = current?.workflow
+      ? consultStateByName(current.workflow)?.state
+      : undefined;
+    const stored = state?.unitWorkspaces?.[String(unitIndex)];
+    if (!current || !stored) return undefined;
+    const entry = {
+      ws: {
+        id: stored.id,
+        unitIndex,
+        cwd: stored.cwd,
+        branch: stored.branch,
+        baseCommit: stored.baseCommit,
+        projectPath: current.projectPath,
+        dataDir: stored.dataDir ?? this.deps.dataDir ?? "",
+      } satisfies UnitWorkspace,
+      startedAt: stored.startedAt,
+    };
+    const map = this.unitWorkspaces.get(id) ?? new Map<number, typeof entry>();
+    map.set(unitIndex, entry);
+    this.unitWorkspaces.set(id, map);
+    return entry;
+  }
+
+  /**
+   * 清理会话的单元独立工作区：遍历内存表和 state.unitWorkspaces 重建的项，
+   * 对 startedAt 与 keepStartedAt 不匹配（或未指定 keepStartedAt）的项调用
+   * removeUnitWorkspace，然后从内存和 state 里删除。
+   */
+  private async cleanupUnitWorkspaces(
+    id: string,
+    opts: { keepStartedAt?: string } = {},
+  ): Promise<void> {
+    const entries = new Map<number, { ws: UnitWorkspace; startedAt: string }>();
+    const memory = this.unitWorkspaces.get(id);
+    if (memory) {
+      for (const [index, entry] of memory) entries.set(index, entry);
+    }
+    const current = this.store.get(id);
+    const consult = current?.workflow ? consultStateByName(current.workflow) : undefined;
+    // 记录发起时的工作流标识：await 之后即使 workflow 已 endedAt，也按这个
+    // 快照校验并写回；发起后切换到别的工作流则不写其它 skill 的 state。
+    const recordedSkill = consult?.skill;
+    const recordedStartedAt = current?.workflow?.startedAt;
+    const stored = consult?.state.unitWorkspaces ?? {};
+    if (current) {
+      for (const [key, value] of Object.entries(stored)) {
+        const index = Number(key);
+        if (!Number.isInteger(index) || index < 1 || entries.has(index)) continue;
+        entries.set(index, {
+          ws: {
+            id: value.id,
+            unitIndex: index,
+            cwd: value.cwd,
+            branch: value.branch,
+            baseCommit: value.baseCommit,
+            projectPath: current.projectPath,
+            dataDir: value.dataDir ?? this.deps.dataDir ?? "",
+          },
+          startedAt: value.startedAt,
+        });
+      }
+    }
+    if (entries.size === 0) return;
+
+    // removed: 键 → 被删条目的 startedAt，用于 await 后安全合并回最新 state。
+    const removed = new Map<string, string>();
+    for (const [index, entry] of entries) {
+      if (opts.keepStartedAt !== undefined && entry.startedAt === opts.keepStartedAt) {
+        continue;
+      }
+      await removeUnitWorkspace(entry.ws);
+      // 只删指向同一个句柄的内存项，避免删掉并发新建的同序号工作区。
+      const currentMemory = memory?.get(index);
+      if (currentMemory?.ws === entry.ws) memory!.delete(index);
+      removed.set(String(index), entry.startedAt);
+    }
+    if (memory && memory.size === 0 && this.unitWorkspaces.get(id) === memory) {
+      this.unitWorkspaces.delete(id);
+    }
+    if (removed.size === 0) return;
+    // await 期间状态可能已被并行操作改写：重新取最新 state，只删除本次确实
+    // 移除、且 startedAt 仍匹配的键，绝不整体覆盖。
+    const latest = this.store.get(id);
+    const latestWorkflow = latest?.workflow;
+    const latestConsult = latestWorkflow ? consultStateByName(latestWorkflow) : undefined;
+    // 要求当前 workflow 仍是发起时那一份（skill + startedAt 一致）。注意这里
+    // 不排除 endedAt：stop 后 state 仍应把已删目录的句柄清掉，避免长期悬挂。
+    if (
+      !latest
+      || !latestWorkflow
+      || !latestConsult
+      || latestWorkflow.startedAt !== recordedStartedAt
+      || latestConsult.skill !== recordedSkill
+      || latestConsult.skill !== "prl"
+    ) {
+      return;
+    }
+    const next = { ...(latestConsult.state.unitWorkspaces ?? {}) };
+    let changed = false;
+    for (const [key, startedAt] of removed) {
+      const entry = next[key];
+      if (!entry) continue;
+      if (entry.startedAt === startedAt) {
+        delete next[key];
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    // 直接用 patchWorkflow 写回（而不是 patchConsultState）：后者会因 endedAt
+    // 提前返回，导致 stop 清理后 state 仍指向已删目录。
+    this.store.patchWorkflow(id, consultStatePatch(latestConsult.skill, {
+      ...latestConsult.state,
+      unitWorkspaces: next,
+    }));
+  }
+
+  /**
+   * 清扫规范目录里「已无句柄」的孤儿单元工作区。
+   *
+   * 服务重启后内存表为空，句柄只存在于 workflow.prl.unitWorkspaces；用户发下
+   * 一条消息时工作流可能先被替换成新的 {skill,startedAt}，旧 state 随之丢失，
+   * start 的 cleanupUnitWorkspaces 便拿不到旧句柄，worktree/分支会永久残留。
+   * 这里用 listUnitWorkspaces 直接扫描 `<dataDir>/unit-worktrees/<projectId>/
+   * <sessionId>/unit-<n>`，把扫描结果与内存表 + 当前 state 比对，删除不在其中的
+   * canonical 工作区。dataDir 缺失时跳过；removeUnitWorkspace 自身不抛错。
+   */
+  private async cleanupOrphanUnitWorkspaces(
+    id: string,
+    snapshot?: { projectId: string; projectPath: string; dataDir?: string },
+  ): Promise<void> {
+    const current = this.store.get(id);
+    const projectId = snapshot?.projectId ?? current?.projectId;
+    const projectPath = snapshot?.projectPath ?? current?.projectPath;
+    const dataDir = snapshot?.dataDir ?? this.deps.dataDir;
+    if (!projectId || !projectPath || !dataDir) return;
+
+    const scanned = await listUnitWorkspaces({
+      dataDir,
+      projectId,
+      sessionId: id,
+      projectPath,
+    });
+    if (scanned.length === 0) return;
+
+    const known = new Set<string>();
+    const memory = this.unitWorkspaces.get(id);
+    if (memory) {
+      for (const entry of memory.values()) known.add(entry.ws.id);
+    }
+    const latest = this.store.get(id);
+    const state = latest?.workflow
+      ? consultStateByName(latest.workflow)?.state
+      : undefined;
+    for (const value of Object.values(state?.unitWorkspaces ?? {})) known.add(value.id);
+    for (const ws of scanned) {
+      if (known.has(ws.id)) continue;
+      // 扫描返回的 baseCommit 可能为空（损坏/无提交），removeUnitWorkspace 只用
+      // 它做布局校验和分支删除，不影响清理。
+      await removeUnitWorkspace(ws);
+    }
+  }
+
+  /**
+   * 集成评审后的成本摘要：从 workflow 状态、子 agent 和评审消息汇总。
+   * 没有数据时返回 undefined，runPrimaryConsult 不会追加空摘要。
+   */
+  private prlUsageReport(id: string): string | undefined {
+    const current = this.store.get(id);
+    const consult = current?.workflow
+      ? consultStateByName(current.workflow)
+      : undefined;
+    if (!current || !consult) return undefined;
+    const state = consult.state;
+    const messages = current.messages.map((message) => ({
+      kind: message.kind,
+      ...(message.review?.unit ? { unit: message.review.unit } : {}),
+      ...(message.review?.integration ? { integration: true } : {}),
+      ...(message.usage ? { usage: message.usage } : {}),
+    }));
+    const subagents = current.subagents.map((subagent) => ({
+      description: subagent.description,
+      ...(subagent.tokens !== undefined ? { tokens: subagent.tokens } : {}),
+      ...(subagent.runs !== undefined ? { runs: subagent.runs } : {}),
+    }));
+    const { lines } = summarizePrlUsage({
+      ...(state.unitCount !== undefined ? { unitCount: state.unitCount } : {}),
+      ...(state.rounds ? { rounds: state.rounds } : {}),
+      ...(subagents.length > 0 ? { subagents } : {}),
+      ...(messages.length > 0 ? { messages } : {}),
+    });
+    return lines.length > 0 ? lines.join("\n") : undefined;
+  }
+
+  /**
    * prl / ser / plan 主模型协作工具的依赖。抽成单独方法便于测试：工具本身
    * （MCP 包装）在 prl-consult.ts，这里只负责把会话、工作区 diff 和记录写入
    * 接到运行时。三种 skill 共用同一套依赖，按当前 workflow skill 分派门禁和
@@ -3234,9 +3532,55 @@ export class Runtime {
       releasePlanToken: (token) => {
         this.prlPlanTokens.delete(token);
       },
-      diff: async (files) => {
+      sharedFiles: () => {
+        const consult = consultOf();
+        return consult ? [...(consult.state.sharedFiles ?? [])] : [];
+      },
+      diff: async (files, context) => {
         const current = this.store.get(id);
         if (!current) return "";
+        // prl 单元独立工作区：只有当前 skill 是 prl、非集成评审、且该单元确实
+        // 创建过工作区时走 readUnitDiff；否则一律回退会话工作区（老行为）。
+        const consult = current.workflow ? consultStateByName(current.workflow) : undefined;
+        const unitIndex = context?.unitIndex;
+        if (
+          consult?.skill === "prl"
+          && context?.integration !== true
+          && typeof unitIndex === "number"
+          && Number.isInteger(unitIndex)
+          && unitIndex >= 1
+        ) {
+          const found = this.unitWorkspaceEntry(id, unitIndex);
+          if (found) {
+            const unit = await readUnitDiff(found.ws, { files });
+            let sharedViolations: string[] | undefined;
+            const sharedFiles = consult.state.sharedFiles ?? [];
+            if (sharedFiles.length > 0) {
+              try {
+                const changed = await changedPaths(
+                  found.ws.cwd,
+                  true,
+                  found.ws.baseCommit,
+                );
+                const hits = new Set<string>();
+                for (const file of changed) {
+                  for (const shared of sharedFiles) {
+                    if (file === shared || file.startsWith(`${shared}/`)) hits.add(shared);
+                  }
+                }
+                if (hits.size > 0) sharedViolations = [...hits];
+              } catch {
+                // 读不到改动路径时不做共享文件判定，交给 diff 文本本身。
+              }
+            }
+            return {
+              text: unit.text,
+              ...(unit.uncovered !== undefined ? { uncovered: unit.uncovered } : {}),
+              ...(unit.isolated !== undefined ? { isolated: unit.isolated } : {}),
+              ...(sharedViolations ? { sharedViolations } : {}),
+            };
+          }
+        }
         if (!current.git) {
           return [
             "【工作区不是 git 仓库，服务端读不到 diff】",
@@ -3285,13 +3629,63 @@ export class Runtime {
         // 单元文件清单持久化到 workflow.<skill>.units：进程重启/会话重载后仍能取到。
         // 编号与 parsePrlUnitFiles 一致，按数组位置 1..n 归一，忽略模型自报 index。
         const unitsByIndex: Record<string, string[]> = {};
-        // 只保留门禁认可的单元数量，避免模型一次输出几千项时把无用清单一并落盘。
-        units.slice(0, MAX_PRL_UNITS).forEach((unit, position) => {
-          const files = normalizeReviewPaths(unit.files);
-          if (files.length > 0) unitsByIndex[String(position + 1)] = files;
-        });
+        const unitDeps: Record<string, number[]> = {};
+        const unitTiers: Record<string, string> = {};
+        const sharedDeclarations: string[] = [];
         // 与恢复校验保持一致：模型返回的列表兜底也不能写进超大 unitCount。
         const unitCount = Math.min(units.length, MAX_PRL_UNITS);
+        // 只保留门禁认可的单元数量，避免模型一次输出几千项时把无用清单一并落盘。
+        units.slice(0, unitCount).forEach((unit, position) => {
+          const index = position + 1;
+          const files = normalizeReviewPaths(unit.files);
+          if (files.length > 0) unitsByIndex[String(index)] = files;
+          if (unit.dependsOn && unit.dependsOn.length > 0) {
+            const deps = [...new Set(unit.dependsOn)]
+              .filter(
+                (dep) =>
+                  Number.isInteger(dep)
+                  && dep >= 1
+                  // 只接受前向依赖（编号更小的前置单元）：正向/互依赖在按编号
+                  // 串行开发时无法满足，直接丢弃，避免形成死锁。
+                  && dep < index
+                  && dep <= unitCount,
+              )
+              .sort((a, b) => a - b);
+            if (deps.length > 0) unitDeps[String(index)] = deps;
+          }
+          const suggestion = [unit.tier, unit.model, unit.effort]
+            .filter((value): value is string => typeof value === "string" && value.trim() !== "")
+            .map((value) => value.trim())
+            .join(" / ")
+            .slice(0, 120);
+          if (suggestion) unitTiers[String(index)] = suggestion;
+          if (unit.shared) sharedDeclarations.push(...unit.shared);
+        });
+        // 共享文件路径统一净化（拒绝绝对路径/`..`/magic），并有条数上限。
+        const sharedFiles = normalizeReviewPaths(sharedDeclarations).slice(0, 100);
+        // 重新拆解：旧计划的单元工作区全部作废。先捕获句柄并清空内存表，随后
+        // 在同一个 patch 里把 unitWorkspaces 置空，最后 fire-and-forget 清理
+        // 旧 worktree/分支，避免旧目录残留。
+        const oldWorkspaces = new Map<string, UnitWorkspace>();
+        const memory = this.unitWorkspaces.get(id);
+        if (memory) {
+          for (const entry of memory.values()) oldWorkspaces.set(entry.ws.id, entry.ws);
+          this.unitWorkspaces.delete(id);
+        }
+        for (const [key, value] of Object.entries(consult.state.unitWorkspaces ?? {})) {
+          const index = Number(key);
+          if (!Number.isInteger(index)) continue;
+          if (oldWorkspaces.has(value.id)) continue;
+          oldWorkspaces.set(value.id, {
+            id: value.id,
+            unitIndex: index,
+            cwd: value.cwd,
+            branch: value.branch,
+            baseCommit: value.baseCommit,
+            projectPath: current.projectPath,
+            dataDir: value.dataDir ?? this.deps.dataDir ?? "",
+          });
+        }
         // 重新拆解视为一份新计划：作废同一工作流里在途的评审令牌。令牌只绑定
         // sessionId + startedAt + skill，而 decompose 不会更换 startedAt；不作废
         // 的话，旧计划晚到的结论会写进新计划的 verdicts/stale。
@@ -3315,7 +3709,14 @@ export class Runtime {
           stale: [],
           rounds: {},
           allowance: {},
+          unitDeps,
+          unitTiers,
+          sharedFiles,
+          unitWorkspaces: {},
         }));
+        for (const ws of oldWorkspaces.values()) {
+          void removeUnitWorkspace(ws).catch(() => undefined);
+        }
       },
       filesForUnit: (index) => {
         // 会话重载可能给已落定的工作流补上 endedAt，这里仍按 skill 读状态。
@@ -3326,6 +3727,362 @@ export class Runtime {
         // 空清单不返回，避免用空路径过滤出「没有改动」。
         return files && files.length > 0 ? [...files] : undefined;
       },
+      fieldGuide: {
+        read: () => {
+          // 共享决策文件按需求收敛为只在 prl 工作流可用（与 unit_workspace 一致）。
+          const consult = consultOf();
+          if (!consult || consult.skill !== "prl") return "";
+          return readFieldGuide(consult.state);
+        },
+        append: (entry) => {
+          const current = this.store.get(id);
+          const consult = current?.workflow ? consultStateOf(current.workflow) : undefined;
+          if (!current || !consult || consult.skill !== "prl") {
+            return {
+              text: "field_guide 只在 prl 工作流可用。",
+              isError: true,
+            };
+          }
+          // 只读（plan）权限下不能写共享决策；read 仍可用。
+          if (this.deps.permission(current.projectId) === "plan") {
+            return {
+              text: "当前项目权限为只读（plan），不能写入共享决策。",
+              isError: true,
+            };
+          }
+          if (typeof entry.decision !== "string" || !entry.decision.trim()) {
+            return { text: "field_guide append 需要非空的 decision。", isError: true };
+          }
+          const result = appendFieldGuide(readFieldGuide(consult.state), {
+            ...(entry.unitIndex !== undefined ? { unitIndex: entry.unitIndex } : {}),
+            ...(entry.title !== undefined ? { title: entry.title } : {}),
+            decision: entry.decision,
+            ...(entry.files !== undefined ? { files: entry.files } : {}),
+            ...(entry.openQuestions !== undefined
+              ? { openQuestions: entry.openQuestions }
+              : {}),
+          });
+          const next = readFieldGuide(result.next);
+          if (!next) {
+            return { text: "field_guide append 没有产生任何内容。", isError: true };
+          }
+          this.patchConsultState(id, current.workflow?.startedAt, consult.skill, {
+            ...consult.state,
+            fieldGuide: next,
+          });
+          if (this.deps.dataDir) {
+            try {
+              writeFieldGuideMirror(
+                fieldGuidePath({ dataDir: this.deps.dataDir, sessionId: id }),
+                next,
+              );
+            } catch (error) {
+              console.warn(`[runtime] 写入共享决策镜像失败（${id}）:`, error);
+            }
+          }
+          return { text: next };
+        },
+      },
+      unitWorkspace: {
+        create: async ({ unitIndex, baseCommit }) => {
+          const current = this.store.get(id);
+          const consult = current?.workflow ? consultStateOf(current.workflow) : undefined;
+          if (!current || !consult || consult.skill !== "prl") {
+            return { text: "unit_workspace 只在 prl 工作流可用。", isError: true };
+          }
+          // 只读（plan）权限下不能创建单元工作区；读取类 action 仍可用。
+          if (this.deps.permission(current.projectId) === "plan") {
+            return {
+              text: "当前项目权限为只读（plan），不能创建单元工作区。",
+              isError: true,
+            };
+          }
+          const state = consult.state;
+          const unitCount =
+            typeof state.unitCount === "number" && Number.isInteger(state.unitCount)
+              ? state.unitCount
+              : 0;
+          if (!Number.isInteger(unitIndex) || unitIndex < 1 || unitIndex > unitCount) {
+            return {
+              text: `单元序号 ${unitIndex} 超出拆解范围（共 ${unitCount} 个单元）。`,
+              isError: true,
+            };
+          }
+          const existing = state.unitWorkspaces?.[String(unitIndex)];
+          if (existing) {
+            return {
+              text: [
+                `单元 ${unitIndex} 工作区已存在：`,
+                `- cwd：${existing.cwd}`,
+                `- branch：${existing.branch}`,
+                `- baseCommit：${existing.baseCommit}`,
+              ].join("\n"),
+            };
+          }
+          // 同 session + unit 的 create 串行化：并发创建会让失败回滚/清理互相
+          // 误删，重复请求直接让调用方稍后重试。
+          const createKey = `${id}:${unitIndex}`;
+          if (this.creatingUnits.has(createKey)) {
+            return { text: `单元 ${unitIndex} 正在创建，请稍后。`, isError: true };
+          }
+          this.creatingUnits.add(createKey);
+          try {
+          if (!current.git) {
+            return {
+              text: "非 git 工作区，请退回共享工作区流程。",
+              isError: true,
+            };
+          }
+          // 创建工作区要经过多个 await（解析 HEAD、git worktree add）；期间可能
+          // 发生重新拆解、用户停止或切换工作流。先捕获发起时的工作流标识和拆解
+          // 计数，await 回来后用它判断结果是否仍属于同一份计划。
+          const capturedStartedAt = current.workflow?.startedAt ?? "";
+          const capturedPlanCalls = state.planCalls ?? 0;
+          // rememberUnits 每次重新拆解都会替换 units 对象；比较引用能识别
+          // 「拆解计数没变但计划已重写」的在途 decompose。
+          const capturedUnitsRef = state.units;
+          const requested = typeof baseCommit === "string" ? baseCommit.trim() : "";
+          if (requested && !/^[0-9a-f]{7,64}$/i.test(requested)) {
+            return { text: "baseCommit 必须是十六进制提交 SHA。", isError: true };
+          }
+          const base =
+            requested
+            || current.workflow?.baseCommit
+            || (await headCommit(current.cwd, current.git));
+          if (!base) {
+            return {
+              text: "无法解析基线提交；请传入 baseCommit 或先在工作区里提交一次。",
+              isError: true,
+            };
+          }
+          let ws: UnitWorkspace;
+          try {
+            ws = await createUnitWorkspace({
+              projectPath: current.projectPath,
+              projectId: current.projectId,
+              sessionId: id,
+              unitIndex,
+              baseCommit: base,
+              ...(this.deps.dataDir ? { dataDir: this.deps.dataDir } : {}),
+            });
+          } catch (error) {
+            const code = (error as { code?: string } | undefined)?.code;
+            if (error instanceof UnitWorkspaceUnavailableError || code === "not-git") {
+              return { text: "非 git 工作区，请退回共享工作区流程。", isError: true };
+            }
+            return {
+              text: `创建单元工作区失败：${error instanceof Error ? error.message : String(error)}`,
+              isError: true,
+            };
+          }
+          // await 回来重新取最新状态：不能用创建前捕获的旧 state 整体覆盖，
+          // 否则会丢掉并行的 unitWorkspaces / fieldGuide / verdicts / rounds。
+          const latest = this.store.get(id);
+          const latestConsult = latest?.workflow ? consultStateOf(latest.workflow) : undefined;
+          const latestState = latestConsult?.state;
+          const stale =
+            !latest
+            || !latestConsult
+            || latestConsult.skill !== "prl"
+            || latest.workflow?.startedAt !== capturedStartedAt
+            || (latestState?.planCalls ?? 0) !== capturedPlanCalls
+            || latestState?.units !== capturedUnitsRef;
+          if (stale) {
+            // 工作流已结束/切换/重新拆解：刚建的工作区不属于当前计划，
+            // 立刻清理，不写内存也不写 state。
+            await removeUnitWorkspace(ws);
+            return {
+              text: "创建期间工作流已结束、切换或重新拆解，本次单元工作区已丢弃；请在新计划下重新创建。",
+              isError: true,
+            };
+          }
+          const startedAt = capturedStartedAt || new Date().toISOString();
+          const entry = {
+            id: ws.id,
+            cwd: ws.cwd,
+            branch: ws.branch,
+            baseCommit: ws.baseCommit,
+            startedAt,
+            dataDir: ws.dataDir,
+          };
+          const map =
+            this.unitWorkspaces.get(id)
+            ?? new Map<number, { ws: UnitWorkspace; startedAt: string }>();
+          map.set(unitIndex, { ws, startedAt });
+          this.unitWorkspaces.set(id, map);
+          // 只合并本次键进最新 state，不整体覆盖。新建工作区意味着该单元的
+          // 旧改动已作废：清掉遗留 verdict/stale，避免未经复审的新改动被当成
+          // 已通过。
+          const unitKey = String(unitIndex);
+          const nextVerdicts = { ...(latestState!.verdicts ?? {}) };
+          delete nextVerdicts[unitKey];
+          const nextStale = (latestState!.stale ?? []).filter((value) => value !== unitKey);
+          // 重建单元也重置该单元的复审轮次与追加预算，避免旧计划用满 5 轮后
+          // 新改动无法复审。
+          const nextRounds = { ...(latestState!.rounds ?? {}) };
+          delete nextRounds[`review_unit:${unitIndex}`];
+          const nextAllowance = { ...(latestState!.allowance ?? {}) };
+          delete nextAllowance[`review_unit:${unitIndex}`];
+          this.patchConsultState(id, capturedStartedAt, latestConsult!.skill, {
+            ...latestState!,
+            unitWorkspaces: {
+              ...(latestState!.unitWorkspaces ?? {}),
+              [unitKey]: entry,
+            },
+            verdicts: nextVerdicts,
+            stale: nextStale,
+            rounds: nextRounds,
+            allowance: nextAllowance,
+          });
+          return {
+            text: [
+              `单元 ${unitIndex} 独立工作区已创建：`,
+              `- cwd：${ws.cwd}`,
+              `- branch：${ws.branch}`,
+              `- baseCommit：${ws.baseCommit}`,
+              "请在返回的 cwd 内用绝对路径或 git -C 开发；全部 PASS 后用 unit_workspace（action=merge）合入会话工作区。",
+            ].join("\n"),
+          };
+          } finally {
+            this.creatingUnits.delete(createKey);
+          }
+        },
+        remove: async ({ unitIndex }) => {
+          const current = this.store.get(id);
+          const consult = current?.workflow ? consultStateOf(current.workflow) : undefined;
+          if (!current || !consult || consult.skill !== "prl") {
+            return { text: "unit_workspace 只在 prl 工作流可用。", isError: true };
+          }
+          const found = this.unitWorkspaceEntry(id, unitIndex);
+          if (!found) {
+            return {
+              text: `单元 ${unitIndex} 还没有创建独立工作区。`,
+              isError: true,
+            };
+          }
+          if (this.deps.permission(current.projectId) === "plan") {
+            return {
+              text: "当前项目权限为只读（plan），不能删除单元工作区。",
+              isError: true,
+            };
+          }
+          await removeUnitWorkspace(found.ws);
+          const map = this.unitWorkspaces.get(id);
+          // 只删指向同一个句柄的内存项，避免删掉并发新建的同序号工作区。
+          if (map?.get(unitIndex)?.ws === found.ws) map.delete(unitIndex);
+          if (map && map.size === 0) this.unitWorkspaces.delete(id);
+          // await 后重新取最新 state，只删除该键（id 不同则说明已被新工作区替换，
+          // 不能误删）。
+          const latest = this.store.get(id);
+          const latestConsult = latest?.workflow ? consultStateOf(latest.workflow) : undefined;
+          if (latest && latestConsult && latestConsult.skill === "prl") {
+            const next = { ...(latestConsult.state.unitWorkspaces ?? {}) };
+            const key = String(unitIndex);
+            // 只在本次确实删除了该键、且 id 仍是同一句柄时清理结论；键缺失
+            // 或已被新计划替换时交给新计划处理，避免误清。
+            if (next[key]?.id === found.ws.id) {
+              delete next[key];
+              // 工作区删除后该单元的结论也作废：否则 remove 再 create 的全新
+              // 改动会沿用旧 pass 通过 merge/集成门禁。只删该单元键。
+              const nextVerdicts = { ...(latestConsult.state.verdicts ?? {}) };
+              delete nextVerdicts[key];
+              const nextStale = (latestConsult.state.stale ?? []).filter(
+                (value) => value !== key,
+              );
+              this.patchConsultState(id, latest.workflow?.startedAt, latestConsult.skill, {
+                ...latestConsult.state,
+                unitWorkspaces: next,
+                verdicts: nextVerdicts,
+                stale: nextStale,
+              });
+            }
+          }
+          return { text: `单元 ${unitIndex} 工作区已清理。` };
+        },
+        merge: async ({ unitIndex }) => {
+          const current = this.store.get(id);
+          const consult = current?.workflow ? consultStateOf(current.workflow) : undefined;
+          if (!current || !consult || consult.skill !== "prl") {
+            return { text: "unit_workspace 只在 prl 工作流可用。", isError: true };
+          }
+          const found = this.unitWorkspaceEntry(id, unitIndex);
+          if (!found) {
+            return {
+              text: `单元 ${unitIndex} 还没有创建独立工作区。`,
+              isError: true,
+            };
+          }
+          const unitCount =
+            typeof consult.state.unitCount === "number" ? consult.state.unitCount : 0;
+          const deps = (consult.state.unitDeps?.[String(unitIndex)] ?? []).filter(
+            (dep) =>
+              typeof dep === "number"
+              && Number.isInteger(dep)
+              && dep >= 1
+              && dep !== unitIndex
+              && (unitCount === 0 || dep <= unitCount),
+          );
+          const pending = deps.filter(
+            (dep) => consult.state.verdicts?.[String(dep)] !== "pass",
+          );
+          if (pending.length > 0) {
+            const names = [...new Set(pending)].sort((a, b) => a - b);
+            return {
+              text: `单元 ${unitIndex} 依赖的前置单元尚未通过评审：${names.map((value) => `单元 ${value}`).join("、")}。请先评审通过后再合并。`,
+              isError: true,
+            };
+          }
+          // 单元自身也必须最近一次评审通过；不能把未评审/需修复的改动合入。
+          const ownVerdict = consult.state.verdicts?.[String(unitIndex)];
+          if (ownVerdict !== "pass") {
+            return {
+              text: `单元 ${unitIndex} 最近一次评审结论不是 pass（当前：${ownVerdict ?? "未评审"}），请先 review_unit 通过后再合并。`,
+              isError: true,
+            };
+          }
+          if (this.deps.permission(current.projectId) === "plan") {
+            return {
+              text: "当前项目权限为只读（plan），不能合并单元工作区。",
+              isError: true,
+            };
+          }
+          const result = await mergeUnitWorkspace(found.ws, current.cwd);
+          if (!result.ok) {
+            const conflicts =
+              result.conflicts.length > 0
+                ? `\n冲突文件：\n${result.conflicts.join("\n")}`
+                : "";
+            return {
+              text: `合并单元 ${unitIndex} 失败：${result.reason ?? "未知原因"}${conflicts}`,
+              isError: true,
+            };
+          }
+          return {
+            text: `单元 ${unitIndex} 已合入会话工作区（分支 ${found.ws.branch}）。工作区保留；请先跑完整验证并完成集成评审，PASS 后再用 action=remove 清理；集成退回时在此工作区修复，修复并复审通过后需要再次 merge 才能进入集成评审。`,
+          };
+        },
+        diff: async ({ unitIndex, files }) => {
+          const current = this.store.get(id);
+          const consult = current?.workflow ? consultStateOf(current.workflow) : undefined;
+          if (!current || !consult || consult.skill !== "prl") {
+            return { text: "unit_workspace 只在 prl 工作流可用。", isError: true };
+          }
+          const found = this.unitWorkspaceEntry(id, unitIndex);
+          if (!found) {
+            return {
+              text: `单元 ${unitIndex} 还没有创建独立工作区。`,
+              isError: true,
+            };
+          }
+          const unit = await readUnitDiff(found.ws, { files });
+          const sections = [unit.text];
+          if (unit.uncovered && unit.uncovered.length > 0) {
+            sections.push(`【清单外改动】\n${unit.uncovered.join("\n")}`);
+          }
+          return { text: sections.join("\n\n") };
+        },
+      },
+      usageReport: () => this.prlUsageReport(id),
       nextReviewRound: (input) => {
         const current = this.store.get(id);
         // 轮次预留和文件查询一样不看 endedAt：recordReview 会按 active 状态丢弃

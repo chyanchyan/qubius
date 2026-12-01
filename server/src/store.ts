@@ -21,6 +21,7 @@ import {
   type SdkMessage,
 } from "./status.js";
 import { DEFAULT_DISCUSSION_ROUNDS, MAX_DISCUSSION_ROUNDS } from "./discussion.js";
+import { FIELD_GUIDE_MAX_CHARS } from "./field-guide.js";
 import { MAX_ROLE_ROUNDS } from "./prl-role.js";
 import {
   isEffort,
@@ -3221,6 +3222,89 @@ function recoverPrlWorkflow(value: unknown): PrlWorkflowState | undefined {
       if (match && Number(match[1]) > unitCount) delete allowance[key];
     }
   }
+  // 单元依赖：键为 1..unitCount（无 unitCount 时 1..MAX_PRL_UNITS），值为
+  // 去重排序后的前置单元编号；只保留前向依赖（item < index），丢弃自身、
+  // 正向/互依赖和越界项，避免恢复出无法满足的等待环。
+  const unitDeps: Record<string, number[]> = {};
+  if (record.unitDeps && typeof record.unitDeps === "object" && !Array.isArray(record.unitDeps)) {
+    for (const [key, raw] of Object.entries(record.unitDeps as Record<string, unknown>)) {
+      const index = Number(key);
+      if (!PRL_UNIT_KEY_RE.test(key) || index > MAX_PRL_UNITS) continue;
+      if (unitCount !== undefined && index > unitCount) continue;
+      if (!Array.isArray(raw)) continue;
+      const deps = new Set<number>();
+      for (const item of raw) {
+        if (typeof item !== "number" || !Number.isInteger(item)) continue;
+        if (item < 1 || item >= index) continue;
+        if (item > MAX_PRL_UNITS) continue;
+        if (unitCount !== undefined && item > unitCount) continue;
+        deps.add(item);
+      }
+      if (deps.size > 0) unitDeps[key] = [...deps].sort((a, b) => a - b);
+    }
+  }
+  // 单元模型建议：字符串键/值，值最多 120 字（与运行时写入口径一致）；最多 MAX_PRL_UNITS 项。
+  const unitTiers: Record<string, string> = {};
+  if (record.unitTiers && typeof record.unitTiers === "object" && !Array.isArray(record.unitTiers)) {
+    for (const [key, raw] of Object.entries(record.unitTiers as Record<string, unknown>)) {
+      if (Object.keys(unitTiers).length >= MAX_PRL_UNITS) break;
+      const index = Number(key);
+      if (!PRL_UNIT_KEY_RE.test(key) || index > MAX_PRL_UNITS) continue;
+      if (unitCount !== undefined && index > unitCount) continue;
+      if (typeof raw !== "string") continue;
+      const value = raw.trim().slice(0, 120);
+      if (value) unitTiers[key] = value;
+    }
+  }
+  // 拆解声明的共享文件：最多 100 条，每条 400 字。
+  const sharedFiles: string[] = [];
+  if (Array.isArray(record.sharedFiles)) {
+    const seen = new Set<string>();
+    for (const raw of record.sharedFiles) {
+      if (sharedFiles.length >= 100) break;
+      if (typeof raw !== "string") continue;
+      const value = raw.trim().slice(0, 400);
+      if (!value || seen.has(value)) continue;
+      seen.add(value);
+      sharedFiles.push(value);
+    }
+  }
+  // 共享决策文档：按 FIELD_GUIDE_MAX_CHARS 截断；空白视为没有。
+  const rawGuide = typeof record.fieldGuide === "string" ? record.fieldGuide : "";
+  const fieldGuide = rawGuide.trim()
+    ? rawGuide.slice(0, FIELD_GUIDE_MAX_CHARS)
+    : undefined;
+  // 单元独立工作区：键 1..unitCount，值均为字符串，baseCommit 必须是十六进制 SHA。
+  const unitWorkspaces: NonNullable<PrlWorkflowState["unitWorkspaces"]> = {};
+  if (
+    record.unitWorkspaces
+    && typeof record.unitWorkspaces === "object"
+    && !Array.isArray(record.unitWorkspaces)
+  ) {
+    for (const [key, raw] of Object.entries(record.unitWorkspaces as Record<string, unknown>)) {
+      if (Object.keys(unitWorkspaces).length >= MAX_PRL_UNITS) break;
+      const index = Number(key);
+      if (!PRL_UNIT_KEY_RE.test(key) || index > MAX_PRL_UNITS) continue;
+      if (unitCount !== undefined && index > unitCount) continue;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const entry = raw as Record<string, unknown>;
+      const id = typeof entry.id === "string" ? entry.id.trim() : "";
+      const cwd = typeof entry.cwd === "string" ? entry.cwd.trim() : "";
+      const branch = typeof entry.branch === "string" ? entry.branch.trim() : "";
+      const startedAt = typeof entry.startedAt === "string" ? entry.startedAt.trim() : "";
+      const baseCommit = typeof entry.baseCommit === "string" ? entry.baseCommit.trim() : "";
+      if (!id || !cwd || !branch || !startedAt || !BASE_COMMIT_RE.test(baseCommit)) continue;
+      const dataDir = typeof entry.dataDir === "string" ? entry.dataDir.trim() : "";
+      unitWorkspaces[key] = {
+        id,
+        cwd,
+        branch,
+        baseCommit,
+        startedAt,
+        ...(dataDir ? { dataDir } : {}),
+      };
+    }
+  }
   // 触发消息快照：保存在本轮 workflow.prl / ser / plan 里，供同一工作流内的
   // 评审或计划修订读取；工作流结束后不会再用于新的轮次。
   let request: PrlWorkflowState["request"];
@@ -3251,6 +3335,11 @@ function recoverPrlWorkflow(value: unknown): PrlWorkflowState | undefined {
     && decomposed === undefined
     && planCalls === undefined
     && Object.keys(allowance).length === 0
+    && Object.keys(unitDeps).length === 0
+    && Object.keys(unitTiers).length === 0
+    && sharedFiles.length === 0
+    && fieldGuide === undefined
+    && Object.keys(unitWorkspaces).length === 0
     && request === undefined
   ) {
     return undefined;
@@ -3264,6 +3353,11 @@ function recoverPrlWorkflow(value: unknown): PrlWorkflowState | undefined {
   if (decomposed !== undefined) prl.decomposed = decomposed;
   if (planCalls !== undefined) prl.planCalls = planCalls;
   if (Object.keys(allowance).length > 0) prl.allowance = allowance;
+  if (Object.keys(unitDeps).length > 0) prl.unitDeps = unitDeps;
+  if (Object.keys(unitTiers).length > 0) prl.unitTiers = unitTiers;
+  if (sharedFiles.length > 0) prl.sharedFiles = sharedFiles;
+  if (fieldGuide !== undefined) prl.fieldGuide = fieldGuide;
+  if (Object.keys(unitWorkspaces).length > 0) prl.unitWorkspaces = unitWorkspaces;
   if (request !== undefined) prl.request = request;
   return prl;
 }

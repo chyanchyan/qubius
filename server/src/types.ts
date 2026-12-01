@@ -422,6 +422,26 @@ export interface PrlWorkflowState {
    * 单元先用满 5 轮再被集成退回时，不能再和初始上限冲突导致死锁。
    */
   allowance?: Record<string, number>;
+  /** 单元 → 前置单元编号（拆解里的 dependsOn）；键为 1..unitCount。 */
+  unitDeps?: Record<string, number[]>;
+  /** 单元 → tier/model/effort 建议的简短描述（最多 120 字）。 */
+  unitTiers?: Record<string, string>;
+  /** 拆解声明的共享文件路径；只存经 normalizeReviewPaths 净化后的路径。 */
+  sharedFiles?: string[];
+  /** 共享决策文档（field guide），最多 FIELD_GUIDE_MAX_CHARS 个字符。 */
+  fieldGuide?: string;
+  /** prl 单元独立工作区；键为单元编号，值为创建时的句柄信息。 */
+  unitWorkspaces?: Record<
+    string,
+    {
+      id: string;
+      cwd: string;
+      branch: string;
+      baseCommit: string;
+      startedAt: string;
+      dataDir?: string;
+    }
+  >;
   /**
    * 本轮协作工作流（prl / ser / plan）的触发消息和同轮插话补充；随对应
    * skill 的 workflow 字段保存，工作流结束或开启新一轮时重置。

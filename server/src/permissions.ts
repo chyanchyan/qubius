@@ -60,7 +60,26 @@ const SESSION_MEMORY_TOOL_PREFIX = "mcp__qubius-memory__";
  * 完整工具名契约见 prl-consult.ts 的 PRIMARY_CONSULT_SERVER_NAME /
  * PRIMARY_CONSULT_TOOL_NAME；同名服务器下的其它工具不能借用这个放行。
  */
+/**
+ * 主模型协作三个工具名的字面量。
+ *
+ * 刻意不从 prl-consult.ts 导入：那份模块会连带引入 Agent SDK / zod 等重依赖，
+ * 而 permissions 会被 config / deploy 等轻量加载链引用。改名时以 prl-consult.ts
+ * 的 PRIMARY_CONSULT_SERVER_NAME / *_TOOL_NAME 常量为准，并同步这里。
+ */
 const PRIMARY_CONSULT_TOOL = "mcp__qubius-primary__consult_primary";
+/**
+ * 同一 in-process server 下的单元工作区 / 共享决策工具。它们服务于 prl 主模型
+ * 协作流程，和 consult_primary 一样在同源 SDK server 下直接放行；仍要求
+ * mcpServer.source === "sdk"，项目里同名的 MCP server 不能借用这个放行。
+ */
+const PRIMARY_UNIT_WORKSPACE_TOOL = "mcp__qubius-primary__unit_workspace";
+const PRIMARY_FIELD_GUIDE_TOOL = "mcp__qubius-primary__field_guide";
+const PRIMARY_COLLAB_TOOLS = new Set([
+  PRIMARY_CONSULT_TOOL,
+  PRIMARY_UNIT_WORKSPACE_TOOL,
+  PRIMARY_FIELD_GUIDE_TOOL,
+]);
 
 export function isPermission(value: unknown): value is PermissionLevel {
   return typeof value === "string" && (PERMISSIONS as readonly string[]).includes(value);
@@ -86,9 +105,11 @@ export function decideTool(options: {
   ) {
     return "allow";
   }
-  // 主模型协作工具同理：只调用主模型，不碰工作区；同样必须确认来源是 SDK。
+  // 主模型协作工具同理：consult_primary 只调用主模型；unit_workspace /
+  // field_guide 也只在 prl 协作流程里由工具内部校验工作流权限。都必须确认
+  // 来源是 SDK，项目配置里的同名 MCP server 不能借这个前缀自动放行。
   if (
-    options.toolName === PRIMARY_CONSULT_TOOL
+    PRIMARY_COLLAB_TOOLS.has(options.toolName)
     && options.mcpServer?.source === "sdk"
   ) {
     return "allow";

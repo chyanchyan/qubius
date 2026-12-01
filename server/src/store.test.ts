@@ -3673,3 +3673,168 @@ test("beginRoleRun：记录运行起点的 baseCommit 并持久化", async () =>
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test("prl 协作状态：unitDeps / unitTiers / sharedFiles / fieldGuide / unitWorkspaces round-trip", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "prl"));
+    store.setWorkflow("s1", "prl");
+    store.patchWorkflow("s1", {
+      prl: {
+        decomposed: true,
+        unitCount: 2,
+        unitDeps: { "2": [1] },
+        unitTiers: { "1": "strong / opus / high", "2": "cheap" },
+        sharedFiles: ["src/shared.ts"],
+        fieldGuide: "### 单元 1 · 接口\n- 决策：统一用字符串",
+        unitWorkspaces: {
+          "1": {
+            id: "p/s/unit-1",
+            cwd: "/tmp/qubius-unit-1",
+            branch: "qubius/s-unit-1",
+            baseCommit: "abcdef1234567890",
+            startedAt: "2026-01-01T00:00:00.000Z",
+            dataDir: "/tmp/qubius-data",
+          },
+          "2": {
+            id: "p/s/unit-2",
+            cwd: "/tmp/qubius-unit-2",
+            branch: "qubius/s-unit-2",
+            baseCommit: "abcdef1234567890",
+            startedAt: "2026-01-01T00:00:00.000Z",
+          },
+        },
+      },
+    });
+    await store.flush();
+
+    const reloaded = new Store(dataDir);
+    assert.deepEqual(reloaded.require("s1").workflow?.prl, {
+      decomposed: true,
+      unitCount: 2,
+      unitDeps: { "2": [1] },
+      unitTiers: { "1": "strong / opus / high", "2": "cheap" },
+      sharedFiles: ["src/shared.ts"],
+      fieldGuide: "### 单元 1 · 接口\n- 决策：统一用字符串",
+      unitWorkspaces: {
+        "1": {
+          id: "p/s/unit-1",
+          cwd: "/tmp/qubius-unit-1",
+          branch: "qubius/s-unit-1",
+          baseCommit: "abcdef1234567890",
+          startedAt: "2026-01-01T00:00:00.000Z",
+          dataDir: "/tmp/qubius-data",
+        },
+        "2": {
+          id: "p/s/unit-2",
+          cwd: "/tmp/qubius-unit-2",
+          branch: "qubius/s-unit-2",
+          baseCommit: "abcdef1234567890",
+          startedAt: "2026-01-01T00:00:00.000Z",
+        },
+      },
+    });
+    await reloaded.flush();
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("prl 协作状态：新字段坏数据被丢弃/裁剪，旧状态仍可用", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "prl"));
+    store.setWorkflow("s1", "prl");
+    store.patchWorkflow("s1", { prl: { decomposed: true, unitCount: 1 } });
+    await store.flush();
+
+    const sharedOversized = Array.from({ length: 105 }, (_, index) => `src/f${index}.ts`);
+    const raw = readSession(dataDir, "s1");
+    (raw.workflow!.prl as unknown as Record<string, unknown>) = {
+      decomposed: true,
+      unitCount: 2,
+      unitDeps: { "1": [1, 2, 99, "x"], "2": [2], "3": [1], x: [1] },
+      unitTiers: { "1": "a".repeat(300), "2": 42, "3": "tier", x: "y" },
+      sharedFiles: [...sharedOversized, "src/f0.ts", 123, ""],
+      fieldGuide: "指".repeat(9_000),
+      unitWorkspaces: {
+        "1": {
+          id: "p/s/unit-1",
+          cwd: "/tmp/u1",
+          branch: "b1",
+          baseCommit: "not-a-sha",
+          startedAt: "t1",
+        },
+        "2": {
+          id: "p/s/unit-2",
+          cwd: "/tmp/u2",
+          branch: "b2",
+          baseCommit: "abcdef1",
+          startedAt: "t2",
+          dataDir: 5,
+        },
+        "3": {
+          id: "p/s/unit-3",
+          cwd: "/tmp/u3",
+          branch: "b3",
+          baseCommit: "abcdef1",
+          startedAt: "t3",
+        },
+        x: {
+          id: "p/s/unit-x",
+          cwd: "/tmp/ux",
+          branch: "bx",
+          baseCommit: "abcdef1",
+          startedAt: "tx",
+        },
+      },
+    };
+    fs.writeFileSync(sessionFile(dataDir, "s1"), JSON.stringify(raw));
+
+    const prl = new Store(dataDir).require("s1").workflow?.prl;
+    // 正向/自依赖、越界、非整数依赖都被丢弃；越界 unitDeps 键也丢弃。
+    assert.equal(prl?.unitDeps, undefined);
+    // 值截断到 120 字（与运行时写入一致）；非字符串和越界键丢弃。
+    assert.deepEqual(prl?.unitTiers, { "1": "a".repeat(120) });
+    // 最多 100 条、去重、非字符串丢弃。
+    assert.equal(prl?.sharedFiles?.length, 100);
+    assert.equal(prl?.sharedFiles?.[0], "src/f0.ts");
+    assert.equal(prl?.sharedFiles?.[99], "src/f99.ts");
+    // 共享决策按上限截断。
+    assert.equal(prl?.fieldGuide?.length, 8_000);
+    // baseCommit 非法、越界键、非法键丢弃；dataDir 非字符串时省略。
+    assert.deepEqual(prl?.unitWorkspaces, {
+      "2": {
+        id: "p/s/unit-2",
+        cwd: "/tmp/u2",
+        branch: "b2",
+        baseCommit: "abcdef1",
+        startedAt: "t2",
+      },
+    });
+
+    // 旧状态（只有老字段）仍按原样恢复，不被新字段的校验影响。
+    const legacy = readSession(dataDir, "s1");
+    (legacy.workflow!.prl as unknown as Record<string, unknown>) = {
+      units: { "1": ["src/a.ts"] },
+      verdicts: { "1": "pass" },
+      decomposed: true,
+      unitCount: 1,
+    };
+    fs.writeFileSync(sessionFile(dataDir, "s1"), JSON.stringify(legacy));
+    assert.deepEqual(new Store(dataDir).require("s1").workflow?.prl, {
+      units: { "1": ["src/a.ts"] },
+      verdicts: { "1": "pass" },
+      decomposed: true,
+      unitCount: 1,
+    });
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
