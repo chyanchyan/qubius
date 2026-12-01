@@ -122,8 +122,9 @@ export function activeWatchCount(watches: readonly BatchWatch[]): number {
 
 /**
  * 是否把这条监听任务作为列表里的「会话条目」展示。
- * 脚本监听/暂停/启动阶段还没有对应的整合审核会话，需要在列表里露出来；
- * 进入 reviewing 后整合审核会话本身已经是普通会话条目，避免重复。
+ * 脚本监听/暂停/启动阶段需要在列表里露出来；进入 reviewing 后也保留，
+ * 状态胶囊持续显示「审核整合中」，不会在开始工作时消失——审核会话本身
+ * 仍作为普通会话条目单独展示。
  * 启动整合失败（还没有 reviewSessionId）时同样要露出来，否则用户看不到失败原因；
  * 有审核会话的 failed 由审核会话本身代表。
  */
@@ -131,6 +132,7 @@ export function isWatchInBoard(watch: BatchWatch): boolean {
   return watch.status === "waiting"
     || watch.status === "paused"
     || watch.status === "launching"
+    || watch.status === "reviewing"
     || (watch.status === "failed" && !watch.reviewSessionId);
 }
 
