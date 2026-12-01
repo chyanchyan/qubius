@@ -19,7 +19,7 @@ import {
   summarizeActions,
   toggleWatchAction,
   watchCanEditTargets,
-  watchTargetSessionIds,
+  watchExcludedSessionIds,
   watchTitle,
 } from "../batch-watch";
 import { effortLabel, effortOptionLabel, formatMessageFullTime, formatRelativeTime } from "../format";
@@ -95,7 +95,7 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
 
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => {
     if (initialSessionIds && initialSessionIds.length > 0) return new Set(initialSessionIds);
-    return new Set(defaultWatchSessionIds(sessions, dirtyBranches, watchTargetSessionIds(watches)));
+    return new Set(defaultWatchSessionIds(sessions, dirtyBranches, watchExcludedSessionIds(watches)));
   });
   /**
    * 用户是否手动调整过勾选。默认为 false：会话列表、改动状态或监听任务
@@ -148,15 +148,23 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
 
   // 会话、改动状态（橙灯）和监听任务都可能晚于面板异步到达。用户还没手动
   // 调整时把新符合默认条件的会话补进勾选，避免「打开面板时 merge-status
-  // 尚未返回」导致已完成橙灯会话漏选。只补不删：已经自动选中的会话在面板
-  // 打开期间进入完成状态（可能已无改动）也要保留，不能让用户看着它消失。
+  // 尚未返回」导致已完成橙灯会话漏选。已经自动选中的会话在面板打开期间
+  // 进入完成状态（可能已无改动）也要保留，不能让用户看着它消失；唯一的例外
+  // 是后来被排除的会话（例如监听记录晚于会话列表到达，才认出某条是上一轮的
+  // 整合审核会话），这类要从自动勾选里剔除。
   useEffect(() => {
     if (userTouched.current) return;
-    const defaults = defaultWatchSessionIds(sessions, dirtyBranches, watchTargetSessionIds(watches));
+    const excluded = watchExcludedSessionIds(watches);
+    const defaults = defaultWatchSessionIds(sessions, dirtyBranches, excluded);
     setSelectedIds((current) => {
-      const next = new Set(current);
+      const next = new Set<string>();
+      let changed = false;
+      for (const id of current) {
+        if (excluded.has(id)) changed = true;
+        else next.add(id);
+      }
       for (const id of defaults) next.add(id);
-      return sameIds(current, next) ? current : next;
+      return changed || !sameIds(current, next) ? next : current;
     });
   }, [sessions, dirtyBranches, watches]);
 
@@ -206,7 +214,7 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
 
   function selectActiveSessions(): void {
     userTouched.current = true;
-    setSelectedIds(new Set(defaultWatchSessionIds(sessions, dirtyBranches, watchTargetSessionIds(watches))));
+    setSelectedIds(new Set(defaultWatchSessionIds(sessions, dirtyBranches, watchExcludedSessionIds(watches))));
   }
 
   function chooseProvider(nextProviderId: string): void {

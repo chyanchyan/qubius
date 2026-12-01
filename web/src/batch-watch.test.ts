@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   MAX_WATCH_SESSIONS,
   WATCH_HISTORY_PAGE_SIZE,
+  WATCH_REVIEW_TITLE_PREFIX,
   activeWatchCount,
   defaultWatchSessionIds,
   isWatchInBoard,
@@ -10,7 +11,9 @@ import {
   summarizeActions,
   toggleWatchAction,
   watchCanEditTargets,
+  watchExcludedSessionIds,
   watchReadyCount,
+  watchReviewSessionIds,
   watchTargetSessionIds,
   watchTitle,
 } from "./batch-watch";
@@ -195,6 +198,41 @@ test("defaultWatchSessionIds 排除已在活跃监听任务里的会话", () => 
     makeSession("s3", "completed", { branch: dirty }),
   ], new Set([dirty]), excluded);
   assert.deepEqual(ids, ["s3"]);
+});
+
+test("默认预选不选中之前监听任务创建的整合审核会话", () => {
+  const dirty = "qubius/dirty";
+  const watches = [
+    makeWatch({ id: "w1", status: "completed", reviewSessionId: "review-1" }),
+    makeWatch({ id: "w2", status: "cancelled", reviewSessionId: "review-2" }),
+  ];
+  // 已完成/已取消任务的审核会话也要排除，活跃任务的目标会话同样保留在排除集里。
+  assert.deepEqual([...watchReviewSessionIds(watches)].sort(), ["review-1", "review-2"]);
+  const excluded = watchExcludedSessionIds(watches);
+  assert.equal(excluded.has("review-1"), true);
+  assert.equal(excluded.has("review-2"), true);
+  assert.equal(excluded.has("s1"), false, "非活跃任务不再占用来源会话");
+
+  const sessions = [
+    makeSession("review-1", "completed", { branch: dirty }),
+    makeSession("review-2", "running"),
+    makeSession("review-3", "completed", {
+      title: `${WATCH_REVIEW_TITLE_PREFIX} 整合审核 · 记录已删除`,
+      branch: dirty,
+    }),
+    makeSession("normal", "completed", { branch: dirty }),
+  ];
+  // review-3 没有监听记录可查，靠标题前缀兜底排除。
+  assert.deepEqual(defaultWatchSessionIds(sessions, new Set([dirty]), excluded), ["normal"]);
+
+  // 没有排除集时，标题前缀兜底同样生效（例如监听记录已被删除）。
+  assert.deepEqual(
+    defaultWatchSessionIds([
+      makeSession("review-3", "running", { title: `${WATCH_REVIEW_TITLE_PREFIX} 整合审核 · 记录已删除` }),
+      makeSession("normal", "running"),
+    ]),
+    ["normal"],
+  );
 });
 
 test("paginateWatches 按页截取监听记录，越界页码收敛到有效范围", () => {
