@@ -3177,7 +3177,7 @@ function recoverPrlWorkflow(value: unknown): PrlWorkflowState | undefined {
     && record.unitCount <= MAX_PRL_UNITS
       ? record.unitCount
       : undefined;
-  // 按 unitCount 交叉校验：越界的单元结论/待复审项在门禁里永远无法通过，
+  // 按 unitCount 交叉校验：越界的单元结论/待复审项/评审轮次在门禁里永远无法通过，
   // 必须丢弃，避免「要求复审 99 号单元」这类死锁。
   if (unitCount !== undefined) {
     for (const key of Object.keys(units)) {
@@ -3185,6 +3185,10 @@ function recoverPrlWorkflow(value: unknown): PrlWorkflowState | undefined {
     }
     for (const key of Object.keys(verdicts)) {
       if (Number(key) > unitCount) delete verdicts[key];
+    }
+    for (const key of Object.keys(rounds)) {
+      const match = /^review_unit:(\d+)$/.exec(key);
+      if (match && Number(match[1]) > unitCount) delete rounds[key];
     }
     for (let index = stale.length - 1; index >= 0; index -= 1) {
       if (Number(stale[index]) > unitCount) stale.splice(index, 1);
