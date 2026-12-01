@@ -414,6 +414,8 @@ export async function removeWorktree(
  * - 拒绝空串、绝对路径（含 Windows 盘符）、`..` 段；
  * - 拒绝以 `:` 开头的 pathspec magic（例如 `:(exclude)`），避免执行模型
  *   借排除规则让不想被评审的改动消失；
+ * - 拒绝含 `*` / `?` / `[` / `]` 的通配路径：git pathspec 和清单比对对它们的
+ *   语义不一致，保留会让「清单外改动」永远非空；调用方应给具体文件路径；
  * - 去掉开头的 `./`，统一分隔符并去重；保留目录前缀语义。
  * 返回可能为空数组；需要「没有过滤」语义时调用方自行把空数组当 undefined。
  * prl 的 diff 过滤、覆盖判断和 prompt 展示共用这一份口径。
@@ -429,6 +431,8 @@ export function normalizeReviewPaths(paths: ReadonlyArray<string> | undefined): 
     if (!file || file.startsWith(":") || file.startsWith("\\")) continue;
     // 换行/控制字符会把额外行注入子审核提示词里的文件列表。
     if (/[\u0000-\u001f\u007f]/.test(file)) continue;
+    // 通配路径在 git pathspec 和清单比对里的语义不一致，统一要求具体路径。
+    if (/[*?[\]]/.test(file)) continue;
     if (path.isAbsolute(file) || /^[A-Za-z]:[\\/]/.test(file)) continue;
     const segments = file.split(/[\\/]+/);
     if (segments.some((segment) => segment === "..")) continue;

@@ -80,6 +80,7 @@
 .wf-skill[data-skill="prl"] { color: var(--orange); }
 .wf-skill[data-skill="ser"] { color: var(--blue); }
 .wf-skill[data-skill="plan"] { color: var(--warn); }
+.wf-skill[data-skill="swarm"] { color: var(--swarm); }
 
 .wf-stage {
   flex: 0 1 auto;

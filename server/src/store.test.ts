@@ -3673,3 +3673,256 @@ test("beginRoleRun：记录运行起点的 baseCommit 并持久化", async () =>
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test("prl 协作状态：unitDeps / unitTiers / sharedFiles / fieldGuide / unitWorkspaces round-trip", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "prl"));
+    store.setWorkflow("s1", "prl");
+    store.patchWorkflow("s1", {
+      prl: {
+        decomposed: true,
+        unitCount: 2,
+        unitDeps: { "2": [1] },
+        unitTiers: { "1": "strong / opus / high", "2": "cheap" },
+        sharedFiles: ["src/shared.ts"],
+        fieldGuide: "### 单元 1 · 接口\n- 决策：统一用字符串",
+        unitWorkspaces: {
+          "1": {
+            id: "p/s/unit-1",
+            cwd: "/tmp/qubius-unit-1",
+            branch: "qubius/s-unit-1",
+            baseCommit: "abcdef1234567890",
+            startedAt: "2026-01-01T00:00:00.000Z",
+            dataDir: "/tmp/qubius-data",
+          },
+          "2": {
+            id: "p/s/unit-2",
+            cwd: "/tmp/qubius-unit-2",
+            branch: "qubius/s-unit-2",
+            baseCommit: "abcdef1234567890",
+            startedAt: "2026-01-01T00:00:00.000Z",
+          },
+        },
+      },
+    });
+    await store.flush();
+
+    const reloaded = new Store(dataDir);
+    assert.deepEqual(reloaded.require("s1").workflow?.prl, {
+      decomposed: true,
+      unitCount: 2,
+      unitDeps: { "2": [1] },
+      unitTiers: { "1": "strong / opus / high", "2": "cheap" },
+      sharedFiles: ["src/shared.ts"],
+      fieldGuide: "### 单元 1 · 接口\n- 决策：统一用字符串",
+      unitWorkspaces: {
+        "1": {
+          id: "p/s/unit-1",
+          cwd: "/tmp/qubius-unit-1",
+          branch: "qubius/s-unit-1",
+          baseCommit: "abcdef1234567890",
+          startedAt: "2026-01-01T00:00:00.000Z",
+          dataDir: "/tmp/qubius-data",
+        },
+        "2": {
+          id: "p/s/unit-2",
+          cwd: "/tmp/qubius-unit-2",
+          branch: "qubius/s-unit-2",
+          baseCommit: "abcdef1234567890",
+          startedAt: "2026-01-01T00:00:00.000Z",
+        },
+      },
+    });
+    await reloaded.flush();
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("swarm 协作状态：拆解 / 评审 / 合并 / fieldGuide round-trip", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "swarm"));
+    store.setWorkflow("s1", "swarm");
+    const swarm = {
+      phase: "review" as const,
+      decomposed: true,
+      unitCount: 2,
+      units: { "1": ["src/a.ts"], "2": ["src/b.ts"] },
+      dependsOn: { "2": [1] },
+      unitsMeta: { "1": { title: "A", tier: "backend" }, "2": { title: "B", dependsOn: [1] } },
+      verdicts: { "1": "pass" as const, "2": "changes" as const },
+      rounds: { "review_unit:1": 2, review_integration: 1 },
+      merged: ["1"],
+      mergeOrder: ["1"],
+      mergeComplete: false,
+      integrationVerdict: "unknown" as const,
+      stale: ["2"],
+      allowance: { "review_unit:2": 3 },
+      planCalls: 2,
+      request: { text: "原始需求", extra: [{ id: "m2", text: "补充要求" }] },
+      endedReason: "等待修复",
+      fieldGuide: "### 单元 1\n- 决策：共享接口",
+    };
+    store.patchWorkflow("s1", { swarm });
+    await store.flush();
+
+    const reloaded = new Store(dataDir);
+    assert.equal(reloaded.require("s1").workflow?.skill, "swarm");
+    assert.deepEqual(reloaded.require("s1").workflow?.swarm, swarm);
+    await reloaded.flush();
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("swarm 协作状态：坏数据按 unitCount 裁剪，未知阶段丢弃", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "swarm"));
+    store.setWorkflow("s1", "swarm");
+    store.patchWorkflow("s1", { swarm: { decomposed: true, unitCount: 2 } });
+    await store.flush();
+
+    // 直接改写磁盘上的会话文件，模拟旧版本/损坏数据。
+    const raw = readSession(dataDir, "s1");
+    (raw.workflow as unknown as Record<string, unknown>).swarm = {
+      phase: "unknown",
+      decomposed: true,
+      unitCount: 2,
+      units: { "1": ["src/a.ts"], "9": ["src/x.ts"], bad: ["src/y.ts"] },
+      dependsOn: { "2": [1, 2, 9, "x"], "9": [1] },
+      verdicts: { "1": "pass", "9": "pass", "2": "bogus" },
+      rounds: { "review_unit:1": 2, "review_unit:9": 1, "review_integration": 0 },
+      merged: ["9", "1", "1"],
+      mergeOrder: ["2", "1", "2", "9"],
+      stale: ["2", "99"],
+      allowance: { "review_unit:2": 999, "review_unit:9": 3 },
+      planCalls: 3,
+      fieldGuide: "x".repeat(9_000),
+    };
+    fs.writeFileSync(sessionFile(dataDir, "s1"), JSON.stringify(raw));
+
+    const swarm = new Store(dataDir).require("s1").workflow?.swarm;
+    assert.equal(swarm?.phase, undefined);
+    assert.equal(swarm?.unitCount, 2);
+    assert.deepEqual(swarm?.units, { "1": ["src/a.ts"] });
+    assert.deepEqual(swarm?.dependsOn, { "2": [1] });
+    assert.deepEqual(swarm?.verdicts, { "1": "pass" });
+    assert.deepEqual(swarm?.rounds, { "review_unit:1": 2 });
+    assert.deepEqual(swarm?.merged, ["1"]);
+    // mergeOrder 保留真实合并顺序，不能被排序。
+    assert.deepEqual(swarm?.mergeOrder, ["2", "1"]);
+    assert.deepEqual(swarm?.stale, ["2"]);
+    assert.deepEqual(swarm?.allowance, { "review_unit:2": 100 });
+    assert.equal(swarm?.fieldGuide?.length, 8_000);
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("prl 协作状态：新字段坏数据被丢弃/裁剪，旧状态仍可用", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    store = new Store(dataDir);
+    store.create(createInput("s1", "prl"));
+    store.setWorkflow("s1", "prl");
+    store.patchWorkflow("s1", { prl: { decomposed: true, unitCount: 1 } });
+    await store.flush();
+
+    const sharedOversized = Array.from({ length: 105 }, (_, index) => `src/f${index}.ts`);
+    const raw = readSession(dataDir, "s1");
+    (raw.workflow!.prl as unknown as Record<string, unknown>) = {
+      decomposed: true,
+      unitCount: 2,
+      unitDeps: { "1": [1, 2, 99, "x"], "2": [2], "3": [1], x: [1] },
+      unitTiers: { "1": "a".repeat(300), "2": 42, "3": "tier", x: "y" },
+      sharedFiles: [...sharedOversized, "src/f0.ts", 123, ""],
+      fieldGuide: "指".repeat(9_000),
+      unitWorkspaces: {
+        "1": {
+          id: "p/s/unit-1",
+          cwd: "/tmp/u1",
+          branch: "b1",
+          baseCommit: "not-a-sha",
+          startedAt: "t1",
+        },
+        "2": {
+          id: "p/s/unit-2",
+          cwd: "/tmp/u2",
+          branch: "b2",
+          baseCommit: "abcdef1",
+          startedAt: "t2",
+          dataDir: 5,
+        },
+        "3": {
+          id: "p/s/unit-3",
+          cwd: "/tmp/u3",
+          branch: "b3",
+          baseCommit: "abcdef1",
+          startedAt: "t3",
+        },
+        x: {
+          id: "p/s/unit-x",
+          cwd: "/tmp/ux",
+          branch: "bx",
+          baseCommit: "abcdef1",
+          startedAt: "tx",
+        },
+      },
+    };
+    fs.writeFileSync(sessionFile(dataDir, "s1"), JSON.stringify(raw));
+
+    const prl = new Store(dataDir).require("s1").workflow?.prl;
+    // 正向/自依赖、越界、非整数依赖都被丢弃；越界 unitDeps 键也丢弃。
+    assert.equal(prl?.unitDeps, undefined);
+    // 值截断到 120 字（与运行时写入一致）；非字符串和越界键丢弃。
+    assert.deepEqual(prl?.unitTiers, { "1": "a".repeat(120) });
+    // 最多 100 条、去重、非字符串丢弃。
+    assert.equal(prl?.sharedFiles?.length, 100);
+    assert.equal(prl?.sharedFiles?.[0], "src/f0.ts");
+    assert.equal(prl?.sharedFiles?.[99], "src/f99.ts");
+    // 共享决策按上限截断。
+    assert.equal(prl?.fieldGuide?.length, 8_000);
+    // baseCommit 非法、越界键、非法键丢弃；dataDir 非字符串时省略。
+    assert.deepEqual(prl?.unitWorkspaces, {
+      "2": {
+        id: "p/s/unit-2",
+        cwd: "/tmp/u2",
+        branch: "b2",
+        baseCommit: "abcdef1",
+        startedAt: "t2",
+      },
+    });
+
+    // 旧状态（只有老字段）仍按原样恢复，不被新字段的校验影响。
+    const legacy = readSession(dataDir, "s1");
+    (legacy.workflow!.prl as unknown as Record<string, unknown>) = {
+      units: { "1": ["src/a.ts"] },
+      verdicts: { "1": "pass" },
+      decomposed: true,
+      unitCount: 1,
+    };
+    fs.writeFileSync(sessionFile(dataDir, "s1"), JSON.stringify(legacy));
+    assert.deepEqual(new Store(dataDir).require("s1").workflow?.prl, {
+      units: { "1": ["src/a.ts"] },
+      verdicts: { "1": "pass" },
+      decomposed: true,
+      unitCount: 1,
+    });
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

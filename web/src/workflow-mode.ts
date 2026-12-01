@@ -14,6 +14,7 @@ export interface WorkflowOption {
 export const WORKFLOW_OPTIONS: WorkflowOption[] = [
   { value: "", label: "普通", description: "直接对话，不启动工作流" },
   { value: "prl", label: "prl 并行", description: "多个 agent 并行开发；配置执行模型时由主模型拆解并按单元评审", tone: "prl" },
+  { value: "swarm", label: "swarm 集群", description: "动态拆解；每个单元独立 worktree 并行开发，按依赖合并后集成评审", tone: "swarm" },
   { value: "ser", label: "ser 串行", description: "单线程逐个实现并评审", tone: "ser" },
   { value: "plan", label: "plan 计划", description: "只输出开发计划，不改代码", tone: "plan" },
   { value: "discuss", label: "discuss 讨论", description: "多个模型依次回答、审阅，最后给出结论", tone: "discuss" },
@@ -24,9 +25,9 @@ export const WORKFLOW_OPTIONS: WorkflowOption[] = [
 /** 消息末尾允许跟随的标点/引号/括号；与服务端保持一致。 */
 const WORKFLOW_TAIL = /[。.!！?？,，;；、：:）)】」』'"”’\s]+$/u;
 /** 末尾独立 token；前面不能紧邻拉丁字母/数字/下划线。dis-prl、prl-role 放在 prl 前面优先匹配。 */
-const WORKFLOW_TAIL_TOKEN = /(?:^|[^A-Za-z0-9_])(dis-prl|prl-role|prl|ser|plan|discuss)$/i;
-/** 消息开头的 /prl、/ser、/plan、/discuss、/dis-prl、/prl-role。 */
-const WORKFLOW_SLASH_COMMAND = /^\/(dis-prl|prl-role|prl|ser|plan|discuss)(?=$|[^A-Za-z0-9_])/i;
+const WORKFLOW_TAIL_TOKEN = /(?:^|[^A-Za-z0-9_])(dis-prl|prl-role|prl|ser|plan|discuss|swarm)$/i;
+/** 消息开头的 /prl、/ser、/plan、/discuss、/dis-prl、/prl-role、/swarm。 */
+const WORKFLOW_SLASH_COMMAND = /^\/(dis-prl|prl-role|prl|ser|plan|discuss|swarm)(?=$|[^A-Za-z0-9_])/i;
 
 /**
  * 从用户输入里识别工作流；发送时用它在本地立即切换模式并带上 workflow，

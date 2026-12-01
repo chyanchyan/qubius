@@ -18,6 +18,11 @@ test("detectWorkflowSkill：识别末尾 prl/ser/plan/discuss/dis-prl 和斜杠�
   assert.equal(detectWorkflowSkill("帮我做这个 prl-role。"), "prl-role");
   assert.equal(detectWorkflowSkill("帮我做这个 PRL-ROLE"), "prl-role");
   assert.equal(detectWorkflowSkill("/prl-role 这个方案"), "prl-role");
+  assert.equal(detectWorkflowSkill("帮我做这个 swarm"), "swarm");
+  assert.equal(detectWorkflowSkill("帮我做这个 swarm。"), "swarm");
+  assert.equal(detectWorkflowSkill("帮我做这个 SWARM"), "swarm");
+  assert.equal(detectWorkflowSkill("/swarm 这个方案"), "swarm");
+  assert.equal(detectWorkflowSkill("fooswarm"), null);
 });
 
 test("detectWorkflowSkill：prl-role 不会退化成 prl", () => {
@@ -41,10 +46,10 @@ test("detectWorkflowSkill：多个 token 取最后一个", () => {
   assert.equal(detectWorkflowSkill("prl ser"), "ser");
 });
 
-test("WORKFLOW_OPTIONS：普通在最前，六种工作流都可选", () => {
+test("WORKFLOW_OPTIONS：普通在最前，七种工作流都可选", () => {
   assert.deepEqual(
     WORKFLOW_OPTIONS.map((option) => option.value),
-    ["", "prl", "ser", "plan", "discuss", "dis-prl", "prl-role"],
+    ["", "prl", "swarm", "ser", "plan", "discuss", "dis-prl", "prl-role"],
   );
 });
 

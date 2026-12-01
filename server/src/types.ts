@@ -218,7 +218,7 @@ export interface TranscriptItem {
   roleRun?: RoleMessageMeta;
 }
 
-export type WorkflowSkill = "prl" | "ser" | "plan" | "discuss" | "dis-prl" | "prl-role";
+export type WorkflowSkill = "prl" | "ser" | "plan" | "discuss" | "dis-prl" | "prl-role" | "swarm";
 
 export type DiscussionKind = "decompose" | "answer" | "review" | "rebuttal" | "final";
 
@@ -422,11 +422,98 @@ export interface PrlWorkflowState {
    * 单元先用满 5 轮再被集成退回时，不能再和初始上限冲突导致死锁。
    */
   allowance?: Record<string, number>;
+  /** 单元 → 前置单元编号（拆解里的 dependsOn）；键为 1..unitCount。 */
+  unitDeps?: Record<string, number[]>;
+  /** 单元 → tier/model/effort 建议的简短描述（最多 120 字）。 */
+  unitTiers?: Record<string, string>;
+  /** 拆解声明的共享文件路径；只存经 normalizeReviewPaths 净化后的路径。 */
+  sharedFiles?: string[];
+  /** 共享决策文档（field guide），最多 FIELD_GUIDE_MAX_CHARS 个字符。 */
+  fieldGuide?: string;
+  /** prl 单元独立工作区；键为单元编号，值为创建时的句柄信息。 */
+  unitWorkspaces?: Record<
+    string,
+    {
+      id: string;
+      cwd: string;
+      branch: string;
+      baseCommit: string;
+      startedAt: string;
+      dataDir?: string;
+    }
+  >;
+  /**
+   * 已合并回会话工作区的单元编号（字符串）。有独立工作区的单元必须全部在这里
+   * 才能做集成评审；重新评审单元时会清掉它的标记，要求改完后重新合并。
+   */
+  mergedUnits?: string[];
   /**
    * 本轮协作工作流（prl / ser / plan）的触发消息和同轮插话补充；随对应
    * skill 的 workflow 字段保存，工作流结束或开启新一轮时重置。
    */
   request?: { text: string; extra?: Array<{ id: string; text: string }> };
+}
+
+/**
+ * swarm 工作流的跨重启状态：动态拆解、独立 worktree 并行开发、按依赖合并和
+ * 集成评审的进度。全部字段可选，旧会话/旧数据没有这个对象也不会崩；工作流结束
+ * 只写 endedAt，这些字段保留到同一会话下一次新建 workflow。
+ */
+export interface SwarmWorkflowState {
+  /** 当前阶段；decompose 之后进入 develop/review，全部合并后是 merge。 */
+  phase?: "decompose" | "develop" | "review" | "merge" | "integrate" | "done" | "failed" | "stopped";
+  /** 主模型是否已完成拆解。 */
+  decomposed?: boolean;
+  /** 拆解出的单元数量。 */
+  unitCount?: number;
+  /** 单元编号 → 该单元负责的文件清单（相对仓库根）。 */
+  units?: Record<string, string[]>;
+  /** 单元编号 → 依赖的前置单元编号。 */
+  dependsOn?: Record<string, number[]>;
+  /** 单元编号 → 标题/依赖/共享约定/分层等展示信息。 */
+  unitsMeta?: Record<
+    string,
+    {
+      title?: string;
+      dependsOn?: number[];
+      shared?: string;
+      tier?: string;
+      /** 拆解给出的接口契约；评审时作为权威依据。 */
+      contract?: string;
+      /** 拆解给出的验收标准。 */
+      acceptance?: string;
+      /** 拆解给出的禁止触碰范围。 */
+      avoid?: string;
+    }
+  >;
+  /** 单元编号 → 最近一次单元评审结论。 */
+  verdicts?: Record<string, "pass" | "changes" | "unknown">;
+  /** 服务端记录的真实评审轮次：`review_unit:<i>` / `review_integration`。 */
+  rounds?: Record<string, number>;
+  /** 已合入目标工作区的单元编号（字符串形式）。 */
+  merged?: string[];
+  /** 实际合并顺序，用于展示和审计。 */
+  mergeOrder?: string[];
+  /** 最近一次合并失败的原因；非空时禁止继续合并。 */
+  mergeFailed?: string;
+  /** 合并冲突文件清单。 */
+  mergeConflicts?: string[];
+  /** 所有单元都已合并。 */
+  mergeComplete?: boolean;
+  /** 最近一次集成评审结论。 */
+  integrationVerdict?: "pass" | "changes" | "unknown";
+  /** 合并后又被改动、需要重新评审的单元。 */
+  stale?: string[];
+  /** 集成退回后给单元追加的评审轮次预算，按 rounds 的键存放。 */
+  allowance?: Record<string, number>;
+  /** 本轮工作流内调用主模型做拆解的累计次数。 */
+  planCalls?: number;
+  /** 共享决策文档（field guide），最多 FIELD_GUIDE_MAX_CHARS 个字符。 */
+  fieldGuide?: string;
+  /** 本轮触发消息和同轮插话补充；新工作流/切换工作流时重置。 */
+  request?: { text: string; extra?: Array<{ id: string; text: string }> };
+  /** 本轮结束原因。 */
+  endedReason?: string;
 }
 
 /** 一轮 prl/ser/plan/discuss 工作流；由发送区选择或消息末尾 token 触发。 */
@@ -453,6 +540,8 @@ export interface WorkflowRun {
    * 工作流时整体替换。
    */
   plan?: PrlWorkflowState;
+  /** swarm 工作流的拆解/评审/合并/集成进度；其它工作流没有。 */
+  swarm?: SwarmWorkflowState;
 }
 
 export interface Subagent {
@@ -642,6 +731,11 @@ export interface ProjectInfo {
   isolated: boolean;
   /** 是否可以在设置页从项目文件里删除（内置或 config.yaml 项目为 false）。 */
   removable: boolean;
+  /**
+   * swarm 工作流的单元数上限；项目未配置或配置非法时为默认 8。
+   * 只影响 swarm 拆解，prl / ser / plan 不读取。
+   */
+  swarmMaxUnits?: number;
 }
 
 export interface PublicProvider {

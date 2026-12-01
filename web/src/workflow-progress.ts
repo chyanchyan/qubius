@@ -1,4 +1,5 @@
 import type { PlannerState, Session, Subagent, WorkflowSkill } from "./api";
+import { SWARM_MAX_UNITS_MAX } from "./project-swarm";
 
 /**
  * prl / ser 底部进度条的纯逻辑。
@@ -107,7 +108,7 @@ export interface DeriveWorkflowOptions {
   consultCapable?: boolean;
 }
 
-const TAG_RE = /^\[wf:(prl|ser|plan):(?:(\d{1,3})\/(\d{1,3})|final):(dev|review)\]\s*([\s\S]*)$/;
+const TAG_RE = /^\[wf:(prl|ser|plan|swarm):(?:(\d{1,3})\/(\d{1,3})|final):(dev|review)\]\s*([\s\S]*)$/;
 
 /** 解析 skill 写入子任务 description 的进度标签；格式不对时返回 null。 */
 export function parseAgentTag(description: string): ParsedAgentTag | null {
@@ -121,7 +122,10 @@ export function parseAgentTag(description: string): ParsedAgentTag | null {
   }
   const unit = Number(match[2]);
   const total = Number(match[3]);
-  if (!Number.isInteger(unit) || !Number.isInteger(total) || unit < 1 || total < 1 || unit > total || total > 50) return null;
+  // swarm 的单元上限是 1..256，prl/ser/plan 沿用原来的 50；标签的合计值超过
+  // 上限时整条丢弃，避免异常标签把进度撑出几千个空单元。
+  const totalCap = skill === "swarm" ? SWARM_MAX_UNITS_MAX : 50;
+  if (!Number.isInteger(unit) || !Number.isInteger(total) || unit < 1 || total < 1 || unit > total || total > totalCap) return null;
   return { skill, unit, total, role, title };
 }
 
@@ -206,6 +210,8 @@ export function deriveWorkflow(
   if (!workflow) return null;
   // 多模型讨论（包括并行讨论）和 prl-role 都有自己的进度面板，不走 prl/ser/plan 的轨道。
   if (workflow.skill === "discuss" || workflow.skill === "dis-prl" || workflow.skill === "prl-role") return null;
+  // swarm 有专用的阶段/单元面板（swarm-progress），也不走通用轨道。
+  if (workflow.skill === "swarm") return null;
 
   const scoped = session.subagents.filter((agent) => agent.workflowAt === workflow.startedAt);
   const tagged: Array<{ agent: Subagent; tag: ParsedAgentTag }> = [];

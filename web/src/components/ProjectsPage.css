@@ -255,6 +255,25 @@
   font-size: var(--fs-11);
 }
 
+.project-manage-swarm {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: calc(6px * var(--control-scale));
+  margin-top: calc(4px * var(--control-scale));
+  color: var(--muted);
+  font-size: var(--fs-11);
+}
+
+.project-manage-swarm input {
+  width: calc(64px * var(--control-scale));
+  padding: calc(2px * var(--control-scale)) calc(6px * var(--control-scale));
+}
+
+.project-manage-swarm-error {
+  color: var(--red);
+}
+
 .project-manage-badge {
   padding: 0 calc(8px * var(--control-scale));
   border: 1px solid var(--red);

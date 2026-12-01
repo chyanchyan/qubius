@@ -4,6 +4,7 @@ import {
   type McpSdkServerConfigWithInstance,
 } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
+import { readFieldGuide } from "./field-guide.js";
 import { capMessageText } from "./status.js";
 import type { TokenUsage } from "./types.js";
 import { normalizeReviewPaths } from "./worktree.js";
@@ -18,8 +19,12 @@ import { normalizeReviewPaths } from "./worktree.js";
 
 /** in-process MCP server 的名字。 */
 export const PRIMARY_CONSULT_SERVER_NAME = "qubius-primary";
-/** 暴露给执行模型的唯一工具名。 */
+/** 主模型协作工具名（同服务器下还有 unit_workspace / field_guide）。 */
 export const PRIMARY_CONSULT_TOOL_NAME = "consult_primary";
+/** prl 单元独立工作区工具名。 */
+export const PRIMARY_UNIT_WORKSPACE_TOOL_NAME = "unit_workspace";
+/** 共享决策文件工具名。 */
+export const PRIMARY_FIELD_GUIDE_TOOL_NAME = "field_guide";
 /** 必须大于 planner 的 600s，避免 MCP 先超时。 */
 export const PRIMARY_CONSULT_TIMEOUT_MS = 630_000;
 
@@ -37,7 +42,14 @@ export type ConsultWorkflowSkill = "prl" | "ser" | "plan";
  */
 export type PrlDiffResult =
   | string
-  | { text: string; uncovered?: string[] };
+  | {
+      text: string;
+      uncovered?: string[];
+      /** true 表示内容来自单元独立工作区；false/缺省表示共享工作区回退。 */
+      isolated?: boolean;
+      /** 本次改动命中的共享文件声明（state.sharedFiles 的匹配项）。 */
+      sharedViolations?: string[];
+    };
 
 /** 审核结论；unknown 表示主模型没有给出可识别的结论行。 */
 export type PrlVerdict = "pass" | "changes" | "unknown";
@@ -65,6 +77,10 @@ export interface PrlConsultInput {
   diff?: string;
   /** plan：上一版开发计划，修订时原样传入。 */
   plan?: string;
+  /** 共享决策文档（field guide）；decompose / review_unit / review_integration 注入。 */
+  fieldGuide?: string;
+  /** 拆解声明的共享文件；decompose / review_unit / review_integration 注入。 */
+  sharedFiles?: string[];
 }
 
 /** 拆解阶段：主模型是架构师，只能依据需求和执行模型的代码探索简报。 */
@@ -74,10 +90,13 @@ export const PRL_DECOMPOSE_SYSTEM_PROMPT = [
   "- 如果简报信息不足，宁可把单元拆得更小、验收更明确，不要凭空假设不存在的文件或接口。",
   "- 输出 1-4 个互不重叠的工作单元；每个单元都要能独立开发、独立评审。",
   "- 每个单元必须说明：文件所有权（会改哪些文件）、接口契约（对外的函数/类型/接口）、验收标准、禁止触碰范围。",
+  "- 用 dependsOn 声明前置单元编号（没有依赖时省略或给空数组）；并行单元不应修改同一批文件。",
+  "- 用 shared 声明与其他单元共享的契约/文件（例如公共类型、接口文件）；shared 声明的共享文件/契约只能由主会话/集成阶段统一维护，开发单元不要直接修改。",
+  "- 可以为每个单元给出 tier（strong / standard / cheap）以及可选的 model、effort 建议，帮助执行模型分配子 agent 的模型。",
   "- 单元标题不超过 20 个字。",
   "- 只输出 JSON 数组，不要解释、不要 Markdown 代码块标记。",
-  '数组元素结构：{"index":1,"title":"标题","goal":"目标","files":["文件"],"contract":"接口契约","acceptance":"验收标准","avoid":"禁止触碰范围"}。',
-  "- index 从 1 开始连续编号；files 是字符串数组，其余字段是字符串。",
+  '数组元素结构：{"index":1,"title":"标题","goal":"目标","files":["文件"],"contract":"接口契约","acceptance":"验收标准","avoid":"禁止触碰范围","dependsOn":[1],"shared":["共享文件"],"tier":"standard","model":"模型","effort":"思考强度"}。',
+  "- index 从 1 开始连续编号；files / dependsOn / shared 是数组，其余字段是字符串；dependsOn / shared / tier / model / effort 可省略。",
 ].join("\n");
 
 /** ser 拆解：串行工作流，按依赖顺序排成队列，不为了并行而拆。 */
@@ -171,6 +190,11 @@ const DIFF_MAX = 90_000;
 const PLAN_MAX = 30_000;
 const FILES_MAX = 100;
 const FILES_TEXT_MAX = 2_000;
+/** 拆解里 shared 字段最多保留多少条、单条最多多少字。 */
+const SHARED_MAX = 20;
+const SHARED_ITEM_MAX = 400;
+/** sharedFiles 写入状态/prompt 时的条数上限，与 store 恢复口径一致。 */
+const SHARED_FILES_MAX = 100;
 /** 单元评审最多 5 轮，避免主模型反复 CHANGES 时无限复审。 */
 export const MAX_PRL_REVIEW_ROUNDS = 5;
 /**
@@ -216,6 +240,16 @@ export function prlConsultPrompt(input: PrlConsultInput): string {
     const contract = input.unit.contract?.trim();
     if (contract) unitLines.push(`接口契约：\n${capMessageText(contract, CONTEXT_MAX)}`);
     sections.push(`【工作单元】\n${unitLines.join("\n")}`);
+  }
+
+  // plan 只制定计划，不强制注入执行阶段的共享决策/共享文件；其它阶段都带上。
+  if (input.kind !== "plan") {
+    const guide = readFieldGuide(input.fieldGuide);
+    if (guide) sections.push(`【共享决策记录】\n${guide}`);
+    const shared = normalizeReviewPaths(input.sharedFiles ?? []).slice(0, SHARED_FILES_MAX);
+    if (shared.length > 0) {
+      sections.push(`【共享文件】\n${capMessageText(shared.join("\n"), FILES_TEXT_MAX)}`);
+    }
   }
 
   if (input.kind === "review_unit") {
@@ -333,11 +367,16 @@ export function appendUncoveredNote(text: string, paths: ReadonlyArray<string>):
     "【未列入本单元但有改动的文件（仅路径）】",
     capMessageText(paths.join("\n"), 2_000),
   ].join("\n");
+  return insertBlockBeforeConclusion(text, note);
+}
+
+/** 把一段说明插到结论行之前，且不改变 parsePrlVerdict 的解析结果。 */
+function insertBlockBeforeConclusion(text: string, block: string): string {
   const before = parsePrlVerdict(text);
   const lines = text.split(/\r?\n/);
   const insertNote = (index: number): string => {
     const copy = [...lines];
-    copy.splice(index, 0, note, "");
+    copy.splice(index, 0, block, "");
     return copy.join("\n");
   };
   const unchanged = (value: string): boolean => {
@@ -357,7 +396,7 @@ export function appendUncoveredNote(text: string, paths: ReadonlyArray<string>):
   }
   let candidate = lastIndex >= 0 && isPrlConclusionLine(lines[lastIndex]!)
     ? insertNote(lastIndex)
-    : [...lines, "", note].join("\n");
+    : [...lines, "", block].join("\n");
   if (unchanged(candidate)) return candidate;
 
   // 兜底：无视围栏过滤，找最后一条明确的结论行，插到它前面。
@@ -370,11 +409,232 @@ export function appendUncoveredNote(text: string, paths: ReadonlyArray<string>):
   return text;
 }
 
+/** 去掉末尾的结论行（连同其后的空行/围栏），保留评审正文。 */
+function stripTrailingConclusion(text: string): string {
+  const lines = text.split(/\r?\n/);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const trimmed = lines[index]!.trim();
+    if (!trimmed) continue;
+    const unwrapped = stripVerdictWrappers(trimmed);
+    if (FENCE_OR_RULE.test(trimmed) || FENCE_OR_RULE.test(unwrapped)) continue;
+    if (isPrlConclusionLine(lines[index]!)) {
+      lines.splice(index);
+    }
+    break;
+  }
+  return lines.join("\n").trimEnd();
+}
+
+/**
+ * 清单外改动的强制门禁：把一条 PASS 的单元评审改写成阻塞结论
+ * `结论：CHANGES_REQUESTED`，点名清单外路径，并说明如何恢复。
+ *
+ * 只在独立工作区（isolated=true）下由 runPrimaryConsult 调用；共享工作区回退
+ * 仍然只提示、不强制。paths 为空但 options.sharedViolations 非空时，仍会生成
+ * 共享文件阻塞（allowUncovered 不能放行共享文件）。
+ */
+export function forceUncoveredChanges(
+  text: string,
+  paths: ReadonlyArray<string>,
+  options: { sharedViolations?: ReadonlyArray<string> } = {},
+): string {
+  const unique = [
+    ...new Set(
+      paths
+        .filter((item): item is string => typeof item === "string")
+        .map((item) => item.trim())
+        .filter(Boolean),
+    ),
+  ].slice(0, FILES_MAX);
+  const shared = [
+    ...new Set(
+      (options.sharedViolations ?? [])
+        .filter((item): item is string => typeof item === "string")
+        .map((item) => item.trim())
+        .filter(Boolean),
+    ),
+  ].slice(0, FILES_MAX);
+  // 清单外改动和共享文件违规都为空时才保持原文；只有共享文件违规也必须阻塞。
+  if (unique.length === 0 && shared.length === 0) return text;
+
+  const sections: string[] = [];
+  const body = stripTrailingConclusion(text).trim();
+  if (body) sections.push(body);
+
+  const blocking: string[] = [];
+  if (unique.length > 0) {
+    blocking.push(
+      "- [阻塞] 清单外改动：以下路径不在本单元文件清单内，但确实有改动：",
+      ...unique.map((path) => `  - ${path}`),
+      "请把这些路径补进 files 后复审；或由调用方显式设置 allowUncovered=true 裁定扩权。",
+    );
+  }
+  if (shared.length > 0) {
+    blocking.push(
+      `- [阻塞] 共享文件只能由主会话/集成阶段修改：${shared.join("、")}。开发单元不要直接修改共享文件/契约。`,
+    );
+  }
+  sections.push(blocking.join("\n"));
+  sections.push("结论：CHANGES_REQUESTED");
+  return sections.join("\n\n");
+}
+
 /** 把 parsePrlVerdict 的结果收敛成写入记录的结论。 */
 function prlVerdict(text: string): PrlVerdict {
   const parsed = parsePrlVerdict(text);
   if (parsed.unknown) return "unknown";
   return parsed.pass ? "pass" : "changes";
+}
+
+/** 开发子 agent 的进度标记：`[wf:prl:i/n:dev]` 或 `[wf:ser:i/n:dev]`。 */
+const PRL_DEV_TAG = /\[wf:(?:prl|ser):(\d+)\/(\d+):dev\]/g;
+
+function emptyUsage(): TokenUsage {
+  return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+}
+
+/**
+ * 汇总 prl / ser 工作流的模型成本：按子 agent description 里的
+ * `[wf:prl:i/n:dev]` / `[wf:ser:i/n:dev]` 归集每个单元的开发次数和 tokens，
+ * 按 kind="review" 的消息 usage 归集评审轮次
+ * 与输入/输出 token；rounds 作为轮次兜底（历史消息可能没有 usage）。
+ *
+ * 输出每单元一行（有 unitCount 时补零覆盖 1..unitCount）、集成评审一行和总计。
+ * 没有任何开发/评审数据时返回空 lines。数字用普通十进制，不依赖 locale。
+ */
+export function summarizePrlUsage(input: {
+  unitCount?: number;
+  rounds?: Record<string, number>;
+  subagents?: ReadonlyArray<{ description: string; tokens?: number; runs?: number }>;
+  messages?: ReadonlyArray<{
+    kind?: string;
+    unit?: { index: number; title: string };
+    integration?: boolean;
+    /** 失败/中止的评审调用：计入成本会虚增轮次，汇总时跳过。 */
+    failed?: boolean;
+    usage?: TokenUsage;
+  }>;
+}): { lines: string[]; totals: TokenUsage } {
+  interface UnitUsage {
+    devRuns: number;
+    devTokens: number;
+    reviews: number;
+    inputTokens: number;
+    outputTokens: number;
+  }
+  const units = new Map<number, UnitUsage>();
+  const ensure = (index: number): UnitUsage => {
+    let entry = units.get(index);
+    if (!entry) {
+      entry = { devRuns: 0, devTokens: 0, reviews: 0, inputTokens: 0, outputTokens: 0 };
+      units.set(index, entry);
+    }
+    return entry;
+  };
+
+  for (const subagent of input.subagents ?? []) {
+    const description = typeof subagent.description === "string" ? subagent.description : "";
+    for (const match of description.matchAll(PRL_DEV_TAG)) {
+      const index = Number(match[1]);
+      if (!Number.isInteger(index) || index < 1) continue;
+      const entry = ensure(index);
+      const runs =
+        typeof subagent.runs === "number" && Number.isInteger(subagent.runs) && subagent.runs > 0
+          ? subagent.runs
+          : 1;
+      entry.devRuns += runs;
+      if (typeof subagent.tokens === "number" && Number.isFinite(subagent.tokens)) {
+        entry.devTokens += subagent.tokens;
+      }
+    }
+  }
+
+  const totals = emptyUsage();
+  let integrationReviews = 0;
+  let integrationInput = 0;
+  let integrationOutput = 0;
+  for (const message of input.messages ?? []) {
+    if (message.kind !== "review" || message.failed === true) continue;
+    const usage = message.usage;
+    const inputSide = usage ? usage.input + usage.cacheRead + usage.cacheWrite : 0;
+    const outputSide = usage ? usage.output : 0;
+    if (usage) {
+      totals.input += usage.input;
+      totals.output += usage.output;
+      totals.cacheRead += usage.cacheRead;
+      totals.cacheWrite += usage.cacheWrite;
+    }
+    if (message.unit && message.integration !== true) {
+      const entry = ensure(message.unit.index);
+      entry.reviews += 1;
+      entry.inputTokens += inputSide;
+      entry.outputTokens += outputSide;
+    } else if (message.integration) {
+      integrationReviews += 1;
+      integrationInput += inputSide;
+      integrationOutput += outputSide;
+    }
+  }
+
+  // rounds 兜底：历史评审消息可能已被裁剪或没有 usage，仍要反映真实轮次。
+  for (const [key, value] of Object.entries(input.rounds ?? {})) {
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 1) continue;
+    const unitMatch = /^review_unit:(\d+)$/.exec(key);
+    if (unitMatch) {
+      const entry = ensure(Number(unitMatch[1]));
+      entry.reviews = Math.max(entry.reviews, value);
+    } else if (key === "review_integration") {
+      integrationReviews = Math.max(integrationReviews, value);
+    }
+  }
+
+  if (units.size === 0 && integrationReviews === 0) {
+    return { lines: [], totals: emptyUsage() };
+  }
+
+  const declared =
+    typeof input.unitCount === "number" && Number.isInteger(input.unitCount) && input.unitCount >= 1
+      ? input.unitCount
+      : 0;
+  const maxUnit = Math.max(declared, ...units.keys());
+  const indexes: number[] = [];
+  for (let index = 1; index <= maxUnit; index += 1) indexes.push(index);
+
+  const lines: string[] = [];
+  let totalDevRuns = 0;
+  let totalDevTokens = 0;
+  let totalReviews = 0;
+  let totalInput = 0;
+  let totalOutput = 0;
+  for (const index of indexes) {
+    const entry = units.get(index) ?? {
+      devRuns: 0,
+      devTokens: 0,
+      reviews: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+    };
+    totalDevRuns += entry.devRuns;
+    totalDevTokens += entry.devTokens;
+    totalReviews += entry.reviews;
+    totalInput += entry.inputTokens;
+    totalOutput += entry.outputTokens;
+    lines.push(
+      `单元 ${index}：开发 ${entry.devRuns} 次 / ${entry.devTokens} tokens；评审 ${entry.reviews} 轮，输入 ${entry.inputTokens} / 输出 ${entry.outputTokens} tokens`,
+    );
+  }
+  if (integrationReviews > 0) {
+    lines.push(
+      `集成评审：${integrationReviews} 轮，输入 ${integrationInput} / 输出 ${integrationOutput} tokens`,
+    );
+  }
+  totalReviews += integrationReviews;
+  totalInput += integrationInput;
+  totalOutput += integrationOutput;
+  lines.push(
+    `总计：开发 ${totalDevRuns} 次 / ${totalDevTokens} tokens；评审 ${totalReviews} 轮，输入 ${totalInput} / 输出 ${totalOutput} tokens`,
+  );
+  return { lines, totals };
 }
 
 function decompositionValue(value: unknown): string | undefined {
@@ -562,24 +822,101 @@ function unitFileList(value: unknown): string[] {
 }
 
 /**
+ * 解析 dependsOn：数组或 "1,2" / "单元 1" 这类字符串都接受；抽取整数、
+ * 去重排序，丢弃 <1、越界和等于自身的编号。
+ */
+function unitDependsOn(value: unknown, self: number): number[] {
+  let candidates: unknown[];
+  if (Array.isArray(value)) candidates = value;
+  else if (typeof value === "string" || typeof value === "number") candidates = [value];
+  else return [];
+  const deps = new Set<number>();
+  for (const item of candidates) {
+    if (typeof item === "number") {
+      if (Number.isInteger(item)) deps.add(item);
+      continue;
+    }
+    if (typeof item !== "string") continue;
+    for (const match of item.matchAll(/\d+/g)) {
+      deps.add(Number(match[0]));
+    }
+  }
+  return [...deps]
+    .filter((dep) => Number.isInteger(dep) && dep >= 1 && dep !== self)
+    .sort((a, b) => a - b);
+}
+
+/** 解析 shared：字符串数组或逗号/换行分隔的字符串；单条截断、最多 20 条。 */
+function unitShared(value: unknown): string[] {
+  let candidates: unknown[];
+  if (Array.isArray(value)) candidates = value;
+  else if (typeof value === "string") candidates = value.split(/[,\n，、;；]+/);
+  else return [];
+  const seen = new Set<string>();
+  const shared: string[] = [];
+  for (const item of candidates) {
+    if (typeof item !== "string") continue;
+    const text = item.trim().slice(0, SHARED_ITEM_MAX);
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    shared.push(text);
+    if (shared.length >= SHARED_MAX) break;
+  }
+  return shared;
+}
+
+/** tier/model/effort 组合成一句模型建议；全缺省时返回 undefined。 */
+function unitModelSuggestion(unit: Record<string, unknown>): string | undefined {
+  const parts: string[] = [];
+  const tier = decompositionValue(unit.tier);
+  if (tier) parts.push(`tier=${tier}`);
+  const model = decompositionValue(unit.model);
+  if (model) parts.push(`model=${model}`);
+  const effort = decompositionValue(unit.effort);
+  if (effort) parts.push(`effort=${effort}`);
+  return parts.length > 0 ? parts.join(" / ") : undefined;
+}
+
+/**
  * 从拆解 JSON 里取每个单元的文件归属。运行时在 decompose 成功后记住这份清单，
  * review_unit 没显式传 files 时用它按路径过滤 diff，避免并行单元互相污染。
  *
  * 单元编号一律按数组位置重新归一为 1..n，忽略模型自报的 index：模型可能给 0 起、
  * 跳号、重复或小数编号，直接采用会让门禁的 1..unitCount 范围失效。这样执行模型
  * 看到的格式化结果和服务端存储、门禁使用同一套编号。
+ *
+ * dependsOn / shared / tier / model / effort 是可选字段；解析成功后原样带出，
+ * 由运行时写进 workflow 状态，或由格式化函数展示给执行模型。
  */
-export function parsePrlUnitFiles(
-  text: string,
-): Array<{ index: number; title: string; files: string[] }> | undefined {
+export function parsePrlUnitFiles(text: string): Array<{
+  index: number;
+  title: string;
+  files: string[];
+  dependsOn?: number[];
+  shared?: string[];
+  tier?: string;
+  model?: string;
+  effort?: string;
+}> | undefined {
   const units = parseDecompositionUnits(text);
   if (!units) return undefined;
   return units.map((raw, position) => {
     const unit = raw as Record<string, unknown>;
+    const index = position + 1;
+    const dependsOn = unitDependsOn(unit.dependsOn, index);
+    const shared = unitShared(unit.shared);
+    const tier = decompositionValue(unit.tier);
+    const model = decompositionValue(unit.model);
+    const effort = decompositionValue(unit.effort);
     return {
-      index: position + 1,
+      index,
       title: decompositionValue(unit.title) ?? "",
       files: unitFileList(unit.files),
+      ...(dependsOn.length > 0 ? { dependsOn } : {}),
+      ...(shared.length > 0 ? { shared } : {}),
+      ...(tier ? { tier } : {}),
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
     };
   });
 }
@@ -597,6 +934,7 @@ function normalizeUnitFiles(files: string[] | undefined): string[] | undefined {
 export function formatPrlDecomposition(text: string): string {
   const units = parseDecompositionUnits(text);
   if (!units || units.length === 0) return text;
+  const unitCount = units.length;
 
   return units
     .map((raw, position) => {
@@ -604,6 +942,11 @@ export function formatPrlDecomposition(text: string): string {
       // 与服务端存储/门禁一致：按数组位置编号，忽略模型自报的 index。
       const index = position + 1;
       const title = decompositionValue(unit.title) ?? "（未命名单元）";
+      // dependsOn 按写入口径归一：只保留前向依赖（dep < index），去重排序，
+      // 丢弃自身/越界，避免展示出执行模型无法满足的顺序。
+      const dependsOn = unitDependsOn(unit.dependsOn, index).filter(
+        (dep) => dep < index && dep <= unitCount,
+      );
       const lines = [`工作单元 ${index}：${title}`];
       const fields: Array<[string, unknown]> = [
         ["目标", unit.goal],
@@ -611,7 +954,14 @@ export function formatPrlDecomposition(text: string): string {
         ["契约", unit.contract],
         ["验收", unit.acceptance],
         ["避免", unit.avoid],
-        ["依赖", unit.dependsOn],
+        [
+          "依赖",
+          dependsOn.length > 0
+            ? dependsOn.map((dep) => `单元 ${dep}`).join("、")
+            : undefined,
+        ],
+        ["共享", unit.shared],
+        ["模型建议", unitModelSuggestion(unit)],
       ];
       for (const [label, value] of fields) {
         const rendered = decompositionValue(value);
@@ -643,8 +993,15 @@ export interface PrimaryConsultDeps {
   gate?: (args: PrimaryConsultArgs) => string | undefined;
   /** 当前 prl / ser / plan 轮次的触发消息（插话不覆盖）；没有快照时回退最近一条用户请求。 */
   request: () => string | undefined;
-  /** 当前工作区 diff（stat+patch，含未跟踪文件内容）；review_unit 按文件清单过滤。 */
-  diff: (files?: string[]) => Promise<PrlDiffResult>;
+  /**
+   * 当前工作区 diff（stat+patch，含未跟踪文件内容）；review_unit 按文件清单过滤。
+   * context.unitIndex 有对应单元工作区时读该工作区，integration=true 永远读
+   * 会话工作区；旧实现只接 files 仍然兼容。
+   */
+  diff: (
+    files?: string[],
+    context?: { unitIndex?: number; integration?: boolean },
+  ) => Promise<PrlDiffResult>;
   /**
    * 开始主模型等待：在读取 diff 之前调用，覆盖 diff + 主模型调用的整段时间。
    * 返回值在结束（成功、失败或中止）时交回 endWait。
@@ -658,11 +1015,54 @@ export interface PrimaryConsultDeps {
   endWait?: (wait: PrimaryConsultWait) => void;
   /** decompose 成功后记住每个单元的文件归属，供后续 review_unit 过滤 diff。 */
   rememberUnits?: (
-    units: Array<{ index: number; title: string; files: string[] }>,
+    units: Array<{
+      index: number;
+      title: string;
+      files: string[];
+      dependsOn?: number[];
+      shared?: string[];
+      tier?: string;
+      model?: string;
+      effort?: string;
+    }>,
     token?: string,
   ) => void;
   /** review_unit 没显式传 files 时，取拆解阶段记住的该单元文件清单。 */
   filesForUnit?: (index: number) => string[] | undefined;
+  /** 拆解声明的共享文件；注入到主模型 prompt 的【共享文件】段。 */
+  sharedFiles?: () => string[];
+  /**
+   * 共享决策文件（仅 prl 工作流）：read 返回当前内容（注入 prompt），append
+   * 追加一条结构化决策。运行时把内容写回 workflow 状态并尽力镜像到数据目录。
+   */
+  fieldGuide?: {
+    read: () => string;
+    append: (entry: {
+      unitIndex?: number;
+      title?: string;
+      decision?: string;
+      files?: string[];
+      openQuestions?: string;
+    }) => { text: string; isError?: boolean; truncated?: boolean };
+  };
+  /**
+   * prl 单元独立工作区工具。只在 prl 工作流下由运行时真正执行；未注入时
+   * unit_workspace MCP 工具返回明确的 isError 文本。
+   */
+  unitWorkspace?: {
+    create: (input: { unitIndex: number; baseCommit?: string }) => Promise<{
+      text: string;
+      isError?: boolean;
+    }>;
+    remove: (input: { unitIndex: number }) => Promise<{ text: string; isError?: boolean }>;
+    merge: (input: { unitIndex: number }) => Promise<{ text: string; isError?: boolean }>;
+    diff: (input: { unitIndex: number; files?: string[] }) => Promise<{
+      text: string;
+      isError?: boolean;
+    }>;
+  };
+  /** 集成评审结束时追加的成本摘要；返回空/undefined 时不做追加。 */
+  usageReport?: () => string | undefined;
   /**
    * 服务端记录本次评审的真实轮次（从 1 开始，每次有效评审递增）。
    * 模型自报的 round 只做粗筛，真实上限以这里为准；记录和回复头部也用它。
@@ -769,6 +1169,11 @@ export interface PrimaryConsultArgs {
   issues?: string;
   /** plan：上一版开发计划，修订时原样传入。 */
   plan?: string;
+  /**
+   * review_unit：清单外改动是否已由调用方显式裁定扩权。缺省 false 时，
+   * 独立工作区里有清单外改动会把 PASS 改写为 CHANGES_REQUESTED。
+   */
+  allowUncovered?: boolean;
 }
 
 /**
@@ -780,6 +1185,12 @@ export interface PrlGateState {
   unitCount?: number;
   verdicts?: Record<string, PrlVerdict>;
   stale?: string[];
+  /** 单元 → 前置单元编号（拆解里的 dependsOn）。 */
+  unitDeps?: Record<string, number[]>;
+  /** 已创建的独立单元工作区；有工作区的单元必须先合并才能集成评审。 */
+  unitWorkspaces?: Record<string, unknown>;
+  /** 已合并回会话工作区的单元编号。 */
+  mergedUnits?: string[];
 }
 
 /** 把单元下标列表渲染成「单元 1、单元 2」；去重并保持升序。 */
@@ -823,6 +1234,20 @@ export function prlConsultGateError(
     if (index > unitCount) {
       return `单元序号 ${index} 超出拆解范围（共 ${unitCount} 个单元）；请按拆解结果评审 1 到 ${unitCount} 号单元。`;
     }
+    // dependsOn 里的前置单元必须最近一次结论全是 pass；坏数据里的越界/自身项
+    // 已在恢复和写入时裁掉，这里再兜一层范围过滤。
+    const deps = (prl.unitDeps?.[String(index)] ?? []).filter(
+      (dep) =>
+        typeof dep === "number"
+        && Number.isInteger(dep)
+        && dep >= 1
+        && dep <= unitCount
+        && dep !== index,
+    );
+    const pendingDeps = deps.filter((dep) => prl.verdicts?.[String(dep)] !== "pass");
+    if (pendingDeps.length > 0) {
+      return `单元 ${index} 依赖的前置单元尚未通过评审：${prlGateUnitList(pendingDeps)}。请先对它们调用 consult_primary（kind="review_unit"）并通过，再评审单元 ${index}。`;
+    }
     return undefined;
   }
 
@@ -838,6 +1263,16 @@ export function prlConsultGateError(
     .filter((value) => Number.isInteger(value) && value >= 1);
   if (stale.length > 0) {
     return `集成评审退回后需要先复审这些单元：${prlGateUnitList(stale)}。请对它们重新调用 consult_primary（kind="review_unit"，round+1）并通过后，再做集成评审。`;
+  }
+  // 有独立工作区的单元必须真的合并回会话工作区，否则集成评审看到的 diff 里
+  // 没有这些改动，可能对着空 diff 判 PASS。
+  const isolated = Object.keys(prl.unitWorkspaces ?? {})
+    .map((key) => Number(key))
+    .filter((value) => Number.isInteger(value) && value >= 1 && value <= unitCount);
+  const merged = new Set((prl.mergedUnits ?? []).map((value) => String(value)));
+  const unmerged = isolated.filter((value) => !merged.has(String(value)));
+  if (unmerged.length > 0) {
+    return `这些单元有独立工作区但还没有合并回会话工作区：${prlGateUnitList(unmerged)}。请先调用 unit_workspace（action="merge"）按依赖顺序合并，再做集成评审。`;
   }
   return undefined;
 }
@@ -1085,17 +1520,33 @@ export async function runPrimaryConsult(
       ...(round !== undefined ? { round } : {}),
       ...(args.issues !== undefined ? { issues: args.issues } : {}),
       ...(args.kind === "plan" && args.plan !== undefined ? { plan: args.plan } : {}),
+      ...(args.kind !== "plan" ? { fieldGuide: deps.fieldGuide?.read() } : {}),
+      ...(args.kind !== "plan"
+        ? { sharedFiles: deps.sharedFiles?.() ?? [] }
+        : {}),
     };
 
     let uncovered: string[] | undefined;
+    let isolated: boolean | undefined;
+    let sharedViolations: string[] | undefined;
     if (readDiff) {
-      const diffResult = await deps.diff(files);
+      const diffContext =
+        args.kind === "review_unit"
+          ? { unitIndex: args.unitIndex }
+          : args.kind === "review_integration"
+            ? { integration: true }
+            : undefined;
+      const diffResult = await deps.diff(files, diffContext);
       if (typeof diffResult === "string") {
         input.diff = diffResult;
       } else {
         input.diff = diffResult.text;
         if (diffResult.uncovered && diffResult.uncovered.length > 0) {
           uncovered = diffResult.uncovered;
+        }
+        isolated = diffResult.isolated;
+        if (diffResult.sharedViolations && diffResult.sharedViolations.length > 0) {
+          sharedViolations = diffResult.sharedViolations;
         }
       }
     }
@@ -1138,11 +1589,67 @@ export async function runPrimaryConsult(
 
     const usage = hasNonZeroUsage(result.usage) ? result.usage : undefined;
     // 审核结论只解析一次：记录和返回给执行模型的判定必须一致。plan 不解析判定。
-    const verdict = planKind ? undefined : prlVerdict(text);
+    let verdict = planKind ? undefined : prlVerdict(text);
     // 清单外路径直接附在本次工具结果里（而不是靠运行时侧信道配对），并插在
     // 结论行之前，避免破坏 parsePrlVerdict 的末行解析。
-    const reviewText =
-      uncovered && uncovered.length > 0 ? appendUncoveredNote(text, uncovered) : text;
+    let reviewText = text;
+    const hasUncovered = Boolean(uncovered && uncovered.length > 0);
+    const sharedBlocked =
+      args.kind === "review_unit"
+      && isolated === true
+      && Boolean(sharedViolations && sharedViolations.length > 0);
+    // 共享文件门禁优先且无条件：即使清单外改动为空、或调用方 allowUncovered=true，
+    // 独立工作区里改到共享文件也一律改判，共享文件只能由主会话/集成阶段处理。
+    if (sharedBlocked && verdict === "pass") {
+      reviewText = forceUncoveredChanges(text, uncovered ?? [], {
+        ...(sharedViolations ? { sharedViolations } : {}),
+      });
+      verdict = "changes";
+    } else if (hasUncovered) {
+      // 独立工作区里 PASS 但改到清单外文件：除非调用方显式 allowUncovered，
+      // 一律改写成阻塞结论，避免单元评审放行越界改动。共享工作区回退
+      // （isolated !== true）保持旧行为，只做提示、不强制改判定。
+      const force =
+        args.kind === "review_unit"
+        && isolated === true
+        && verdict === "pass"
+        && args.allowUncovered !== true;
+      if (force) {
+        reviewText = forceUncoveredChanges(
+          text,
+          uncovered!,
+          sharedViolations ? { sharedViolations } : {},
+        );
+        verdict = "changes";
+      } else {
+        reviewText = appendUncoveredNote(text, uncovered!);
+        const allowed =
+          args.kind === "review_unit"
+          && isolated === true
+          && verdict === "pass"
+          && args.allowUncovered === true;
+        if (allowed) {
+          const sharedNote = sharedViolations?.length
+            ? `；共享文件只能由主会话/集成阶段修改：${sharedViolations.join("、")}`
+            : "";
+          reviewText = insertBlockBeforeConclusion(
+            reviewText,
+            `【清单外改动已扩权】调用方显式设置 allowUncovered=true${sharedNote}。`,
+          );
+        } else if (sharedBlocked) {
+          reviewText = insertBlockBeforeConclusion(
+            reviewText,
+            `【共享文件】只能由主会话/集成阶段修改：${sharedViolations!.join("、")}。`,
+          );
+        }
+      }
+    } else if (sharedBlocked) {
+      // 判定本来就是 changes（或 unknown）：保留模型结论，额外点名共享文件。
+      reviewText = insertBlockBeforeConclusion(
+        reviewText,
+        `【共享文件】只能由主会话/集成阶段修改：${sharedViolations!.join("、")}。`,
+      );
+    }
     // decompose 的展示/工具结果都使用按位置归一编号后的计划，确保执行模型
     // 后续 review_unit 看到的单元序号与服务端存储、门禁完全一致。
     const planText = args.kind === "decompose" ? formatPrlDecomposition(text) : reviewText;
@@ -1207,6 +1714,12 @@ export async function runPrimaryConsult(
             : "【判定】CHANGES_REQUESTED";
       reply = `${reply}\n${verdictLine}`;
     }
+    // 成本摘要只加在集成评审的最终回复末尾；放在判定行之后，不影响结论行
+    // 解析和【判定】展示。
+    if (args.kind === "review_integration") {
+      const usageSummary = deps.usageReport?.()?.trim();
+      if (usageSummary) reply = `${reply}\n\n【成本摘要】\n${usageSummary}`;
+    }
     return { text: reply };
   } catch (error) {
     if (deps.signal.aborted) {
@@ -1241,6 +1754,7 @@ export function createPrimaryConsultServer(
     "prl / ser：用 decompose 拆解（context=执行模型整理的代码探索简报），用 review_unit 评审单个单元，用 review_integration 做集成评审。",
     "review_unit 传 unitIndex / unitTitle / contract，并把拆解结果里该单元的 files 原样传进来；服务端只读这些文件路径的 diff。多个单元都开发完时，可以在同一条消息里并行调用多次 review_unit。",
     "review_unit / review_integration 不需要传 diff，服务端会读取真实 git diff；context 用于非 git 工作区的改动摘要或额外说明。",
+    "prl：用 unit_workspace 创建/合并/清理单元独立工作区，用 field_guide 记录和读取共享决策；两者都只在 prl 工作流可用。",
     'plan：用 consult_primary(kind="plan") 制定或修订开发计划（context=代码探索简报，plan=上一版计划，issues=上一轮阻塞项）；服务端限制首稿 1 次 + 最多 5 轮修订。',
   ].join("\n");
 
@@ -1290,17 +1804,136 @@ export function createPrimaryConsultServer(
             ),
           issues: z.string().optional().describe("上一轮阻塞问题"),
           plan: z.string().optional().describe("plan：上一版开发计划（修订时原样传入）"),
+          allowUncovered: z
+            .boolean()
+            .optional()
+            .describe(
+              "review_unit：清单外改动是否已由调用方显式裁定扩权；缺省 false 时独立工作区的清单外改动会把 PASS 改为 CHANGES_REQUESTED",
+            ),
         },
         async (toolArgs) => {
           const result = await runPrimaryConsult(toolArgs, deps);
-          return {
-            content: [{ type: "text", text: result.text }],
-            ...(result.isError ? { isError: true } : {}),
-          };
+          return mcpText(result.text, result.isError);
+        },
+      ),
+      tool(
+        PRIMARY_UNIT_WORKSPACE_TOOL_NAME,
+        "prl 单元独立工作区：create 创建、remove 清理、merge 合入会话工作区、diff 读取单元改动。只在 prl 工作流可用。",
+        {
+          action: z
+            .enum(["create", "remove", "merge", "diff"])
+            .describe("create 创建；remove 删除；merge 合入会话工作区；diff 读取单元改动"),
+          unitIndex: z.number().int().min(1).describe("从 1 开始的工作单元序号"),
+          baseCommit: z
+            .string()
+            .optional()
+            .describe("create：可选的基线提交 SHA；缺省按工作流起点/当前 HEAD"),
+          files: z
+            .array(z.string().min(1))
+            .max(FILES_MAX)
+            .optional()
+            .describe("diff：该单元负责的文件清单（相对仓库根）"),
+        },
+        async (toolArgs) => {
+          const workspace = deps.unitWorkspace;
+          if (!workspace) {
+            return mcpText(
+              "unit_workspace 未接入当前运行环境（只支持 prl 工作流，且需要 git 工作区）。",
+              true,
+            );
+          }
+          try {
+            if (toolArgs.action === "create") {
+              return mcpText(...toMcp(await workspace.create({
+                unitIndex: toolArgs.unitIndex,
+                ...(toolArgs.baseCommit !== undefined
+                  ? { baseCommit: toolArgs.baseCommit }
+                  : {}),
+              })));
+            }
+            if (toolArgs.action === "remove") {
+              return mcpText(...toMcp(await workspace.remove({ unitIndex: toolArgs.unitIndex })));
+            }
+            if (toolArgs.action === "merge") {
+              return mcpText(...toMcp(await workspace.merge({ unitIndex: toolArgs.unitIndex })));
+            }
+            return mcpText(...toMcp(await workspace.diff({
+              unitIndex: toolArgs.unitIndex,
+              ...(toolArgs.files !== undefined ? { files: toolArgs.files } : {}),
+            })));
+          } catch (error) {
+            return mcpText(
+              `unit_workspace 调用失败：${error instanceof Error ? error.message : String(error)}`,
+              true,
+            );
+          }
+        },
+      ),
+      tool(
+        PRIMARY_FIELD_GUIDE_TOOL_NAME,
+        "共享决策文件（仅 prl 工作流）：read 读取当前内容，append 追加一条结构化决策（接口约定、共享文件、踩坑、未决问题）。",
+        {
+          action: z.enum(["read", "append"]).describe("read 读取；append 追加决策"),
+          unitIndex: z.number().int().min(1).optional().describe("append：相关单元序号"),
+          title: z.string().optional().describe("append：小节标题"),
+          decision: z.string().optional().describe("append：决策内容（append 时必填）"),
+          files: z
+            .array(z.string().min(1))
+            .max(FILES_MAX)
+            .optional()
+            .describe("append：受影响的共享文件"),
+          openQuestions: z.string().optional().describe("append：尚未确定的问题"),
+        },
+        async (toolArgs) => {
+          const guide = deps.fieldGuide;
+          if (!guide) {
+            return mcpText("field_guide 未接入当前运行环境（只支持 prl 工作流）。", true);
+          }
+          try {
+            if (toolArgs.action === "read") {
+              return mcpText(guide.read() || "（共享决策文件为空）");
+            }
+            const result = guide.append({
+              ...(toolArgs.unitIndex !== undefined ? { unitIndex: toolArgs.unitIndex } : {}),
+              ...(toolArgs.title !== undefined ? { title: toolArgs.title } : {}),
+              ...(toolArgs.decision !== undefined ? { decision: toolArgs.decision } : {}),
+              ...(toolArgs.files !== undefined ? { files: toolArgs.files } : {}),
+              ...(toolArgs.openQuestions !== undefined
+                ? { openQuestions: toolArgs.openQuestions }
+                : {}),
+            });
+            return mcpText(
+              result.truncated
+                ? `${result.text}\n\n（共享决策超过长度上限，较早内容已被截断或丢弃。）`
+                : result.text,
+              result.isError,
+            );
+          } catch (error) {
+            return mcpText(
+              `field_guide 调用失败：${error instanceof Error ? error.message : String(error)}`,
+              true,
+            );
+          }
         },
       ),
     ],
   });
+}
+
+/** MCP 工具结果的统一包装。 */
+function mcpText(text: string, isError?: boolean): {
+  content: Array<{ type: "text"; text: string }>;
+  isError?: true;
+} {
+  return {
+    content: [{ type: "text", text }],
+    ...(isError ? { isError: true as const } : {}),
+  };
+}
+
+/** 把运行时 deps 的 {text,isError} 结果摊平，便于 mcpText 接收。 */
+function toMcp(result: { text: string; isError?: boolean }): [string, boolean | undefined] {
+  return [result.text, result.isError];
 }
 
 /** 注入到 prl 执行模型用户消息里的协作说明。 */
@@ -1311,14 +1944,16 @@ export function prlPrimaryCollabInstruction(planner: {
   return [
     `【prl 主模型协作】主模型：${planner.providerName} / ${planner.model}`,
     "本流程用主模型参与关键节点，替换 prl skill 里对应的步骤：",
-    "1. 先只读探索代码，整理「代码现状简报」：目录结构、关键文件/符号、已有测试、约束。",
-    '2. 拆分改为调用 consult_primary（kind="decompose"，context=探索简报）；以返回结果作为唯一拆分，不要自己另拆。',
-    "3. 按拆分并行启动 dev 子 agent，仍使用 [wf:prl:i/n:dev] 进度标记；多个单元都开发完时，可以在同一条消息里并行调用 consult_primary（review_unit），不必串行等待。",
-    '4. 每个单元开发后调用 consult_primary（kind="review_unit"，传 unitIndex / unitTitle / contract / files / round / issues；files 从拆解结果里该单元的文件列表原样复制）；服务端会按这些文件读取真实 git diff，不要另开 review 子 agent。diff 只覆盖 files 里的文件；执行模型必须自己用 git status --short 核对是否新增/修改了清单外文件；服务端列出的清单外路径会附在工具结果里，执行模型应据此在下一轮把这些路径补进 files。非 git 工作区读不到 diff，此时必须在 context 里提供改动摘要。',
-    "5. 结论为 CHANGES_REQUESTED 时，用 SendMessage 让同一个 dev agent 修复，然后 round+1、issues=本次阻塞项，再复审；每个单元初始最多 5 轮，仍未 PASS 就停止并在最终报告里说明。",
-    '6. 所有单元 PASS 后，跑完整测试/类型检查/构建，再调用 consult_primary（kind="review_integration"，context=验证结果）。集成评审返回 CHANGES_REQUESTED 时，把阻塞项发回对应单元修复；受影响单元修好后，必须先对它们重新调用 consult_primary（kind="review_unit"，round+1）复审通过（服务端会为集成回修追加轮次预算），再重跑完整测试/类型检查/构建，最后对集成评审 round+1 复审（集成评审同样最多 5 轮）。最终报告里要写明这个顺序。',
-    "7. 拆解或评审失败时退回 prl skill 原流程，并在最终报告里说明。",
-    "8. 最终报告要逐条回应所有阻塞项的处理结果。",
+    "1. 先只读探索代码，整理「代码现状简报」：目录结构、关键文件/符号、已有测试、约束、单元间依赖。",
+    '2. 拆分改为调用 consult_primary（kind="decompose"，context=探索简报）；以返回结果作为唯一拆分，不要自己另拆。拆解里的 dependsOn 决定开发顺序，shared 声明共享文件/契约，tier/model/effort 是模型建议。',
+    "3. 用 unit_workspace（action=create，unitIndex=...）为每个单元创建独立工作区；按 dependsOn 顺序启动 dev 子 agent，仍使用 [wf:prl:i/n:dev] 进度标记。dev 子 agent 必须在返回的 cwd 内工作（用绝对路径或 git -C 指向该目录）；在 cwd 外编辑可能触发权限确认，不要这样做。需要基于前置单元分支时，先用 git rev-parse 把分支 tip 解析成十六进制提交 SHA，再作为 baseCommit 传入（服务端只接受 SHA）。tier/model 映射到 Agent 的 model 参数：strong→opus 级、cheap→haiku 级、standard→继承当前模型。",
+    '4. 每个单元开发后调用 consult_primary（kind="review_unit"，传 unitIndex / unitTitle / contract / files / round / issues；files 从拆解结果里该单元的文件列表原样复制）；服务端会按这些文件读取该单元工作区的真实 git diff，不要另开 review 子 agent。多个单元都开发完时，可以在同一条消息里并行调用 review_unit。diff 只覆盖 files 里的文件；执行模型必须自己用 git status --short 核对是否新增/修改了清单外文件；服务端列出的清单外路径会附在工具结果里，执行模型应据此在下一轮把这些路径补进 files。独立工作区里 PASS 但有清单外改动会被服务端改写为 CHANGES_REQUESTED：把路径补进 files 后复审，或确认是合法扩权时显式传 allowUncovered=true；共享文件只能由主会话/集成阶段修改。非 git 工作区读不到 diff，此时必须在 context 里提供改动摘要。',
+    "5. 每完成一个单元的决策用 field_guide（action=append，传 unitIndex / title / decision / files / openQuestions）记录接口约定、共享文件、踩坑和未决问题；后续单元和集成评审会读到【共享决策记录】。",
+    "6. 结论为 CHANGES_REQUESTED 时，用 SendMessage 让同一个 dev agent 修复，然后 round+1、issues=本次阻塞项，再复审；每个单元初始最多 5 轮，仍未 PASS 就停止并在最终报告里说明。",
+    '7. 所有单元 PASS 后，按依赖顺序/单元编号对每个单元调用 unit_workspace（action=merge）合入会话工作区（依赖或该单元未 PASS 时服务端会拒绝合并），然后跑完整测试/类型检查/构建，再调用 consult_primary（kind="review_integration"，context=验证结果）。集成评审 PASS 后再用 unit_workspace（action=remove）清理各单元工作区；集成退回时按第 8 步处理。',
+    '8. 集成评审返回 CHANGES_REQUESTED 时，把阻塞项发回受影响单元，在保留的单元工作区里修复（若工作区已被清理，先用 action=create 重建再应用修复）；修复后先对受影响单元重新调用 consult_primary（kind="review_unit"，round+1）复审通过（服务端会为集成回修追加轮次预算），再按 dependsOn/编号再次调用 unit_workspace（action="merge"）把受影响单元合回会话工作区，再重跑完整测试/类型检查/构建，最后对集成评审 round+1 复审（集成评审同样最多 5 轮）。集成评审读的是会话工作区，未重新 merge 的单元修复不会被看到。最终报告里要写明这个顺序。',
+    "9. 拆解或评审失败时退回 prl skill 原流程，并在最终报告里说明。",
+    "10. 最终报告要逐条回应所有阻塞项的处理结果，并附上服务端给出的成本摘要。",
   ].join("\n");
 }
 

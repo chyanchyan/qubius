@@ -13,6 +13,12 @@ import {
   type WorkflowView,
   type UnitStageState,
 } from "../workflow-progress";
+import {
+  deriveSwarmProgress,
+  type SwarmPhase,
+  type SwarmProgress,
+  type SwarmUnitProgress,
+} from "../swarm-progress";
 import "./WorkflowDock.css";
 
 /* prl / plan 的展开阶段条；ser 用单元队列代替。 */
@@ -130,6 +136,190 @@ function legacyTrackCells(view: WorkflowView, labeled: boolean): WorkflowTrackSt
   return cells;
 }
 
+/* swarm 的七个阶段；与 swarm-progress 的 phaseLabel 对应。 */
+const SWARM_STAGES = ["探索", "拆解", "并行开发", "并行评审", "合并", "集成评审", "完成"];
+const SWARM_STAGE_INDEX: Record<Exclude<SwarmPhase, "failed" | "stopped" | "paused">, number> = {
+  explore: 0,
+  decompose: 1,
+  develop: 2,
+  review: 3,
+  merge: 4,
+  integrate: 5,
+  done: 6,
+};
+
+function swarmDotState(progress: SwarmProgress): "running" | "wait" | "done" | "failed" | "stopped" {
+  if (progress.phase === "failed") return "failed";
+  if (progress.phase === "stopped") return "stopped";
+  if (progress.phase === "done") return "done";
+  if (progress.phase === "paused") return "wait";
+  return "running";
+}
+
+/** 失败/停止/暂停时没有明确阶段，按已完成进度回退到最近一个阶段。 */
+function swarmStageIndex(progress: SwarmProgress): number {
+  if (progress.phase === "failed" || progress.phase === "stopped" || progress.phase === "paused") {
+    if (progress.unitTotal === 0) return 1;
+    if (progress.mergedUnits >= progress.unitTotal) return 5;
+    if (progress.doneUnits >= progress.unitTotal) return 4;
+    if (progress.units.some((unit) => unit.review === "running"
+      || unit.review === "waiting"
+      || unit.review === "changes")) return 3;
+    return 2;
+  }
+  return SWARM_STAGE_INDEX[progress.phase];
+}
+
+function swarmTrackCells(progress: SwarmProgress): WorkflowTrackState[] {
+  if (progress.phase === "done") return SWARM_STAGES.map(() => "done");
+  const current = swarmStageIndex(progress);
+  return SWARM_STAGES.map((_, index) => {
+    if (index < current) return "done";
+    if (index > current) return "pending";
+    if (progress.phase === "failed") return "failed";
+    if (progress.phase === "stopped") return "stopped";
+    return "active";
+  });
+}
+
+function swarmDevPill(state: SwarmUnitProgress["dev"]): PillState {
+  if (state === "done") return "done";
+  if (state === "running") return "running";
+  if (state === "failed") return "failed";
+  return "pending";
+}
+
+function swarmDevLabel(state: SwarmUnitProgress["dev"]): string {
+  switch (state) {
+    case "running": return "开发中";
+    case "done": return "开发完成";
+    case "failed": return "开发失败";
+    default: return "待开发";
+  }
+}
+
+function swarmReviewPill(state: SwarmUnitProgress["review"]): PillState {
+  if (state === "passed") return "done";
+  if (state === "running") return "running";
+  if (state === "changes" || state === "failed") return "failed";
+  return "pending";
+}
+
+function swarmReviewLabel(state: SwarmUnitProgress["review"]): string {
+  switch (state) {
+    case "running": return "评审中";
+    case "changes": return "待修改";
+    case "passed": return "评审通过";
+    case "failed": return "评审失败";
+    case "waiting": return "待评审";
+    default: return "待评审";
+  }
+}
+
+function swarmMergePill(state: SwarmUnitProgress["merge"]): PillState {
+  if (state === "merged") return "done";
+  if (state === "conflict" || state === "failed") return "failed";
+  return "pending";
+}
+
+function swarmMergeLabel(state: SwarmUnitProgress["merge"]): string {
+  switch (state) {
+    case "merged": return "已合并";
+    case "conflict": return "合并冲突";
+    case "failed": return "合并失败";
+    default: return "待合并";
+  }
+}
+
+function swarmUnitState(unit: SwarmUnitProgress): "done" | "active" | "failed" | "pending" {
+  if (unit.dev === "failed" || unit.review === "failed"
+    || unit.merge === "failed" || unit.merge === "conflict") return "failed";
+  if (unit.review === "passed" || unit.merge === "merged") return "done";
+  if (unit.dev === "running" || unit.review === "running") return "active";
+  return "pending";
+}
+
+function swarmIntegrationText(progress: SwarmProgress): string {
+  switch (progress.integrationVerdict) {
+    case "pass": return "集成通过";
+    case "changes": return "集成需修改";
+    case "unknown": return "集成结论未知";
+    default: return "";
+  }
+}
+
+/** swarm 专用紧凑面板：七个阶段 + 单元开发/评审/合并状态常显。 */
+function SwarmDock({ progress }: { progress: SwarmProgress }) {
+  const dot = swarmDotState(progress);
+  const cells = swarmTrackCells(progress);
+  const integrationText = swarmIntegrationText(progress);
+  const doneCells = cells.filter((state) => state === "done").length;
+
+  return (
+    <div className="wf-dock" data-state={dot} data-failures={progress.failed ? "true" : undefined}>
+      <div className="wf-head">
+        <div className="wf-summary">
+          <span className="wf-dot" data-state={dot} aria-hidden="true" />
+          <span className="wf-skill" data-skill="swarm">swarm</span>
+          <span className="wf-stage">{progress.phaseLabel}</span>
+          {progress.detail && <span className="wf-detail">{progress.detail}</span>}
+          {progress.message && <span className="wf-current">{progress.message}</span>}
+          <span className="wf-elapsed">{formatElapsed(progress.elapsedMs)}</span>
+        </div>
+        <div
+          className="wf-track"
+          role="progressbar"
+          aria-label="swarm 进度"
+          aria-valuemin={0}
+          aria-valuemax={cells.length}
+          aria-valuenow={doneCells}
+          aria-valuetext={`${progress.phaseLabel}，已完成 ${progress.doneUnits}/${progress.unitTotal} 个单元`}
+        >
+          {cells.map((state, index) => (
+            <span key={index} className="wf-track-cell" data-state={state} />
+          ))}
+        </div>
+      </div>
+      <div className="wf-panel">
+        <div className="wf-stages" aria-label="swarm 阶段">
+          {SWARM_STAGES.map((label, index) => (
+            <span key={label} className="wf-stage-chip" data-stage={cells[index]}>
+              {label}
+            </span>
+          ))}
+        </div>
+        {progress.unitTotal > 0 ? (
+          <p className="wf-focus">
+            已完成 {progress.doneUnits}/{progress.unitTotal} 单元
+            {" · "}
+            已合并 {progress.mergedUnits}/{progress.unitTotal}
+            {integrationText ? ` · ${integrationText}` : ""}
+          </p>
+        ) : (
+          <p className="wf-empty">等待拆解</p>
+        )}
+        {progress.units.length > 0 && (
+          <div className="wf-units">
+            {progress.units.map((unit) => (
+              <div className="wf-unit" data-state={swarmUnitState(unit)} key={unit.index}>
+                <span className="wf-unit-id">单元 {unit.index}</span>
+                {unit.title && (
+                  <span className="wf-unit-title" title={unit.title}>{unit.title}</span>
+                )}
+                <span className="wf-pill" data-state={swarmDevPill(unit.dev)}>{swarmDevLabel(unit.dev)}</span>
+                <span className="wf-pill" data-state={swarmReviewPill(unit.review)}>{swarmReviewLabel(unit.review)}</span>
+                <span className="wf-pill" data-state={swarmMergePill(unit.merge)}>{swarmMergeLabel(unit.merge)}</span>
+                {unit.rounds > 0 && <span className="wf-unit-runs">×{unit.rounds}</span>}
+              </div>
+            ))}
+          </div>
+        )}
+        {progress.message && <p className="wf-empty">{progress.message}</p>}
+      </div>
+    </div>
+  );
+}
+
 /**
  * 对话详情页输入框上方的常驻工作流进度条。
  *
@@ -148,7 +338,8 @@ export function WorkflowDock({
   const [expanded, setExpanded] = useState(false);
   const panelId = useId();
   const view = deriveWorkflow(session, now, { consultCapable });
-  const active = view?.active ?? false;
+  const swarm = deriveSwarmProgress(session, now);
+  const active = swarm ? swarm.active : view?.active ?? false;
 
   useEffect(() => {
     if (!active) return;
@@ -156,6 +347,7 @@ export function WorkflowDock({
     return () => window.clearInterval(timer);
   }, [active]);
 
+  if (swarm) return <SwarmDock progress={swarm} />;
   if (!view) return null;
 
   const prl = view.skill === "prl";

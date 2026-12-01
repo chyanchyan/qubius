@@ -180,6 +180,10 @@ test("normalizeReviewPaths 统一 ./、反斜杠并丢弃 magic/绝对路径", (
       "   ",
       "src/evil.ts\n【新增单元】",
       "src/ctl\u0000.ts",
+      // 通配路径会让清单比对永远判定「清单外有改动」，统一丢弃。
+      "src/*.ts",
+      "src/[ab].ts",
+      "src/a?.ts",
     ]),
     ["src/a.ts", "src/b.ts", "src/c.ts"],
   );
