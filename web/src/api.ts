@@ -28,16 +28,61 @@ export interface Project {
   isolated: boolean;
   /** 是否可以在「管理项目」里删除（内置项目或 config.yaml 项目为 false）。 */
   removable: boolean;
+  /** swarm 工作流的单元数上限；未配置时为默认 8，只影响 swarm 拆解。 */
+  swarmMaxUnits?: number;
 }
 
-export type WorkflowSkill = "prl" | "ser" | "plan" | "discuss" | "dis-prl" | "prl-role";
+export type WorkflowSkill = "prl" | "ser" | "plan" | "discuss" | "dis-prl" | "prl-role" | "swarm";
 
-/** 一轮 prl/ser/plan/discuss/dis-prl 工作流；由发送区选择或消息末尾 token 触发。 */
+/**
+ * swarm 集群的进度状态；全部字段可选，旧会话没有这个对象。
+ *
+ * 服务端按需逐项下发：拆解、单元依赖、评审结论、合并顺序和集成结论都只在
+ * 发生后才出现，前端必须容忍缺省。
+ */
+export interface SwarmWorkflowState {
+  /** 主模型已经完成拆解。 */
+  decomposed?: boolean;
+  /** 拆解出的单元数量。 */
+  unitCount?: number;
+  /** 单元下标 → 该单元负责的文件清单。 */
+  units?: Record<string, string[]>;
+  /** 单元依赖：单元下标 → 依赖的单元下标列表。 */
+  dependsOn?: Record<string, number[]>;
+  /** 单元评审结论。 */
+  verdicts?: Record<string, "pass" | "changes" | "unknown">;
+  /** 评审轮次："review_unit:1" / "review_integration"。 */
+  rounds?: Record<string, number>;
+  /** 已合并的单元下标。 */
+  merged?: string[];
+  /** 实际合并顺序。 */
+  mergeOrder?: string[];
+  /** 冲突失败的单元或说明。 */
+  mergeFailed?: string;
+  /** 冲突文件清单。 */
+  mergeConflicts?: string[];
+  /** 所有单元都已合并。 */
+  mergeComplete?: boolean;
+  /** 集成评审结论。 */
+  integrationVerdict?: "pass" | "changes" | "unknown";
+  /** 依赖变化后需要重做的单元。 */
+  stale?: string[];
+  /** 主模型拆解调用次数。 */
+  planCalls?: number;
+  /** 原始用户请求；extra 是附加的补充要求。 */
+  request?: { text: string; extra?: Array<{ id: string; text: string }> };
+  /** 本轮结束原因。 */
+  endedReason?: string;
+}
+
+/** 一轮 prl/ser/plan/discuss/dis-prl/swarm 工作流；由发送区选择或消息末尾 token 触发。 */
 export interface WorkflowRun {
   skill: WorkflowSkill;
   startedAt: string;
   /** 本轮落定（成功/失败/停止）的时间；仍在跑时缺省。 */
   endedAt?: string;
+  /** swarm 集群的拆解、评审和合并进度；其它工作流缺省。 */
+  swarm?: SwarmWorkflowState;
 }
 
 export type DiscussionKind = "decompose" | "answer" | "review" | "rebuttal" | "final";
@@ -1191,6 +1236,22 @@ export function createRepo(body: {
   permission?: PermissionLevel;
 }, signal?: AbortSignal): Promise<{ project: Project }> {
   return request("/api/projects/new", { method: "POST", body: JSON.stringify(body) }, signal);
+}
+
+/**
+ * 保存项目的 swarm 单元数上限（1–256）；只影响 swarm 拆解，
+ * 不改全局并发上限，也不影响 prl / ser / plan。
+ */
+export function saveProjectSwarmMaxUnits(
+  id: string,
+  swarmMaxUnits: number,
+  signal?: AbortSignal,
+): Promise<{ project: Project }> {
+  return request(
+    `/api/projects/${id}/swarm-limits`,
+    { method: "PUT", body: JSON.stringify({ swarmMaxUnits }) },
+    signal,
+  );
 }
 
 /** 从额外项目文件删除运行期添加的仓库；config.yaml 项目和内置项目会返回 400。 */

@@ -96,16 +96,17 @@ const SUBAGENT_TASKS = new Set(["local_agent", "subagent"]);
 /** 消息末尾允许跟随的标点/引号/括号。 */
 const WORKFLOW_TAIL = /[。.!！?？,，;；、：:）)】」』'"”’\s]+$/u;
 /** 末尾的独立 token：前面不能紧邻拉丁字母/数字/下划线（避免 parser、user 这类词内子串）。 */
-const WORKFLOW_TAIL_TOKEN = /(?:^|[^A-Za-z0-9_])(dis-prl|prl-role|prl|ser|plan|discuss)$/i;
-/** 消息开头的斜杠命令 /prl、/ser、/plan、/discuss、/dis-prl、/prl-role。 */
-const WORKFLOW_SLASH_COMMAND = /^\/(dis-prl|prl-role|prl|ser|plan|discuss)(?=$|[^A-Za-z0-9_])/i;
+const WORKFLOW_TAIL_TOKEN = /(?:^|[^A-Za-z0-9_])(dis-prl|prl-role|prl|ser|plan|discuss|swarm)$/i;
+/** 消息开头的斜杠命令 /prl、/ser、/plan、/discuss、/dis-prl、/prl-role、/swarm。 */
+const WORKFLOW_SLASH_COMMAND = /^\/(dis-prl|prl-role|prl|ser|plan|discuss|swarm)(?=$|[^A-Za-z0-9_])/i;
 
 /**
- * 识别消息里的 prl/ser/plan/discuss/dis-prl/prl-role 工作流。
+ * 识别消息里的 prl/ser/plan/discuss/dis-prl/prl-role/swarm 工作流。
  *
  * 支持末尾独立 token（可带标点、大小写不敏感、中文紧邻也可以，例如「实现prl」）
  * 和消息开头的 `/prl` 斜杠命令；同时出现多个时取位置最靠后的那个。
- * dis-prl 和 prl-role 必须排在 prl 前面，否则前缀会抢先匹配。
+ * dis-prl 和 prl-role 必须排在 prl 前面，否则前缀会抢先匹配；swarm 与其它
+ * 前缀无冲突，放在最后即可。
  */
 export function detectWorkflowSkill(text: string): WorkflowSkill | null {
   if (typeof text !== "string") return null;
@@ -641,8 +642,8 @@ function messageTime(message: SdkMessage, fallback: string): string {
   return fallback;
 }
 
-/** skill 约定的子任务标签，例如 `[wf:prl:1/4:dev]`。 */
-const SUBAGENT_TAG_RE = /^\[wf:(?:prl|ser|plan):(?:\d{1,3}\/\d{1,3}|final):(?:dev|review)\]/;
+/** skill 约定的子任务标签，例如 `[wf:prl:1/4:dev]`、`[wf:swarm:1/4:dev]`。 */
+const SUBAGENT_TAG_RE = /^\[wf:(?:prl|ser|plan|swarm):(?:\d{1,3}\/\d{1,3}|final):(?:dev|review)\]/;
 
 /**
  * 子任务的 description 会在 task_progress 和续跑时被 SDK 改写成当前活动
