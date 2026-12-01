@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  MAX_WATCH_SESSIONS,
   activeWatchCount,
   defaultWatchSessionIds,
   isWatchInBoard,
@@ -8,12 +9,13 @@ import {
   toggleWatchAction,
   watchCanEditTargets,
   watchReadyCount,
+  watchTargetSessionIds,
   watchTitle,
 } from "./batch-watch";
 import type { BatchWatch } from "./api-batch-watch";
 import type { Session } from "./api";
 
-function makeSession(id: string, phase: Session["phase"]): Session {
+function makeSession(id: string, phase: Session["phase"], extra: Partial<Session> = {}): Session {
   return {
     id,
     projectId: "p1",
@@ -33,6 +35,7 @@ function makeSession(id: string, phase: Session["phase"]): Session {
     subagents: [],
     createdAt: "2026-01-01T00:00:00.000Z",
     updatedAt: "2026-01-01T00:00:00.000Z",
+    ...extra,
   };
 }
 
@@ -130,14 +133,38 @@ test("summarizeActions 输出简洁可读的动作摘要", () => {
   );
 });
 
-test("defaultWatchSessionIds 只预选活跃会话，activeWatchCount 统计进行中任务", () => {
+test("defaultWatchSessionIds 预选活跃会话和已完成但有改动的会话", () => {
+  const dirtyBranch = "qubius/dirty";
   const ids = defaultWatchSessionIds([
     makeSession("s1", "running"),
     makeSession("s2", "completed"),
     makeSession("s3", "queued"),
     makeSession("s4", "needs_input"),
-  ]);
-  assert.deepEqual(ids, ["s1", "s3", "s4"]);
+    makeSession("s5", "completed", { branch: dirtyBranch }),
+    makeSession("s6", "failed", { branch: dirtyBranch }),
+    makeSession("s7", "stopped", { branch: dirtyBranch }),
+    makeSession("s8", "completed", { branch: "qubius/clean" }),
+  ], new Set([dirtyBranch]));
+  // 已完成且橙灯的会话也要预选；失败/停止的橙灯会话会让任务暂停，仍然跳过。
+  assert.deepEqual(ids, ["s1", "s3", "s4", "s5"]);
+
+  // 没有改动信息时退回只选活跃会话（生产路径传空 Set，与省略参数等价）。
+  assert.deepEqual(
+    defaultWatchSessionIds([
+      makeSession("s1", "running"),
+      makeSession("s5", "completed", { branch: dirtyBranch }),
+    ], new Set()),
+    ["s1"],
+  );
+
+  // 配置中（setup）的会话同样不预选，避免任务创建后立即暂停。
+  assert.deepEqual(
+    defaultWatchSessionIds([
+      makeSession("s1", "setup", { branch: dirtyBranch }),
+      makeSession("s2", "completed", { branch: dirtyBranch }),
+    ], new Set([dirtyBranch])),
+    ["s2"],
+  );
 
   const watches = [
     { status: "waiting" },
@@ -147,4 +174,34 @@ test("defaultWatchSessionIds 只预选活跃会话，activeWatchCount 统计进�
     { status: "cancelled" },
   ] as unknown as BatchWatch[];
   assert.equal(activeWatchCount(watches), 3);
+});
+
+test("defaultWatchSessionIds 排除已在活跃监听任务里的会话", () => {
+  const dirty = "qubius/dirty";
+  const watches = [
+    makeWatch({ id: "w1", status: "waiting" }),
+    makeWatch({ id: "w2", status: "reviewing" }),
+    makeWatch({ id: "w3", status: "cancelled" }),
+  ];
+  const excluded = watchTargetSessionIds(watches);
+  // 等待中/审核中的任务都占着会话；已取消的任务不再占用。
+  assert.deepEqual([...excluded].sort(), ["s1", "s2"]);
+
+  const ids = defaultWatchSessionIds([
+    makeSession("s1", "running"),
+    makeSession("s2", "completed", { branch: dirty }),
+    makeSession("s3", "completed", { branch: dirty }),
+  ], new Set([dirty]), excluded);
+  assert.deepEqual(ids, ["s3"]);
+});
+
+test("defaultWatchSessionIds 活跃会话优先并截断到服务端上限", () => {
+  const sessions = Array.from(
+    { length: MAX_WATCH_SESSIONS + 5 },
+    (_, index) => makeSession(`c${index}`, "completed", { branch: "qubius/dirty" }),
+  );
+  sessions.push(makeSession("active", "running"));
+  const ids = defaultWatchSessionIds(sessions, new Set(["qubius/dirty"]));
+  assert.equal(ids.length, MAX_WATCH_SESSIONS);
+  assert.equal(ids[0], "active", "运行中的会话优先保留");
 });

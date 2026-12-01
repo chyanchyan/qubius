@@ -59,11 +59,55 @@ export function toggleWatchAction(
   return next;
 }
 
-/** 默认预选：优先选当前项目下运行中/排队/等待确认的会话；都没有时返回空集合。 */
-export function defaultWatchSessionIds(sessions: readonly Session[]): string[] {
-  return sessions
-    .filter((item) => item.phase === "running" || item.phase === "queued" || item.phase === "needs_input")
-    .map((item) => item.id);
+/** 仍在进行的监听任务状态；这些任务里的会话不再重复预选。 */
+const ACTIVE_WATCH_STATUSES: ReadonlySet<BatchWatchStatus> = new Set([
+  "waiting",
+  "paused",
+  "launching",
+  "reviewing",
+]);
+
+/** 已经包含在活跃监听任务里的会话 id；新建监听时排除，避免重复监听。 */
+export function watchTargetSessionIds(
+  watches: readonly BatchWatch[] | null | undefined,
+): Set<string> {
+  const ids = new Set<string>();
+  for (const watch of watches ?? []) {
+    if (!ACTIVE_WATCH_STATUSES.has(watch.status)) continue;
+    for (const target of watch.targetViews) ids.add(target.sessionId);
+  }
+  return ids;
+}
+
+/**
+ * 默认预选：
+ * - 运行中 / 排队 / 等待确认的会话：还没结束，监听它们完成后再整合。
+ * - 已完成但工作区还有未提交改动的会话（橙灯）：本轮不会再运行，
+ *   但改动需要整合会话来提交 / 合入，否则归档或继续时会丢掉。
+ *
+ * 失败、停止、配置中的会话即使有未提交改动也不预选：它们会让监听任务
+ * 直接暂停，需要用户先处理。已在活跃监听任务里的会话也跳过，避免重复监听。
+ * 活跃会话优先保留，结果按 MAX_WATCH_SESSIONS 截断，和服务端上限一致。
+ */
+export function defaultWatchSessionIds(
+  sessions: readonly Session[],
+  dirtyBranches: ReadonlySet<string> = new Set(),
+  exclude: ReadonlySet<string> = new Set(),
+): string[] {
+  const active: string[] = [];
+  const completed: string[] = [];
+  for (const item of sessions) {
+    if (exclude.has(item.id)) continue;
+    if (item.phase === "running" || item.phase === "queued" || item.phase === "needs_input") {
+      active.push(item.id);
+    } else if (
+      item.phase === "completed"
+      && Boolean(item.branch && dirtyBranches.has(item.branch))
+    ) {
+      completed.push(item.id);
+    }
+  }
+  return [...active, ...completed].slice(0, MAX_WATCH_SESSIONS);
 }
 
 /** 统计仍在活跃（监听/暂停/审核中）的任务数，用于入口按钮徽章。 */

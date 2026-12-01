@@ -2211,8 +2211,13 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
 
   /* 打开面板时先取一次最新状态，不必等第一个轮询周期。 */
   useEffect(() => {
-    if (showBatchWatch) void refreshWatches();
-  }, [showBatchWatch, refreshWatches]);
+    if (showBatchWatch) {
+      // 面板的默认预选依赖最新橙灯状态；打开时主动刷新一次，不必等 20 秒轮询，
+      // 避免刚完成的会话因为 merge-status 还是旧值而漏选。
+      void refreshWatches();
+      void refreshMerge();
+    }
+  }, [showBatchWatch, refreshWatches, refreshMerge]);
 
   /* Composer 是 memo 组件：回调引用必须稳定，否则列表/会话更新会连带重渲染输入框。 */
   const onCreate = useCallback(async (event: FormEvent) => {
@@ -2833,6 +2838,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         <BatchWatchPanel
           projectId={projectId}
           sessions={sessions}
+          dirtyBranches={dirtyBranches}
           providers={settings?.providers?.filter((item) => !isTextOnlyProviderKind(item.kind)) ?? []}
           defaultProviderId={providerId}
           defaultModel={model}
