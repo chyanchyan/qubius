@@ -627,9 +627,15 @@ export function DeployPage() {
   const [tokenError, setTokenError] = useState("");
   async function onRevealToken() {
     setTokenError("");
+    setRevealedToken("");
     try {
       const result = await getConfigToken();
-      setRevealedToken(result.token);
+      if (result.token) {
+        setRevealedToken(result.token);
+        return;
+      }
+      // 远程访问（含局域网/公网入口）只返回来源，不返回明文令牌。
+      setTokenError("远程访问不显示令牌明文；请在本机打开部署页，或查看令牌文件。");
     } catch (reason) {
       setTokenError(readableError(reason, "读取访问令牌失败"));
     }
@@ -934,6 +940,12 @@ export function DeployPage() {
     setFormError("");
     try {
       const result = await resetAuthTokenApi();
+      // 远程访问只返回来源，不返回明文令牌；此时无法自动登录，提示到本机查看。
+      if (!result.token) {
+        setFormError(result.note || "令牌已重置；远程访问不显示明文令牌，请在本机打开部署页查看。");
+        update({ authMode: "custom", authToken: "", authTokenSet: true });
+        return;
+      }
       // 先更新浏览器令牌，避免重置后页面自己的请求收到 401；等待 Cookie 写入
       // 完成（或失败）再继续，别让后续刷新/请求抢在登录请求之前。
       const cookieWritten = await writeApiToken(result.token);

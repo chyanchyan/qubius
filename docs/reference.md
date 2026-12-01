@@ -41,7 +41,7 @@ cat .qubius/data/auth-token
 curl -H "X-Qubius-Token: $(cat .qubius/data/auth-token)" http://127.0.0.1:8787/api/settings
 ```
 
-浏览器页面遇到 401 会弹出「需要访问令牌」输入框，并显示令牌文件路径；保存后写入 `localStorage` 和同源 cookie。登录后到 `/deploy` 的「当前环境」点「显示当前访问令牌」，或在「设置 → 访问令牌」里修改/清除。`GET /api/config/token` 只在令牌启用时可调用（调用方本身已通过令牌校验），返回当前令牌、来源和文件路径；`/api/health` 始终免令牌，只返回 `authRequired` 和 `authTokenFile`（路径，不含令牌）。lan-proxy 会剥离 `Authorization`，所以浏览器请求用 `X-Qubius-Token` 或 cookie，不用 Bearer。
+浏览器页面遇到 401 会弹出「需要访问令牌」输入框，并显示令牌文件路径；保存后由服务端写入 HttpOnly Cookie（不再写 `localStorage`），页面脚本读不到令牌。登录后到 `/deploy` 的「当前环境」点「显示当前访问令牌」，或在「设置 → 访问令牌」里修改/清除。`GET /api/config/token` 只在令牌启用时可调用（调用方本身已通过令牌校验）：仅本机直连（回环且没有任何转发头）返回明文令牌、来源和文件路径；局域网/公网/代理访问只返回 `{ source, file?, tokenHidden: true }`，不返回明文。`/api/health` 始终免令牌，只返回 `authRequired` 和 `authTokenFile`（路径，不含令牌）。lan-proxy 会剥离 `Authorization`，所以浏览器请求用 `X-Qubius-Token` 或 cookie，不用 Bearer。
 
 ### 模型接口与设置
 
@@ -230,13 +230,13 @@ agent 用 Bash 的 `run_in_background` 启动下载、安装等耗时命令后�
 - `GET /api/sessions/<id>/subagents/<taskId>`：子任务的 sidechain transcript，返回 `entries`（提示、正文、思考、工具调用与结果）和 `truncated`；记录不存在时 404。
 - `POST /api/projects`：body `{ id, name, path, permission? }`，加入本机的 git 仓库（`path` 为相对路径时按配置目录解析）；目录不存在时自动创建并初始化 git 仓库，立即生效并写入额外项目文件，不需要重启。
 - `POST /api/projects/new`：body `{ name, parent, permission? }`，在母目录 `parent` 下新建 `<parent>/<name>` 目录，`git init -b main` 并提交空初始提交后加入项目列表；母目录不存在、目标目录已存在或项目 id 冲突时返回 4xx。
-- `GET /api/deploy`：部署表单、实际配置文件/env 路径，以及 `current`（当前生效的 `dataDir`、`allowedHosts`、令牌来源/文件、归档、终端开关、局域网入口状态）。`legacyConfigs` 列出检测到的旧版默认配置目录（Windows `%APPDATA%` 下的 `qubius`/`qoder`/`remote-coder`，Linux/macOS `~/.config` 下的同名目录），`legacyConfigsIgnored` 是用户选择忽略的路径。表单里的 `lanAuthPassword` 永远为空，只用 `lanAuthPasswordSet` 表示已设置。`POST /api/deploy/apply` 成功时返回 `{jobId, oneTime}`：`oneTime.lan` 含局域网用户名、密码和访问地址，`oneTime.authToken` 是部署后生效的令牌，只在这次响应里出现一次。
+- `GET /api/deploy`：部署表单、实际配置文件/env 路径，以及 `current`（当前生效的 `dataDir`、`allowedHosts`、令牌来源/文件、归档、终端开关、局域网入口状态）。`legacyConfigs` 列出检测到的旧版默认配置目录（Windows `%APPDATA%` 下的 `qubius`/`qoder`/`remote-coder`，Linux/macOS `~/.config` 下的同名目录），`legacyConfigsIgnored` 是用户选择忽略的路径。表单里的 `lanAuthPassword` 永远为空，只用 `lanAuthPasswordSet` 表示已设置。`POST /api/deploy/apply` 成功时返回 `{jobId, oneTime}`：`oneTime.lan` 含局域网用户名、密码和访问地址，`oneTime.authToken` 是部署后生效的令牌，只在这次响应里出现一次。远程访问（含 `QUBIUS_ADMIN_API=1`）时不返回 `oneTime.authToken`，改用 `tokenHidden: true` 标记，避免同源脚本借部署响应拿到长期令牌。
 - `POST /api/deploy/legacy-migrate`：body `{ path, confirm: true }`，把旧配置目录里的 `config.yaml`、`config-secondary.yaml`、`env`、`projects.yaml`、`lan-proxy.credentials`、`secondary.sh`、`run.sh` 复制到当前配置目录，逐文件校验后删除旧文件；`config.yaml`/`projects.yaml` 里的相对路径改写为绝对路径，env 里的 `QUBIUS_CONFIG_DIR`/`QUBIUS_ENV` 指向新目录，早期的 `QODER_*`/`REMOTE_CODER_*` 变量名统一成 `QUBIUS_*`。目标目录已有内容不同的同名文件时返回 409；目录必须来自扫描结果，任意路径返回 404。
 - `POST /api/deploy/legacy-ignore`：body `{ path, ignored? }`，忽略（`ignored` 不为 false）或重新显示某个旧配置目录的迁移提示，记录在 `<configDir>/.legacy-config-ignored.json`。
 - `POST /api/deploy/update`：不需要 body。按当前已保存的 env/配置重新部署，只在本次任务强制构建前拉取最新代码（依次尝试 github 远端、配置的 GitHub 仓库、`origin`），不会把强制开关写回 env。成功返回 `{jobId, oneTime?}`，busy/residual 与 `apply` 相同的结构化 409；还没有部署配置时返回 400。
 - `POST /api/deploy/github-repo`：body `{ repo }`，把 GitHub 镜像地址（`owner/repo` 或完整 GitHub URL，空串表示自动识别）写入实际生效的 env 文件，只改这一个键，不重启服务；保存后版本对照立即使用新值。返回 `{ ok, repo }`（归一化后的 `owner/repo` 或空串）；格式不正确返回 400，部署任务运行中返回 409。
 - `POST /api/deploy/lan-credentials/reset`：body `{ user? }`，立即生成新密码并写 `<configDir>/lan-proxy.credentials`；如果当前实例的局域网入口在运行，响应发出后会自动重启它（systemd unit 或 pidfile 进程）。返回 `{ ok, lan: { user, password, urls, restart: "scheduled"|"none", restartMethod, restartNote } }`，`restartNote` 会说明是否已重启、是否需要重新登录。
-- `POST /api/deploy/auth-token/reset`：立即生成 64 位十六进制令牌并切换到运行中的服务端；旧令牌保留 60 秒宽限，避免在途请求 401。新令牌持久化到 env（`QUBIUS_AUTH=1`、`QUBIUS_AUTH_TOKEN`），当前来源是 auth-token 文件或 config.yaml 时同步更新；返回 `{ ok, token, source, file?, restartNeeded: false, note }`，`note` 明确写“无需重启”。
+- `POST /api/deploy/auth-token/reset`：立即生成 64 位十六进制令牌并切换到运行中的服务端；旧令牌保留 60 秒宽限，避免在途请求 401。新令牌持久化到 env（`QUBIUS_AUTH=1`、`QUBIUS_AUTH_TOKEN`），当前来源是 auth-token 文件或 config.yaml 时同步更新；本机直连返回 `{ ok, token, source, file?, restartNeeded: false, note }`，`note` 明确写“无需重启”。远程访问同样执行重置，但只返回 `{ ok, source, file?, restartNeeded, tokenHidden: true, note }`，不返回明文令牌。
 - `GET /api/config/token`：当前访问令牌，未启用时 404；启用时调用方本身已通过令牌校验。`GET /api/health` 额外返回 `authRequired` 和 `authTokenFile`（只含路径）。
 - `POST /api/settings/test`：测试接口配置；`POST /api/settings/balance`：查询一套已保存配置的剩余余额（目前支持 DeepSeek；Gemini 等没有余额接口时返回 `supported: false` 和说明）；`GET /api/usage`：用量与成本。
 
@@ -284,6 +284,9 @@ agent 用 Bash 的 `run_in_background` 启动下载、安装等耗时命令后�
 - 每轮失败写入 `lastError`，下次运行时间照常后推，避免每 30 秒重试。「立即运行」只在启用时可用，运行中不能重复触发。
 - 项目或接口配置被删除后，任务在下一次运行时记录错误，需要到页面停用或删除。
 - 接口：`GET|POST /api/projects/<id>/schedules`，`PATCH|DELETE /api/projects/<id>/schedules/<sid>`，`POST .../<sid>/run`。
+- Webhook 触发：开启后生成只属于这条任务的 URL（`POST /api/hooks/schedules/<token>`，token 为 32 字节随机值），外部服务每次 POST 触发一次运行。同一日程可用 `Idempotency-Key` / `X-GitHub-Delivery` 头（没有时用请求体哈希）去重 24 小时；每个 token 每分钟最多 60 次，请求体上限 256 KiB。无效 token 只按来源 IP 限速，不影响正常登录/API 的失败限速。
+- Webhook token 在 URL 路径里，反向代理、网关和负载均衡的访问日志可能原样记录：请不要对 `/api/hooks/schedules/` 记录原始路径（关闭 access log 或对路径脱敏）。token 会写进 `schedules.json`，轮换后旧 URL 立即失效。
+- 「把请求体附在 prompt 后面」会把外部 JSON 截断到 8 KiB 附在任务 prompt 后，并标注为不可信输入。这只是提示而非隔离：外部事件来源不完全可信时（例如第三方 Issue/PR 正文），请限制任务所在项目的权限，不要使用 `bypassPermissions`，避免 agent 被诱导执行越权操作。
 
 项目页的「监听整合」（也支持先点「选择」勾选多个会话再点「监听整合」）用于多会话并行开发后的脚本化等待与统一收尾：
 

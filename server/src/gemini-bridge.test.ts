@@ -8,6 +8,9 @@ const provider: GeminiBridgeProvider = {
   apiKey,
 };
 
+/** 固定公网解析结果，避免测试触发真实 DNS 查询。 */
+const publicResolver = async () => [{ address: "93.184.216.34" }];
+
 interface Captured {
   url?: string;
   init?: RequestInit;
@@ -47,6 +50,7 @@ test("非流式请求翻译到 Gemini 并把结果翻译回 Anthropic", async ()
   const captured: Captured = {};
   const bridge = new GeminiBridge({
     provider: (id) => (id === "p1" ? provider : undefined),
+    resolver: publicResolver,
     fetch: async (url, init) => {
       captured.url = String(url);
       captured.init = init;
@@ -98,6 +102,7 @@ test("非流式请求翻译到 Gemini 并把结果翻译回 Anthropic", async ()
     };
     assert.deepEqual(upstream.contents, [{ role: "user", parts: [{ text: "hi" }] }]);
     assert.equal(upstream.generationConfig.maxOutputTokens, 128);
+    assert.equal(captured.init?.redirect, "manual");
   } finally {
     await bridge.close();
   }
@@ -106,6 +111,7 @@ test("非流式请求翻译到 Gemini 并把结果翻译回 Anthropic", async ()
 test("流式请求把 Gemini SSE 翻译成 Anthropic SSE", async () => {
   const bridge = new GeminiBridge({
     provider: (id) => (id === "p1" ? provider : undefined),
+    resolver: publicResolver,
     fetch: async () => streamResponse([
       { candidates: [{ content: { parts: [{ text: "你" }] } }] },
       { candidates: [{ content: { parts: [{ text: "好" }] } }] },
@@ -142,6 +148,7 @@ test("非流式：空正文的异常结束自动重试一次后成功", async ()
   let calls = 0;
   const bridge = new GeminiBridge({
     provider: (id) => (id === "p1" ? provider : undefined),
+    resolver: publicResolver,
     fetch: async () => {
       calls += 1;
       if (calls === 1) {
@@ -171,6 +178,7 @@ test("非流式：重试后仍异常结束就返回错误，而不是空回答",
   let calls = 0;
   const bridge = new GeminiBridge({
     provider: (id) => (id === "p1" ? provider : undefined),
+    resolver: publicResolver,
     fetch: async () => {
       calls += 1;
       return jsonResponse({ candidates: [{ finishReason: "MALFORMED_FUNCTION_CALL" }] });
@@ -195,6 +203,7 @@ test("流式：空正文的异常结束重试时只输出一条消息", async ()
   let calls = 0;
   const bridge = new GeminiBridge({
     provider: (id) => (id === "p1" ? provider : undefined),
+    resolver: publicResolver,
     fetch: async () => {
       calls += 1;
       if (calls === 1) {
@@ -230,6 +239,7 @@ test("流式：重试后仍异常结束就发错误事件，不把提示当正�
   let calls = 0;
   const bridge = new GeminiBridge({
     provider: (id) => (id === "p1" ? provider : undefined),
+    resolver: publicResolver,
     fetch: async () => {
       calls += 1;
       return streamResponse([{ candidates: [{ finishReason: "MALFORMED_FUNCTION_CALL" }] }]);
@@ -257,6 +267,7 @@ test("流式：安全拦截不重试，仍给可读提示", async () => {
   let calls = 0;
   const bridge = new GeminiBridge({
     provider: (id) => (id === "p1" ? provider : undefined),
+    resolver: publicResolver,
     fetch: async () => {
       calls += 1;
       return streamResponse([{ promptFeedback: { blockReason: "SAFETY" }, candidates: [] }]);
@@ -282,6 +293,7 @@ test("适配服务校验 API key 和接口类型", async () => {
   let upstreamCalls = 0;
   const bridge = new GeminiBridge({
     provider: (id) => (id === "p1" ? provider : undefined),
+    resolver: publicResolver,
     fetch: async () => {
       upstreamCalls += 1;
       return jsonResponse({});
@@ -324,6 +336,7 @@ test("适配服务校验 API key 和接口类型", async () => {
 test("Gemini 上游错误会转成 Anthropic 错误结构", async () => {
   const bridge = new GeminiBridge({
     provider: (id) => (id === "p1" ? provider : undefined),
+    resolver: publicResolver,
     fetch: async () => jsonResponse({
       error: { code: 429, message: `quota exceeded for ${apiKey}`, status: "RESOURCE_EXHAUSTED" },
     }, 429),
@@ -348,6 +361,7 @@ test("count_tokens 转发给 Gemini 并使用 totalTokens", async () => {
   const captured: Captured = {};
   const bridge = new GeminiBridge({
     provider: (id) => (id === "p1" ? provider : undefined),
+    resolver: publicResolver,
     fetch: async (url, init) => {
       captured.url = String(url);
       captured.init = init;
@@ -375,6 +389,7 @@ test("count_tokens 转发给 Gemini 并使用 totalTokens", async () => {
     assert.deepEqual(upstream.contents, [{ role: "user", parts: [{ text: "hi" }] }]);
     assert.equal(upstream.generationConfig, undefined);
     assert.ok(upstream.tools);
+    assert.equal(captured.init?.redirect, "manual");
   } finally {
     await bridge.close();
   }
@@ -383,6 +398,7 @@ test("count_tokens 转发给 Gemini 并使用 totalTokens", async () => {
 test("count_tokens 上游失败时退回本地估算，不阻塞对话", async () => {
   const bridge = new GeminiBridge({
     provider: (id) => (id === "p1" ? provider : undefined),
+    resolver: publicResolver,
     fetch: async () => jsonResponse({ error: { message: "boom" } }, 500),
   });
   await bridge.start();
@@ -394,6 +410,187 @@ test("count_tokens 上游失败时退回本地估算，不阻塞对话", async (
     assert.equal(response.status, 200);
     const body = await response.json() as { input_tokens: number };
     assert.ok(body.input_tokens > 0);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("Gemini 适配服务拒绝云元数据地址且不发请求", async () => {
+  let fetchCalls = 0;
+  const metadataProvider: GeminiBridgeProvider = {
+    baseUrl: "http://169.254.169.254",
+    apiKey,
+  };
+  const bridge = new GeminiBridge({
+    provider: (id) => (id === "p1" ? metadataProvider : undefined),
+    resolver: publicResolver,
+    fetch: async () => {
+      fetchCalls += 1;
+      return jsonResponse({ totalTokens: 42 });
+    },
+  });
+  await bridge.start();
+  try {
+    const response = await post(bridge.baseUrl("p1"), "/v1/messages", {
+      model: "gemini-2.5-pro",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    assert.equal(response.status, 400);
+    const body = await response.json() as { error: { type: string; message: string } };
+    assert.equal(body.error.type, "invalid_request_error");
+    assert.match(body.error.message, /已拒绝|云元数据/);
+    assert.equal(fetchCalls, 0);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("默认拒绝回环地址，allowPrivate 为 true 时放行", async () => {
+  let fetchCalls = 0;
+  const loopbackProvider: GeminiBridgeProvider = {
+    baseUrl: "http://127.0.0.1:8787",
+    apiKey,
+  };
+  const upstreamFetch = async (): Promise<Response> => {
+    fetchCalls += 1;
+    return jsonResponse({
+      candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }],
+    });
+  };
+
+  const blockedBridge = new GeminiBridge({
+    provider: (id) => (id === "p1" ? loopbackProvider : undefined),
+    allowPrivate: false,
+    resolver: publicResolver,
+    fetch: upstreamFetch,
+  });
+  await blockedBridge.start();
+  try {
+    const response = await post(blockedBridge.baseUrl("p1"), "/v1/messages", {
+      model: "gemini-2.5-pro",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    assert.equal(response.status, 400);
+    const body = await response.json() as { error: { message: string } };
+    assert.match(body.error.message, /已拒绝/);
+    assert.equal(fetchCalls, 0);
+  } finally {
+    await blockedBridge.close();
+  }
+
+  const allowedBridge = new GeminiBridge({
+    provider: (id) => (id === "p1" ? loopbackProvider : undefined),
+    allowPrivate: true,
+    resolver: publicResolver,
+    fetch: upstreamFetch,
+  });
+  await allowedBridge.start();
+  try {
+    const response = await post(allowedBridge.baseUrl("p1"), "/v1/messages", {
+      model: "gemini-2.5-pro",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    assert.equal(response.status, 200);
+    assert.equal(fetchCalls, 1);
+  } finally {
+    await allowedBridge.close();
+  }
+});
+
+test("主机名解析到内网地址时同样拒绝且不发请求", async () => {
+  let fetchCalls = 0;
+  const hostProvider: GeminiBridgeProvider = {
+    baseUrl: "https://upstream.example",
+    apiKey,
+  };
+  const bridge = new GeminiBridge({
+    provider: (id) => (id === "p1" ? hostProvider : undefined),
+    // 域名本身是公网，但 DNS 结果落在私网：校验必须看解析后的地址。
+    resolver: async () => [{ address: "192.168.1.20" }],
+    fetch: async () => {
+      fetchCalls += 1;
+      return jsonResponse({
+        candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }],
+      });
+    },
+  });
+  await bridge.start();
+  try {
+    const response = await post(bridge.baseUrl("p1"), "/v1/messages", {
+      model: "gemini-2.5-pro",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    assert.equal(response.status, 400);
+    const body = await response.json() as { error: { message: string } };
+    assert.match(body.error.message, /已拒绝/);
+    assert.equal(fetchCalls, 0);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("上游重定向返回明确的地址配置错误且不跟随跳转", async () => {
+  const captured: Captured = {};
+  let bodyCancelled = false;
+  const bridge = new GeminiBridge({
+    provider: (id) => (id === "p1" ? provider : undefined),
+    resolver: publicResolver,
+    fetch: async (url, init) => {
+      captured.url = String(url);
+      captured.init = init;
+      const body = new ReadableStream({
+        cancel() {
+          bodyCancelled = true;
+        },
+      });
+      return new Response(body, {
+        status: 302,
+        headers: { location: "http://169.254.169.254/latest/meta-data" },
+      });
+    },
+  });
+  await bridge.start();
+  try {
+    const response = await post(bridge.baseUrl("p1"), "/v1/messages", {
+      model: "gemini-2.5-pro",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    assert.equal(response.status, 400);
+    const body = await response.json() as { error: { type: string; message: string } };
+    assert.equal(body.error.type, "invalid_request_error");
+    assert.match(body.error.message, /重定向/);
+    assert.equal(captured.init?.redirect, "manual");
+    // 3xx 响应体必须被取消，避免连接池里留下未消费的 body。
+    assert.equal(bodyCancelled, true);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("count_tokens 遇到被拒地址时退回本地估算且不发请求", async () => {
+  let fetchCalls = 0;
+  const metadataProvider: GeminiBridgeProvider = {
+    baseUrl: "http://169.254.169.254",
+    apiKey,
+  };
+  const bridge = new GeminiBridge({
+    provider: (id) => (id === "p1" ? metadataProvider : undefined),
+    resolver: publicResolver,
+    fetch: async () => {
+      fetchCalls += 1;
+      return jsonResponse({ totalTokens: 42 });
+    },
+  });
+  await bridge.start();
+  try {
+    const response = await post(bridge.baseUrl("p1"), "/v1/messages/count_tokens", {
+      model: "gemini-2.5-pro",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    assert.equal(response.status, 200);
+    const body = await response.json() as { input_tokens: number };
+    assert.ok(body.input_tokens > 0);
+    assert.equal(fetchCalls, 0);
   } finally {
     await bridge.close();
   }

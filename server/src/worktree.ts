@@ -35,7 +35,7 @@ const ACCESS_TOKEN_RE = /(x-access-token:)[^\s@]+/gi;
  * 探测调用触发。写操作（add/commit/push/worktree add 等）保持原样，
  * 不改变用户正常提交时的 hook / 自定义配置行为。
  */
-const READ_ONLY_GIT_CONFIG = ["-c", "core.fsmonitor=false"] as const;
+export const READ_ONLY_GIT_CONFIG = ["-c", "core.fsmonitor=false"] as const;
 
 /** 新会话的分支前缀，用产品名区分 qubius 建的分支。 */
 export const SESSION_BRANCH_PREFIX = "qubius/";

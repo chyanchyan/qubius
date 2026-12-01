@@ -278,9 +278,10 @@ export function updateDeploy(
   );
 }
 
-/** 读取当前启用的 API 访问令牌；未启用时 404。 */
+/** 读取当前启用的 API 访问令牌；未启用时 404。远程访问只返回来源/文件路径。 */
 export function getConfigToken(signal?: AbortSignal): Promise<{
-  token: string;
+  token?: string;
+  tokenHidden?: boolean;
   source: "config" | "env" | "file";
   file?: string;
 }> {
@@ -310,7 +311,9 @@ export function resetLanPassword(
 }
 
 export interface ResetAuthTokenResult {
-  token: string;
+  /** 远程访问时不返回明文；此时用 tokenHidden 标记。 */
+  token?: string;
+  tokenHidden?: boolean;
   source: "config" | "env" | "file";
   file?: string;
   restartNeeded: false;

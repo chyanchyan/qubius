@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { childEnv, redactEnvValues } from "./child-env.js";
 import type { ProjectConfig, WorktreeConfig } from "./config.js";
-import { redactGitCredentials } from "./worktree.js";
+import { READ_ONLY_GIT_CONFIG, redactGitCredentials } from "./worktree.js";
 
 /**
  * 新 worktree 创建后的准备步骤：
@@ -151,7 +151,7 @@ interface GitResult {
 /** 在项目主检出里跑一个只读 git 查询；git 自身无法启动时抛错。 */
 function runGit(projectPath: string, args: string[]): Promise<GitResult> {
   return new Promise((resolve, reject) => {
-    const child = spawn("git", ["-C", projectPath, ...args], {
+    const child = spawn("git", ["-C", projectPath, ...READ_ONLY_GIT_CONFIG, ...args], {
       stdio: ["ignore", "ignore", "pipe"],
       windowsHide: true,
       env: childEnv(process.env),

@@ -349,3 +349,54 @@ test("启用访问令牌后 webhook 仍可用，普通 /api 仍要求令牌，Ho
     await harness.close();
   }
 });
+
+test("无效 token 在读取请求体之前就返回 404", async () => {
+  const harness = await startHarness();
+  try {
+    // 先验 token 再看 body：无效 token 配非法 JSON 也应该 404（而不是 400），
+    // 说明请求体没有进入解析；大请求体也不会被完整读入。
+    const unknownNotJson = await call(harness, webhookPath("f".repeat(64)), {
+      body: "not-json",
+    });
+    assert.equal(unknownNotJson.status, 404);
+
+    const unknownTooLarge = await call(harness, webhookPath("e".repeat(64)), {
+      body: "a".repeat(300 * 1024),
+    });
+    assert.equal(unknownTooLarge.status, 404);
+
+    assert.equal(harness.prompts.length, 0);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("无效 webhook token 按来源 IP 单独限速，有效 token 不受影响", async () => {
+  const harness = await startHarness();
+  try {
+    const remote = { "x-qubius-proxied": "1", "x-forwarded-for": "203.0.113.77" };
+    for (let index = 0; index < 10; index += 1) {
+      const attempt = await call(harness, webhookPath("0".repeat(64)), {
+        headers: remote,
+        body: "{}",
+      });
+      assert.equal(attempt.status, 404);
+    }
+    const limited = await call(harness, webhookPath("1".repeat(64)), {
+      headers: remote,
+      body: "{}",
+    });
+    assert.equal(limited.status, 429);
+
+    // 限速只作用于无效 token；同一来源用有效 URL 仍能正常触发。
+    const { token } = createWebhookSchedule(harness);
+    const delivered = await call(harness, webhookPath(token), {
+      headers: { ...remote, "idempotency-key": "after-limit" },
+      body: "{}",
+    });
+    assert.equal(delivered.status, 200);
+    assert.equal(delivered.data.accepted, true);
+  } finally {
+    await harness.close();
+  }
+});

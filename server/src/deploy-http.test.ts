@@ -686,6 +686,22 @@ test("健康检查提示令牌文件，/api/config/token 需要令牌且返回�
     assert.equal(data.token, token);
     assert.equal(data.source, "file");
     assert.equal(data.file, tokenFile);
+
+    // 经 lan-proxy/edge 转发（非本机直连）时不返回明文令牌：Cookie 是 HttpOnly，
+    // 但页面同源脚本仍能 fetch 这个接口，XSS 不能借此读出长期令牌。
+    const remote = await fetch(`${harness.url}/api/config/token`, {
+      headers: {
+        "x-qubius-token": token,
+        "x-qubius-proxied": "1",
+        "x-forwarded-for": "203.0.113.9",
+      },
+    });
+    assert.equal(remote.status, 200);
+    const hidden = await remote.json() as Record<string, unknown>;
+    assert.equal(hidden.token, undefined);
+    assert.equal(hidden.tokenHidden, true);
+    assert.equal(hidden.source, "file");
+    assert.equal(hidden.file, tokenFile);
   } finally {
     await harness.close();
   }
@@ -816,6 +832,88 @@ test("POST /api/deploy/auth-token/reset 立即切换令牌，旧令牌短暂宽�
     assert.match(envText, /^QUBIUS_AUTH=1$/m);
     assert.match(envText, new RegExp(`^QUBIUS_AUTH_TOKEN=${data.token}$`, "m"));
   } finally {
+    await harness.close();
+  }
+});
+
+test("远程部署接口不返回明文令牌，并拒绝修改 Node 路径", async () => {
+  const harness = await startHarness();
+  process.env.QUBIUS_ADMIN_API = "1";
+  try {
+    makeFakeJob(harness.base);
+    const repo = makeRepo(harness.base, "primary");
+    const state = await call<DeployState>(harness, "GET", "/api/deploy");
+    const token = "0123456789abcdef";
+    const form: DeployForm = {
+      ...state.data.form,
+      primaryDir: repo,
+      dataPrimary: path.join(harness.base, "data-primary"),
+      publicHost: "code.example.com",
+      startPrimary: true,
+      startSecondary: false,
+      authMode: "custom",
+      authToken: token,
+    };
+    const headers = {
+      "content-type": "application/json",
+      "x-qubius-proxied": "1",
+      "x-forwarded-host": "lan.example",
+      "x-forwarded-for": "203.0.113.9",
+    };
+
+    // 远程不能改 Node 路径：先做这一步，避免成功部署的任务占着 busy 锁。
+    const tampered = await fetch(`${harness.url}/api/deploy/apply`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ ...form, nodeBin: "/bin/sh" }),
+    });
+    assert.equal(tampered.status, 400);
+    assert.match((await tampered.json() as { error: string }).error, /远程运维不能修改 Node 路径/);
+
+    const applied = await fetch(`${harness.url}/api/deploy/apply`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(form),
+    });
+    assert.equal(applied.status, 202);
+    const appliedData = await applied.json() as { oneTime?: Record<string, unknown> };
+    assert.equal(appliedData.oneTime?.authToken, undefined);
+    assert.equal(appliedData.oneTime?.tokenHidden, true);
+
+    // 等假部署任务写完状态再关 harness，避免它还在写临时目录时被清理。
+    await waitFor(
+      () => call<{ job: { state: string } | null }>(harness, "GET", "/api/deploy/status"),
+      (value) => value.data.job?.state === "success",
+    );
+  } finally {
+    delete process.env.QUBIUS_ADMIN_API;
+    await harness.close();
+  }
+});
+
+test("远程重置令牌同样不返回明文", async () => {
+  const oldToken = "old-token-0123456789";
+  const harness = await startHarness({ authToken: oldToken });
+  process.env.QUBIUS_ADMIN_API = "1";
+  try {
+    const reset = await fetch(`${harness.url}/api/deploy/auth-token/reset`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-qubius-token": oldToken,
+        "x-qubius-proxied": "1",
+        "x-forwarded-host": "lan.example",
+        "x-forwarded-for": "203.0.113.9",
+      },
+      body: "{}",
+    });
+    assert.equal(reset.status, 200);
+    const data = await reset.json() as { token?: string; tokenHidden?: boolean; note: string };
+    assert.equal(data.token, undefined);
+    assert.equal(data.tokenHidden, true);
+    assert.match(data.note, /远程访问/);
+  } finally {
+    delete process.env.QUBIUS_ADMIN_API;
     await harness.close();
   }
 });

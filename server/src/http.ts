@@ -218,13 +218,23 @@ export class HttpError extends Error {
 }
 
 /** 部署提交的统一响应：202 表示任务已启动，409 区分 busy 与残留进程。 */
-function sendDeployResult(res: ServerResponse, result: ApplyDeployResult): void {
+function sendDeployResult(
+  res: ServerResponse,
+  result: ApplyDeployResult,
+  /** 远程运维请求不返回明文 API 令牌（XSS 可绕过 HttpOnly 直接读同源响应）。 */
+  hideAuthToken = false,
+): void {
   if ("jobId" in result) {
+    const oneTime = result.oneTime
+      ? hideAuthToken && result.oneTime.authToken
+        ? { ...result.oneTime, authToken: undefined, tokenHidden: true }
+        : result.oneTime
+      : undefined;
     sendJson(res, 202, {
       ok: true,
       jobId: result.jobId,
       // 局域网密码和 API 令牌只在这次响应里出现一次。
-      ...(result.oneTime ? { oneTime: result.oneTime } : {}),
+      ...(oneTime ? { oneTime } : {}),
     });
     return;
   }
@@ -834,6 +844,17 @@ export function createAppServer(options: {
    */
   const authThrottle = createAuthThrottle();
   /**
+   * webhook 路径用 URL 里的高熵 token 鉴权，不走访问令牌和上面的 authThrottle；
+   * 无效 token 的尝试单独按 IP 限速（1 分钟 10 次后锁 1 分钟）。分开计数，
+   * 避免外部服务拿随机 token 探测时把正常登录/API 的失败限速一起打满。
+   * 回环来源和 authThrottle 一样豁免（见 auth-throttle.ts）。
+   */
+  const webhookTokenThrottle = createAuthThrottle({
+    maxFailures: 10,
+    windowMs: 60_000,
+    lockMs: 60_000,
+  });
+  /**
    * 已建立的 /api/events SSE 响应。令牌轮换后要主动断开这些长连接，
    * 否则用旧令牌建立的流会一直推送新会话内容。
    */
@@ -974,10 +995,24 @@ export function createAppServer(options: {
     const scheduleHook = url.pathname.match(/^\/api\/hooks\/schedules\/([^/]+)\/?$/);
     if (scheduleHook) {
       if (!webhookService) throw new HttpError(404, "找不到 webhook");
+      // 先校验 token 再读请求体：无效 token 直接 404，未认证方无法用大 JSON 反复
+      // 消耗内存/CPU。无效尝试按 IP 单独限速（有效 token 不受影响）。
+      const webhookToken = scheduleHook[1] || "";
+      if (!webhookService.findByToken(webhookToken)) {
+        const throttleKey = authThrottleKey(req);
+        const gate = webhookTokenThrottle.check(throttleKey);
+        if (!gate.allowed) {
+          throw new HttpError(429, "请求过于频繁，请稍后再试", {
+            "Retry-After": String(gate.retryAfter),
+          });
+        }
+        webhookTokenThrottle.fail(throttleKey);
+        throw new HttpError(404, "找不到 webhook");
+      }
       // 方法、请求体大小/JSON 校验和状态码都在适配层完成；这里只负责发出响应。
       const result = await handleScheduleWebhookHttp(
         webhookService,
-        scheduleHook[1] || "",
+        webhookToken,
         req,
         method,
       );
@@ -1106,11 +1141,20 @@ export function createAppServer(options: {
       // 只有启用令牌时才有值；启用后本路由已经通过令牌校验，调用方本来就知道它。
       // 用途：Windows/首次登录时在部署页直接复制，不用去数据目录翻 auth-token 文件。
       if (!tokenState.current) throw new HttpError(404, "未启用访问令牌");
-      sendJson(res, 200, {
-        token: tokenState.current,
-        source: tokenState.source ?? (config.authToken ? "config" : "file"),
+      const source = tokenState.source ?? (config.authToken ? "config" : "file");
+      const detail = {
+        source,
         ...(tokenState.file ? { file: tokenState.file } : {}),
-      });
+      };
+      // 远程访问（包括经 lan-proxy/edge 转发）不返回明文令牌。浏览器里的令牌
+      // 已经放在 HttpOnly Cookie 中，但页面上的任意同源脚本仍可以 fetch 这个
+      // 接口；一旦出现 XSS，就能绕过 HttpOnly 直接读走长期令牌。只让真正的
+      // 本机直连拿到值，远程页面只显示来源和令牌文件路径。
+      if (!isDirectLocalRequest(req)) {
+        sendJson(res, 200, { ...detail, tokenHidden: true });
+        return;
+      }
+      sendJson(res, 200, { token: tokenState.current, ...detail });
       return;
     }
     if (url.pathname === "/api/deploy/lan-credentials/reset" && method === "POST") {
@@ -1152,7 +1196,18 @@ export function createAppServer(options: {
           // --config 自定义路径时 configDir 推导出的文件名是错的，必须用真实配置文件。
           ...(options.configFile ? { configFile: options.configFile } : {}),
         });
-        sendJson(res, 200, { ok: true, ...result });
+        // 远程访问不返回明文令牌：XSS 可以调用重置接口拿到新令牌并长期使用。
+        // 令牌已经生效并写盘，远程用户需要在本机部署页或令牌文件里查看。
+        sendJson(res, 200, isDirectLocalRequest(req)
+          ? { ok: true, ...result }
+          : {
+            ok: true,
+            source: result.source,
+            ...(result.file ? { file: result.file } : {}),
+            restartNeeded: result.restartNeeded,
+            tokenHidden: true,
+            note: "令牌已重置。远程访问不显示明文令牌，请在本机打开部署页或查看令牌文件。",
+          });
         // 令牌轮换后断开用旧令牌建立的 SSE 和终端会话；先发响应，避免把重置
         // 接口自己的连接一起收掉。旧令牌在宽限期内不能再建这些流（见 tokenGraceAllowed）。
         endEventStreams();
@@ -1216,6 +1271,9 @@ export function createAppServer(options: {
           role: config.role,
           dataDir: config.dataDir,
           port: config.port,
+          // 经 lan-proxy/edge 转发的远程运维（QUBIUS_ADMIN_API=1）不能改 Node 路径，
+          // 否则等于允许远程指定任意可执行文件参与部署。
+          remote: !isDirectLocalRequest(req),
         });
       } catch (error) {
         if (error instanceof DeployDataDirChangeError) {
@@ -1225,7 +1283,7 @@ export function createAppServer(options: {
         if (error instanceof DeployValidationError) throw new HttpError(400, error.message);
         throw error;
       }
-      sendDeployResult(res, result);
+      sendDeployResult(res, result, !isDirectLocalRequest(req));
       return;
     }
     if (url.pathname === "/api/deploy/update" && method === "POST") {
@@ -1256,7 +1314,7 @@ export function createAppServer(options: {
         if (error instanceof DeployValidationError) throw new HttpError(400, error.message);
         throw error;
       }
-      sendDeployResult(res, result);
+      sendDeployResult(res, result, !isDirectLocalRequest(req));
       return;
     }
     if (url.pathname === "/api/deploy/github-repo" && method === "POST") {

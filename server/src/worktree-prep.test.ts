@@ -282,6 +282,52 @@ test(".worktreeinclude 是目录时降级为 warning", async () => {
   assert.match(result.warnings[0] ?? "", /目录/);
 });
 
+test("只读 git 查询统一带 -c core.fsmonitor=false", {
+  skip: process.platform === "win32" ? "需要 POSIX shell 包装脚本" : false,
+}, async () => {
+  const repo = initRepo();
+  fs.writeFileSync(path.join(repo, ".gitignore"), ".env\n");
+  fs.writeFileSync(path.join(repo, ".env"), "TOKEN=3\n");
+  commitAll(repo);
+
+  // 用一个 PATH 上的 git 包装脚本记录每次调用的参数，再转交给真实 git。
+  // prepareWorktree 继承 process.env，所以 PATH 前缀对 spawn("git", ...) 生效。
+  const log = path.join(makeWorktree(), "git-args.log");
+  const bin = makeWorktree();
+  const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  assert.ok(path.isAbsolute(realGit), `找不到绝对路径的 git：${realGit}`);
+  const wrapper = path.join(bin, "git");
+  fs.writeFileSync(wrapper, [
+    "#!/bin/sh",
+    `printf '%s\\n' "$*" >> ${JSON.stringify(log)}`,
+    `exec ${JSON.stringify(realGit)} "$@"`,
+    "",
+  ].join("\n"));
+  fs.chmodSync(wrapper, 0o755);
+
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${bin}${path.delimiter}${savedPath ?? ""}`;
+  try {
+    const worktree = makeWorktree();
+    const result = await prepareWorktree({
+      project: project(repo, { include: [".env"] }),
+      worktreePath: worktree,
+    });
+    assert.deepEqual(result.warnings, []);
+    assert.equal(fs.readFileSync(path.join(worktree, ".env"), "utf8"), "TOKEN=3\n");
+
+    const lines = fs.readFileSync(log, "utf8").split("\n").filter(Boolean);
+    assert.ok(lines.some((line) => line.includes("ls-files")), "应执行 ls-files");
+    assert.ok(lines.some((line) => line.includes("check-ignore")), "应执行 check-ignore");
+    for (const line of lines) {
+      assert.match(line, /-c core\.fsmonitor=false/, `只读查询缺少 fsmonitor 关闭：${line}`);
+    }
+  } finally {
+    if (savedPath === undefined) delete process.env.PATH;
+    else process.env.PATH = savedPath;
+  }
+});
+
 test("childEnv 去掉凭据、保留 PATH/HOME 等基础变量", () => {
   const env = childEnv({
     PATH: "/usr/bin",

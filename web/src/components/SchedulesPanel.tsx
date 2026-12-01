@@ -585,6 +585,12 @@ export const SchedulesPanel = memo(function SchedulesPanel({ projectId, go }: { 
                         />
                         把请求体附在 prompt 后面（外部事件内容会标注为不可信输入）
                       </label>
+                      {schedule.webhookIncludePayload === true && (
+                        <p className="sched-meta sched-warning">
+                          外部事件内容不可信，可能包含针对 agent 的诱导指令。建议把这条任务绑定到权限受限的项目，
+                          不要与 bypassPermissions 一起使用；任务能改文件或执行命令时，外部内容可能被用来越权操作。
+                        </p>
+                      )}
                     </>
                   )}
                   <p className="sched-meta">

@@ -13,6 +13,12 @@ import {
   unexpectedFinishReason,
   type GeminiResponse,
 } from "./gemini.js";
+import {
+  allowPrivateUpstream,
+  assertOutboundUrlAllowed,
+  OutboundUrlError,
+  type AddressResolver,
+} from "./outbound-url.js";
 import { fetchUpstream, type UpstreamFetch } from "./upstream-fetch.js";
 
 /**
@@ -49,6 +55,10 @@ export interface GeminiBridgeDeps {
   provider: (providerId: string) => GeminiBridgeProvider | undefined;
   /** 测试注入用；默认按代理白名单选择直连或代理。 */
   fetch?: UpstreamFetch;
+  /** 允许本机/内网上游（本地模型代理场景）；缺省读 QUBIUS_UPSTREAM_ALLOW_PRIVATE。 */
+  allowPrivate?: boolean;
+  /** 测试注入用 DNS 解析；缺省用系统解析。 */
+  resolver?: AddressResolver;
 }
 
 class BridgeHttpError extends Error {
@@ -170,9 +180,14 @@ export class GeminiBridge {
       if (!res.writableEnded) controller.abort();
     });
     for (let attempt = 0; ; attempt += 1) {
-      const response = await this.fetchUpstream(provider, built.request, model, false, controller.signal)
-        .catch(() => undefined);
-      if (!response) {
+      let response: Response;
+      try {
+        response = await this.fetchUpstream(provider, built.request, model, false, controller.signal);
+      } catch (error) {
+        if (error instanceof OutboundUrlError) {
+          sendAnthropicError(res, 400, "invalid_request_error", error.message);
+          return;
+        }
         sendAnthropicError(res, 502, "api_error", "无法连接 Gemini API，请检查接口地址和网络");
         return;
       }
@@ -266,9 +281,14 @@ export class GeminiBridge {
 
     try {
       for (let attempt = 0; ; attempt += 1) {
-        const response = await this.fetchUpstream(provider, built.request, model, true, controller.signal)
-          .catch(() => undefined);
-        if (!response) {
+        let response: Response;
+        try {
+          response = await this.fetchUpstream(provider, built.request, model, true, controller.signal);
+        } catch (error) {
+          if (error instanceof OutboundUrlError) {
+            await fail(400, "invalid_request_error", error.message);
+            return;
+          }
           await fail(502, "api_error", "无法连接 Gemini API，请检查接口地址和网络");
           return;
         }
@@ -375,6 +395,11 @@ export class GeminiBridge {
     const timer = setTimeout(() => controller.abort(), COUNT_TOKENS_TIMEOUT_MS);
     timer.unref();
     try {
+      // 发请求前先校验最终 URL：被拒地址直接退回本地估算，不发请求。
+      await assertOutboundUrlAllowed(url, {
+        allowPrivate: this.deps.allowPrivate ?? allowPrivateUpstream(),
+        resolver: this.deps.resolver,
+      });
       const response = await this.doFetch(url, {
         method: "POST",
         headers: {
@@ -382,9 +407,13 @@ export class GeminiBridge {
           "x-goog-api-key": provider.apiKey,
         },
         body: JSON.stringify(request),
+        // 不跟随重定向：3xx 一律按失败退回本地估算。
+        redirect: "manual",
         signal: controller.signal,
       });
       if (!response.ok) {
+        // 错误响应体同样要取消，避免连接池里悬挂未消费的 body。
+        await discardResponseBody(response);
         sendJson(res, 200, { input_tokens: estimateInputTokens(body) });
         return;
       }
@@ -400,7 +429,7 @@ export class GeminiBridge {
     }
   }
 
-  private fetchUpstream(
+  private async fetchUpstream(
     provider: GeminiBridgeProvider,
     request: ReturnType<typeof buildGeminiRequest>["request"],
     model: string,
@@ -410,6 +439,11 @@ export class GeminiBridge {
     const method = stream ? "streamGenerateContent" : "generateContent";
     const url = `${geminiApiBase(provider.baseUrl)}/models/${encodeURIComponent(geminiModelId(model))}:${method}`
       + (stream ? "?alt=sse" : "");
+    // 发请求前先校验最终 URL，避免借适配服务访问内网服务或云元数据。
+    await assertOutboundUrlAllowed(url, {
+      allowPrivate: this.deps.allowPrivate ?? allowPrivateUpstream(),
+      resolver: this.deps.resolver,
+    });
     return this.doFetch(url, {
       method: "POST",
       headers: {
@@ -417,6 +451,8 @@ export class GeminiBridge {
         "x-goog-api-key": provider.apiKey,
       },
       body: JSON.stringify(request),
+      // 不跟随重定向：网关跳转后的页面并不代表接口可用。
+      redirect: "manual",
       ...(signal ? { signal } : {}),
     });
   }
@@ -488,6 +524,15 @@ interface UpstreamFailure {
 }
 
 async function upstreamFailure(response: Response, apiKey: string): Promise<UpstreamFailure> {
+  // redirect:"manual" 下 3xx 原样返回；不要报成笼统的 502，明确指出地址配置问题。
+  if (response.status >= 300 && response.status < 400) {
+    await discardResponseBody(response);
+    return {
+      status: 400,
+      errorType: "invalid_request_error",
+      message: "地址配置错误：Gemini 接口返回了重定向，请检查接口地址",
+    };
+  }
   const text = await readLimitedText(response, ERROR_BODY_LIMIT);
   let message = text.trim();
   try {
@@ -558,6 +603,15 @@ function eventData(raw: string): string | undefined {
     .trim();
   if (!data || data === "[DONE]") return undefined;
   return data;
+}
+
+/** best-effort 取消响应体：redirect/错误响应不读取时释放连接。 */
+async function discardResponseBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // 已经被读取或已关闭时 cancel 会抛错，忽略即可。
+  }
 }
 
 async function readLimitedText(response: Response, limit: number): Promise<string> {
