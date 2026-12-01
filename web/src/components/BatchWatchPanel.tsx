@@ -11,12 +11,14 @@ import {
   type BatchWatchActions,
 } from "../api-batch-watch";
 import {
+  MAX_WATCH_SESSIONS,
   MERGE_MODE_LABEL,
   WATCH_STATUS_LABEL,
   defaultWatchSessionIds,
   summarizeActions,
   toggleWatchAction,
   watchCanEditTargets,
+  watchTargetSessionIds,
 } from "../batch-watch";
 import { effortLabel, effortOptionLabel, formatMessageFullTime, formatRelativeTime } from "../format";
 import { Notice, useDialogs } from "../ui";
@@ -29,6 +31,8 @@ const NOW_REFRESH_MS = 30_000;
 export interface BatchWatchPanelProps {
   projectId: string;
   sessions: readonly Session[];
+  /** 有未提交改动的分支（橙灯）；默认预选会带上这些分支上已完成的会话。 */
+  dirtyBranches?: ReadonlySet<string>;
   providers: readonly Provider[];
   defaultProviderId: string;
   defaultModel: string;
@@ -52,9 +56,17 @@ function errorText(reason: unknown, fallback: string): string {
   return fallback;
 }
 
+/** 两个 id 集合是否完全相同；用于异步数据到达时避免无意义的状态更新。 */
+function sameIds(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
+  if (left.size !== right.size) return false;
+  for (const id of left) if (!right.has(id)) return false;
+  return true;
+}
+
 export const BatchWatchPanel = memo(function BatchWatchPanel({
   projectId,
   sessions,
+  dirtyBranches,
   providers,
   defaultProviderId,
   defaultModel,
@@ -81,8 +93,13 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
 
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => {
     if (initialSessionIds && initialSessionIds.length > 0) return new Set(initialSessionIds);
-    return new Set(defaultWatchSessionIds(sessions));
+    return new Set(defaultWatchSessionIds(sessions, dirtyBranches, watchTargetSessionIds(watches)));
   });
+  /**
+   * 用户是否手动调整过勾选。默认为 false：会话列表、改动状态或监听任务
+   * 异步到达/更新时按默认规则重新预选；用户一旦手动操作就不再覆盖选择。
+   */
+  const userTouched = useRef(Boolean(initialSessionIds && initialSessionIds.length > 0));
   const [providerId, setProviderId] = useState(defaultProviderId);
   const [model, setModel] = useState(defaultModel);
   const [effort, setEffort] = useState<Effort>(defaultEffort);
@@ -98,6 +115,7 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
   // 外部传入预选会话（例如在列表多选后点「监听整合」）时覆盖当前勾选。
   useEffect(() => {
     if (!initialSessionIds || initialSessionIds.length === 0) return;
+    userTouched.current = true;
     setSelectedIds(new Set(initialSessionIds));
     onInitialConsumed?.();
   }, [initialSessionIds, onInitialConsumed]);
@@ -115,7 +133,21 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
     }
   }, [providers, providerId, model, defaultProviderId, defaultModel]);
 
-  // 会话被归档/删除后，从表单勾选中剔除无效 id。
+  // 会话、改动状态（橙灯）和监听任务都可能晚于面板异步到达。用户还没手动
+  // 调整时把新符合默认条件的会话补进勾选，避免「打开面板时 merge-status
+  // 尚未返回」导致已完成橙灯会话漏选。只补不删：已经自动选中的会话在面板
+  // 打开期间进入完成状态（可能已无改动）也要保留，不能让用户看着它消失。
+  useEffect(() => {
+    if (userTouched.current) return;
+    const defaults = defaultWatchSessionIds(sessions, dirtyBranches, watchTargetSessionIds(watches));
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      for (const id of defaults) next.add(id);
+      return sameIds(current, next) ? current : next;
+    });
+  }, [sessions, dirtyBranches, watches]);
+
+  // 会话被归档/删除后，从表单勾选中剔除无效 id（用户手动选择时同样适用）。
   useEffect(() => {
     const valid = new Set(sessions.map((item) => item.id));
     setSelectedIds((current) => {
@@ -150,6 +182,7 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
   }
 
   function toggleSession(id: string): void {
+    userTouched.current = true;
     setSelectedIds((current) => {
       const next = new Set(current);
       if (next.has(id)) next.delete(id);
@@ -159,7 +192,8 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
   }
 
   function selectActiveSessions(): void {
-    setSelectedIds(new Set(defaultWatchSessionIds(sessions)));
+    userTouched.current = true;
+    setSelectedIds(new Set(defaultWatchSessionIds(sessions, dirtyBranches, watchTargetSessionIds(watches))));
   }
 
   function chooseProvider(nextProviderId: string): void {
@@ -173,6 +207,10 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
     if (busyAnywhere) return;
     if (selectedIds.size === 0) {
       setError("请至少勾选一个要监听的会话");
+      return;
+    }
+    if (selectedIds.size > MAX_WATCH_SESSIONS) {
+      setError(`最多同时监听 ${MAX_WATCH_SESSIONS} 个会话，请取消多余勾选`);
       return;
     }
     const provider = providers.find((item) => item.id === providerId);
@@ -468,13 +506,16 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
               disabled={sessions.length === 0}
               onClick={selectActiveSessions}
             >
-              选运行中
+              选运行中/有改动
             </button>
             <button
               type="button"
               className="text-btn"
               disabled={sessions.length === 0}
-              onClick={() => setSelectedIds(new Set(sessions.map((item) => item.id)))}
+              onClick={() => {
+                userTouched.current = true;
+                setSelectedIds(new Set(sessions.map((item) => item.id)));
+              }}
             >
               全选
             </button>
@@ -482,7 +523,10 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
               type="button"
               className="text-btn"
               disabled={selectedIds.size === 0}
-              onClick={() => setSelectedIds(new Set())}
+              onClick={() => {
+                userTouched.current = true;
+                setSelectedIds(new Set());
+              }}
             >
               清空
             </button>
