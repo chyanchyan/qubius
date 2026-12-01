@@ -949,14 +949,16 @@ export function DeployPage() {
       // 先更新浏览器令牌，避免重置后页面自己的请求收到 401；等待 Cookie 写入
       // 完成（或失败）再继续，别让后续刷新/请求抢在登录请求之前。
       const cookieWritten = await writeApiToken(result.token);
+      // 先 update（它会清空 formError），再补失败提示，避免错误被 update() 抹掉。
+      update({ authMode: "custom", authToken: "", authTokenSet: true });
       if (!cookieWritten) {
         setFormError("令牌已重置，但浏览器登录 Cookie 写入失败，请重新粘贴令牌。");
       }
-      update({ authMode: "custom", authToken: "", authTokenSet: true });
+      const hint = `${result.note} 关闭后不再自动显示；需要时可在「当前环境」查看当前令牌。`;
       setResetSecret({
         title: "新的 API 访问令牌",
         value: result.token,
-        hint: `${result.note} 关闭后不再自动显示；需要时可在「当前环境」查看当前令牌。`,
+        hint: cookieWritten ? hint : `${hint} 浏览器登录 Cookie 写入失败，请重新粘贴令牌。`,
       });
     } catch (reason) {
       setFormError(readableError(reason, "重置访问令牌失败"));

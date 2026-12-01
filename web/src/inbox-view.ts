@@ -50,10 +50,17 @@ export function groupInboxItems(items: readonly InboxItem[]): InboxGroup[] {
  * 「打开」的去向：能定位到会话就进会话页，否则进项目页。
  * 两者都没有（数据已消失）时返回空字符串，调用方隐藏按钮。
  * 路由前缀与 App.tsx 的匹配规则一致：/sessions/<id>、/projects/<id>。
+ * 带上 from=inbox，目标页据此提供「返回收件箱」的入口；批量监听和定时任务
+ * 再附带 focus 让项目页定位到对应区块。
  */
 export function inboxOpenPath(item: InboxItem): string {
-  if (item.sessionId) return `/sessions/${encodeURIComponent(item.sessionId)}`;
-  if (item.projectId) return `/projects/${encodeURIComponent(item.projectId)}`;
+  if (item.sessionId) return `/sessions/${encodeURIComponent(item.sessionId)}?from=inbox`;
+  if (item.projectId) {
+    const base = `/projects/${encodeURIComponent(item.projectId)}?from=inbox`;
+    if (item.kind === "batch_paused") return `${base}&focus=batch`;
+    if (item.kind === "schedule_failed") return `${base}&focus=schedule`;
+    return base;
+  }
   return "";
 }
 

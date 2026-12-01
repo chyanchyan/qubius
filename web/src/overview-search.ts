@@ -32,6 +32,20 @@ export function sortSessions(list: Session[]): Session[] {
   return [...list].sort(compareSessionOrder);
 }
 
+/**
+ * 行尾展示的时间：与排序键保持一致（最近一条用户消息时间，回退到创建时间），
+ * 避免展示时间与排序顺序对不上。两者都缺失/非法时再退回 updatedAt。
+ */
+export function sessionRowTime(
+  session: Pick<Session, "createdAt" | "updatedAt" | "lastUserMessageAt">,
+): string {
+  const valid = (value?: string): value is string =>
+    typeof value === "string" && value !== "" && Number.isFinite(Date.parse(value));
+  if (valid(session.lastUserMessageAt)) return session.lastUserMessageAt;
+  if (valid(session.createdAt)) return session.createdAt;
+  return session.updatedAt;
+}
+
 /** 只判断 title/summary 是否命中；不含 messages（SSE 摘要没有正文）。 */
 export function matchesSessionQuery(session: Session, query: string): boolean {
   const needle = query.trim().toLowerCase();

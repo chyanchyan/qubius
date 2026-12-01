@@ -667,11 +667,14 @@ function readProviderList(value: unknown, current: ProviderConfig[]): ProviderCo
     if (requestedId && !existing) throw new Error("接口配置不存在");
     if (requestedId && ids.has(requestedId)) throw new Error("接口配置重复提交");
     // 留空表示沿用旧密钥；修改地址或类型时也一样沿用，不需要重新填写。
-    const apiKey = kind === "agy"
+    let apiKey = kind === "agy"
       ? ""
       : kind === "cursor"
         ? readCursorApiKey(record.apiKey, existing)
         : readApiKey(record.apiKey, existing, name);
+    // cursor 允许显式清除：clearApiKey:true 时无视「留空沿用旧值」直接置空。
+    // 其它类型忽略该字段，保持原有语义。
+    if (kind === "cursor" && record.clearApiKey === true) apiKey = "";
     const pricing = readPricing(record.pricing);
     const id = existing?.id ?? randomUUID();
     ids.add(id);

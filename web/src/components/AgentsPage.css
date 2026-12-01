@@ -69,13 +69,26 @@
 }
 
 .agent-preview {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
   margin: 0;
   color: var(--muted);
   font-size: var(--fs-12);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  max-height: calc(4.5em);
   overflow: hidden;
+}
+
+.agent-preview[data-expanded="true"] {
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
+}
+
+.agent-preview-toggle {
+  align-self: flex-start;
+  margin-top: calc(-2px * var(--control-scale));
 }
 
 .agent-form {
@@ -113,7 +126,7 @@
 }
 
 .agent-counter[data-over="true"] {
-  color: var(--danger, #c0392b);
+  color: var(--error);
 }
 
 .agents-empty {

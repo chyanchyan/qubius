@@ -42,15 +42,31 @@ function sameIds(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
 }
 
 export function ProjectsPage({ go }: { go: (to: string) => void }) {
+  const dialogs = useDialogs();
   const [projects, setProjects] = useState<Project[] | null>(null);
   const [loadError, setLoadError] = useState("");
   const [retrying, setRetrying] = useState(false);
   /* 项目列表和副实例信息共用一次重试：token 变化会同时重新请求两者。 */
   const [reloadToken, setReloadToken] = useState(0);
-  /* 「管理项目」弹窗；旧链接 /settings?tab=projects 会带 ?manage=1 跳到这里。 */
+  /* 「管理项目」弹窗；旧链接 /settings?tab=projects 会带 ?manage=1 跳到这里。
+     看板入口还会带 context=<projectId>，直接展开对应项目的上下文编辑。 */
   const [managing, setManaging] = useState(
     () => new URLSearchParams(window.location.search).get("manage") === "1",
   );
+  const [initialContextId, setInitialContextId] = useState(
+    () => new URLSearchParams(window.location.search).get("context") ?? "",
+  );
+  /* 深链只消费一次：把 context 从地址栏移除并清空初始值，否则关闭弹窗后
+     在同一页面再次打开「管理项目」还会自动展开那个旧项目。 */
+  useEffect(() => {
+    if (!initialContextId) return;
+    const url = new URL(window.location.href);
+    url.searchParams.delete("context");
+    window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}`);
+    setInitialContextId("");
+  }, [initialContextId]);
+  /* 上下文编辑器有未保存修改时，关闭管理弹窗要先确认放弃。 */
+  const [contextDirty, setContextDirty] = useState(false);
   const [activeIds, setActiveIds] = useState<ReadonlySet<string>>(() => new Set());
   const activeIdsRef = useRef<ReadonlySet<string>>(activeIds);
   const activityRef = useRef<ProjectActivity>(emptyActivity());
@@ -240,11 +256,27 @@ export function ProjectsPage({ go }: { go: (to: string) => void }) {
     }
     return groups;
   }, [lampSessions]);
+
+  /* Dialog 的 Esc / 遮罩关闭和底部「关闭」都走这里，dirty 时先确认放弃。 */
+  const closeManager = useCallback(async () => {
+    if (contextDirty) {
+      const confirmed = await dialogs.confirm({
+        title: "放弃未保存的修改",
+        message: "放弃未保存的上下文修改？",
+        confirmLabel: "放弃",
+        danger: true,
+      });
+      if (!confirmed) return;
+    }
+    setContextDirty(false);
+    setManaging(false);
+  }, [contextDirty, dialogs]);
+
   return (
     <section className="page projects-page">
       <div className="projects-head">
         <h1>选择项目</h1>
-        <button type="button" className="btn" onClick={() => setManaging(true)}>
+        <button type="button" className="btn" title="管理项目与上下文" onClick={() => setManaging(true)}>
           管理项目
         </button>
       </div>
@@ -321,11 +353,17 @@ export function ProjectsPage({ go }: { go: (to: string) => void }) {
         wide
         showActions={false}
         onConfirm={() => {}}
-        onClose={() => setManaging(false)}
+        onClose={() => void closeManager()}
       >
-        {managing && <ProjectManager onChange={() => setReloadToken((value) => value + 1)} />}
+        {managing && (
+          <ProjectManager
+            initialContextId={initialContextId}
+            onChange={() => setReloadToken((value) => value + 1)}
+            onContextDirtyChange={setContextDirty}
+          />
+        )}
         <div className="dialog-actions">
-          <button type="button" className="btn" onClick={() => setManaging(false)}>
+          <button type="button" className="btn" onClick={() => void closeManager()}>
             关闭
           </button>
         </div>

@@ -71,6 +71,7 @@ import { isActivePhase } from "./project-activity";
 import { patchSession } from "./api-sessions";
 import { projectDraftKey, sessionDraftKey } from "./drafts";
 import { useGlobalAttention } from "./global-attention";
+import { useInboxAttention } from "./inbox-attention";
 import { isTouchPointer } from "./pointer";
 import { runMeta } from "./run-meta";
 import type { RunSelection } from "./run-selection";
@@ -105,7 +106,7 @@ import {
   stepFontPercent,
 } from "./text-scale";
 import { isStaleChunkError } from "./chunk-error";
-import { setBaseTitle } from "./title";
+import { setAttentionCount, setBaseTitle } from "./title";
 import { useDraftPersistence } from "./useDraftPersistence";
 import { useEventStream } from "./useEventStream";
 import { ConnectionBanner, Dialog, ErrorState, InlineLoading, Menu, Notice, PageLoading, SecretInput, useDialogs, type MenuItem } from "./ui";
@@ -388,8 +389,8 @@ function AgentBadge({ running, limit, speed, onSaveLimit }: {
   const inputRef = useRef<HTMLInputElement>(null);
 
   const label = speed > 0
-    ? `运行中的 agent ${running}，上限 ${limit}，当前输出速度 ${speed} token/s`
-    : `运行中的 agent ${running}，上限 ${limit}`;
+    ? `运行中的并发 agent ${running}，上限 ${limit}，当前输出速度 ${speed} token/s`
+    : `运行中的并发 agent ${running}，上限 ${limit}`;
 
   /* 每次进入编辑都从当前上限开始，并直接聚焦、全选，键盘可以直接改。 */
   useEffect(() => {
@@ -447,9 +448,9 @@ function AgentBadge({ running, limit, speed, onSaveLimit }: {
       <span
         className="agent-badge agent-badge-editing"
         data-over={running > limit || undefined}
-        title={`运行中的 agent ${running}，当前上限 ${limit}`}
+        title={`运行中的并发 agent ${running}，当前上限 ${limit}`}
       >
-        <span className="agent-badge-label">agent</span>
+        <span className="agent-badge-label">并发</span>
         <span className="agent-badge-count">{running}</span>
         <span className="agent-badge-limit-label">上限</span>
         <input
@@ -516,7 +517,7 @@ function AgentBadge({ running, limit, speed, onSaveLimit }: {
       aria-label={`${label}；点击设置并发上限`}
       onClick={() => setEditing(true)}
     >
-      <span className="agent-badge-label">agent</span>
+      <span className="agent-badge-label">并发</span>
       <span className="agent-badge-count">{running}/{limit}</span>
       {speed > 0 && <span className="agent-badge-speed" aria-hidden="true">{speed} tok/s</span>}
     </button>
@@ -619,10 +620,16 @@ export function App() {
   /* 一次连接里地址栏不会变，启动时判断一次访问模式即可。 */
   const accessMode = useMemo(() => accessModeForHost(window.location.hostname), []);
   const [path, setPath] = useState(window.location.pathname);
-  /* 全局订阅一次，badge 和标签页标题在项目/对话/总览页都一致。 */
+  /* 全局订阅一次，用于并发/输出速度等运行指标。 */
   const attention = useGlobalAttention();
   /* 令牌不对时任何请求都会广播 401；布尔 state 天然去重，并发请求只弹一个框。 */
   const [needsToken, setNeedsToken] = useState(false);
+  /* 顶栏「待处理」badge 和标签页标题统一用收件箱未读数。收件箱页自己会加载并
+     广播未读数；未认证时停止后台轮询，避免反复触发 401 顶出令牌弹窗。 */
+  const inboxUnread = useInboxAttention(path !== "/inbox" && !needsToken);
+  useEffect(() => {
+    setAttentionCount(inboxUnread);
+  }, [inboxUnread]);
   /* 用户主动关掉令牌弹窗后 60 秒内不再被后台轮询的 401 立刻顶出来；路由变化或
      令牌被写入（例如部署页自动写入一次性令牌）时恢复。 */
   const tokenDismissedAt = useRef(0);
@@ -833,16 +840,30 @@ export function App() {
   const lazyRoute = path === "/overview" || path === "/deploy" || path === "/settings"
     || path === "/skills" || path === "/inbox" || path === "/agents" || path === "/terminal";
 
-  /* 窄屏或字号放大时，次要导航入口收进这个菜单；字号按钮常驻顶栏，不在这里。 */
-  const moreItems = [
-    { id: "inbox", label: "收件箱", onSelect: () => go("/inbox") },
-    { id: "overview", label: "总览", onSelect: () => go("/overview") },
-    ...(terminalEnabled === true ? [{ id: "terminal", label: "命令行", onSelect: openTerminal }] : []),
-    { id: "agents", label: "Agent", onSelect: () => go("/agents") },
-    { id: "skills", label: "技能", onSelect: () => go("/skills") },
-    { id: "deploy", label: "部署", onSelect: () => go("/deploy") },
-    { id: "settings", label: "设置", onSelect: () => go("/settings") },
+  /* 顶栏导航的单一来源：桌面 .bar-scroll 和窄屏「更多」菜单都由它生成，
+     避免两处手写入口失步（此前收件箱只出现在「更多」里）。 */
+  type NavItem = {
+    id: string;
+    label: string;
+    /** 当前路由高亮用；同时也是该入口的目标路径。 */
+    to: string;
+    onSelect: () => void;
+    /** 可收起的次要导航：桌面带 bar-secondary，窄屏收进「更多」。 */
+    secondary?: boolean;
+  };
+  const navItems: NavItem[] = [
+    { id: "inbox", label: "收件箱", to: "/inbox", onSelect: () => go("/inbox"), secondary: true },
+    { id: "overview", label: "总览", to: "/overview", onSelect: () => go("/overview"), secondary: true },
+    ...(terminalEnabled === true
+      ? [{ id: "terminal", label: "命令行", to: "/terminal", onSelect: openTerminal, secondary: true }]
+      : []),
+    { id: "agents", label: "Agent", to: "/agents", onSelect: () => go("/agents"), secondary: true },
+    { id: "skills", label: "技能", to: "/skills", onSelect: () => go("/skills"), secondary: true },
+    { id: "deploy", label: "部署", to: "/deploy", onSelect: () => go("/deploy"), secondary: true },
+    { id: "settings", label: "设置", to: "/settings", onSelect: () => go("/settings"), secondary: true },
   ];
+  /* Menu 的 items 需要 onSelect；窄屏「更多」和桌面导航共用同一份配置。 */
+  const moreItems: MenuItem[] = navItems.map(({ id, label, onSelect }) => ({ id, label, onSelect }));
 
   return (
     <div className="app">
@@ -899,14 +920,15 @@ export function App() {
           {/* 极窄宽度下只有这层导航滚动；字号组和「更多」菜单留在滚动层外面，
               前者始终可见，后者弹层不会被裁剪。 */}
           <div className="bar-scroll">
-            <button className="nav-btn bar-secondary" data-on={path === "/overview"} aria-current={path === "/overview" ? "page" : undefined} onClick={() => go("/overview")}>总览</button>
-            {terminalEnabled === true && (
-              <button className="nav-btn bar-secondary" data-on={path === "/terminal"} aria-current={path === "/terminal" ? "page" : undefined} onClick={openTerminal}>命令行</button>
-            )}
-            <button className="nav-btn bar-secondary" data-on={path === "/agents"} aria-current={path === "/agents" ? "page" : undefined} onClick={() => go("/agents")}>Agent</button>
-            <button className="nav-btn bar-secondary" data-on={path === "/skills"} aria-current={path === "/skills" ? "page" : undefined} onClick={() => go("/skills")}>技能</button>
-            <button className="nav-btn bar-secondary" data-on={path === "/deploy"} aria-current={path === "/deploy" ? "page" : undefined} onClick={() => go("/deploy")}>部署</button>
-            <button className="nav-btn bar-secondary" data-on={path === "/settings"} aria-current={path === "/settings" ? "page" : undefined} onClick={() => go("/settings")}>设置</button>
+            {navItems.map((item) => (
+              <button
+                key={item.id}
+                className={item.secondary === false ? "nav-btn" : "nav-btn bar-secondary"}
+                data-on={path === item.to}
+                aria-current={path === item.to ? "page" : undefined}
+                onClick={item.onSelect}
+              >{item.label}</button>
+            ))}
           </div>
           {/* 字号按钮常驻在滚动层外：任何宽度/字号下都不隐藏，也不随导航横向滚动。
              缩小/放大保留长按连发。 */}
@@ -926,17 +948,18 @@ export function App() {
               onStep={() => setFontPercent((value) => stepFontPercent(value, 1))}
             />
           </div>
-          {/* 待处理 badge 放在滚动层外：极窄/大字号时它也必须一眼可见。 */}
-          {attention.count > 0 && (
+          {/* 待处理 badge 放在滚动层外：极窄/大字号时它也必须一眼可见。
+              计数直接取收件箱未读数，点击进入收件箱处理。 */}
+          {inboxUnread > 0 && (
             <button
               type="button"
               className="attention-badge"
               aria-live="polite"
-              aria-label={`${attention.count} 个对话待处理，前往总览`}
-              title={`${attention.count} 个对话需要处理`}
-              onClick={() => go("/overview")}
+              aria-label={`${inboxUnread} 条收件箱未读，前往收件箱`}
+              title={`${inboxUnread} 条收件箱未读，前往收件箱`}
+              onClick={() => go("/inbox")}
             >
-              {attention.count > 99 ? "99+" : attention.count}
+              {inboxUnread > 99 ? "99+" : inboxUnread}
               <span className="attention-label"> 待处理</span>
             </button>
           )}
@@ -1465,6 +1488,8 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   /* 新建会话可选的 agent 档案；空串表示普通会话。加载失败只是没有这个选项，不影响新建。 */
   const [agents, setAgents] = useState<AgentProfile[]>([]);
   const [agentId, setAgentId] = useState("");
+  /* 选中 agent 后预填了接口/模型时的短暂说明；手动改接口或模型即清除。 */
+  const [agentPrefillNote, setAgentPrefillNote] = useState("");
   const [providerId, setProviderId] = useState("");
   const [model, setModel] = useState("");
   const [effort, setEffort] = useState<Effort>("high");
@@ -2219,6 +2244,19 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     }
   }, [showBatchWatch, refreshWatches, refreshMerge]);
 
+  /* 从收件箱的 batch_paused / schedule_failed 条目进入时，直接展开对应面板
+     并滚到可见位置。依赖 projectId，确保先切到目标项目再执行。 */
+  useEffect(() => {
+    const focus = new URLSearchParams(window.location.search).get("focus");
+    if (focus !== "batch" && focus !== "schedule") return;
+    if (focus === "batch") setShowBatchWatch(true);
+    else setShowSchedules(true);
+    const frame = window.requestAnimationFrame(() => {
+      document.querySelector(".batch-watch, .schedules")?.scrollIntoView({ block: "start" });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [projectId]);
+
   /* Composer 是 memo 组件：回调引用必须稳定，否则列表/会话更新会连带重渲染输入框。 */
   const onCreate = useCallback(async (event: FormEvent) => {
     event.preventDefault();
@@ -2314,11 +2352,12 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
       images: attachments.images.length > 0 ? attachments.images : undefined,
       workflow,
       title: `多模型 · ${selection.model}`,
+      ...(agentId ? { agentId } : {}),
     });
     sseTouchedAt.current.set(created.session.id, Date.now());
     setSessions((current) => upsertSession(current, created.session));
     return created.session;
-  }, [attachments, projectId, prompt, workflowMode]);
+  }, [agentId, attachments, projectId, prompt, workflowMode]);
 
   const provider = settings?.providers.find((item) => item.id === providerId);
   /* 主模型是纯文本问答接口时不能调用工具，必须再选一个可用（存在且非纯文本）的执行模型。 */
@@ -2353,9 +2392,15 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   /* Composer 的 chips 每次渲染新建会让 memo 失效；只在这些配置真正变化时更新。 */
   const boardChips = useMemo(() => {
     const changeProvider = (nextId: string) => {
+      /* 用户手动改接口后，agent 预填的说明不再准确，直接清掉。 */
+      setAgentPrefillNote("");
       const next = settings?.providers.find((item) => item.id === nextId);
       setProviderId(nextId);
       setModel(next?.models[0] ?? "");
+    };
+    const changeModel = (nextId: string) => {
+      setAgentPrefillNote("");
+      setModel(nextId);
     };
     const changePermission = (next: string) => {
       // 连续保存只认最新响应，避免先发后到的旧权限覆盖新值。
@@ -2384,22 +2429,42 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     }
     // 选 agent 只是用它的默认配置预填，之后仍可在下面的 chip 里再改；
     // agent 的接口已被删除或是纯文本接口时保持当前配置，不报错。
-    const agentOptions: Array<{ value: string; label: string }> = [
-      { value: "", label: "不使用" },
-      ...agents.map((item) => ({ value: item.id, label: item.name })),
+    // 下拉项里写明每个 agent 的默认模型/思考强度，选择前就能看出会预填什么。
+    const agentOptions: ChipSelectOption[] = [
+      { value: "", label: "无 Agent" },
+      ...agents.map((item) => {
+        const description = [
+          item.description,
+          item.providerId && item.model
+            ? `默认模型 ${item.model}`
+            : item.effort
+              ? `默认思考强度 ${item.effort}`
+              : "",
+        ].filter(Boolean).join(" · ");
+        return { value: item.id, label: item.name, ...(description ? { description } : {}) };
+      }),
     ];
     const changeAgent = (nextId: string) => {
       setAgentId(nextId);
       const picked = agents.find((item) => item.id === nextId);
-      if (!picked) return;
+      if (!picked) {
+        setAgentPrefillNote("");
+        return;
+      }
+      let prefilled = false;
       const nextProvider = picked.providerId
         ? settings?.providers.find((item) => item.id === picked.providerId && !isTextOnlyProviderKind(item.kind))
         : undefined;
       if (nextProvider) {
         setProviderId(nextProvider.id);
         setModel(picked.model && nextProvider.models.includes(picked.model) ? picked.model : nextProvider.models[0] ?? "");
+        prefilled = true;
       }
-      if (picked.effort) setEffort(picked.effort);
+      if (picked.effort) {
+        setEffort(picked.effort);
+        prefilled = true;
+      }
+      setAgentPrefillNote(prefilled ? "已用 Agent 的默认接口/模型预填" : "");
     };
     const changeExecutorProvider = (providerId: string) => {
       if (!providerId) {
@@ -2433,13 +2498,20 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
           onChange={(next) => setWorkflowMode(next as WorkflowSkill | "")}
         />
         {agents.length > 0 && (
-          <ChipSelect
-            ariaLabel="Agent"
-            title="选用 agent 档案：它的指令会注入系统提示，默认接口、模型和思考强度会预填到这里"
-            value={agentId}
-            options={agentOptions}
-            onChange={changeAgent}
-          />
+          /* 行内 Agent chip 在窄屏隐藏，由下面的抽屉统一渲染，避免重复。
+             桌面 display:contents 不改变原有排版。 */
+          <div className="composer-config-inline">
+            <ChipSelect
+              ariaLabel="Agent"
+              title="选用 agent 档案：它的指令会注入系统提示，默认接口、模型和思考强度会预填到这里"
+              value={agentId}
+              options={agentOptions}
+              onChange={changeAgent}
+            />
+          </div>
+        )}
+        {agentPrefillNote && (
+          <span className="muted" role="status">{agentPrefillNote}</span>
         )}
         <div className="composer-config-inline">
           <ChipSelect
@@ -2456,7 +2528,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
             placeholder="模型"
             disabled={modelOptions.length === 0}
             options={modelOptions}
-            onChange={setModel}
+            onChange={changeModel}
           />
         </div>
         <ChipSelect
@@ -2490,7 +2562,11 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
               onChange={setExecutorModel}
             />
           )}
-          {executorProvider?.kind !== "cursor" && (
+          {executorProvider?.kind === "cursor" ? (
+            /* cursor 执行模型没有主模型逐动作评审；显式说明，避免控件
+               直接消失让人以为配置丢了。 */
+            <span className="muted" role="status">Cursor 执行模型自行规划动作，不提供主模型逐动作评审</span>
+          ) : (
             <ChipSelect
               ariaLabel="主模型评审"
               title={prlConsult
@@ -2505,6 +2581,11 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
             <span className="config-warning" role="status">主模型是纯文本问答模型，必须选择执行模型</span>
           )}
         </div>
+        {/* 行内配置区在窄屏收起；补一条只在窄屏显示的说明，避免 Cursor 模式下
+            用户以为「主模型评审」配置丢了。 */}
+        {executorProvider?.kind === "cursor" && (
+          <span className="executor-warning-narrow muted" role="status">Cursor 执行模型自行规划动作，不提供主模型逐动作评审</span>
+        )}
         <div className="composer-config-drawer">
           <ComposerConfig
             groups={[
@@ -2523,7 +2604,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
                 value: model,
                 options: modelOptions,
                 disabled: modelOptions.length === 0,
-                onChange: setModel,
+                onChange: changeModel,
               },
               {
                 label: "执行接口",
@@ -2560,7 +2641,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         </div>
       </>
     );
-  }, [agents, agentId, executorModel, executorProviderId, executorReady, providerOptions, modelOptions, providerId, model, effort, mainNeedsExecutor, project, projectId, prompt, reportActionError, settings, reviewLevel, workflowMode]);
+  }, [agentPrefillNote, agents, agentId, executorModel, executorProviderId, executorReady, providerOptions, modelOptions, providerId, model, effort, mainNeedsExecutor, project, projectId, prompt, reportActionError, settings, reviewLevel, workflowMode]);
 
   /* 窄屏顶栏只留返回图标，其余入口收进「更多」，避免文字按钮把标题挤没。
      宽屏仍用原来的文字按钮，行为不变。 */
@@ -2655,17 +2736,30 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     [allBoardEntries, trimmedBoardQuery],
   );
 
+  /* 从收件箱的批量/定时条目进入项目页时，返回键回到收件箱而不是首页。 */
+  const fromInbox = new URLSearchParams(window.location.search).get("from") === "inbox";
+
   return (
     <section className="chat">
       <div className="chat-head">
-        <button className="text-btn chat-back" title="返回" aria-label="返回" onClick={() => go("/")}>
-          <span className="wide-only" aria-hidden="true">返回</span>
+        <button
+          className="text-btn chat-back"
+          title={fromInbox ? "返回收件箱" : "返回"}
+          aria-label={fromInbox ? "返回收件箱" : "返回"}
+          onClick={() => go(fromInbox ? "/inbox" : "/")}
+        >
+          <span className="wide-only" aria-hidden="true">{fromInbox ? "返回收件箱" : "返回"}</span>
           <span className="narrow-only" aria-hidden="true">←</span>
         </button>
         <div className="chat-title" tabIndex={-1}>
           <strong>{project?.name || projectId}</strong>
           {project && <span className="mono">{project.path}</span>}
         </div>
+        <button
+          className="text-btn"
+          title="在主页打开项目上下文"
+          onClick={() => go(`/?manage=1&context=${encodeURIComponent(projectId)}`)}
+        >上下文</button>
         <button
           className="text-btn chat-select"
           disabled={sessions.length === 0 && !selectMode}
@@ -4208,10 +4302,18 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
       && !roleRunning,
   );
 
+  /* 从收件箱打开详情时返回收件箱，其余入口仍回项目页。 */
+  const fromInbox = new URLSearchParams(window.location.search).get("from") === "inbox";
+
   return (
     <section className="chat">
       <div className="chat-head">
-        <button className="text-btn" onClick={() => go(`/projects/${session.projectId}`)}>返回</button>
+        <button
+          className="text-btn"
+          aria-label={fromInbox ? "返回收件箱" : "返回"}
+          title={fromInbox ? "返回收件箱" : "返回"}
+          onClick={() => go(fromInbox ? "/inbox" : `/projects/${session.projectId}`)}
+        >{fromInbox ? "返回收件箱" : "返回"}</button>
         <div className="chat-title" tabIndex={-1} ref={titleRef}>
           <div className="chat-title-head">
             {session.branch && <BranchBadge branch={session.branch} />}
@@ -4228,6 +4330,7 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
           </div>
           <span className="chat-sub" title={session.branch || session.cwd}>
             <span className="chat-sub-project">{projectName || session.projectId}</span>
+            {session.agentName && <span> · Agent：{session.agentName}</span>}
           </span>
         </div>
         <span className="phase-label" data-phase={session.phase} aria-live="polite">{PHASE_LABEL[session.phase]}</span>

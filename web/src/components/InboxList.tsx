@@ -1,6 +1,8 @@
+import type { Pending } from "../api";
 import type { InboxItem } from "../api-inbox";
 import { formatMessageFullTime, formatRelativeTime } from "../format";
 import { groupInboxItems, INBOX_KIND_LABEL, inboxOpenPath } from "../inbox-view";
+import { Approval } from "./Approval";
 
 /**
  * 收件箱的纯展示列表：只吃数据和回调，不自己发请求、也不 import CSS
@@ -16,16 +18,31 @@ export interface InboxActions {
   onArchive: (item: InboxItem) => void;
 }
 
+/** 就地回答确认：与会话列表里内嵌的 Approval 共用回调签名。 */
+export type InboxAnswer = (
+  sessionId: string,
+  behavior: "allow" | "deny",
+  answers?: Record<string, string>,
+  remember?: boolean,
+  approvedFull?: boolean,
+) => void;
+
 export function InboxList({
   items,
   projectNames,
-  busy,
+  busyId,
+  pendingBySession,
   actions,
+  onAnswer,
 }: {
   items: readonly InboxItem[];
   projectNames: Record<string, string>;
-  busy: boolean;
+  /** 正在执行的写操作 key（条目 id、`*` 或 `answer:<sessionId>`）；空串表示空闲。 */
+  busyId: string;
+  /** 按会话 id 取当前等待中的确认；没有则不渲染内嵌表单。 */
+  pendingBySession: Record<string, Pending | undefined>;
   actions: InboxActions;
+  onAnswer: InboxAnswer;
 }) {
   const groups = groupInboxItems(items).filter((group) => group.items.length > 0);
   return (
@@ -42,6 +59,14 @@ export function InboxList({
               const project = item.projectId
                 ? projectNames[item.projectId] ?? item.projectId
                 : "";
+              /* 任一写操作在途时禁用所有条目的写按钮：服务端的写入是一次一条的，
+                 点别的条目也会被 busyRef 静默丢弃。导航性的「打开」始终可用。
+                 就地回答同样计入忙碌。 */
+              const itemBusy = busyId !== "";
+              const pending = item.kind === "needs_input" && item.sessionId
+                ? pendingBySession[item.sessionId]
+                : undefined;
+              const readLabel = item.unread ? "标为已读" : "标为未读";
               return (
                 <li className="inbox-item" key={item.id} data-unread={item.unread}>
                   <span
@@ -56,7 +81,17 @@ export function InboxList({
                       <span className="inbox-kind" data-kind={item.kind}>
                         {INBOX_KIND_LABEL[item.kind]}
                       </span>
-                      <span className="inbox-title">{item.title}</span>
+                      {openPath ? (
+                        <button
+                          type="button"
+                          className="text-btn inbox-title inbox-title-btn"
+                          onClick={() => actions.onOpen(item)}
+                        >
+                          {item.title}
+                        </button>
+                      ) : (
+                        <span className="inbox-title">{item.title}</span>
+                      )}
                       {project && <span className="inbox-project">{project}</span>}
                       <time
                         className="inbox-time"
@@ -72,7 +107,7 @@ export function InboxList({
                         <button
                           type="button"
                           className="btn-primary"
-                          disabled={busy}
+                          aria-label={`打开：${item.title}`}
                           onClick={() => actions.onOpen(item)}
                         >
                           打开
@@ -81,15 +116,17 @@ export function InboxList({
                       <button
                         type="button"
                         className="btn"
-                        disabled={busy}
+                        aria-label={`${readLabel}：${item.title}`}
+                        disabled={itemBusy}
                         onClick={() => actions.onReadToggle(item)}
                       >
-                        {item.unread ? "已读" : "未读"}
+                        {readLabel}
                       </button>
                       <button
                         type="button"
                         className="btn"
-                        disabled={busy}
+                        aria-label={`1 小时后处理：${item.title}`}
+                        disabled={itemBusy}
                         onClick={() => actions.onSnooze(item, "hour")}
                       >
                         1 小时后
@@ -97,7 +134,8 @@ export function InboxList({
                       <button
                         type="button"
                         className="btn"
-                        disabled={busy}
+                        aria-label={`明天处理：${item.title}`}
+                        disabled={itemBusy}
                         onClick={() => actions.onSnooze(item, "tomorrow")}
                       >
                         明天
@@ -105,12 +143,23 @@ export function InboxList({
                       <button
                         type="button"
                         className="btn"
-                        disabled={busy}
+                        aria-label={`归档：${item.title}`}
+                        disabled={itemBusy}
                         onClick={() => actions.onArchive(item)}
                       >
                         归档
                       </button>
                     </div>
+                    {pending && item.sessionId && (
+                      <Approval
+                        pending={pending}
+                        variant="inline"
+                        busy={itemBusy}
+                        onAnswer={(behavior, answers, remember, approvedFull) => {
+                          onAnswer(item.sessionId as string, behavior, answers, remember, approvedFull);
+                        }}
+                      />
+                    )}
                   </div>
                 </li>
               );

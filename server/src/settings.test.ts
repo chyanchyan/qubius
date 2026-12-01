@@ -194,6 +194,44 @@ test("cursor 配置不需要地址，API key 可留空并沿用旧值", () => {
   );
 });
 
+test("cursor 可用 clearApiKey 清除已存密钥，其它类型忽略该字段", () => {
+  const withCursor = applySettingsPatch(sample(), {
+    providers: [
+      { id: "p1", name: "官方", baseUrl: "https://api.anthropic.com", models: ["sonnet"] },
+      { name: "Cursor", kind: "cursor", baseUrl: "", apiKey: "cr-secret", models: ["gpt-5"] },
+    ],
+  });
+  const cursorOf = (settings: typeof withCursor) =>
+    settings.providers.find((item) => item.name === "Cursor");
+
+  // 不带 clearApiKey：留空仍沿用旧 key。
+  const kept = applySettingsPatch(withCursor, {
+    providers: withCursor.providers.map((item) => ({
+      id: item.id, name: item.name, kind: item.kind, baseUrl: item.baseUrl, models: item.models,
+    })),
+  });
+  assert.equal(cursorOf(kept)?.apiKey, "cr-secret");
+  assert.equal(kept.providers.find((item) => item.name === "官方")?.apiKey, secret);
+
+  // cursor + clearApiKey:true：显式清空密钥。
+  const cleared = applySettingsPatch(withCursor, {
+    providers: withCursor.providers.map((item) => ({
+      id: item.id, name: item.name, kind: item.kind, baseUrl: item.baseUrl, models: item.models,
+      ...(item.kind === "cursor" ? { clearApiKey: true } : {}),
+    })),
+  });
+  assert.equal(cursorOf(cleared)?.apiKey, "");
+
+  // 其它类型即使带 clearApiKey 也保持「留空沿用旧密钥」，不能被误清空。
+  const ignored = applySettingsPatch(withCursor, {
+    providers: withCursor.providers.map((item) => ({
+      id: item.id, name: item.name, kind: item.kind, baseUrl: item.baseUrl, models: item.models,
+      ...(item.kind === "anthropic" ? { clearApiKey: true } : {}),
+    })),
+  });
+  assert.equal(ignored.providers.find((item) => item.name === "官方")?.apiKey, secret);
+});
+
 test("重复名称、重复模型和密钥进地址会被拒绝", () => {
   assert.throws(() => applySettingsPatch(sample(), {
     providers: [

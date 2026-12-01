@@ -54,9 +54,13 @@ test("打开路径优先会话，其次项目，两者都没有时为空", () =>
     sessionId: "s1",
     projectId: "p1",
   });
-  assert.equal(inboxOpenPath(session), "/sessions/s1");
-  const projectOnly = item({ id: "batch:b", kind: "batch_paused", projectId: "p 1" });
-  assert.equal(inboxOpenPath(projectOnly), "/projects/p%201");
+  assert.equal(inboxOpenPath(session), "/sessions/s1?from=inbox");
+  const batch = item({ id: "batch:b", kind: "batch_paused", projectId: "p 1" });
+  assert.equal(inboxOpenPath(batch), "/projects/p%201?from=inbox&focus=batch");
+  const schedule = item({ id: "schedule:s", kind: "schedule_failed", projectId: "p2" });
+  assert.equal(inboxOpenPath(schedule), "/projects/p2?from=inbox&focus=schedule");
+  const other = item({ id: "session:f", kind: "failed", projectId: "p3" });
+  assert.equal(inboxOpenPath(other), "/projects/p3?from=inbox");
   assert.equal(inboxOpenPath(item({ id: "schedule:s", kind: "schedule_failed" })), "");
 });
 

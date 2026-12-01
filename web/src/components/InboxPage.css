@@ -110,10 +110,14 @@
   white-space: nowrap;
 }
 
-.inbox-kind[data-kind="needs_input"],
+.inbox-kind[data-kind="needs_input"] {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+
 .inbox-kind[data-kind="failed"] {
-  color: var(--red);
-  border-color: var(--red);
+  color: var(--error);
+  border-color: var(--error);
 }
 
 .inbox-kind[data-kind="setup"],
@@ -145,6 +149,34 @@
   white-space: nowrap;
 }
 
+/* 有打开路径时标题本身是按钮：去掉按钮外观，保留省略号与字号。 */
+.inbox-title.inbox-title-btn {
+  flex: 1;
+  min-width: calc(120px * var(--control-scale));
+  min-height: 0;
+  font: inherit;
+  font-weight: 600;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inbox-title.inbox-title-btn:hover:not(:disabled) {
+  background: none;
+  text-decoration: underline;
+}
+
+.inbox-title.inbox-title-btn:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
 .inbox-project {
   flex: none;
   color: var(--muted);
@@ -174,7 +206,19 @@
 }
 
 @media (max-width: 640px) {
-  .inbox-title {
+  /* 窄屏标题允许换行；按钮版本的选择器权重更高，要一起覆盖。 */
+  .inbox-title,
+  .inbox-title.inbox-title-btn {
     white-space: normal;
+  }
+
+  /* 5 颗按钮在窄屏允许折成两行，压缩间距，避免卡片过高。 */
+  .inbox-actions {
+    gap: 4px;
+  }
+
+  .inbox-actions .btn,
+  .inbox-actions .btn-primary {
+    padding-inline: 8px;
   }
 }

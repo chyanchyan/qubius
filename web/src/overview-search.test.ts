@@ -4,6 +4,7 @@ import {
   applySessionRemoved,
   applySessionUpdate,
   matchesSessionQuery,
+  sessionRowTime,
   sortSessions,
 } from "./overview-search";
 import type { Session } from "./api";
@@ -117,4 +118,19 @@ test("收到更新的用户消息时间后把旧会话提到最前", () => {
     lastUserMessageAt: "2026-01-04T00:00:00.000Z",
   });
   assert.deepEqual(applySessionUpdate(current, bumped, "").map((item) => item.id), ["old", "new"]);
+});
+
+test("行尾时间与排序键一致：优先最近用户消息，其次 createdAt，最后 updatedAt", () => {
+  assert.equal(
+    sessionRowTime(session("a", "a", "", { lastUserMessageAt: "2026-01-02T00:00:00.000Z" })),
+    "2026-01-02T00:00:00.000Z",
+  );
+  assert.equal(
+    sessionRowTime(session("a", "a", "", { createdAt: "2026-01-03T00:00:00.000Z" })),
+    "2026-01-03T00:00:00.000Z",
+  );
+  assert.equal(
+    sessionRowTime(session("a", "a", "", { createdAt: "", updatedAt: "2026-01-04T00:00:00.000Z" })),
+    "2026-01-04T00:00:00.000Z",
+  );
 });

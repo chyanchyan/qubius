@@ -18,7 +18,7 @@ import { Approval } from "./Approval";
 import { BranchBadge } from "./BranchBadge";
 import { archiveRestoreNote, archiveWording, deleteDetail } from "../archive-copy";
 import { formatMessageFullTime, formatRelativeTime } from "../format";
-import { applySessionRemoved, applySessionUpdate, sortSessions } from "../overview-search";
+import { applySessionRemoved, applySessionUpdate, sessionRowTime, sortSessions } from "../overview-search";
 import {
   ConnectionBanner,
   ErrorState,
@@ -480,7 +480,12 @@ export function OverviewPage({ go, children }: Props) {
   return (
     <section className="page overview-page">
       <h1>总览</h1>
-      <p className="lead">所有项目的对话；等待确认和进行中的排在最前面。</p>
+      <p className="lead">
+        全局会话检索与用量总览；需要按通知逐条处理请去收件箱。
+        <button className="text-btn overview-inbox-link" type="button" onClick={() => go("/inbox")}>
+          打开收件箱
+        </button>
+      </p>
 
       <div className="overview-search" role="search">
         <input
@@ -576,6 +581,8 @@ export function OverviewPage({ go, children }: Props) {
               {items.map((session) => {
                 const projectName = projectNames.get(session.projectId) ?? session.projectId;
                 const title = session.title || "未命名对话";
+                /* 行尾时间与排序键一致：最近用户消息时间，回退到创建时间。 */
+                const rowTime = sessionRowTime(session);
                 return (
                   <div key={session.id} className="overview-item">
                     <div className="overview-row" data-phase={session.phase}>
@@ -610,6 +617,12 @@ export function OverviewPage({ go, children }: Props) {
                                 <BranchBadge branch={session.branch} />
                               </>
                             )}
+                            {session.agentName && (
+                              <>
+                                <span aria-hidden="true"> · </span>
+                                <span className="overview-agent">Agent：{session.agentName}</span>
+                              </>
+                            )}
                             <span aria-hidden="true"> · </span>
                             <span className="phase-label" data-phase={session.phase}>
                               {PHASE_LABEL[session.phase]}
@@ -619,10 +632,10 @@ export function OverviewPage({ go, children }: Props) {
                         <span className="convo-meta overview-model">{session.model}</span>
                         <time
                           className="convo-meta overview-time"
-                          dateTime={session.updatedAt}
-                          title={formatMessageFullTime(session.updatedAt)}
+                          dateTime={rowTime}
+                          title={formatMessageFullTime(rowTime)}
                         >
-                          {formatRelativeTime(session.updatedAt, now)}
+                          {formatRelativeTime(rowTime, now)}
                         </time>
                       </button>
                       <div className="overview-actions">
