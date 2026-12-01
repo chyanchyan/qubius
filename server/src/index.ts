@@ -18,6 +18,7 @@ import { deployConfigDir, parseEnvFile } from "./deploy.js";
 import { scanLegacyConfigs } from "./legacy-config.js";
 import { createAppServer, createSession, warnInsecureExposure } from "./http.js";
 import { loadProjectPermissions, resolvePermission } from "./project-permissions.js";
+import { loadProjectSwarmLimits, resolveSwarmMaxUnits } from "./project-swarm.js";
 import { PushService, warnDefaultVapidSubject } from "./push.js";
 import { mergeProjectLists, readProjectsFile } from "./project-source.js";
 import type { AuthTokenState } from "./credential-reset.js";
@@ -219,6 +220,8 @@ const settings = {
 // 会话裁剪/截断上限来自设置（首次启动时继承配置）；在加载会话前生效，旧文件也会按新上限收敛。
 configureLimits(settings.current.limits);
 const permissions = { current: loadProjectPermissions(config.dataDir) };
+// 项目级 swarm 单元上限；与权限文件同级，独立于全局并发上限。
+const swarmLimits = { current: loadProjectSwarmLimits(config.dataDir) };
 const store = new Store(config.dataDir);
 // 会话记录的是创建时的项目绝对路径；项目改名/搬移后按当前配置重新对齐，
 // 否则旧会话会在下一轮因为 `--project-config-root` 不存在而启动失败。
@@ -320,6 +323,8 @@ const runtime = new Runtime(store, {
     const project = config.projects.find((item) => item.id === projectId);
     return resolvePermission(projectId, project?.permission ?? "acceptEdits", permissions.current);
   },
+  // 只有 swarm 拆解读取；未配置/非法时由运行时回退到默认 8。
+  swarmMaxUnits: (projectId) => resolveSwarmMaxUnits(projectId, swarmLimits.current),
   credential,
   // 假运行没有真实模型，标题保持占位；真实模式在首个成功轮次后总结标题。
   ...(fake ? {} : {
@@ -492,6 +497,7 @@ const server = createAppServer({
   webDist,
   settings,
   permissions,
+  swarmLimits,
   repoRoot,
   archive,
   sweeper,

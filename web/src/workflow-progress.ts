@@ -107,7 +107,7 @@ export interface DeriveWorkflowOptions {
   consultCapable?: boolean;
 }
 
-const TAG_RE = /^\[wf:(prl|ser|plan):(?:(\d{1,3})\/(\d{1,3})|final):(dev|review)\]\s*([\s\S]*)$/;
+const TAG_RE = /^\[wf:(prl|ser|plan|swarm):(?:(\d{1,3})\/(\d{1,3})|final):(dev|review)\]\s*([\s\S]*)$/;
 
 /** 解析 skill 写入子任务 description 的进度标签；格式不对时返回 null。 */
 export function parseAgentTag(description: string): ParsedAgentTag | null {
@@ -206,6 +206,8 @@ export function deriveWorkflow(
   if (!workflow) return null;
   // 多模型讨论（包括并行讨论）和 prl-role 都有自己的进度面板，不走 prl/ser/plan 的轨道。
   if (workflow.skill === "discuss" || workflow.skill === "dis-prl" || workflow.skill === "prl-role") return null;
+  // swarm 有专用的阶段/单元面板（swarm-progress），也不走通用轨道。
+  if (workflow.skill === "swarm") return null;
 
   const scoped = session.subagents.filter((agent) => agent.workflowAt === workflow.startedAt);
   const tagged: Array<{ agent: Subagent; tag: ParsedAgentTag }> = [];

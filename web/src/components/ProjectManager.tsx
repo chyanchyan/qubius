@@ -5,6 +5,7 @@ import {
   deleteProject,
   getProjects,
   PERMISSION_LABEL,
+  saveProjectSwarmMaxUnits,
   type Project,
 } from "../api";
 import {
@@ -15,12 +16,85 @@ import {
   projectContextLimitError,
   saveProjectContext,
 } from "../api-project-context";
+import {
+  normalizeSwarmMaxUnits,
+  parseSwarmMaxUnitsInput,
+  SWARM_MAX_UNITS_MAX,
+  SWARM_MAX_UNITS_MIN,
+} from "../project-swarm";
 import { Notice, Skeleton, useDialogs } from "../ui";
 
 const LOAD_ERROR_FALLBACK = "请检查网络或服务器状态";
 
 function errorText(reason: unknown, fallback: string): string {
   return reason instanceof Error && reason.message ? reason.message : fallback;
+}
+
+/**
+ * 单个项目的 swarm 单元上限：失焦或回车时保存，非法输入回退 8 并提示。
+ * 只影响 swarm 拆解，不碰全局并发上限或 prl 的拆解参数。
+ */
+function SwarmLimitEditor({
+  project,
+  onSaved,
+}: {
+  project: Project;
+  onSaved?: (value: number) => void;
+}) {
+  const current = normalizeSwarmMaxUnits(project.swarmMaxUnits);
+  const [value, setValue] = useState(String(current));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    setValue(String(normalizeSwarmMaxUnits(project.swarmMaxUnits)));
+  }, [project.swarmMaxUnits]);
+
+  async function save() {
+    if (busy) return;
+    const parsed = parseSwarmMaxUnitsInput(value);
+    setValue(String(parsed.value));
+    setError(parsed.error ?? "");
+    // 没有改值且没有非法输入时不重复请求。
+    if (!parsed.error && parsed.value === current) return;
+    setBusy(true);
+    try {
+      const { project: updated } = await saveProjectSwarmMaxUnits(project.id, parsed.value);
+      const saved = normalizeSwarmMaxUnits(updated.swarmMaxUnits);
+      setValue(String(saved));
+      setError("");
+      onSaved?.(saved);
+    } catch (reason) {
+      setValue(String(current));
+      setError(errorText(reason, "保存失败，请检查服务器状态"));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <label className="project-manage-swarm" title="swarm 工作流最多拆成几个单元（默认 8）；不影响 prl">
+      swarm 单元上限
+      <input
+        type="number"
+        min={SWARM_MAX_UNITS_MIN}
+        max={SWARM_MAX_UNITS_MAX}
+        step={1}
+        value={value}
+        disabled={busy}
+        aria-label="swarm 单元上限"
+        onChange={(event) => setValue(event.target.value)}
+        onBlur={() => void save()}
+        onKeyDown={(event) => {
+          if (event.key !== "Enter") return;
+          event.preventDefault();
+          event.currentTarget.blur();
+        }}
+      />
+      {busy ? <span className="muted">保存中…</span> : null}
+      {error && <span className="project-manage-swarm-error" role="alert">{error}</span>}
+    </label>
+  );
 }
 
 /**
@@ -594,6 +668,14 @@ export function ProjectManager({
                     <span className="project-manage-meta">
                       {PERMISSION_LABEL[project.permission]} · {source}{project.isolated ? " · 独立目录" : ""}
                     </span>
+                    <SwarmLimitEditor
+                      project={project}
+                      onSaved={(value) => {
+                        setProjects((current) => current?.map((item) => (
+                          item.id === project.id ? { ...item, swarmMaxUnits: value } : item
+                        )) ?? current);
+                      }}
+                    />
                   </div>
                   <div className="project-manage-actions">
                     <button

@@ -93,11 +93,13 @@ async function startHarness(overrides: Partial<AppConfig> = {}): Promise<Harness
     } satisfies StoredSettings,
   };
   const store = new Store(dataDir);
+  const swarmLimits = { current: {} as Record<string, number> };
   const runtime = new Runtime(store, {
     maxConcurrent: config.maxConcurrent,
     fake: true,
     credential: () => ({ apiKey: "sk-integration-secret", baseUrl: "http://127.0.0.1:9" }),
     permission: () => "acceptEdits",
+    swarmMaxUnits: (projectId) => swarmLimits.current[projectId] ?? 8,
     secrets: () => ["sk-integration-secret"],
   });
   const scheduleStore = new ScheduleStore(dataDir);
@@ -112,6 +114,7 @@ async function startHarness(overrides: Partial<AppConfig> = {}): Promise<Harness
     webDist: path.join(base, "web"),
     settings,
     permissions: { current: {} },
+    swarmLimits,
     repoRoot: base,
     schedules: scheduleStore,
     scheduleRunner,
@@ -992,6 +995,41 @@ test("运行期添加 git 仓库：立即生效并写入 projects.yaml", async (
     const text = fs.readFileSync(path.join(harness.base, "projects.yaml"), "utf8");
     assert.match(text, /^  - id: 'runtime'$/m);
     assert.match(text, /^    path: '.*runtime-repo'$/m);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("项目级 swarm 单元上限：默认 8，可保存并回显；非法值 400", async () => {
+  const harness = await startHarness();
+  try {
+    type ProjectBody = { id: string; swarmMaxUnits?: number };
+    const list = await call<{ projects: ProjectBody[] }>(harness, "GET", "/api/projects");
+    assert.equal(list.data.projects.find((project) => project.id === "p1")?.swarmMaxUnits, 8);
+
+    const saved = await call<{ project: ProjectBody }>(
+      harness,
+      "PUT",
+      "/api/projects/p1/swarm-limits",
+      { swarmMaxUnits: 3 },
+    );
+    assert.equal(saved.status, 200);
+    assert.equal(saved.data.project.swarmMaxUnits, 3);
+
+    const after = await call<{ projects: ProjectBody[] }>(harness, "GET", "/api/projects");
+    assert.equal(after.data.projects.find((project) => project.id === "p1")?.swarmMaxUnits, 3);
+    // 其它项目不受影响，仍是默认 8。
+    assert.equal(after.data.projects.find((project) => project.id === "p2")?.swarmMaxUnits, 8);
+
+    const persisted = JSON.parse(
+      fs.readFileSync(path.join(harness.dataDir, "project-swarm.json"), "utf8"),
+    ) as Record<string, number>;
+    assert.deepEqual(persisted, { p1: 3 });
+
+    const invalid = await call(harness, "PUT", "/api/projects/p1/swarm-limits", { swarmMaxUnits: 0 });
+    assert.equal(invalid.status, 400);
+    const missing = await call(harness, "PUT", "/api/projects/nope/swarm-limits", { swarmMaxUnits: 8 });
+    assert.equal(missing.status, 404);
   } finally {
     await harness.close();
   }

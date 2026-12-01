@@ -101,6 +101,26 @@ import {
   type PrimaryConsultDeps,
   type PrimaryConsultWait,
 } from "./prl-consult.js";
+import {
+  appendFieldGuide,
+  createUnitWorkspace,
+  MAX_SWARM_REVIEW_ROUNDS,
+  mergeUnitWorkspace,
+  readFieldGuide,
+  readUnitDiff as readUnitWorkspaceDiff,
+  removeUnitWorkspace,
+  swarmPrimaryCollabInstruction,
+  swarmUnitLimit,
+  type UnitWorkspace,
+} from "./swarm-role.js";
+import {
+  createSwarmConsultServer,
+  MAX_SWARM_INTEGRATION_ROUNDS,
+  MAX_SWARM_PLAN_CALLS,
+  SWARM_CONSULT_SERVER_NAME,
+  type SwarmConsultDeps,
+  type SwarmWait,
+} from "./swarm-consult.js";
 import { SESSION_MEMORY_SERVER_NAME } from "./session-memory.js";
 import { entriesFromSdkMessages, recoverForkPoints } from "./session-rewind.js";
 import { capMessageText, capTailText, clip, detectWorkflowSkill, isActivePhase, isAgentActive, type SdkMessage } from "./status.js";
@@ -123,6 +143,7 @@ import {
   type RoleBinding,
   type RoleTeam,
   type SessionCore,
+  type SwarmWorkflowState,
   type TokenUsage,
   type TranscriptItem,
   type WorkflowRun,
@@ -157,6 +178,8 @@ const PRL_REQUEST_EXTRA_COUNT_MAX = 32;
 /** 普通规划与 consult 各用独立 owner，结束等待时只清理自己写入的状态。 */
 const PROMPT_PLANNING_OWNER = "prompt";
 const CONSULT_PLANNING_OWNER = "consult";
+/** swarm 编排工具的等待状态 owner，与普通规划/consult 隔离。 */
+const SWARM_PLANNING_OWNER = "swarm";
 /** 动作执行后主模型评审的 owner 前缀；每次评审再拼自增序号，并发时互不清除。 */
 const REVIEW_PLANNING_OWNER = "review";
 
@@ -375,6 +398,9 @@ export function workflowInstruction(skill: WorkflowSkill): string {
   }
   if (skill === "prl-role") {
     return "本消息选择了 prl-role 工作流（角色团队：编排拆分 + 执行开发 + 子审核 + 集成审核）。请先调用 prl-role skill；执行者会真正修改工作区。";
+  }
+  if (skill === "swarm") {
+    return "本消息选择了 swarm 工作流（动态拆解 + 独立 worktree 并行开发 + 依赖合并）。请先调用 swarm skill，再执行下面的请求。";
   }
   return "本消息选择了 plan 工作流（开发计划 + 独立评审）。请先调用 plan skill；只做计划，不改代码。";
 }
@@ -643,6 +669,21 @@ function consultPlannerStates(
     startedAt: wait.startedAt,
     ...planner,
     ...consultWaitStage(wait),
+  }));
+}
+
+/** 把 swarm 等待栈转成下发给前端的 planning 列表，保持栈顺序。 */
+function swarmPlannerStates(
+  waits: ReadonlyArray<SwarmWait>,
+  planner: { providerId: string; providerName: string; model: string },
+): PlannerState[] {
+  return waits.map((wait) => ({
+    startedAt: wait.startedAt,
+    ...planner,
+    stage: wait.stage,
+    ...(wait.unitIndex !== undefined ? { unitIndex: wait.unitIndex } : {}),
+    ...(wait.unitTitle !== undefined ? { unitTitle: wait.unitTitle } : {}),
+    ...(wait.round !== undefined ? { round: wait.round } : {}),
   }));
 }
 
@@ -941,6 +982,20 @@ export class Runtime {
     string,
     { sessionId: string; startedAt: string; key: string; skill: ConsultWorkflowSkill }
   >();
+  /** swarm 拆解令牌 → 发起时的会话、startedAt；晚到/重叠的拆解按令牌丢弃。 */
+  private swarmPlanTokens = new Map<
+    string,
+    { sessionId: string; startedAt: string; kind: "decompose" }
+  >();
+  /** swarm 评审令牌 → 发起时的会话、startedAt、轮次键；record 时按令牌校验。 */
+  private swarmReviewTokens = new Map<
+    string,
+    { sessionId: string; startedAt: string; key: string }
+  >();
+  /** 每个会话的单元 worktree：sessionId → (unitIndex → UnitWorkspace)。 */
+  private swarmWorkspaces = new Map<string, Map<number, UnitWorkspace>>();
+  /** swarm 编排工具执行期间的等待状态栈（并行评审各占一条）。 */
+  private swarmPlanning = new Map<string, SwarmWait[]>();
   /** 当前生效的并发对话上限；设置页保存后由 setMaxConcurrent 即时更新。 */
   private maxConcurrent: number;
 
@@ -951,6 +1006,11 @@ export class Runtime {
       fake: boolean;
       credential: (providerId: string) => { apiKey: string; baseUrl: string };
       permission: (projectId: string) => PermissionLevel;
+      /**
+       * 项目级 swarm 单元上限；缺省/非法时由 swarm-role 的 swarmUnitLimit 回退到 8。
+       * 只有 swarm 拆解读取它，prl/ser/plan 不读。
+       */
+      swarmMaxUnits?: (projectId: string) => number;
       secrets: () => string[];
       /** 等待确认的超时时间，默认 10 分钟；0 表示一直等，不显示倒计时也不自动拒绝。 */
       approvalTimeoutMinutes?: number;
@@ -2645,7 +2705,22 @@ export class Runtime {
     for (const [token, entry] of this.prlReviewTokens) {
       if (entry.sessionId === id) this.prlReviewTokens.delete(token);
     }
+    for (const [token, entry] of this.swarmPlanTokens) {
+      if (entry.sessionId === id) this.swarmPlanTokens.delete(token);
+    }
+    for (const [token, entry] of this.swarmReviewTokens) {
+      if (entry.sessionId === id) this.swarmReviewTokens.delete(token);
+    }
     this.consultPlanning.delete(id);
+    this.swarmPlanning.delete(id);
+    // 会话已删除：尽力清理单元 worktree，不阻塞删除流程。
+    const workspaces = this.swarmWorkspaces.get(id);
+    if (workspaces) {
+      this.swarmWorkspaces.delete(id);
+      for (const workspace of workspaces.values()) {
+        void removeUnitWorkspace(workspace).catch(() => undefined);
+      }
+    }
     // 会话已经删除：补回滚标记的失败指纹不能留在运行时里。
     this.repairAttempts.delete(id);
   }
@@ -2896,6 +2971,41 @@ export class Runtime {
       providerName: session.providerName || session.providerId,
       model: session.model,
     };
+    // swarm 同样不走盲规划：执行模型先只读探索，再通过 swarm MCP 工具完成拆解、
+    // 单元评审、合并和集成评审。只有当前 workflow 仍是未结束的 swarm、且本轮没有
+    // 显式切到别的工作流时才注入协作说明，与工具内部 active() 口径一致。
+    // cursor 执行模型没有 MCP 工具，退回普通执行。
+    const swarmState = session.workflow?.skill === "swarm" && session.workflow.endedAt === undefined
+      ? (session.workflow.swarm ?? {})
+      : undefined;
+    const swarmActive = swarmState !== undefined
+      && (skill === undefined || skill === "swarm")
+      && this.executionKind(session) !== "cursor";
+    if (swarmActive) {
+      // 触发消息快照与 prl 同义：首条写入 text，插话追加 extra，最多保留最近若干条。
+      const existing = swarmState.request;
+      if (!existing) {
+        this.store.patchWorkflow(id, {
+          swarm: { ...swarmState, request: { text: item.text, extra: [] } },
+        });
+      } else if (
+        item.text.trim() &&
+        !(existing.extra ?? []).some((entry) => entry.id === item.id) &&
+        item.text !== existing.text
+      ) {
+        this.store.patchWorkflow(id, {
+          swarm: {
+            ...swarmState,
+            request: {
+              text: existing.text,
+              extra: [...(existing.extra ?? []), { id: item.id, text: item.text }]
+                .slice(-PRL_REQUEST_EXTRA_COUNT_MAX),
+            },
+          },
+        });
+      }
+      return swarmPrimaryCollabInstruction(planner);
+    }
     // prl / ser / plan 不再盲规划：执行模型先探索，再通过 consult_primary 请主模型
     // 拆分、评审或制定计划。只有当前实际 workflow 仍是同一种 consult skill 时才
     // 注入协作说明，和 consult_primary 的 active() 口径一致；用户在别的 workflow
@@ -3016,10 +3126,15 @@ export class Runtime {
   ): Promise<string | undefined> {
     const session = this.store.get(id);
     if (!session || !this.executorUsable(session.executor?.providerId)) return undefined;
-    // prl / ser / plan 的评审改由 consult_primary 在单元/集成/计划节点触发；
-    // 逐工具评审会拖慢并行子 agent，plan 也只是只读探索。
+    // prl / ser / plan / swarm 的评审改由 consult_primary / swarm 工具在单元、
+    // 集成或计划节点触发；逐工具评审会拖慢并行子 agent，plan 也只是只读探索。
     const consultSkill = session.workflow?.skill;
-    if (consultSkill === "prl" || consultSkill === "ser" || consultSkill === "plan") {
+    if (
+      consultSkill === "prl"
+      || consultSkill === "ser"
+      || consultSkill === "plan"
+      || consultSkill === "swarm"
+    ) {
       return undefined;
     }
     if (!shouldReviewAction(session.reviewLevel ?? "off", info.toolName)) return undefined;
@@ -3752,6 +3867,457 @@ export class Runtime {
     return deps;
   }
 
+  /** 当前会话仍在进行中的 swarm 工作流；结束、切换或非 swarm 时返回 undefined。 */
+  private swarmWorkflowOf(id: string): WorkflowRun | undefined {
+    const workflow = this.store.get(id)?.workflow;
+    if (!workflow || workflow.skill !== "swarm" || workflow.endedAt !== undefined) return undefined;
+    return workflow;
+  }
+
+  /** 进行中的 swarm 状态；未拆解时返回空对象。 */
+  private swarmStateOf(id: string): SwarmWorkflowState | undefined {
+    const workflow = this.swarmWorkflowOf(id);
+    if (!workflow) return undefined;
+    return workflow.swarm ?? {};
+  }
+
+  /**
+   * 浅合并 swarm 派生状态。写回前确认工作流仍是进行中的 swarm；晚到或停止后的
+   * 状态变更整体丢弃。拆解重置走 resetPlan，不走这里。
+   */
+  private patchSwarmState(id: string, patch: SwarmWorkflowState): void {
+    const workflow = this.swarmWorkflowOf(id);
+    if (!workflow) return;
+    this.store.patchWorkflow(id, { swarm: { ...(workflow.swarm ?? {}), ...patch } });
+  }
+
+  /**
+   * 工作流首次需要时记录 HEAD 作为 worktree/合并基线；非 git 仓库或读到不到 HEAD
+   * 时返回 undefined。写回前再次确认 startedAt 没变，避免等待 git 期间切走工作流。
+   */
+  private async ensureSwarmBaseCommit(id: string): Promise<string | undefined> {
+    const current = this.store.get(id);
+    if (!current) return undefined;
+    const workflow = current.workflow;
+    if (!workflow || workflow.skill !== "swarm" || workflow.endedAt !== undefined) return undefined;
+    if (workflow.baseCommit) return workflow.baseCommit;
+    const base = await headCommit(current.cwd, current.git);
+    if (!base) return undefined;
+    const latest = this.store.get(id);
+    if (!latest?.workflow || latest.workflow.skill !== "swarm" || latest.workflow.endedAt) return base;
+    if (latest.workflow.startedAt !== workflow.startedAt) return base;
+    this.store.patchWorkflow(id, { baseCommit: base });
+    return base;
+  }
+
+  /**
+   * swarm 编排工具的运行时依赖。工具本身（MCP 包装、门禁、提示词）在
+   * swarm-consult.ts；这里把会话状态、单元 worktree、真实 diff、主模型调用和
+   * 记录写入接到运行时，并按令牌丢弃晚到的拆解/评审结果。
+   */
+  private swarmConsultDeps(id: string, signal: AbortSignal): SwarmConsultDeps {
+    const stateOf = () => this.swarmStateOf(id);
+    return {
+      active: () => this.swarmWorkflowOf(id) !== undefined,
+      // 拆解单元数上限取当前项目手动配置的 swarm 上限；未配置/非法时回退 8。
+      // 只影响 swarm，prl/ser/plan 不读这个字段。
+      getSwarmUnitLimit: () => {
+        const projectId = this.store.get(id)?.projectId ?? "";
+        return swarmUnitLimit(this.deps.swarmMaxUnits?.(projectId));
+      },
+      request: () => {
+        const current = this.store.get(id);
+        if (!current) return undefined;
+        const stored = stateOf()?.request;
+        if (stored) {
+          const extra = stored.extra ?? [];
+          if (extra.length === 0) return capMessageText(stored.text, REQUEST_MAX);
+          const header = "【同一轮补充要求】\n";
+          const extraText = `${header}${capTailText(
+            extra.map((entry) => `- ${entry.text}`).join("\n"),
+            Math.max(1, PRL_REQUEST_EXTRA_MAX - header.length),
+          )}`;
+          const triggerBudget = Math.max(0, REQUEST_MAX - extraText.length - 2);
+          const trigger = capMessageText(stored.text, triggerBudget);
+          return capMessageText(`${trigger}\n\n${extraText}`, REQUEST_MAX);
+        }
+        return latestUserRequest(current.messages);
+      },
+      signal,
+      redact: (text) => redact(text, this.deps.secrets()),
+      state: stateOf,
+      patchState: (patch) => this.patchSwarmState(id, patch),
+      beginPlan: (kind) => {
+        const workflow = this.swarmWorkflowOf(id);
+        if (!workflow) return undefined;
+        const token = randomUUID();
+        this.swarmPlanTokens.set(token, {
+          sessionId: id,
+          startedAt: workflow.startedAt,
+          kind,
+        });
+        return token;
+      },
+      releasePlanToken: (token) => {
+        this.swarmPlanTokens.delete(token);
+      },
+      nextPlanCall: () => {
+        const workflow = this.swarmWorkflowOf(id);
+        if (!workflow) {
+          return { count: MAX_SWARM_PLAN_CALLS + 1, limit: MAX_SWARM_PLAN_CALLS };
+        }
+        const state = workflow.swarm ?? {};
+        if ((state.planCalls ?? 0) >= MAX_SWARM_PLAN_CALLS) {
+          return { count: MAX_SWARM_PLAN_CALLS + 1, limit: MAX_SWARM_PLAN_CALLS };
+        }
+        // 计数立即落盘：主模型失败/中止也计入，重试不能重新获得预算。
+        const count = (state.planCalls ?? 0) + 1;
+        this.store.patchWorkflow(id, { swarm: { ...state, planCalls: count } });
+        return { count, limit: MAX_SWARM_PLAN_CALLS };
+      },
+      nextReviewRound: (input) => {
+        const workflow = this.swarmWorkflowOf(id);
+        if (!workflow) return 1;
+        const key = input.kind === "review_unit"
+          ? `review_unit:${input.unitIndex}`
+          : "review_integration";
+        const state = workflow.swarm ?? {};
+        const used = state.rounds?.[key] ?? 0;
+        // 并行评审批次：在途令牌也要计入预留，避免同一单元拿到同一轮。
+        let pending = 0;
+        for (const snapshot of this.swarmReviewTokens.values()) {
+          if (
+            snapshot.sessionId === id
+            && snapshot.startedAt === workflow.startedAt
+            && snapshot.key === key
+          ) {
+            pending += 1;
+          }
+        }
+        const next = used + pending + 1;
+        const baseLimit = input.kind === "review_unit"
+          ? MAX_SWARM_REVIEW_ROUNDS
+          : MAX_SWARM_INTEGRATION_ROUNDS;
+        const limit = baseLimit + (state.allowance?.[key] ?? 0);
+        if (next > limit) return { round: next, limit };
+        const token = randomUUID();
+        this.swarmReviewTokens.set(token, {
+          sessionId: id,
+          startedAt: workflow.startedAt,
+          key,
+        });
+        return { round: next, token, limit };
+      },
+      releaseToken: (token) => {
+        this.swarmReviewTokens.delete(token);
+      },
+      beginWait: (input) => {
+        const wait: SwarmWait = { ...input, startedAt: new Date().toISOString() };
+        const current = this.store.get(id);
+        if (!current) return wait;
+        const planner = {
+          providerId: current.providerId,
+          providerName: current.providerName || current.providerId,
+          model: current.model,
+        };
+        const stack = this.swarmPlanning.get(id) ?? [];
+        stack.push(wait);
+        this.swarmPlanning.set(id, stack);
+        this.store.setPlannings(id, swarmPlannerStates(stack, planner), SWARM_PLANNING_OWNER);
+        return wait;
+      },
+      endWait: (wait) => {
+        const entries = this.swarmPlanning.get(id);
+        if (!entries) return;
+        const position = entries.lastIndexOf(wait);
+        if (position >= 0) entries.splice(position, 1);
+        if (entries.length === 0) {
+          this.swarmPlanning.delete(id);
+          this.store.setPlannings(id, [], SWARM_PLANNING_OWNER);
+          return;
+        }
+        const current = this.store.get(id);
+        if (!current) return;
+        const planner = {
+          providerId: current.providerId,
+          providerName: current.providerName || current.providerId,
+          model: current.model,
+        };
+        this.store.setPlannings(id, swarmPlannerStates(entries, planner), SWARM_PLANNING_OWNER);
+      },
+      baseCommit: () => this.ensureSwarmBaseCommit(id),
+      createWorkspace: async (unitIndex) => {
+        const current = this.store.get(id);
+        if (!current) throw new Error("会话已结束");
+        const base = await this.ensureSwarmBaseCommit(id);
+        if (!base) {
+          throw new Error("无法确定工作流基线：当前工作区不是 git 仓库或没有可用 HEAD");
+        }
+        const map = this.swarmWorkspaces.get(id) ?? new Map<number, UnitWorkspace>();
+        const existing = map.get(unitIndex);
+        if (existing) return existing;
+        const workspace = await createUnitWorkspace({
+          projectPath: current.projectPath,
+          projectId: current.projectId,
+          sessionId: id,
+          unitIndex,
+          baseCommit: base,
+        });
+        map.set(unitIndex, workspace);
+        this.swarmWorkspaces.set(id, map);
+        return workspace;
+      },
+      removeWorkspace: async (unitIndex) => {
+        const map = this.swarmWorkspaces.get(id);
+        const workspace = map?.get(unitIndex);
+        if (!map || !workspace) return;
+        map.delete(unitIndex);
+        await removeUnitWorkspace(workspace);
+      },
+      workspace: (unitIndex) => this.swarmWorkspaces.get(id)?.get(unitIndex),
+      readUnitDiff: async (unitIndex, options) => {
+        const workspace = this.swarmWorkspaces.get(id)?.get(unitIndex);
+        if (!workspace) {
+          throw new Error(`单元 ${unitIndex} 的工作区尚未创建，请先调用 swarm_create_workspace。`);
+        }
+        return readUnitWorkspaceDiff(workspace, options ?? {});
+      },
+      mergeUnit: async (unitIndex) => {
+        const current = this.store.get(id);
+        const workspace = this.swarmWorkspaces.get(id)?.get(unitIndex);
+        if (!current) return { ok: false, conflicts: ["会话已结束"] };
+        if (!workspace) return { ok: false, conflicts: [`单元 ${unitIndex} 的工作区尚未创建`] };
+        return mergeUnitWorkspace(workspace, current.cwd);
+      },
+      readFullDiff: async () => {
+        const current = this.store.get(id);
+        if (!current) return { text: "会话已结束" };
+        if (!current.git) {
+          return {
+            text: [
+              "【工作区不是 git 仓库，服务端读不到 diff】",
+              "请向用户说明该限制，不要凭空判断改动内容。",
+            ].join("\n"),
+          };
+        }
+        const base = current.workflow?.baseCommit;
+        const summary = formatRoleDiff(
+          await diffSummary(current.cwd, current.git, undefined, base),
+        );
+        const untracked = await untrackedText(current.cwd, current.git, 30_000);
+        const body = [capMessageText(summary, 45_000), untracked].filter(Boolean).join("\n\n");
+        return { text: body || "（没有改动）" };
+      },
+      fieldGuideRead: () => readFieldGuide(id),
+      fieldGuideAppend: (text) => appendFieldGuide(id, text),
+      consult: async (input) => {
+        const current = this.store.get(id);
+        if (!current) throw new Error("会话已结束");
+        if (this.deps.consultant) {
+          const raw = await this.deps.consultant({
+            session: current,
+            kind: input.kind,
+            systemPrompt: input.systemPrompt,
+            prompt: input.prompt,
+            signal: input.signal,
+          });
+          return typeof raw === "string" ? { text: raw } : raw;
+        }
+        const planner = {
+          providerId: current.providerId,
+          providerName: current.providerName || current.providerId,
+          model: current.model,
+        };
+        return createPlannerConsult({
+          providerId: planner.providerId,
+          providerName: planner.providerName,
+          model: planner.model,
+          effort: current.effort,
+          cwd: current.cwd,
+          providerKindOf: this.deps.providerKindOf,
+          credential: this.deps.credential,
+          apiKey: this.deps.providerApiKey?.(planner.providerId),
+        })({ systemPrompt: input.systemPrompt, prompt: input.prompt, signal: input.signal });
+      },
+      recordPlan: ({ text, usage, token }) => {
+        const current = this.store.get(id);
+        if (!current) return false;
+        if (token !== undefined) {
+          const snapshot = this.swarmPlanTokens.get(token);
+          this.swarmPlanTokens.delete(token);
+          if (!snapshot || snapshot.sessionId !== id) return false;
+          const workflow = this.swarmWorkflowOf(id);
+          if (!workflow || workflow.startedAt !== snapshot.startedAt) return false;
+        } else if (!this.swarmWorkflowOf(id)) {
+          return false;
+        }
+        const latest = this.store.get(id);
+        if (!latest) return false;
+        this.store.appendPlanMessage(id, {
+          text,
+          providerId: latest.providerId,
+          providerName: latest.providerName || latest.providerId,
+          model: latest.model,
+          ...(usage ? { usage } : {}),
+        });
+        return true;
+      },
+      recordReview: ({ text, toolName, unit, integration, round, verdict, token, usage }) => {
+        const current = this.store.get(id);
+        if (!current) return false;
+        // 带令牌的评审必须仍属于发起时的工作流；晚到或停止后的结果整条丢弃。
+        if (token !== undefined) {
+          const snapshot = this.swarmReviewTokens.get(token);
+          this.swarmReviewTokens.delete(token);
+          if (!snapshot || snapshot.sessionId !== id) return false;
+          const workflow = this.swarmWorkflowOf(id);
+          if (!workflow || workflow.startedAt !== snapshot.startedAt) return false;
+        } else if (!this.swarmWorkflowOf(id)) {
+          return false;
+        }
+        const latest = this.store.get(id);
+        if (!latest) return false;
+        this.store.appendReviewMessage(id, {
+          text,
+          phase: "after",
+          toolName,
+          ...(unit ? { unit } : {}),
+          ...(integration ? { integration: true } : {}),
+          ...(round !== undefined ? { round } : {}),
+          verdict,
+          providerId: latest.providerId,
+          providerName: latest.providerName || latest.providerId,
+          model: latest.model,
+          ...(usage ? { usage } : {}),
+        });
+        // 轮次与单元结论只在记录成功时提交；nextReviewRound 只预留不落盘。
+        const workflow = this.swarmWorkflowOf(id);
+        if (!workflow) return true;
+        const state = workflow.swarm ?? {};
+        const key = unit
+          ? `review_unit:${unit.index}`
+          : integration
+            ? "review_integration"
+            : undefined;
+        const rounds = key && round !== undefined
+          ? { ...(state.rounds ?? {}), [key]: Math.max(state.rounds?.[key] ?? 0, round) }
+          : state.rounds;
+        const patch: SwarmWorkflowState = { ...state };
+        if (rounds) patch.rounds = rounds;
+        if (unit) {
+          patch.verdicts = { ...(state.verdicts ?? {}), [String(unit.index)]: verdict };
+          if (verdict === "pass") {
+            patch.stale = (state.stale ?? []).filter((value) => value !== String(unit.index));
+          }
+        }
+        if (integration) patch.integrationVerdict = verdict;
+        this.store.patchWorkflow(id, { swarm: patch });
+        return true;
+      },
+      recordFailure: ({ kind, text, unit, round, token }) => {
+        const current = this.store.get(id);
+        if (!current) return;
+        if (kind === "decompose") {
+          if (token !== undefined) {
+            const snapshot = this.swarmPlanTokens.get(token);
+            this.swarmPlanTokens.delete(token);
+            if (!snapshot || snapshot.sessionId !== id) return;
+            const workflow = this.swarmWorkflowOf(id);
+            if (!workflow || workflow.startedAt !== snapshot.startedAt) return;
+          } else if (!this.swarmWorkflowOf(id)) {
+            return;
+          }
+        } else if (token !== undefined) {
+          const snapshot = this.swarmReviewTokens.get(token);
+          this.swarmReviewTokens.delete(token);
+          if (!snapshot || snapshot.sessionId !== id) return;
+          const workflow = this.swarmWorkflowOf(id);
+          if (!workflow || workflow.startedAt !== snapshot.startedAt) return;
+        } else if (!this.swarmWorkflowOf(id)) {
+          return;
+        }
+        const planner = {
+          providerId: current.providerId,
+          providerName: current.providerName || current.providerId,
+          model: current.model,
+        };
+        if (kind === "decompose") {
+          this.store.appendPlanMessage(id, {
+            text: `（主模型 swarm 拆解失败：${text}）\n\n执行模型应补充探索简报后重试，或向用户说明无法拆解。`,
+            ...planner,
+          });
+          return;
+        }
+        const prefix = kind === "review_unit" ? "主模型单元评审失败" : "主模型集成评审失败";
+        this.store.appendReviewMessage(id, {
+          text: `（${prefix}：${text}）`,
+          phase: "after",
+          toolName: kind === "review_unit" ? "swarm_review_unit" : "swarm_integration_review",
+          failed: true,
+          ...(kind === "review_integration" ? { integration: true } : {}),
+          ...(unit ? { unit } : {}),
+          ...(round !== undefined ? { round } : {}),
+          ...planner,
+        });
+      },
+      noteOutput: (text, startedAt) => {
+        if (this.store.get(id)) this.store.notePlanOutput(id, text, startedAt);
+      },
+      resetPlan: ({ units }) => {
+        const workflow = this.swarmWorkflowOf(id);
+        if (!workflow) return;
+        const existing = workflow.swarm ?? {};
+        const unitsMap: Record<string, string[]> = {};
+        const dependsOn: Record<string, number[]> = {};
+        const unitsMeta: Record<
+          string,
+          { title?: string; dependsOn?: number[]; shared?: string; tier?: string }
+        > = {};
+        for (const unit of units) {
+          const files = normalizeReviewPaths(unit.files);
+          if (files.length > 0) unitsMap[String(unit.index)] = files;
+          if (unit.dependsOn && unit.dependsOn.length > 0) {
+            dependsOn[String(unit.index)] = unit.dependsOn;
+          }
+          unitsMeta[String(unit.index)] = {
+            title: unit.title,
+            ...(unit.dependsOn && unit.dependsOn.length > 0 ? { dependsOn: unit.dependsOn } : {}),
+            ...(unit.shared ? { shared: unit.shared } : {}),
+            ...(unit.tier ? { tier: unit.tier } : {}),
+          };
+        }
+        // 重新拆解作废在途评审令牌：decompose 不更换 startedAt，不清掉的话旧计划
+        // 晚到的结论会写进新计划。
+        for (const [token, snapshot] of this.swarmReviewTokens) {
+          if (snapshot.sessionId === id && snapshot.startedAt === workflow.startedAt) {
+            this.swarmReviewTokens.delete(token);
+          }
+        }
+        this.store.patchWorkflow(id, {
+          swarm: {
+            ...existing,
+            decomposed: true,
+            unitCount: units.length,
+            units: unitsMap,
+            dependsOn,
+            unitsMeta,
+            verdicts: {},
+            rounds: {},
+            merged: [],
+            mergeOrder: [],
+            mergeComplete: false,
+            mergeConflicts: undefined,
+            mergeFailed: undefined,
+            integrationVerdict: undefined,
+            stale: [],
+            allowance: {},
+            phase: "decompose",
+          },
+        });
+      },
+    };
+  }
+
   /**
    * 动作评审 hook：只在动作执行后评审一次（PostToolUse / PostToolUseFailure）。
    * 不再注册 PreToolUse；子 agent 内部的工具调用直接跳过，避免主模型调用成本
@@ -4022,10 +4588,13 @@ export class Runtime {
     const mcpServers: Record<string, McpSdkServerConfigWithInstance> = {};
     if (sessionMemory) mcpServers[SESSION_MEMORY_SERVER_NAME] = sessionMemory.server(session);
     // 执行模型可用就挂载主模型协作工具；是否真的允许调用由工具内部的 active() 决定
-    // （workflow 在启动 query 时可能还没设置，非 prl / ser / plan 时工具会直接返回错误）。
+    // （workflow 在启动 query 时可能还没设置，非 prl / ser / plan / swarm 时工具会直接返回错误）。
     if (executorActive) {
       mcpServers[PRIMARY_CONSULT_SERVER_NAME] = createPrimaryConsultServer(
         this.primaryConsultDeps(id, abortController.signal),
+      );
+      mcpServers[SWARM_CONSULT_SERVER_NAME] = createSwarmConsultServer(
+        this.swarmConsultDeps(id, abortController.signal),
       );
     }
     // 评审 hook 始终注册；是否真的调用主模型由当前 reviewLevel 和一个可用的

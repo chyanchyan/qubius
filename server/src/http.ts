@@ -74,6 +74,11 @@ import {
 } from "./auth-throttle.js";
 import { isInside, isPermission, type PermissionLevel } from "./permissions.js";
 import { resolvePermission, saveProjectPermissions } from "./project-permissions.js";
+import {
+  isValidSwarmMaxUnits,
+  resolveSwarmMaxUnits,
+  saveProjectSwarmLimits,
+} from "./project-swarm.js";
 import { appendProjectToFile, readProjectsFile, removeProjectFromFile } from "./project-source.js";
 import { describeProject } from "./projects.js";
 import {
@@ -808,6 +813,8 @@ export function createAppServer(options: {
   webDist: string;
   settings: { current: StoredSettings };
   permissions: { current: Record<string, PermissionLevel> };
+  /** 项目级 swarm 单元上限；缺省时按默认 8 展示。 */
+  swarmLimits?: { current: Record<string, number> };
   repoRoot: string;
   archive?: ArchiveStore;
   sweeper?: ArchiveSweeper;
@@ -1715,7 +1722,12 @@ export function createAppServer(options: {
     if (url.pathname === "/api/projects" && method === "GET") {
       const removable = removableProjectIds(config);
       const projects = await Promise.all(config.projects.map((project) => (
-        projectView(project, ctx.permissions.current, removable.has(project.id))
+        projectView(
+          project,
+          ctx.permissions.current,
+          removable.has(project.id),
+          ctx.swarmLimits?.current,
+        )
       )));
       sendJson(res, 200, { projects });
       return;
@@ -1818,7 +1830,9 @@ export function createAppServer(options: {
         throw error;
       }
       config.projects.push(project);
-      sendJson(res, 201, { project: await projectView(project, ctx.permissions.current, true) });
+      sendJson(res, 201, {
+        project: await projectView(project, ctx.permissions.current, true, ctx.swarmLimits?.current),
+      });
       return;
     }
     if (url.pathname === "/api/projects/new" && method === "POST") {
@@ -1867,13 +1881,41 @@ export function createAppServer(options: {
       const project: ProjectConfig = { id, name, path: target, permission, isolated: false };
       appendProjectToFile(projectsFile, project);
       config.projects.push(project);
-      sendJson(res, 201, { project: await projectView(project, ctx.permissions.current, true) });
+      sendJson(res, 201, {
+        project: await projectView(project, ctx.permissions.current, true, ctx.swarmLimits?.current),
+      });
       return;
     }
     if (url.pathname === "/api/sessions" && method === "GET") {
       const query = (url.searchParams.get("q") || "").trim();
       const sessions = query ? store.search(query) : store.listAll();
       sendJson(res, 200, { sessions: sessions.map(withQueue) });
+      return;
+    }
+    // 项目级 swarm 单元上限；只影响 swarm 拆解，不碰全局并发或 prl 参数。
+    const projectSwarm = url.pathname.match(
+      /^\/api\/projects\/([a-z0-9][a-z0-9-]{0,62})\/swarm-limits$/,
+    );
+    if (projectSwarm && method === "PUT") {
+      const project = findProject(config, projectSwarm[1] || "");
+      const body = asRecord(await readJson(req));
+      if (!isValidSwarmMaxUnits(body.swarmMaxUnits)) {
+        throw new HttpError(400, "swarmMaxUnits 必须是 1 到 256 的整数");
+      }
+      const limits = {
+        ...(ctx.swarmLimits?.current ?? {}),
+        [project.id]: body.swarmMaxUnits,
+      };
+      saveProjectSwarmLimits(config.dataDir, limits);
+      if (ctx.swarmLimits) ctx.swarmLimits.current = limits;
+      sendJson(res, 200, {
+        project: await projectView(
+          project,
+          ctx.permissions.current,
+          removableProjectIds(config).has(project.id),
+          limits,
+        ),
+      });
       return;
     }
     const projectPermission = url.pathname.match(/^\/api\/projects\/([a-z0-9][a-z0-9-]{0,62})$/);
@@ -1887,7 +1929,12 @@ export function createAppServer(options: {
       ctx.permissions.current = { ...ctx.permissions.current, [project.id]: body.permission };
       saveProjectPermissions(config.dataDir, ctx.permissions.current);
       sendJson(res, 200, {
-        project: await projectView(project, ctx.permissions.current, removableProjectIds(config).has(project.id)),
+        project: await projectView(
+          project,
+          ctx.permissions.current,
+          removableProjectIds(config).has(project.id),
+          ctx.swarmLimits?.current,
+        ),
       });
       return;
     }
@@ -1920,6 +1967,16 @@ export function createAppServer(options: {
           saveProjectPermissions(config.dataDir, next);
         } catch {
           // 权限文件写失败不影响删除；残留的 id 下次保存时会被覆盖。
+        }
+      }
+      if (ctx.swarmLimits && id in ctx.swarmLimits.current) {
+        const next = { ...ctx.swarmLimits.current };
+        delete next[id];
+        ctx.swarmLimits.current = next;
+        try {
+          saveProjectSwarmLimits(config.dataDir, next);
+        } catch {
+          // 清理失败不影响删除；下次保存同一 id 时会覆盖。
         }
       }
       sendJson(res, 200, { ok: true });
@@ -3733,12 +3790,14 @@ async function projectView(
   project: ProjectConfig,
   saved: Record<string, PermissionLevel>,
   removable: boolean,
+  swarmLimits: Record<string, number> = {},
 ): Promise<ProjectInfo> {
   const info = await describeProject(project);
   return {
     ...info,
     permission: resolvePermission(project.id, project.permission, saved),
     removable,
+    swarmMaxUnits: resolveSwarmMaxUnits(project.id, swarmLimits),
   };
 }
 
@@ -3852,8 +3911,9 @@ function readWorkflow(value: unknown): WorkflowSkill | undefined {
     && value !== "discuss"
     && value !== "dis-prl"
     && value !== "prl-role"
+    && value !== "swarm"
   ) {
-    throw new HttpError(400, "workflow 必须是 prl、ser、plan、discuss、dis-prl、prl-role 或省略");
+    throw new HttpError(400, "workflow 必须是 prl、ser、plan、discuss、dis-prl、prl-role、swarm 或省略");
   }
   return value;
 }
