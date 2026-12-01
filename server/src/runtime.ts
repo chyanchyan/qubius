@@ -85,6 +85,7 @@ import {
 } from "./session-title.js";
 import {
   createPrimaryConsultServer,
+  MAX_PRL_PLAN_CALLS,
   MAX_PRL_REVIEW_ROUNDS,
   planConsultGateError,
   planPrimaryCollabInstruction,
@@ -3374,6 +3375,31 @@ export class Runtime {
       },
       releaseToken: (token) => {
         this.prlReviewTokens.delete(token);
+      },
+      nextPlanCall: () => {
+        const current = this.store.get(id);
+        // 与 nextReviewRound 一样按 skill 读状态，不看 endedAt：runPrimaryConsult
+        // 的 active() 门禁已经拦下工作流结束后的调用。
+        const consult = current?.workflow
+          ? consultStateByName(current.workflow)
+          : undefined;
+        if (!current?.workflow || !consult) {
+          // 没有工作流计数无从谈起；返回超限值让调用方按错误处理。
+          return { count: MAX_PRL_PLAN_CALLS + 1, limit: MAX_PRL_PLAN_CALLS };
+        }
+        const state = consult.state;
+        // 已到上限的重复调用不再递增落盘，避免异常循环把计数无限写大。
+        if ((state.planCalls ?? 0) >= MAX_PRL_PLAN_CALLS) {
+          return { count: MAX_PRL_PLAN_CALLS + 1, limit: MAX_PRL_PLAN_CALLS };
+        }
+        // 计数立即落盘：主模型失败/中止也要计入，重试不能重新获得预算。
+        // 这里到 patchWorkflow 之间没有 await，并发调用不会读到同一个旧值。
+        const count = (state.planCalls ?? 0) + 1;
+        this.store.patchWorkflow(id, consultStatePatch(consult.skill, {
+          ...state,
+          planCalls: count,
+        }));
+        return { count, limit: MAX_PRL_PLAN_CALLS };
       },
       beginWait: (input) => {
         const wait: PrimaryConsultWait = {
