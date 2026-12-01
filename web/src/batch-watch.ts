@@ -79,6 +79,41 @@ export function watchTargetSessionIds(
   return ids;
 }
 
+/** 监听任务创建的整合审核会话标题前缀，与服务端 `server/src/batch-watch.ts` 保持一致。 */
+export const WATCH_REVIEW_TITLE_PREFIX = "[监听合并]";
+
+/**
+ * 全部监听记录（含已完成/失败/取消）创建过的整合审核会话 id。
+ * 新建监听时这些会话不应被自动预选：它们是上一轮的收尾产物，
+ * 再被监听一次通常只会把已经合入的改动重复整合。
+ */
+export function watchReviewSessionIds(
+  watches: readonly BatchWatch[] | null | undefined,
+): Set<string> {
+  const ids = new Set<string>();
+  for (const watch of watches ?? []) {
+    if (watch.reviewSessionId) ids.add(watch.reviewSessionId);
+  }
+  return ids;
+}
+
+/**
+ * 新建监听时不再自动选中的会话：活跃监听任务的目标 + 历史监听任务的整合审核会话。
+ * 监听记录被删除后 reviewSessionId 会丢失，默认预选里再用标题前缀兜底识别。
+ */
+export function watchExcludedSessionIds(
+  watches: readonly BatchWatch[] | null | undefined,
+): Set<string> {
+  const ids = watchTargetSessionIds(watches);
+  for (const id of watchReviewSessionIds(watches)) ids.add(id);
+  return ids;
+}
+
+/** 会话是否是监听任务创建的整合审核会话（仅按标题前缀识别，兜底删除记录后的场景）。 */
+export function isWatchReviewSession(session: Pick<Session, "title">): boolean {
+  return session.title.startsWith(WATCH_REVIEW_TITLE_PREFIX);
+}
+
 /**
  * 默认预选：
  * - 运行中 / 排队 / 等待确认的会话：还没结束，监听它们完成后再整合。
@@ -86,7 +121,9 @@ export function watchTargetSessionIds(
  *   但改动需要整合会话来提交 / 合入，否则归档或继续时会丢掉。
  *
  * 失败、停止、配置中的会话即使有未提交改动也不预选：它们会让监听任务
- * 直接暂停，需要用户先处理。已在活跃监听任务里的会话也跳过，避免重复监听。
+ * 直接暂停，需要用户先处理。已在活跃监听任务里的会话也跳过，避免重复监听；
+ * 监听任务创建的整合审核会话（含删除记录后仅剩标题前缀的）同样不预选，
+ * 避免把上一轮的收尾产物再次交给整合。
  * 活跃会话优先保留，结果按 MAX_WATCH_SESSIONS 截断，和服务端上限一致。
  */
 export function defaultWatchSessionIds(
@@ -98,6 +135,7 @@ export function defaultWatchSessionIds(
   const completed: string[] = [];
   for (const item of sessions) {
     if (exclude.has(item.id)) continue;
+    if (isWatchReviewSession(item)) continue;
     if (item.phase === "running" || item.phase === "queued" || item.phase === "needs_input") {
       active.push(item.id);
     } else if (
