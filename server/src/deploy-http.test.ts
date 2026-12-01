@@ -912,9 +912,45 @@ test("远程重置令牌同样不返回明文", async () => {
     assert.equal(data.token, undefined);
     assert.equal(data.tokenHidden, true);
     assert.match(data.note, /远程访问/);
+    // 来源不是令牌文件时，提示用户去部署 env 文件里找，而不是指向不存在的令牌文件。
+    assert.match(data.note, /QUBIUS_AUTH_TOKEN/);
   } finally {
     delete process.env.QUBIUS_ADMIN_API;
     await harness.close();
+  }
+});
+
+test("远程重置令牌：来源是令牌文件时提示查看令牌文件", async () => {
+  const oldToken = "old-token-0123456789";
+  const tokenFile = path.join(os.tmpdir(), `qubius-token-${process.pid}-${Date.now()}`);
+  fs.writeFileSync(tokenFile, oldToken, { mode: 0o600 });
+  const harness = await startHarness({
+    authToken: oldToken,
+    authTokenSource: "file",
+    authTokenFile: tokenFile,
+  });
+  process.env.QUBIUS_ADMIN_API = "1";
+  try {
+    const reset = await fetch(`${harness.url}/api/deploy/auth-token/reset`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-qubius-token": oldToken,
+        "x-qubius-proxied": "1",
+        "x-forwarded-host": "lan.example",
+        "x-forwarded-for": "203.0.113.9",
+      },
+      body: "{}",
+    });
+    assert.equal(reset.status, 200);
+    const data = await reset.json() as { token?: string; tokenHidden?: boolean; note: string };
+    assert.equal(data.token, undefined);
+    assert.equal(data.tokenHidden, true);
+    assert.match(data.note, /令牌文件/);
+  } finally {
+    delete process.env.QUBIUS_ADMIN_API;
+    await harness.close();
+    fs.rmSync(tokenFile, { force: true });
   }
 });
 

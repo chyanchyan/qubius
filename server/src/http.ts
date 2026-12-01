@@ -1206,7 +1206,9 @@ export function createAppServer(options: {
             ...(result.file ? { file: result.file } : {}),
             restartNeeded: result.restartNeeded,
             tokenHidden: true,
-            note: "令牌已重置。远程访问不显示明文令牌，请在本机打开部署页或查看令牌文件。",
+            note: result.file
+              ? "令牌已重置。远程访问不显示明文令牌，请在本机打开部署页或查看令牌文件。"
+              : "令牌已重置。远程访问不显示明文令牌，请在本机打开部署页，或查看部署 env 文件中的 QUBIUS_AUTH_TOKEN。",
           });
         // 令牌轮换后断开用旧令牌建立的 SSE 和终端会话；先发响应，避免把重置
         // 接口自己的连接一起收掉。旧令牌在宽限期内不能再建这些流（见 tokenGraceAllowed）。

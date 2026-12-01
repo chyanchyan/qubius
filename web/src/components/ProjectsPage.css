@@ -270,15 +270,27 @@
   color: var(--green);
 }
 
-/* 项目列表行右侧：运行中标签与权限信息同排展示，确保减弱动画与读屏用户也能感知。 */
-.project-row-meta {
+/* 项目列表行右侧：运行中标签与权限信息同排展示，确保减弱动画与读屏用户也能感知。
+   空间不足时只压缩权限文字并省略，标签保持完整，不会把标题挤出可视区。 */
+.convo-meta.project-row-meta {
   display: inline-flex;
   align-items: center;
   gap: calc(6px * var(--control-scale));
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+}
+
+.project-meta-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .project-running-badge {
+  flex: none;
+  white-space: nowrap;
   padding: 0 calc(6px * var(--control-scale));
   border: 1px solid color-mix(in srgb, var(--green) 45%, var(--line));
   border-radius: 999px;

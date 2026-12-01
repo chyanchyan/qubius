@@ -343,11 +343,13 @@ export function ProjectsPage({ go }: { go: (to: string) => void }) {
                   </span>
                   <span className="convo-meta project-row-meta">
                     {busy && <span className="project-running-badge">运行中</span>}
-                    {!project.available
-                      ? "不可用"
-                      : project.builtin
-                        ? `${PERMISSION_LABEL[project.permission]} · 内置`
-                        : `${PERMISSION_LABEL[project.permission]}${project.isolated ? " · 独立目录" : ""}`}
+                    <span className="project-meta-text">
+                      {!project.available
+                        ? "不可用"
+                        : project.builtin
+                          ? `${PERMISSION_LABEL[project.permission]} · 内置`
+                          : `${PERMISSION_LABEL[project.permission]}${project.isolated ? " · 独立目录" : ""}`}
+                    </span>
                   </span>
                 </button>
               );

@@ -40,6 +40,7 @@ import {
   type DeployPhase,
   type WizardMode,
 } from "../deploy-wizard";
+import { deployPollAuthAction } from "../deploy-poll";
 import { pathIsAbsolute } from "../deploy-path";
 import { Dialog, Notice, SecretInput, useDialogs } from "../ui";
 import { DeployWizard } from "./DeployWizard";
@@ -504,7 +505,7 @@ function OneTimeCredentials({
       title={hasVisibleSecret ? "部署凭据（只显示这一次）" : "API 访问令牌已更新"}
       description={hasVisibleSecret ? (
         <>
-          部署完成后生效。密码和访问令牌不会再次弹出；关闭后如需找回，请查看配置目录的
+          部署完成后生效。{token ? "密码和访问令牌" : "密码"}不会再次弹出；关闭后如需找回，请查看配置目录的
           <span className="mono"> lan-proxy.credentials</span>，以及 env 文件或数据目录的
           <span className="mono"> auth-token</span>。
         </>
@@ -772,19 +773,16 @@ export function DeployPage() {
       .catch((error: unknown) => {
         if (!mounted.current || controller.signal.aborted) return;
         pollFailures.current += 1;
-        const status = (error as RequestError | undefined)?.status;
-        /* 新实例启用鉴权后会换用部署响应里的一次性令牌；页面此刻仍带着旧
-           Cookie，状态接口持续 401。等到这一步再登录：旧实例还没重启时登录
-           会失败，继续按重启逻辑等待；新实例起来后登录成功，立即重试轮询，
-           部署页不会在 90 秒后放弃。 */
-        const oneTimeToken = pendingAuthTokenRef.current || oneTimeRef.current?.authToken || "";
-        if (
-          status === 401
-          && oneTimeToken
-          && !switchingToken.current
-        ) {
+        const authAction = deployPollAuthAction({
+          status: (error as RequestError | undefined)?.status,
+          pendingToken: pendingAuthTokenRef.current,
+          storedToken: oneTimeRef.current?.authToken,
+          switching: switchingToken.current,
+          tokenHidden: pendingTokenHiddenRef.current || oneTimeRef.current?.tokenHidden === true,
+        });
+        if (authAction.kind === "switch-token") {
           switchingToken.current = true;
-          void writeApiToken(oneTimeToken).then((ok) => {
+          void writeApiToken(authAction.token).then((ok) => {
             switchingToken.current = false;
             if (!mounted.current || controller.signal.aborted) return;
             if (ok) {
@@ -809,10 +807,7 @@ export function DeployPage() {
         }
         /* 远程部署不返回明文新令牌：新实例以新令牌重启后状态接口立即 401，
            页面不可能靠自动登录恢复，不必继续空转 90 秒后报「部署状态未知」。 */
-        if (
-          status === 401
-          && (pendingTokenHiddenRef.current || oneTimeRef.current?.tokenHidden === true)
-        ) {
+        if (authAction.kind === "auth-required") {
           pendingTokenHiddenRef.current = false;
           setPhaseSafe("auth_required");
           stopPolling();
@@ -1635,7 +1630,8 @@ export function DeployPage() {
           <>
             <p className="deploy-message">
               服务已使用新的 API 访问令牌重启，当前登录已失效。请在本机打开部署页，或查看
-              env 文件 / 数据目录的 <span className="mono">auth-token</span> 获取新令牌后重新登录。
+              env 文件 / 数据目录的 <span className="mono">auth-token</span> 获取新令牌后重新登录；
+              重新登录后可回到本页查看本次部署结果。
             </p>
             <div className="deploy-status-actions">
               <button
