@@ -31,6 +31,47 @@
   gap: calc(4px * var(--control-scale));
 }
 
+/* 「新建监听 / 历史监听」分类标签：和历史记录分开，默认打开面板只占表单高度。 */
+.bw-tabs {
+  /* 面板自己滚动；标签吸顶，翻到历史记录底部后也能直接切回新建。 */
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  gap: calc(4px * var(--control-scale));
+  padding: calc(3px * var(--control-scale));
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--elev);
+}
+
+.bw-tab {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: calc(6px * var(--control-scale)) calc(10px * var(--control-scale));
+  border-radius: 6px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.bw-tab:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.bw-tab[aria-selected="true"] {
+  background: var(--bg);
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.bw-history,
+.bw-create {
+  display: flex;
+  flex-direction: column;
+  gap: calc(8px * var(--control-scale));
+  min-width: 0;
+}
+
 .bw-list {
   display: flex;
   flex-direction: column;
@@ -97,6 +138,42 @@
 .bw-progress {
   font-size: var(--fs-12);
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 历史条目的标题：收起时只占一行，点击「详情」才展开会话列表和操作。 */
+.bw-item-title {
+  flex: 1 1 120px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-12);
+}
+
+.bw-detail-toggle {
+  margin-left: auto;
+}
+
+.bw-detail {
+  display: flex;
+  flex-direction: column;
+  gap: calc(6px * var(--control-scale));
+  padding-top: calc(6px * var(--control-scale));
+  border-top: 1px solid var(--line);
+}
+
+/* 手机上一页 5 条也要能快速翻页：按钮保持可点面积，页码居中显示。 */
+.bw-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(8px * var(--control-scale));
+  flex-wrap: wrap;
+}
+
+.bw-pager .muted {
+  font-size: var(--fs-12);
   font-variant-numeric: tabular-nums;
 }
 
