@@ -1787,6 +1787,12 @@ button.agent-badge:hover:not(:disabled) { border-color: var(--muted); color: var
   white-space: nowrap;
 }
 .convo-run-meta .convo-meta-sub { font-size: var(--fs-11); }
+/* 累计 token / 成本：数字可能较长，限制宽度避免挤占标题，超出省略，悬停看完整明细。 */
+.convo-run-meta .convo-usage {
+  max-width: 12em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .convo .error { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* 会话行的内容层：给右侧「继续」按钮提供定位基准。正文本身是 button，
