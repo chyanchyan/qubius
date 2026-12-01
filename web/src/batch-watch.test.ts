@@ -94,9 +94,9 @@ test("监听任务的列表标题、就绪进度与可编辑状态", () => {
   });
   assert.equal(watchTitle(single), "监听 · 最新标题");
 
-  // 进入审核整合后不再作为列表条目，也不能再改监听会话。
+  // 进入审核整合后仍作为列表条目保留（胶囊显示「审核整合中」），但不能改监听会话。
   const reviewing = makeWatch({ status: "reviewing" });
-  assert.equal(isWatchInBoard(reviewing), false);
+  assert.equal(isWatchInBoard(reviewing), true);
   assert.equal(watchCanEditTargets(reviewing), false);
 
   // 暂停的任务仍在列表里，可以继续编辑。
