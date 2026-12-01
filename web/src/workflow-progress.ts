@@ -90,6 +90,21 @@ export interface WorkflowView {
   stageIndex: number;
   /** ser 的“当前单元”；没有未完成单元时是最后一个。 */
   focusUnit?: WorkflowUnit;
+  /**
+   * plan 工作流的「计划」步状态。plan 由执行模型起只读评审子 agent，没有 dev
+   * 子任务，不能沿用 dev 的状态；主模型已产出计划或评审已启动为 done，主模型
+   * 正在制定/修订时为 running。其它 skill 为 undefined。
+   */
+  planStep?: UnitStageState;
+}
+
+export interface DeriveWorkflowOptions {
+  /**
+   * 执行模型是否支持 consult_primary。cursor 执行模型没有这个工具，会退回原
+   * skill 流程起 review 子 agent；此时不能按 consult 协作轮展示。缺省按支持处理，
+   * 兼容旧调用方。
+   */
+  consultCapable?: boolean;
 }
 
 const TAG_RE = /^\[wf:(prl|ser|plan):(?:(\d{1,3})\/(\d{1,3})|final):(dev|review)\]\s*([\s\S]*)$/;
@@ -149,8 +164,44 @@ function distinctReviewUnitCount(plannings: PlannerState[]): number {
   return indices.size;
 }
 
+/**
+ * plan 本轮是否已经产出过有效计划。
+ *
+ * 主模型失败时也会写一条 kind "plan" 的提示（「（主模型计划失败：…）」/
+ * 「（主模型未能给出计划：…）」），它表示没有产出计划，不能把「计划」步标成完成。
+ */
+function planProducedInRound(session: Session, startedAt: string): boolean {
+  const startedMs = parseTime(startedAt);
+  return (session.messages ?? []).some((message) => {
+    if (message.kind !== "plan") return false;
+    if (
+      message.text.startsWith("（主模型计划失败：")
+      || message.text.startsWith("（主模型未能给出计划：")
+    ) {
+      return false;
+    }
+    const atMs = parseTime(message.at);
+    if (atMs === undefined) return false;
+    return startedMs === undefined || atMs >= startedMs;
+  });
+}
+
+/** plan 旧流程的 dev 子任务状态 → 「计划」步状态；没有 dev 子任务时为 pending。 */
+function planDevStage(units: WorkflowUnit[]): UnitStageState {
+  const dev = units.find((unit) => unit.dev)?.dev;
+  if (!dev) return "pending";
+  if (dev.status === "completed") return "done";
+  if (dev.status === "running") return "running";
+  if (dev.status === "failed") return "failed";
+  return "stopped";
+}
+
 /** 由会话当前状态推导进度条视图；没有工作流时返回 null。 */
-export function deriveWorkflow(session: Session, now: number): WorkflowView | null {
+export function deriveWorkflow(
+  session: Session,
+  now: number,
+  options: DeriveWorkflowOptions = {},
+): WorkflowView | null {
   const workflow = session.workflow;
   if (!workflow) return null;
   // 多模型讨论（包括并行讨论）和 prl-role 都有自己的进度面板，不走 prl/ser/plan 的轨道。
@@ -226,11 +277,13 @@ export function deriveWorkflow(session: Session, now: number): WorkflowView | nu
   // plan 不做单元评审（计划评审仍由执行模型启动 review 子 agent），保持旧逻辑。
   // 除了当前配置了执行模型，本轮已出现带 verdict 的单元评审也说明是协作轮次：
   // 会话跑完后用户关闭执行模型，历史进度仍要按 done 收敛。
+  // cursor 执行模型没有 consult_primary，会退回原 skill 流程；后端按 executionKind
+  // 排除它，这里必须用同一个口径，否则 ser / prl 会误判成 consult 布局。
   const consultReviews = workflow.skill === "prl" || workflow.skill === "ser"
     ? collectConsultReviews(session, workflow.startedAt)
     : undefined;
   const consultMode = consultReviews !== undefined
-    && (Boolean(session.executor)
+    && ((Boolean(session.executor) && options.consultCapable !== false)
       || consultReviews.units.size > 0
       || consultReviews.integration !== undefined);
   // 提前算会话状态：本轮已完成时，本地消息窗口可能缺少早期 PASS 评审，
@@ -240,6 +293,21 @@ export function deriveWorkflow(session: Session, now: number): WorkflowView | nu
   // plan 工作流由主模型制定/修订计划期间，阶段轨道停在「制定」而不是分析/整理。
   const planPlanning = workflow.skill === "plan"
     && plannings.some((item) => item.stage === "plan");
+  // plan 由执行模型起只读评审子 agent，没有 dev 子任务。只要本轮主模型已经产出
+  // 过计划（kind "plan" 消息）或评审子 agent 已经启动，「计划」步就算完成；
+  // 主模型正在制定/修订时显示进行中；旧流程的 dev 子任务作为兜底。
+  const planProduced = workflow.skill === "plan"
+    && planProducedInRound(session, workflow.startedAt);
+  const planReviewStarted = workflow.skill === "plan"
+    && units.some((unit) => unit.unit !== "final" && unit.review !== undefined);
+  const planDone = planProduced || planReviewStarted;
+  const planStep: UnitStageState | undefined = workflow.skill === "plan"
+    ? planPlanning
+      ? "running"
+      : planDone
+        ? "done"
+        : planDevStage(units)
+    : undefined;
   if (consultMode && consultReviews) {
     applyConsultReviews(units, consultReviews.units, plannings, state === "done", now);
     // 主模型集成评审没有对应的子任务：planning 或评审消息出现时补一条虚拟 final 行。
@@ -264,7 +332,12 @@ export function deriveWorkflow(session: Session, now: number): WorkflowView | nu
         continue;
       }
       stepsTotal += 2;
-      if (consultMode) {
+      if (workflow.skill === "plan") {
+        // plan 没有 dev 子任务：「计划」步按主模型是否已产出计划 / 评审是否
+        // 启动计算，评审步按 review 子任务状态计算。
+        if (planDone || unit.dev?.status === "completed") stepsDone += 1;
+        if (unit.review?.status === "completed") stepsDone += 1;
+      } else if (consultMode) {
         // consult 模式没有 review 子任务：steps 直接跟单元最终状态对齐，
         // 避免评审消息被裁剪后 stepsDone 和 doneUnits 打架。
         if (unit.state === "done") stepsDone += 2;
@@ -346,7 +419,8 @@ export function deriveWorkflow(session: Session, now: number): WorkflowView | nu
   } else if (planPlanning) {
     // plan 在主模型制定/修订计划期间没有子任务：要排在「units 为空」和
     // 「全部单元 done 进入整理结论」之前，避免显示成分析需求或整理结论。
-    stage = "主模型制定计划中";
+    // 已经有评审子 agent 时说明这不是首稿，而是评审退回后的修订轮。
+    stage = planReviewStarted ? "主模型修订计划中" : "主模型制定计划中";
     detail = unitTotal > 0 ? `${doneUnits}/${unitTotal} 单元` : "";
   } else if (units.length === 0) {
     if (reviewUnitPlannings.length > 0) {
@@ -432,8 +506,10 @@ export function deriveWorkflow(session: Session, now: number): WorkflowView | nu
       integrationRunning,
       actionReviewRunning,
       planPlanning,
+      planReviewStarted,
     }),
     focusUnit,
+    planStep,
   };
 }
 
@@ -875,12 +951,15 @@ function stageIndex(
     actionReviewRunning: boolean;
     /** plan 工作流：主模型正在制定/修订开发计划。 */
     planPlanning: boolean;
+    /** plan 工作流：评审子 agent 已经启动，说明当前是修订轮而不是首稿。 */
+    planReviewStarted: boolean;
   },
 ): number {
   if (state === "done") return 5;
-  // plan 制定/修订计划时停在「制定」格，优先于其它基于单元/子任务的推导；
+  // plan 制定/修订计划时按 PLAN_STAGES 推进：首稿停在「制定」，已经有评审
+  // 子 agent 的修订停在「修改」，不要退回到「制定」；
   // 非 plan 工作流和 plan 的评审子任务阶段不受影响。
-  if (view.planPlanning) return 1;
+  if (view.planPlanning) return view.planReviewStarted ? 3 : 1;
   if (view.actionReviewRunning) return 2;
   if (view.units.length === 0) return 0;
   if (view.fixing) return 3;

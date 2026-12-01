@@ -326,6 +326,98 @@ test("deriveWorkflow：plan 模式的阶段文案", () => {
   assert.equal(done.percent, 100);
 });
 
+test("deriveWorkflow：plan 协作轮「计划」步由计划消息/评审子 agent 推导", () => {
+  const planMessage = (
+    text = "开发计划正文",
+    at = "2026-01-01T00:00:05.000Z",
+  ): Transcript => ({ id: `plan-${at}`, role: "assistant", text, at, kind: "plan" });
+  const base = { workflow: { skill: "plan" as const, startedAt: STARTED } };
+
+  // 首稿制定中：还没有计划消息和评审子 agent。
+  const drafting = deriveWorkflow(session({
+    ...base,
+    messages: [],
+    plannings: [planning({ stage: "plan" })],
+  }), Date.parse(STARTED));
+  assert.ok(drafting);
+  assert.equal(drafting.stage, "主模型制定计划中");
+  assert.equal(drafting.stageIndex, 1);
+  assert.equal(drafting.planStep, "running");
+  assert.equal(drafting.stepsDone, 0);
+
+  // 主模型已出计划、评审子 agent 在跑：「计划」步完成，不是 pending。
+  const reviewing = deriveWorkflow(session({
+    ...base,
+    messages: [planMessage()],
+    subagents: [scoped("[wf:plan:1/1:review] 开发计划", "running", { taskId: "r1" })],
+  }), Date.parse(STARTED));
+  assert.ok(reviewing);
+  assert.equal(reviewing.planStep, "done");
+  assert.equal(reviewing.stepsDone, 1);
+  assert.equal(reviewing.stepsTotal, 2);
+  assert.equal(reviewing.stage, "评审计划");
+  assert.equal(reviewing.stageIndex, 2);
+
+  // 评审退回后主模型修订：「修改」阶段，不能倒退到「制定」。
+  const revising = deriveWorkflow(session({
+    ...base,
+    messages: [planMessage()],
+    plannings: [planning({ stage: "plan" })],
+    subagents: [scoped("[wf:plan:1/1:review] 开发计划", "completed", { taskId: "r1" })],
+  }), Date.parse(STARTED));
+  assert.ok(revising);
+  assert.equal(revising.stage, "主模型修订计划中");
+  assert.equal(revising.stageIndex, 3);
+  assert.equal(revising.planStep, "running");
+  // 已完成的步骤不因进入修订而回退。
+  assert.equal(revising.stepsDone, 2);
+  assert.equal(revising.stepsTotal, 2);
+
+  // 评审通过、计划完成后两步都算完成。
+  const done = deriveWorkflow(session({
+    ...base,
+    phase: "completed",
+    workflow: { skill: "plan", startedAt: STARTED, endedAt: STARTED },
+    messages: [planMessage()],
+    subagents: [scoped("[wf:plan:1/1:review] 开发计划", "completed", { taskId: "r1" })],
+  }), Date.parse(STARTED));
+  assert.ok(done);
+  assert.equal(done.stepsDone, 2);
+  assert.equal(done.stepsTotal, 2);
+  assert.equal(done.planStep, "done");
+
+  // 主模型计划失败提示不让「计划」步提前变成完成。
+  const failed = deriveWorkflow(session({
+    ...base,
+    messages: [planMessage("（主模型计划失败：超时）\n\n执行模型将退回原 plan 流程。")],
+  }), Date.parse(STARTED));
+  assert.ok(failed);
+  assert.equal(failed.planStep, "pending");
+});
+
+test("deriveWorkflow：cursor 执行模型没有 consult_primary，不按 consult 轮展示", () => {
+  const input = session({
+    executor: EXECUTOR,
+    workflow: { skill: "ser", startedAt: STARTED },
+    subagents: [scoped("[wf:ser:1/1:dev] 单元", "completed", { taskId: "d1" })],
+  });
+  // 支持 consult 的执行模型：dev 刚完成、还没起 review 子 agent 的间隙按
+  // planning 缺失时的旧判据显示「评审单元」。
+  const capable = deriveWorkflow(input, Date.parse(STARTED), { consultCapable: true });
+  assert.ok(capable);
+  assert.equal(capable.consult, true);
+  assert.equal(capable.stage, "评审单元");
+  // 缺省按支持处理，兼容旧调用方。
+  assert.equal(deriveWorkflow(input, Date.parse(STARTED))?.consult, true);
+
+  // cursor 执行模型会退回原 skill 流程：不能切 consult 布局，也不能伪装成评审中。
+  const cursor = deriveWorkflow(input, Date.parse(STARTED), { consultCapable: false });
+  assert.ok(cursor);
+  assert.equal(cursor.consult, false);
+  assert.notEqual(cursor.stage, "评审单元");
+  assert.equal(cursor.stage, "串行推进");
+});
+
 test("parseAgentTag：拒绝异常大的单元总数，避免生成过多占位单元", () => {
   assert.equal(parseAgentTag("[wf:prl:1/999:dev] 登录接口"), null);
 });
@@ -646,7 +738,7 @@ test("deriveWorkflow：ser consult 协作按 planning 进入单元评审，不�
   assert.equal(view.current, "主模型评审中 · 单元 1");
 });
 
-test("deriveWorkflow：plan 主模型制定/修订计划时优先显示制定计划中", () => {
+test("deriveWorkflow：plan 主模型制定/修订计划时优先显示计划阶段", () => {
   const drafting = deriveWorkflow(session({
     executor: EXECUTOR,
     workflow: { skill: "plan", startedAt: STARTED },
@@ -662,7 +754,8 @@ test("deriveWorkflow：plan 主模型制定/修订计划时优先显示制定计
   // 轨道停在 PLAN_STAGES 的「制定」格，而不是「分析」。
   assert.equal(drafting.stageIndex, 1);
 
-  // 修订计划时计划/评审子任务都已完成，不能被推导成「整理结论」。
+  // 修订计划时计划/评审子任务都已完成，不能被推导成「整理结论」；
+  // 已有评审子任务说明这是评审退回后的修订轮，推进到「修改」而不是退回「制定」。
   const revising = deriveWorkflow(session({
     executor: EXECUTOR,
     workflow: { skill: "plan", startedAt: STARTED },
@@ -673,11 +766,11 @@ test("deriveWorkflow：plan 主模型制定/修订计划时优先显示制定计
     ],
   }), Date.parse(STARTED));
   assert.ok(revising);
-  assert.equal(revising.stage, "主模型制定计划中");
+  assert.equal(revising.stage, "主模型修订计划中");
   assert.equal(revising.current, "等待主模型返回");
   assert.equal(revising.detail, "1/1 单元");
-  // 单元全部 done 也不能高亮「整理」，计划修订期间仍停在「制定」。
-  assert.equal(revising.stageIndex, 1);
+  // 单元全部 done 也不能高亮「整理」，修订期间落在 PLAN_STAGES 的「修改」格。
+  assert.equal(revising.stageIndex, 3);
 });
 
 test("deriveWorkflow：prl 没有执行模型且无本轮评审时不启用主模型协作推导", () => {
