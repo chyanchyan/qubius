@@ -23,6 +23,7 @@ import {
   readDeployJob,
   redeployWithPull,
   renderProjectsYaml,
+  remoteNodeBinAllowed,
   saveGithubRepo,
   startDeployJob,
   validateDeployForm,
@@ -1241,6 +1242,100 @@ test("写 projects 文件会备份旧文件", () => {
   assert.ok(result.backup);
   assert.ok(fs.existsSync(result.backup!));
   assert.match(fs.readFileSync(file, "utf8"), /id: 'new'/);
+});
+
+test("projects 备份最多保留 5 份，且不删除其它文件", () => {
+  const dir = tmp();
+  const file = path.join(dir, "projects.yaml");
+  fs.writeFileSync(file, "  - id: old\n");
+  fs.writeFileSync(path.join(dir, "keep.txt"), "keep\n");
+  // 前缀不同的备份文件不属于这个文件，不能被清理。
+  fs.writeFileSync(path.join(dir, "other.yaml.bak.2020"), "other\n");
+
+  const created: string[] = [];
+  for (let index = 0; index < 7; index += 1) {
+    const result = writeProjectsFile(file, [{
+      id: "p",
+      name: `第 ${index} 次`,
+      path: path.join(dir, `p${index}`),
+      permission: "auto",
+      isolated: false,
+    }]);
+    assert.ok(result.backup);
+    created.push(path.basename(result.backup));
+  }
+
+  const remaining = fs.readdirSync(dir)
+    .filter((name) => name.startsWith("projects.yaml.bak."))
+    .sort();
+  assert.equal(remaining.length, 5);
+  // 保留的是最近 5 次生成的备份（时间戳字典序即时间顺序）。
+  assert.deepEqual(remaining, created.slice(-5).sort());
+  assert.equal(fs.readFileSync(path.join(dir, "keep.txt"), "utf8"), "keep\n");
+  assert.ok(fs.existsSync(path.join(dir, "other.yaml.bak.2020")));
+});
+
+test("env 备份同样最多保留 5 份", () => {
+  const base = tmp();
+  const form = validForm(base);
+  const dir = path.join(base, "cfg");
+  fs.mkdirSync(dir, { recursive: true });
+  const envFile = path.join(dir, "env");
+  fs.writeFileSync(envFile, "QUBIUS_GITEA_TOKEN=keep\n");
+
+  const created: string[] = [];
+  for (let index = 0; index < 7; index += 1) {
+    const result = writeDeployEnv(envFile, form, path.join(dir, "projects.yaml"));
+    assert.ok(result.backup);
+    created.push(path.basename(result.backup));
+  }
+
+  const remaining = fs.readdirSync(dir)
+    .filter((name) => name.startsWith("env.bak."))
+    .sort();
+  assert.equal(remaining.length, 5);
+  assert.deepEqual(remaining, created.slice(-5).sort());
+  // 主文件仍是最后一次写入的内容。
+  assert.match(fs.readFileSync(envFile, "utf8"), /^QUBIUS_PRIMARY_PORT=8787$/m);
+});
+
+test("远程运维 Node 路径白名单：留空、当前进程或已保存值", () => {
+  const execPath = "/usr/local/bin/node";
+  assert.equal(remoteNodeBinAllowed("", "/saved/node", execPath), true);
+  assert.equal(remoteNodeBinAllowed(execPath, undefined, execPath), true);
+  assert.equal(remoteNodeBinAllowed("/saved/node", "/saved/node", execPath), true);
+  // env 文件里保存的是空串时等同于没有保存。
+  assert.equal(remoteNodeBinAllowed("/saved/node", "", execPath), false);
+  assert.equal(remoteNodeBinAllowed("/other/node", "/saved/node", execPath), false);
+  assert.equal(remoteNodeBinAllowed("/other/node", undefined, execPath), false);
+});
+
+test("applyDeploy 在远程运维模式下拒绝修改 Node 路径", () => {
+  const base = tmp();
+  const configDir = path.join(base, "config");
+  fs.mkdirSync(configDir, { recursive: true });
+  const form = validForm(base);
+  // validateDeployForm 仍会检查路径是可执行文件，先造一个通过格式校验的值。
+  const fakeNode = path.join(base, "fake-node");
+  fs.writeFileSync(fakeNode, "#!/bin/sh\nexit 0\n");
+  fs.chmodSync(fakeNode, 0o755);
+  fs.writeFileSync(path.join(configDir, "env"), "QUBIUS_NODE_BIN=/saved/node\n");
+
+  assert.throws(
+    () => applyDeploy({
+      body: { ...form, configDir, nodeBin: fakeNode },
+      repoRoot: base,
+      env: { HOME: base, QUBIUS_CONFIG_DIR: configDir },
+      remote: true,
+    }),
+    (error: unknown) =>
+      error instanceof DeployValidationError
+      && /远程运维不能修改 Node 路径/.test(error.message),
+  );
+  // 拒绝发生在落盘/启动任务之前。
+  assert.equal(fs.readFileSync(path.join(configDir, "env"), "utf8"), "QUBIUS_NODE_BIN=/saved/node\n");
+  assert.equal(fs.existsSync(path.join(configDir, "deploy.json")), false);
+  assert.equal(fs.existsSync(path.join(configDir, "deploy.job.lock")), false);
 });
 
 test("部署状态读写、忙碌判断和日志尾部", () => {

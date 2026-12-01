@@ -1194,9 +1194,40 @@ function timestamp(): string {
   return new Date().toISOString().replace(/[:.]/g, "-");
 }
 
+/** 同一个文件最多保留的备份份数；env 备份可能含历史密钥，不能无限累积。 */
+const MAX_BACKUPS_PER_FILE = 5;
+
+/**
+ * 只保留同一目录下 `${basename}.bak.` 开头的最近若干份备份。
+ * 时间戳固定宽度、字典序即时间顺序；同一毫秒的冲突后缀 -1/-2 排在基础名之后，
+ * 也是字典序更大的“更新”备份。删除失败忽略，下次备份再清理。
+ */
+function pruneBackups(file: string): void {
+  const dir = path.dirname(file);
+  const prefix = `${path.basename(file)}.bak.`;
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  const stale = names
+    .filter((name) => name.startsWith(prefix))
+    .sort((a, b) => (a < b ? 1 : a > b ? -1 : 0))
+    .slice(MAX_BACKUPS_PER_FILE);
+  for (const name of stale) {
+    try {
+      fs.unlinkSync(path.join(dir, name));
+    } catch {
+      // 备份清理失败不影响本次写入。
+    }
+  }
+}
+
 /**
  * 备份文件。env 可能含 QUBIUS_GITEA_TOKEN 等密钥，备份必须和主文件一样
  * 以 0600 落盘；copyFileSync 会按 umask 生成 0644，不能用。
+ * 写完新备份后清理旧备份，只保留最近 MAX_BACKUPS_PER_FILE 份。
  */
 function backupFile(file: string, mode: number): string | undefined {
   if (!fs.existsSync(file)) return undefined;
@@ -1209,6 +1240,7 @@ function backupFile(file: string, mode: number): string | undefined {
   }
   const content = fs.readFileSync(file);
   writeAtomic(target, content, mode);
+  pruneBackups(file);
   return target;
 }
 
@@ -1994,6 +2026,26 @@ export interface ApplyDeployOptions {
   forcePullLatest?: boolean;
   /** 本次任务优先从 GitHub 远端拉取（没有时回落到 origin）；不写回 env。 */
   preferGithubRemote?: boolean;
+  /**
+   * 远程运维模式（QUBIUS_ADMIN_API=1）：只允许沿用当前 Node 路径，不能在这里修改。
+   * 远程客户端所在的路径在宿主机上不存在，校验也不该替宿主机决定 Node 位置。
+   */
+  remote?: boolean;
+}
+
+/**
+ * 远程运维时的 Node 路径白名单：留空（沿用默认）、等于当前进程的 Node，
+ * 或等于 env 文件里已保存的 QUBIUS_NODE_BIN。其它值一律拒绝。
+ */
+export function remoteNodeBinAllowed(
+  nodeBin: string,
+  savedNodeBin: string | undefined,
+  execPath: string = process.execPath,
+): boolean {
+  if (!nodeBin) return true;
+  if (nodeBin === execPath) return true;
+  const saved = savedNodeBin?.trim();
+  return Boolean(saved) && nodeBin === saved;
 }
 
 /**
@@ -2048,6 +2100,16 @@ export function applyDeploy(options: ApplyDeployOptions): ApplyDeployResult {
   // macOS 没有 flock，和 Windows 一样靠 deploy.job.lock + deploy.json 串行化。
   const useOpsLock = !usesNodeDeployJob(platform);
   const form = validateDeployForm(options.body, platform);
+  // 远程运维不能改 Node 路径：只接受沿用当前进程或 env 文件里已保存的值。
+  if (options.remote) {
+    // 与 GET 表单同源：env 文件优先，缺省回落到进程环境，避免把页面原样
+    // 展示的值误判成「修改了 Node 路径」。
+    const savedNodeBin = readDeployEnvValue(env, platform, options.repoRoot, "QUBIUS_NODE_BIN")
+      ?? nonEmpty(env.QUBIUS_NODE_BIN);
+    if (!remoteNodeBinAllowed(form.nodeBin, savedNodeBin)) {
+      throw new DeployValidationError("远程运维不能修改 Node 路径；请在本机部署页修改");
+    }
+  }
   // configDir 由服务端部署环境决定；不接受页面修改，否则 GET/POST/status 会读写不同目录。
   const configDir = deployConfigDir(env, platform, options.repoRoot);
   if (path.resolve(form.configDir) !== configDir) {

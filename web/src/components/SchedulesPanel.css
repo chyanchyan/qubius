@@ -68,6 +68,12 @@
   font-size: var(--fs-12);
 }
 
+/* 外部 webhook 内容进 prompt 的权限风险提示。 */
+.sched-warning {
+  color: var(--warn);
+  line-height: 1.5;
+}
+
 .sched-error {
   margin: 0;
   font-size: var(--fs-12);
