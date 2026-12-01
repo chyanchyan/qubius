@@ -21,7 +21,9 @@ import {
   type SdkMessage,
 } from "./status.js";
 import { DEFAULT_DISCUSSION_ROUNDS, MAX_DISCUSSION_ROUNDS } from "./discussion.js";
+import { FIELD_GUIDE_MAX_CHARS } from "./field-guide.js";
 import { MAX_ROLE_ROUNDS } from "./prl-role.js";
+import { SWARM_MAX_UNITS_MAX } from "./swarm-role.js";
 import {
   isEffort,
   isReviewLevel,
@@ -47,6 +49,7 @@ import {
   type RoleUnitState,
   type SessionCore,
   type SessionSummary,
+  type SwarmWorkflowState,
   type TokenUsage,
   type TranscriptItem,
   type WorkflowRun,
@@ -3129,6 +3132,27 @@ const PRL_ROUND_KEY_RE = /^(?:plan|review_integration|review_unit:[1-9][0-9]*)$/
 const PRL_UNIT_KEY_RE = /^[1-9][0-9]*$/;
 const PRL_VERDICTS = new Set(["pass", "changes", "unknown"]);
 
+/** 触发消息快照：text + 同轮插话；prl / swarm 共用。损坏数据整段丢弃。 */
+function recoverWorkflowRequest(
+  value: unknown,
+): { text: string; extra?: Array<{ id: string; text: string }> } | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const stored = value as Record<string, unknown>;
+  if (typeof stored.text !== "string") return undefined;
+  const extra: Array<{ id: string; text: string }> = [];
+  if (Array.isArray(stored.extra)) {
+    for (const raw of stored.extra) {
+      if (extra.length >= MAX_PRL_REQUEST_EXTRA) break;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const entry = raw as Record<string, unknown>;
+      if (typeof entry.id !== "string" || typeof entry.text !== "string") continue;
+      if (!entry.text.trim()) continue;
+      extra.push({ id: entry.id, text: entry.text });
+    }
+  }
+  return { text: stored.text, ...(extra.length > 0 ? { extra } : {}) };
+}
+
 /** 归一化磁盘上的 prl/ser/plan 协作状态；字段不合法就丢弃，坏数据不影响工作流本身。 */
 function recoverPrlWorkflow(value: unknown): PrlWorkflowState | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
@@ -3171,6 +3195,15 @@ function recoverPrlWorkflow(value: unknown): PrlWorkflowState | undefined {
       stale.push(raw);
     }
   }
+  const mergedUnits: string[] = [];
+  if (Array.isArray(record.mergedUnits)) {
+    const seen = new Set<string>();
+    for (const raw of record.mergedUnits) {
+      if (typeof raw !== "string" || !PRL_UNIT_KEY_RE.test(raw) || seen.has(raw)) continue;
+      seen.add(raw);
+      mergedUnits.push(raw);
+    }
+  }
   const unitCount =
     typeof record.unitCount === "number"
     && Number.isInteger(record.unitCount)
@@ -3193,6 +3226,9 @@ function recoverPrlWorkflow(value: unknown): PrlWorkflowState | undefined {
     }
     for (let index = stale.length - 1; index >= 0; index -= 1) {
       if (Number(stale[index]) > unitCount) stale.splice(index, 1);
+    }
+    for (let index = mergedUnits.length - 1; index >= 0; index -= 1) {
+      if (Number(mergedUnits[index]) > unitCount) mergedUnits.splice(index, 1);
     }
   }
   const decomposed = typeof record.decomposed === "boolean" ? record.decomposed : undefined;
@@ -3221,27 +3257,92 @@ function recoverPrlWorkflow(value: unknown): PrlWorkflowState | undefined {
       if (match && Number(match[1]) > unitCount) delete allowance[key];
     }
   }
-  // 触发消息快照：保存在本轮 workflow.prl / ser / plan 里，供同一工作流内的
-  // 评审或计划修订读取；工作流结束后不会再用于新的轮次。
-  let request: PrlWorkflowState["request"];
-  const rawRequest = record.request;
-  if (rawRequest && typeof rawRequest === "object" && !Array.isArray(rawRequest)) {
-    const stored = rawRequest as Record<string, unknown>;
-    if (typeof stored.text === "string") {
-      const extra: Array<{ id: string; text: string }> = [];
-      if (Array.isArray(stored.extra)) {
-        for (const raw of stored.extra) {
-          if (extra.length >= MAX_PRL_REQUEST_EXTRA) break;
-          if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
-          const entry = raw as Record<string, unknown>;
-          if (typeof entry.id !== "string" || typeof entry.text !== "string") continue;
-          if (!entry.text.trim()) continue;
-          extra.push({ id: entry.id, text: entry.text });
-        }
+  // 单元依赖：键为 1..unitCount（无 unitCount 时 1..MAX_PRL_UNITS），值为
+  // 去重排序后的前置单元编号；只保留前向依赖（item < index），丢弃自身、
+  // 正向/互依赖和越界项，避免恢复出无法满足的等待环。
+  const unitDeps: Record<string, number[]> = {};
+  if (record.unitDeps && typeof record.unitDeps === "object" && !Array.isArray(record.unitDeps)) {
+    for (const [key, raw] of Object.entries(record.unitDeps as Record<string, unknown>)) {
+      const index = Number(key);
+      if (!PRL_UNIT_KEY_RE.test(key) || index > MAX_PRL_UNITS) continue;
+      if (unitCount !== undefined && index > unitCount) continue;
+      if (!Array.isArray(raw)) continue;
+      const deps = new Set<number>();
+      for (const item of raw) {
+        if (typeof item !== "number" || !Number.isInteger(item)) continue;
+        if (item < 1 || item >= index) continue;
+        if (item > MAX_PRL_UNITS) continue;
+        if (unitCount !== undefined && item > unitCount) continue;
+        deps.add(item);
       }
-      request = { text: stored.text, ...(extra.length > 0 ? { extra } : {}) };
+      if (deps.size > 0) unitDeps[key] = [...deps].sort((a, b) => a - b);
     }
   }
+  // 单元模型建议：字符串键/值，值最多 120 字（与运行时写入口径一致）；最多 MAX_PRL_UNITS 项。
+  const unitTiers: Record<string, string> = {};
+  if (record.unitTiers && typeof record.unitTiers === "object" && !Array.isArray(record.unitTiers)) {
+    for (const [key, raw] of Object.entries(record.unitTiers as Record<string, unknown>)) {
+      if (Object.keys(unitTiers).length >= MAX_PRL_UNITS) break;
+      const index = Number(key);
+      if (!PRL_UNIT_KEY_RE.test(key) || index > MAX_PRL_UNITS) continue;
+      if (unitCount !== undefined && index > unitCount) continue;
+      if (typeof raw !== "string") continue;
+      const value = raw.trim().slice(0, 120);
+      if (value) unitTiers[key] = value;
+    }
+  }
+  // 拆解声明的共享文件：最多 100 条，每条 400 字。
+  const sharedFiles: string[] = [];
+  if (Array.isArray(record.sharedFiles)) {
+    const seen = new Set<string>();
+    for (const raw of record.sharedFiles) {
+      if (sharedFiles.length >= 100) break;
+      if (typeof raw !== "string") continue;
+      const value = raw.trim().slice(0, 400);
+      if (!value || seen.has(value)) continue;
+      seen.add(value);
+      sharedFiles.push(value);
+    }
+  }
+  // 共享决策文档：按 FIELD_GUIDE_MAX_CHARS 截断；空白视为没有。
+  const rawGuide = typeof record.fieldGuide === "string" ? record.fieldGuide : "";
+  const fieldGuide = rawGuide.trim()
+    ? rawGuide.slice(0, FIELD_GUIDE_MAX_CHARS)
+    : undefined;
+  // 单元独立工作区：键 1..unitCount，值均为字符串，baseCommit 必须是十六进制 SHA。
+  const unitWorkspaces: NonNullable<PrlWorkflowState["unitWorkspaces"]> = {};
+  if (
+    record.unitWorkspaces
+    && typeof record.unitWorkspaces === "object"
+    && !Array.isArray(record.unitWorkspaces)
+  ) {
+    for (const [key, raw] of Object.entries(record.unitWorkspaces as Record<string, unknown>)) {
+      if (Object.keys(unitWorkspaces).length >= MAX_PRL_UNITS) break;
+      const index = Number(key);
+      if (!PRL_UNIT_KEY_RE.test(key) || index > MAX_PRL_UNITS) continue;
+      if (unitCount !== undefined && index > unitCount) continue;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const entry = raw as Record<string, unknown>;
+      const id = typeof entry.id === "string" ? entry.id.trim() : "";
+      const cwd = typeof entry.cwd === "string" ? entry.cwd.trim() : "";
+      const branch = typeof entry.branch === "string" ? entry.branch.trim() : "";
+      const startedAt = typeof entry.startedAt === "string" ? entry.startedAt.trim() : "";
+      const baseCommit = typeof entry.baseCommit === "string" ? entry.baseCommit.trim() : "";
+      if (!id || !cwd || !branch || !startedAt || !BASE_COMMIT_RE.test(baseCommit)) continue;
+      const dataDir = typeof entry.dataDir === "string" ? entry.dataDir.trim() : "";
+      unitWorkspaces[key] = {
+        id,
+        cwd,
+        branch,
+        baseCommit,
+        startedAt,
+        ...(dataDir ? { dataDir } : {}),
+      };
+    }
+  }
+  // 触发消息快照：保存在本轮 workflow.prl / ser / plan 里，供同一工作流内的
+  // 评审或计划修订读取；工作流结束后不会再用于新的轮次。
+  const request = recoverWorkflowRequest(record.request);
   if (
     Object.keys(units).length === 0
     && Object.keys(rounds).length === 0
@@ -3251,6 +3352,12 @@ function recoverPrlWorkflow(value: unknown): PrlWorkflowState | undefined {
     && decomposed === undefined
     && planCalls === undefined
     && Object.keys(allowance).length === 0
+    && Object.keys(unitDeps).length === 0
+    && Object.keys(unitTiers).length === 0
+    && sharedFiles.length === 0
+    && fieldGuide === undefined
+    && Object.keys(unitWorkspaces).length === 0
+    && mergedUnits.length === 0
     && request === undefined
   ) {
     return undefined;
@@ -3264,8 +3371,245 @@ function recoverPrlWorkflow(value: unknown): PrlWorkflowState | undefined {
   if (decomposed !== undefined) prl.decomposed = decomposed;
   if (planCalls !== undefined) prl.planCalls = planCalls;
   if (Object.keys(allowance).length > 0) prl.allowance = allowance;
+  if (Object.keys(unitDeps).length > 0) prl.unitDeps = unitDeps;
+  if (Object.keys(unitTiers).length > 0) prl.unitTiers = unitTiers;
+  if (sharedFiles.length > 0) prl.sharedFiles = sharedFiles;
+  if (fieldGuide !== undefined) prl.fieldGuide = fieldGuide;
+  if (Object.keys(unitWorkspaces).length > 0) prl.unitWorkspaces = unitWorkspaces;
+  if (mergedUnits.length > 0) prl.mergedUnits = mergedUnits;
   if (request !== undefined) prl.request = request;
   return prl;
+}
+
+/** swarm 阶段枚举；未知值丢弃，避免前端按未知阶段渲染。 */
+const SWARM_PHASES = new Set([
+  "decompose",
+  "develop",
+  "review",
+  "merge",
+  "integrate",
+  "done",
+  "failed",
+  "stopped",
+]);
+
+/** swarm 单元编号：1..unitCount（无 unitCount 时 1..SWARM_MAX_UNITS_MAX）。 */
+function swarmUnitKey(key: string, unitCount: number | undefined): number | undefined {
+  if (!PRL_UNIT_KEY_RE.test(key)) return undefined;
+  const index = Number(key);
+  if (index > SWARM_MAX_UNITS_MAX) return undefined;
+  if (unitCount !== undefined && index > unitCount) return undefined;
+  return index;
+}
+
+/** 依赖数组：1..unitCount 内、去重升序；自身编号由调用方剔除。 */
+function recoverSwarmDeps(raw: unknown, unitCount: number | undefined): number[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const deps = new Set<number>();
+  for (const item of raw) {
+    if (typeof item !== "number" || !Number.isInteger(item)) continue;
+    if (item < 1 || item > SWARM_MAX_UNITS_MAX) continue;
+    if (unitCount !== undefined && item > unitCount) continue;
+    deps.add(item);
+  }
+  return deps.size > 0 ? [...deps].sort((a, b) => a - b) : undefined;
+}
+
+/** 单元编号数组：只保留合法、未越界且去重的编号，按编号升序。 */
+function recoverSwarmUnitList(
+  raw: unknown,
+  unitCount: number | undefined,
+): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const key = item.trim();
+    if (!key || swarmUnitKey(key, unitCount) === undefined) continue;
+    seen.add(key);
+  }
+  if (seen.size === 0) return undefined;
+  return [...seen].sort((a, b) => Number(a) - Number(b));
+}
+
+/** 单元编号数组：只保留合法、未越界且去重的编号；保留原始顺序。 */
+function recoverSwarmOrderList(
+  raw: unknown,
+  unitCount: number | undefined,
+): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const key = item.trim();
+    if (!key || seen.has(key) || swarmUnitKey(key, unitCount) === undefined) continue;
+    seen.add(key);
+    result.push(key);
+  }
+  return result.length > 0 ? result : undefined;
+}
+
+/**
+ * 归一化磁盘上的 swarm 状态。与 prl 的恢复口径一致：字段不合法就丢弃，
+ * 单元键、依赖、结论和轮次按 unitCount 交叉校验，避免恢复出永远无法满足的
+ * 门禁；field guide 按同一字符上限截断。
+ */
+function recoverSwarmWorkflow(value: unknown): SwarmWorkflowState | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const unitCount =
+    typeof record.unitCount === "number"
+    && Number.isInteger(record.unitCount)
+    && record.unitCount >= 1
+    && record.unitCount <= SWARM_MAX_UNITS_MAX
+      ? record.unitCount
+      : undefined;
+  const state: SwarmWorkflowState = {};
+  if (typeof record.phase === "string" && SWARM_PHASES.has(record.phase)) {
+    state.phase = record.phase as SwarmWorkflowState["phase"];
+  }
+  if (typeof record.decomposed === "boolean") state.decomposed = record.decomposed;
+  if (unitCount !== undefined) state.unitCount = unitCount;
+
+  const units: Record<string, string[]> = {};
+  if (record.units && typeof record.units === "object" && !Array.isArray(record.units)) {
+    for (const [key, raw] of Object.entries(record.units as Record<string, unknown>)) {
+      if (swarmUnitKey(key, unitCount) === undefined || !Array.isArray(raw)) continue;
+      const files = raw
+        .filter((file): file is string => typeof file === "string")
+        .map((file) => file.trim())
+        .filter(Boolean);
+      if (files.length > 0) units[key] = files;
+    }
+  }
+  if (Object.keys(units).length > 0) state.units = units;
+
+  const dependsOn: Record<string, number[]> = {};
+  if (record.dependsOn && typeof record.dependsOn === "object" && !Array.isArray(record.dependsOn)) {
+    for (const [key, raw] of Object.entries(record.dependsOn as Record<string, unknown>)) {
+      const index = swarmUnitKey(key, unitCount);
+      if (index === undefined) continue;
+      const deps = recoverSwarmDeps(raw, unitCount)?.filter((item) => item !== index);
+      if (deps && deps.length > 0) dependsOn[key] = deps;
+    }
+  }
+  if (Object.keys(dependsOn).length > 0) state.dependsOn = dependsOn;
+
+  const unitsMeta: NonNullable<SwarmWorkflowState["unitsMeta"]> = {};
+  if (record.unitsMeta && typeof record.unitsMeta === "object" && !Array.isArray(record.unitsMeta)) {
+    for (const [key, raw] of Object.entries(record.unitsMeta as Record<string, unknown>)) {
+      const index = swarmUnitKey(key, unitCount);
+      if (index === undefined || !raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const entry = raw as Record<string, unknown>;
+      const meta: NonNullable<SwarmWorkflowState["unitsMeta"]>[string] = {};
+      if (typeof entry.title === "string" && entry.title.trim()) {
+        meta.title = entry.title.trim().slice(0, 200);
+      }
+      const deps = recoverSwarmDeps(entry.dependsOn, unitCount)?.filter((item) => item !== index);
+      if (deps && deps.length > 0) meta.dependsOn = deps;
+      if (typeof entry.shared === "string" && entry.shared.trim()) {
+        meta.shared = entry.shared.trim().slice(0, 4_000);
+      }
+      if (typeof entry.tier === "string" && entry.tier.trim()) {
+        meta.tier = entry.tier.trim().slice(0, 200);
+      }
+      if (typeof entry.contract === "string" && entry.contract.trim()) {
+        meta.contract = entry.contract.trim().slice(0, 8_000);
+      }
+      if (typeof entry.acceptance === "string" && entry.acceptance.trim()) {
+        meta.acceptance = entry.acceptance.trim().slice(0, 8_000);
+      }
+      if (typeof entry.avoid === "string" && entry.avoid.trim()) {
+        meta.avoid = entry.avoid.trim().slice(0, 8_000);
+      }
+      if (Object.keys(meta).length > 0) unitsMeta[key] = meta;
+    }
+  }
+  if (Object.keys(unitsMeta).length > 0) state.unitsMeta = unitsMeta;
+
+  const verdicts: Record<string, "pass" | "changes" | "unknown"> = {};
+  if (record.verdicts && typeof record.verdicts === "object" && !Array.isArray(record.verdicts)) {
+    for (const [key, raw] of Object.entries(record.verdicts as Record<string, unknown>)) {
+      if (swarmUnitKey(key, unitCount) === undefined) continue;
+      if (typeof raw !== "string" || !PRL_VERDICTS.has(raw)) continue;
+      verdicts[key] = raw as "pass" | "changes" | "unknown";
+    }
+  }
+  if (Object.keys(verdicts).length > 0) state.verdicts = verdicts;
+
+  const rounds: Record<string, number> = {};
+  if (record.rounds && typeof record.rounds === "object" && !Array.isArray(record.rounds)) {
+    for (const [key, raw] of Object.entries(record.rounds as Record<string, unknown>)) {
+      if (!PRL_ROUND_KEY_RE.test(key)) continue;
+      const match = /^review_unit:(\d+)$/.exec(key);
+      if (match && swarmUnitKey(match[1]!, unitCount) === undefined) continue;
+      if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1) continue;
+      rounds[key] = raw;
+    }
+  }
+  if (Object.keys(rounds).length > 0) state.rounds = rounds;
+
+  const merged = recoverSwarmUnitList(record.merged, unitCount);
+  if (merged) state.merged = merged;
+  // mergeOrder 是真实合并顺序，不能像集合那样排序。
+  const mergeOrder = recoverSwarmOrderList(record.mergeOrder, unitCount);
+  if (mergeOrder) state.mergeOrder = mergeOrder;
+  const stale = recoverSwarmUnitList(record.stale, unitCount);
+  if (stale) state.stale = stale;
+
+  if (typeof record.mergeFailed === "string" && record.mergeFailed.trim()) {
+    state.mergeFailed = record.mergeFailed.trim().slice(0, 2_000);
+  }
+  if (Array.isArray(record.mergeConflicts)) {
+    const conflicts: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of record.mergeConflicts) {
+      if (conflicts.length >= 100) break;
+      if (typeof raw !== "string") continue;
+      const value = raw.trim().slice(0, 400);
+      if (!value || seen.has(value)) continue;
+      seen.add(value);
+      conflicts.push(value);
+    }
+    if (conflicts.length > 0) state.mergeConflicts = conflicts;
+  }
+  if (typeof record.mergeComplete === "boolean") state.mergeComplete = record.mergeComplete;
+  if (
+    typeof record.integrationVerdict === "string"
+    && PRL_VERDICTS.has(record.integrationVerdict)
+  ) {
+    state.integrationVerdict = record.integrationVerdict as "pass" | "changes" | "unknown";
+  }
+
+  const allowance: Record<string, number> = {};
+  if (record.allowance && typeof record.allowance === "object" && !Array.isArray(record.allowance)) {
+    for (const [key, raw] of Object.entries(record.allowance as Record<string, unknown>)) {
+      if (!PRL_ROUND_KEY_RE.test(key)) continue;
+      const match = /^review_unit:(\d+)$/.exec(key);
+      if (match && swarmUnitKey(match[1]!, unitCount) === undefined) continue;
+      if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1) continue;
+      if (Object.keys(allowance).length >= SWARM_MAX_UNITS_MAX + 1) break;
+      allowance[key] = Math.min(raw, MAX_PRL_ALLOWANCE);
+    }
+  }
+  if (Object.keys(allowance).length > 0) state.allowance = allowance;
+
+  if (
+    typeof record.planCalls === "number"
+    && Number.isInteger(record.planCalls)
+    && record.planCalls >= 1
+  ) {
+    state.planCalls = record.planCalls;
+  }
+  const request = recoverWorkflowRequest(record.request);
+  if (request) state.request = request;
+  if (typeof record.endedReason === "string" && record.endedReason.trim()) {
+    state.endedReason = record.endedReason.trim().slice(0, 2_000);
+  }
+  const rawGuide = typeof record.fieldGuide === "string" ? record.fieldGuide : "";
+  if (rawGuide.trim()) state.fieldGuide = rawGuide.slice(0, FIELD_GUIDE_MAX_CHARS);
+  return Object.keys(state).length > 0 ? state : undefined;
 }
 
 /** 磁盘上的 workflow 可能是旧版本/损坏数据；字段不合法就整段丢弃。 */
@@ -3279,6 +3623,7 @@ function validWorkflow(value: unknown): WorkflowRun | undefined {
     && record.skill !== "discuss"
     && record.skill !== "dis-prl"
     && record.skill !== "prl-role"
+    && record.skill !== "swarm"
   ) {
     return undefined;
   }
@@ -3296,6 +3641,10 @@ function validWorkflow(value: unknown): WorkflowRun | undefined {
   if (workflow.skill === "prl" || workflow.skill === "ser" || workflow.skill === "plan") {
     const state = recoverPrlWorkflow(record[workflow.skill]);
     if (state) workflow[workflow.skill] = state;
+  }
+  if (workflow.skill === "swarm") {
+    const state = recoverSwarmWorkflow(record.swarm);
+    if (state) workflow.swarm = state;
   }
   return workflow;
 }

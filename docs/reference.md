@@ -136,20 +136,33 @@ git 项目每次新建对话会执行 `git worktree add`，目录固定为 `<dat
 执行流程：
 
 1. 执行模型先只读查看代码，整理出一份「代码现状简报」。探索期间不做盲规划；`consult_primary` 调用期间底部显示「主模型拆解中」或「主模型评审中」以及已等待时长。
-2. 通过内置的 `consult_primary` 工具（`kind="decompose"`）把简报交给主模型并请求拆分工作单元。主模型基于执行模型整理的代码简报返回 1 到 4 个互不重叠的单元，写清文件归属、接口契约和验收标准；这条结果记为「主模型计划」。工具返回给执行模型的也是按数组位置归一编号（工作单元 1..n）的计划，与后续服务端存储、`review_unit` 门禁使用同一套编号，执行模型不应按模型自报的原始 `index` 调用。
-3. 执行模型按单元并行启动开发子 agent，进度标记仍是 `[wf:prl:i/n:dev]` 这类标签。
-4. 每个单元完成后，执行模型调用 `consult_primary`（`kind="review_unit"`）做单元评审；服务端按拆解阶段记录的该单元文件清单（本次显式传入的 `files` 优先）读取 git diff（含未跟踪文件），diff 以工作流起点的 HEAD 为基线，执行者中途 commit 的改动也算在内；只把该单元的改动交给主模型，避免并行单元互相污染。diff 段的硬上限是 90k 字符，实际受已跟踪 patch 45k、未跟踪文件 30k 和清单外路径提示 2k 的子预算约束；末尾还会列出「未列入本单元但有改动的文件（仅路径）」，方便发现开发子 agent 新建/修改了文件清单之外的文件。这份清单会同时出现在主模型的 diff 和执行模型的工具结果里，执行模型应在下一轮把相关路径补进 `files`。非 git 工作区读不到 diff，执行模型需要在 `review_unit` 的 `context` 里提供改动摘要。主模型不看开发者的自述，独立评审并给出阻塞项和「结论：PASS」或「结论：CHANGES_REQUESTED」，记为一条「主模型评审」。结论为 CHANGES_REQUESTED 时，执行模型把意见发回同一个开发子 agent 修复，再复审；每个单元最多 5 轮，达到上限仍未 PASS 就停止并在报告里说明。
-5. 所有单元 PASS 后，执行模型跑完整的测试、类型检查和构建，再调用 `consult_primary`（`kind="review_integration"`）做集成评审，由主模型查看整体 diff。集成评审同样有轮次与结论记录。集成评审返回 CHANGES_REQUESTED 时，把阻塞项发回对应单元修复；受影响单元修好后，先对它们重新调用 `review_unit`（`round+1`）复审通过，再重跑完整的测试、类型检查和构建，最后对集成评审 `round+1` 复审（同样最多 5 轮）。最终报告要写明这个修复、单元复审、完整验证、集成复审的顺序。
+2. 通过内置的 `consult_primary` 工具（`kind="decompose"`）把简报交给主模型并请求拆分工作单元。主模型基于执行模型整理的代码简报返回 1 到 4 个互不重叠的单元，写清文件归属、接口契约和验收标准；这条结果记为「主模型计划」。工具返回给执行模型的也是按数组位置归一编号（工作单元 1..n）的计划，与后续服务端存储、`review_unit` 门禁使用同一套编号，执行模型不应按模型自报的原始 `index` 调用。拆解还可带可选的 `dependsOn`（前置单元）、`shared`（共享文件/契约）和 `tier` / `model` / `effort`（开发子 agent 的模型建议）；旧输出不带这些字段也能正常工作。
+3. 执行模型用内置的 `unit_workspace` 工具（`action="create"`，`unitIndex` 从 1 开始）为每个单元创建独立 git worktree，再按 `dependsOn` 约束启动开发子 agent：没有依赖关系的单元可以并行，有依赖的单元等前置单元完成后再启动。进度标记仍是 `[wf:prl:i/n:dev]` 这类标签。Agent 工具本身不能直接设置 subagent 的 cwd，子 agent 需要在提示里拿到工作区路径，并用绝对路径或 `git -C <worktree>` 在分配的目录里操作；在分配的单元工作区之外编辑，在 `default` / `acceptEdits` / `auto` 权限下可能触发确认，执行模型应避免。拆解给出的 `tier` / `model` / `effort` 作为分配开发子 agent 的模型建议。
+4. 每个单元完成后，执行模型调用 `consult_primary`（`kind="review_unit"`）做单元评审；服务端优先按拆解阶段记录的该单元文件清单（本次显式传入的 `files` 优先）读取该单元独立 worktree 相对基线的 git diff（含未跟踪文件），只把该单元的改动交给主模型，避免并行单元互相污染。独立工作区模式下，清单外文件仍有改动时不能直接 PASS：服务端会把结论改写为 `CHANGES_REQUESTED` 并列出路径，执行模型应把路径补进 `files` 后复审，或确认属于合法扩权时显式传 `allowUncovered=true` 由主模型裁定。`allowUncovered` 只针对普通清单外改动，不能放行 `shared` 声明的共享文件：触碰共享文件的 PASS 会被无条件改为 `CHANGES_REQUESTED`；`shared` 声明的共享文件/契约由声明方维护，开发单元不要直接修改，跨单元共享改动由主会话/集成阶段统一处理。独立单元工作区模式读取 `readUnitDiff` 的 diff，默认总上限 60k 字符，已跟踪 patch 与未跟踪文件内容按约 60/40 分配（约 36k / 24k），清单外路径只列路径。非 git 工作区、或该单元没有创建独立工作区时，回退到原有共享工作区的口径：diff 以工作流起点的 HEAD 为基线（执行者中途 commit 也算在内），非 git 时由执行模型在 `context` 里提供改动摘要；这时 diff 段硬上限是 90k 字符，实际受已跟踪 patch 45k、未跟踪文件 30k 和清单外路径提示 2k 的子预算约束。主模型不看开发者的自述，独立评审并给出阻塞项和「结论：PASS」或「结论：CHANGES_REQUESTED」，记为一条「主模型评审」。结论为 CHANGES_REQUESTED 时，执行模型把意见发回同一个开发子 agent 修复，再复审；每个单元最多 5 轮，达到上限仍未 PASS 就停止并在报告里说明。每个单元完成后，执行模型还应用 `field_guide`（`action="append"`）记录本单元的接口约定、共享文件、踩坑和未决问题。
+5. 所有单元 PASS 后，执行模型按依赖顺序和单元编号对每个单元调用 `unit_workspace`（`action="merge"`）合入会话工作区；该单元自身或任一前置单元最近一次结论不是 PASS 时服务端拒绝合并，冲突时服务端执行 `git merge --abort` 回滚并把冲突路径报告给执行模型。合并完成后先跑完整的测试、类型检查和构建，再调用 `consult_primary`（`kind="review_integration"`）做集成评审，由主模型查看整体 diff；单元工作区暂时保留，集成评审 PASS 后再用 `action="remove"` 清理。集成评审结果末尾会附上成本摘要（摘要可能不含本次集成调用自身的用量）。集成评审同样有轮次与结论记录。集成评审返回 CHANGES_REQUESTED 时，按以下顺序处理：先把阻塞项发回受影响单元，在保留的单元工作区修复（若工作区已被清理，先 `action="create"` 重建再应用修复）；修好后对受影响单元重新调用 `review_unit`（`round+1`）复审至 PASS；复审通过后必须再次按 `dependsOn` / 单元编号对受影响单元调用 `unit_workspace`（`action="merge"`）合回会话工作区，否则集成评审仍看不到修复、完整验证也测不到，这一步不能省略；然后重跑完整的测试、类型检查和构建，最后对集成评审 `round+1` 复审（同样最多 5 轮）。最终报告要写明这个修复、单元复审、重新合并、完整验证、集成复审的顺序。
 
 服务端还会校验流程顺序，越序调用直接返回错误且不消耗评审轮次、不读 diff、不调用主模型（`ser` 复用这套门禁并额外要求串行，见下文）：
 
 - 工作单元编号按拆解数组的位置统一归一为 1..n，忽略主模型自报的 `index`（0 起、跳号、重复、小数都以位置为准）。计划展示、服务端存储和门禁使用同一套编号。
 - 未完成 `decompose` 时，拒绝 `review_unit` 和 `review_integration`；`decomposed` 为真但单元数量缺失或非法时也按未拆解处理。
 - `review_unit` 的 `unitIndex` 必须在拆解出的单元范围内（1 到 `unitCount`）。
-- 集成评审要求所有单元最近一次结论都是 PASS；有未通过或未评审的单元时会点名要求先做 `review_unit`。
-- 集成评审退回后，阻塞项里文件路径对应的单元会记为待复审；意见里定位不到具体单元时保守地记为全部单元。必须先对这些单元重新 `review_unit` 并通过，才能再次做集成评审。
-- 重新 `decompose` 视为一份新计划，会清空上一轮的单元结论、待复审清单和评审轮次（不重置 `decompose` / `plan` 的调用次数上限）。
+- 依赖门禁：单元的 `dependsOn` 里的前置单元最近一次结论必须都是 PASS，否则拒绝该单元的 `review_unit`；`unit_workspace` 的 `merge` 还要求该单元自身最近一次结论是 PASS。
+- 独立工作区模式下，`review_unit` 的清单外改动（uncovered）不能直接 PASS；补进 `files` 复审或显式 `allowUncovered=true` 才能放行。`allowUncovered` 不能放行 `shared` 声明的共享文件：触碰共享文件的 PASS 会被无条件改为 `CHANGES_REQUESTED`；共享文件/契约由声明方维护，开发单元不要直接修改，跨单元共享改动由主会话/集成阶段统一处理。
+- 集成评审要求所有单元最近一次结论都是 PASS（前置依赖随之闭合）；有未通过或未评审的单元时会点名要求先做 `review_unit`。有独立工作区的单元还必须已用 `unit_workspace`（`action="merge"`）合并回会话工作区，否则集成评审看不到这些改动；`action="remove"` 只允许清理已合并的单元，避免 force-delete 掉只存在于单元分支上的提交。
+- 集成评审退回后，阻塞项里文件路径对应的单元会记为待复审；意见里定位不到具体单元时保守地记为全部单元。必须先对这些单元重新 `review_unit` 并通过，复审通过后还要重新 `unit_workspace`（`action="merge"`）合回会话工作区，否则集成评审看不到修复、完整验证也测不到。
+- 重新 `decompose` 视为一份新计划，会清空上一轮的单元结论、待复审清单、评审轮次和已创建的单元工作区（不重置 `decompose` / `plan` 的调用次数上限）。
 - 每次评审发起时服务端生成一个令牌，随评审结果回传；如果结果返回时用户已经停止、本轮工作流已结束（`endedAt` 已写入）或已开启新一轮工作流，晚到的记录会被整体丢弃，不写结论/待复审状态，也不追加消息；中止时服务端会主动释放未消费的令牌。恢复旧数据时会按 `unitCount` 丢弃越界的单元文件、单元结论和待复审项，避免出现永远无法满足的复审要求。
+
+#### prl 的单元工作区、共享决策与成本摘要
+
+`prl` 在原有节点协作之外借鉴 Agent Swarm 的四个机制：每个单元一个独立工作区、跨单元共享决策文件、依赖与越界门禁、模型分级与成本摘要。其中每个单元一个独立 worktree 只属于 `prl`；依赖门禁和成本摘要沿用同一套实现，`ser` 也会使用，但 `ser` 保持串行、不在每个单元创建 worktree。共享决策文件和 `field_guide` 工具同样只在 `prl` 工作流可用并注入，`ser` / `plan` 不走这条路径。
+
+- **单元独立工作区**：执行模型用 `unit_workspace` 的 `create` / `remove` / `merge` / `diff` 为每个单元创建独立 git worktree。路径为 `<dataDir>/unit-worktrees/<projectId>/<sessionId>/unit-<n>`，分支为 `qubius/<sessionId>-unit-<n>`；基线默认是工作流起点的 HEAD（`workflow.baseCommit`，缺失时取当前 HEAD），创建时也可显式传 `baseCommit`（多个单元有先后依赖时可指向前置单元分支的 tip）。评审读取该 worktree 相对基线的 diff（按 `files` 过滤），不再靠共享工作区猜改动归属。全部单元 PASS 后按 `dependsOn` / 单元编号顺序 `merge` 合入会话工作区（该单元自身和前置单元都必须已 PASS），服务端记录合并标记；冲突时 abort 回滚并报告。集成评审要求所有有独立工作区的单元都带合并标记，单元重新评审会清掉标记、要求改完再次合并。随后跑完整验证并做集成评审，集成评审 PASS 后再 `remove` 清理；未合并的单元不允许 `remove`，防止删除唯一副本。集成评审退回时在保留的单元工作区修复并复审，复审通过后要再次 `merge` 合回会话工作区（工作区已清理则先重建），否则集成评审看不到修复；随后重跑完整验证再复审。停止本轮、删除会话，或下一轮启动时，服务端清理不属于当前工作流的旧工作区；服务重启后，相关会话下一轮启动或删除时也会按会话/单元布局清理遗留的孤儿单元工作区（未再打开也未删除的会话要等它们下一次被使用）。项目不是 git 仓库时拆解会直接拒绝（无法建单元 worktree）；执行模型没有创建工作区时退回原有共享工作区行为。
+- **共享决策文件（field guide）**：本轮已确定的接口、共享文件、踩坑和被否决方案记录在 `WorkflowRun.prl.fieldGuide`（该文档的持久化字段），可选镜像到 `<dataDir>/field-guides/<sessionId>.md`，整份最多 8000 字符。拆解、单元评审和集成评审都会注入这份内容；执行模型用 `field_guide` 的 `read` / `append` 读取或追加结构化决策（单元号、决策、影响文件、未决问题）。旧会话没有该字段时按空文档降级。
+- **依赖与越界门禁**：拆解支持可选的 `dependsOn`、`shared` 和 `tier` / `model` / `effort`，旧拆解输出仍兼容。单元的前置依赖未 PASS 时拒绝 `review_unit`，`merge` 还要求该单元自身最近结论为 PASS；独立工作区里清单外文件有改动时不能直接 PASS，需把路径补进 `files` 后复审，或显式传 `allowUncovered=true` 由主模型裁定。`allowUncovered` 不能放行 `shared` 声明的共享文件：触碰共享文件的 PASS 会被无条件改为 `CHANGES_REQUESTED`；共享文件/契约由声明方维护，开发单元不要直接修改，跨单元共享改动由主会话/集成阶段统一处理。集成评审要求全部单元 PASS，依赖随之闭合。
+- **模型分级与成本摘要**：`tier` / `model` / `effort` 是给开发子 agent 的模型建议：`strong` 对应 opus 级，`cheap` 对应 haiku 级，`standard` 继承当前模型，执行模型据此分配子 agent。集成评审结果末尾追加【成本摘要】，按单元列出开发次数、评审轮次和 token 用量，并给出集成评审和总计。开发统计同时识别 `[wf:prl:i/n:dev]` 和 `[wf:ser:i/n:dev]` 进度标记（复用会话里的 subagent 与评审消息 usage）；摘要可能不含本次集成调用自身的用量，不要把它当作包含本次调用的完整账单。
+
+`ser` 仍是严格串行、共享工作区，不强制迁到多 worktree；`plan` 只读制定计划，行为不变；`prl-role` 是独立的角色团队工作流，不走这条路径。
 
 #### ser
 
@@ -179,10 +192,10 @@ git 项目每次新建对话会执行 `git worktree add`，目录固定为 `<dat
 - `prl` / `ser` 的单元评审不再启动评审子 agent，进度条里每个单元显示开发子任务、主模型评审阶段与修复轮次，不显示评审子任务；单元是否「通过」按主模型的评审结论推进，结论以「主模型评审」消息出现在对话记录里。全部单元 PASS 后，进度条进入集成阶段；本轮结束时整体显示完成。`plan` 仍保留一个只读的计划评审子 agent，制定/修订期间底部显示「主模型制定计划中」。
 - `prl` / `ser` 的进度条在等主模型评审时，单元行显示「待评审」胶囊；评审退回后显示「待修复」胶囊；`prl` 顶部阶段显示「并行评审」「修复复审」，`ser` 按串行顺序逐个推进；集成阶段有单独的「集成评审」行。
 - 同一轮 `prl` / `ser` / `plan` 里用户的插话会作为【同一轮补充要求】并入后续 `consult_primary` 的原始需求，评审和计划修订不会只按最初消息判断。
-- `prl` 多个单元开发完成后，执行模型可以在同一条消息里并行调用 `review_unit`，减少串行等待（`ser` 严格串行，不支持并行评审）。并行评审期间服务端在会话摘要里额外下发 `plannings`（全部活跃等待，按进入顺序排列），进度条据此同时把多个单元标成「评审中」，顶部阶段与当前动作显示「并行评审 / 主模型并行评审中 · N 个单元」；`planning` 仍表示最近一次等待（列表最后一项），只认 `planning` 的旧前端保持原有行为。
+- `prl` 多个单元开发完成后，执行模型可以在同一条消息里并行调用 `review_unit`，减少串行等待（`ser` 严格串行，不支持并行评审）。例外是仍有未 PASS 前置依赖的单元：依赖门禁会拒绝该单元的评审，必须等前置单元 PASS 后再调用；只有无依赖或依赖已满足的单元才能并行评审。并行评审期间服务端在会话摘要里额外下发 `plannings`（全部活跃等待，按进入顺序排列），进度条据此同时把多个单元标成「评审中」，顶部阶段与当前动作显示「并行评审 / 主模型并行评审中 · N 个单元」；`planning` 仍表示最近一次等待（列表最后一项），只认 `planning` 的旧前端保持原有行为。
 - `prl` / `ser` 的对话记录里「主模型评审」卡片显示单元/集成、轮次和「通过 / 需修改 / 未识别」徽标；导出 Markdown 同样保留这些信息。
 - 配置了执行模型时，会话的「主模型评审」下拉只影响非协作的普通对话；`prl` / `ser` / `plan` 配执行模型时的节点级协作取代逐动作评审，逐动作评审不生效（界面会提示）。
-- `consult_primary` 是 qubius 内置注册的进程内 MCP 工具，只用于调用主模型，不修改工作区（评审类调用会读取真实 git diff，`plan` 不读 diff），因此在 `default`、`acceptEdits`、`auto`、`plan`、`bypassPermissions` 各级别下都直接放行、不弹确认，和会话记忆工具一致。只有内置注册的 `consult_primary` 享此放行；项目或用户配置里自行接入的同名 MCP 工具仍按普通 MCP 工具处理，照常走权限确认。
+- `consult_primary`、`unit_workspace`、`field_guide` 都是 qubius 内置注册的进程内 MCP 工具：前者只调用主模型（评审类调用会读取真实 git diff，`plan` 不读 diff）；`unit_workspace` 只操作 `prl` 的独立单元 worktree，`field_guide` 只读写 `prl` 的共享决策；两者都只在 `prl` 工作流可用。三者在 `default`、`acceptEdits`、`auto`、`plan`、`bypassPermissions` 各级别下都直接放行、不弹确认，和会话记忆工具一致；例外是项目权限为 `default`（不可信仓库）时，`unit_workspace` 的 create/merge/remove 和 `field_guide` 的 append 仍按普通写操作要求确认。工具内部会校验当前工作流，非 `prl` 工作流不能借用这两个工具。只有内置注册且来源为 SDK 的这三个工具享此放行；项目或用户配置里自行接入的同名 MCP 工具仍按普通 MCP 工具处理，照常走权限确认。
 - `consult_primary` 调用失败时退回各自 skill 的原流程（`prl` / `ser` / `plan`），并在报告里说明。
 
 ### 多模型讨论
@@ -209,6 +222,8 @@ git 项目每次新建对话会执行 `git worktree add`，目录固定为 `<dat
 
 发送区选择 `swarm`（显示「swarm 集群」）、在消息末尾写独立 token `swarm`，或以 `/swarm` 开头，都会进入 swarm 工作流。它与 `prl` 的区别是：`prl` 是固定的开发子 agent + 主模型按单元评审流水线；`swarm` 不是固定角色流水线，而是由主模型动态拆解出带依赖关系的工作单元，每个单元在独立的 git worktree 里并行开发、独立评审，最后按依赖顺序合并回会话工作区，再做一次合并后的集成评审。
 
+swarm 依赖执行模型：编排工具 `swarm_*` 只在配置了可用执行模型（非 cursor）时挂载并注入协作说明。没有执行模型时本轮退化为普通执行，不会自动拆解或建立单元工作区；cursor 执行模型没有 MCP 工具，同样退化为普通执行。
+
 #### 状态与恢复
 
 - 进度保存在 `workflow.swarm`，与 `workflow.prl`、`workflow.ser`、`workflow.plan` 相互隔离，互不覆盖。字段全部可选，旧会话没有该对象也能正常加载。
@@ -219,10 +234,10 @@ git 项目每次新建对话会执行 `git worktree add`，目录固定为 `<dat
 
 1. 执行模型先只读探索代码、文档和测试，整理一份「代码现状简报」；这一阶段不修改文件。
 2. 调用 `swarm_decompose`（`context`=简报，可选 `maxUnits`）让主模型动态拆解工作单元。单元数上限取项目级手动配置（「管理项目」里每个项目的「swarm 单元上限」，默认 8，范围 1–256；未配置或非法时回退 8），保存后下一次拆解立即生效；没有特别理由时拆 4 个，并与上限取小。显式 `maxUnits` 超过上限时截断到上限，小于上限时按显式值。该配置只影响 swarm 拆解，不改变全局并发上限（`maxConcurrent`），也不影响 `prl` / `ser` / `plan` 的拆解或并发。每个单元字段为 `title`、`files`（相对仓库根的文件清单）、`contract`（接口契约）、`acceptance`（验收标准）、`avoid`（禁止触碰范围）、`dependsOn`（前置单元编号，从 1 开始）、`shared`（跨单元共享约定）和 `tier`（可选分层标签）。单元按数组位置归一编号 1..n，`dependsOn` 只保留 1..n 内、非自身的编号。
-3. 用 `swarm_create_workspace` 为每个单元创建独立 git worktree：分支为 `qubius-swarm/<sessionId>/u<index>`，基线取工作流起点的 HEAD（`workflow.baseCommit`）。开发子 agent 只在该 worktree 的 cwd 内改文件，进度标签为 `[wf:swarm:i/n:dev]`；`swarm_remove_workspace` 可幂等清理单元工作区。
-4. 共享决策写在 field guide 里：用 `swarm_field_guide` 的 `action="read"` 或 `"append"` 读取、追加，内容上限 32 KB（32,000 字节），超出时从最旧内容截断、保留最新决策；field guide 会注入拆解、单元评审和集成评审的提示词。`swarm_read_unit_diff` 用于让执行模型查看某个单元 worktree 的真实 diff。
-5. 单元完成后调用 `swarm_review_unit`（`unitIndex`、`unitTitle`，可选 `contract` / `files` / `round` / `issues`；真实轮次由服务端记录）。主模型只依据用户原始需求、单元契约和服务端读取的该单元真实 git diff 评审，给出 PASS 或 CHANGES_REQUESTED。退回时让同一个开发子 agent 修复，然后 `round+1`、`issues=本次阻塞项` 复审；每个单元初始最多 5 轮。
-6. 全部单元 PASS 后，按 `dependsOn` 的拓扑序（同层按编号升序）调用 `swarm_merge_unit` 把单元分支以 `git merge --no-ff` 合回会话工作区。冲突时临时适配层先读取冲突文件清单并自动 `merge --abort`，不把半合并状态和冲突标记留在主工作区；执行模型可手动解决后调用 `mode="confirm"` 登记合并，或 `mode="fail"` 标记失败并停止。
+3. 用 `swarm_create_workspace` 为每个单元创建独立 git worktree：与 prl 共用 `unit-workspace.ts`，目录为 `<dataDir>/unit-worktrees/<projectId>/<sessionId>/unit-<index>`，分支为 `qubius/<sessionId>-unit-<index>`，基线取工作流起点的 HEAD（`workflow.baseCommit`）。开发子 agent 只在该 worktree 的 cwd 内改文件，进度标签为 `[wf:swarm:i/n:dev]`；`swarm_remove_workspace` 可幂等清理单元工作区。
+4. 共享决策写在 field guide 里：用 `swarm_field_guide` 的 `action="read"` 或 `"append"` 读取、追加，与 prl 共用 `field-guide.ts`，整份最多 8000 字符，超出时从最旧小节开始丢弃、保留最新决策；规范内容存在 `workflow.swarm.fieldGuide`，另镜像到 `<dataDir>/field-guides/<sessionId>.md`。field guide 会注入拆解、单元评审和集成评审的提示词。`swarm_read_unit_diff` 用于让执行模型查看某个单元 worktree 的真实 diff。
+5. 单元完成后调用 `swarm_review_unit`（`unitIndex`、`unitTitle`，可选 `contract` / `acceptance` / `avoid` / `files` / `round` / `issues`；契约/验收/避免范围缺省时读取拆解记录；真实轮次由服务端记录）。主模型只依据用户原始需求、单元契约和服务端读取的该单元真实 git diff 评审，给出 PASS 或 CHANGES_REQUESTED；清单外文件仍有改动时，即使主模型给出 PASS，服务端也会改成 CHANGES_REQUESTED，要求补进 `files` 后复审。退回时让同一个开发子 agent 修复，然后 `round+1`、`issues=本次阻塞项` 复审；每个单元初始最多 5 轮。
+6. 全部单元 PASS 后，按 `dependsOn` 的拓扑序（同层按编号升序）调用 `swarm_merge_unit` 把单元分支合回会话工作区（服务端先提交单元 worktree 的未提交改动；能快进时快进，否则生成 merge commit）。冲突时服务端先读取冲突文件清单并自动 `merge --abort`，不把半合并状态和冲突标记留在主工作区；执行模型可手动解决后调用 `mode="confirm"` 登记合并，或 `mode="fail"` 标记失败并停止。
 7. 合并完成（`mergeComplete`）后，在会话工作区跑完整测试、类型检查和构建，再调用 `swarm_integration_review` 评审合并后的全量 diff。退回时按阻塞项里的文件路径把问题归因到受影响单元（某条阻塞行定位不到路径时保守回退全部单元），从合并记录中移除受影响单元及其传递依赖者、给受影响单元追加 5 轮复审预算；这些单元重新评审通过后按依赖顺序重新合并、重跑验证、再做集成复审。集成评审最多 5 轮。
 8. 用 `swarm_report_state` 取结束报告素材：单元数、每个单元的结论与评审轮次、合并顺序、合并冲突或失败、集成结论和拆解调用次数。
 
@@ -237,6 +252,8 @@ git 项目每次新建对话会执行 `git worktree add`，目录固定为 `<dat
 - 以上越序调用直接返回错误，不消耗评审轮次、不读 diff、不调用主模型。
 - 停止、工作流结束（写入 `endedAt`）或开启新一轮后，晚到的拆解和评审结果整体丢弃，不写结论，也不追加消息。
 - 同一轮工作流内调用主模型做拆解最多 10 次；服务端在调用前提交计数，失败或中止也计入。重新拆解会清空上一轮的单元结论、轮次、合并记录和待合并/失败状态，但保留拆解调用次数和触发消息。
+- 项目权限为只读（`plan`）时，拒绝创建/合并单元工作区和写入共享决策；读取类工具仍可用。
+- `swarm_*` 是 qubius 内置注册的进程内 MCP 工具（server 名 `qubius-swarm`）；SDK 来源下默认直接放行，不弹确认，但项目权限是 `default`（不可信仓库）时，创建/合并/清理单元工作区和追加 field guide 仍会要求确认，只读动作和评审调用直接放行。项目或用户配置里自行接入的同名 MCP server 仍按普通工具处理；工具内部会校验当前 workflow 是进行中的 swarm。
 
 #### 进度条
 
@@ -245,10 +262,10 @@ git 项目每次新建对话会执行 `git worktree add`，目录固定为 `<dat
 - 失败、停止和等待确认有明确文案：合并失败会带上冲突文件，停止显示「本轮已停止」，等待确认显示「等待确认 · <工具名>」。合并冲突和合并失败的行标红。
 - 完成按评审通过计数，合并进度单独统计；集成阶段额外显示「集成通过 / 集成需修改 / 集成结论未知」。
 
-#### 临时适配与兼容
+#### 共用基础设施与兼容
 
-- 当前 `server/src/swarm-role.ts` 下半部分是临时适配层：`createUnitWorkspace`、`removeUnitWorkspace`、`readUnitDiff`、`mergeUnitWorkspace` 以及 field guide 的读取、追加、注入都先自己实现。另一会话的 `server/src/unit-workspace.ts` 和 `server/src/field-guide.ts` 落地后，应把这部分替换成从对应模块 import，保持现有导出签名不变。
-- 临时 worktree 目录在系统临时目录 `<tmp>/qubius-swarm/<sessionId>/u<index>` 下，不放进 `dataDir` 的 worktrees；删除会话时会尽力清理。替换为正式实现后以正式模块为准。
+- swarm 的单元 worktree 和共享决策直接复用 `server/src/unit-workspace.ts` 与 `server/src/field-guide.ts`，与 prl 是同一套路径、分支和清理语义，不再维护单独的临时实现。
+- 单元工作区在停止、删除会话、切换工作流或服务重启后的孤儿扫描中清理；同一轮因配置变化重启 query 时保留当前工作区。
 - cursor 执行模型没有 MCP 工具，服务端不会注入 swarm 协作说明，会退化为普通执行（与 `prl` / `ser` / `plan` 的 cursor 处理一致）。
 
 #### 测试
@@ -256,7 +273,7 @@ git 项目每次新建对话会执行 `git worktree add`，目录固定为 `<dat
 - 服务端：`env -u QUBIUS_ADMIN_API npm test`。
 - 全量：`npm run test:all`。
 - 构建：`npm run build`。
-- 替换临时适配层后，先复跑 `npx tsx --test server/src/swarm-role.test.ts server/src/swarm-consult.test.ts`，再跑全量测试。
+- swarm 逻辑的定向测试：`npx tsx --test server/src/swarm-role.test.ts server/src/swarm-consult.test.ts`。
 
 ### 普通对话的会话记忆
 

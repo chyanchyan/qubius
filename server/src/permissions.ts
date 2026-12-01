@@ -60,7 +60,60 @@ const SESSION_MEMORY_TOOL_PREFIX = "mcp__qubius-memory__";
  * 完整工具名契约见 prl-consult.ts 的 PRIMARY_CONSULT_SERVER_NAME /
  * PRIMARY_CONSULT_TOOL_NAME；同名服务器下的其它工具不能借用这个放行。
  */
+/**
+ * 主模型协作三个工具名的字面量。
+ *
+ * 刻意不从 prl-consult.ts 导入：那份模块会连带引入 Agent SDK / zod 等重依赖，
+ * 而 permissions 会被 config / deploy 等轻量加载链引用。改名时以 prl-consult.ts
+ * 的 PRIMARY_CONSULT_SERVER_NAME / *_TOOL_NAME 常量为准，并同步这里。
+ */
 const PRIMARY_CONSULT_TOOL = "mcp__qubius-primary__consult_primary";
+/**
+ * 同一 in-process server 下的单元工作区 / 共享决策工具。它们服务于 prl 主模型
+ * 协作流程，和 consult_primary 一样在同源 SDK server 下直接放行；仍要求
+ * mcpServer.source === "sdk"，项目里同名的 MCP server 不能借用这个放行。
+ */
+const PRIMARY_UNIT_WORKSPACE_TOOL = "mcp__qubius-primary__unit_workspace";
+const PRIMARY_FIELD_GUIDE_TOOL = "mcp__qubius-primary__field_guide";
+const PRIMARY_COLLAB_TOOLS = new Set([
+  PRIMARY_CONSULT_TOOL,
+  PRIMARY_UNIT_WORKSPACE_TOOL,
+  PRIMARY_FIELD_GUIDE_TOOL,
+]);
+/**
+ * swarm 工作流的进程内 MCP 工具（`mcp__qubius-swarm__swarm_*`）。拆解、评审、
+ * 单元 worktree 和合并都会在工具内部校验当前 workflow 必须是进行中的 swarm；
+ * 和 prl 的协作工具一样，sdk 来源直接放行，否则每一步都要弹确认。
+ * 服务器名以 swarm-consult.ts 的 SWARM_CONSULT_SERVER_NAME 为准，改名时同步这里。
+ */
+const SWARM_CONSULT_TOOL_PREFIX = "mcp__qubius-swarm__";
+
+/**
+ * 协作工具里会写工作区的动作：创建/合并/清理单元 worktree、追加共享决策。
+ * `default`（不可信仓库）下这些动作必须照常确认；只读动作仍直接放行。
+ */
+function isMutatingCollabTool(
+  toolName: string,
+  input: Record<string, unknown>,
+): boolean {
+  const action = typeof input.action === "string" ? input.action : "";
+  if (toolName === PRIMARY_UNIT_WORKSPACE_TOOL) {
+    return action === "create" || action === "merge" || action === "remove";
+  }
+  if (toolName === PRIMARY_FIELD_GUIDE_TOOL) return action === "append";
+  if (toolName.startsWith(SWARM_CONSULT_TOOL_PREFIX)) {
+    const tool = toolName.slice(SWARM_CONSULT_TOOL_PREFIX.length);
+    if (
+      tool === "swarm_create_workspace"
+      || tool === "swarm_merge_unit"
+      || tool === "swarm_remove_workspace"
+    ) {
+      return true;
+    }
+    if (tool === "swarm_field_guide") return action === "append";
+  }
+  return false;
+}
 
 export function isPermission(value: unknown): value is PermissionLevel {
   return typeof value === "string" && (PERMISSIONS as readonly string[]).includes(value);
@@ -86,12 +139,27 @@ export function decideTool(options: {
   ) {
     return "allow";
   }
-  // 主模型协作工具同理：只调用主模型，不碰工作区；同样必须确认来源是 SDK。
+  // 主模型协作工具同理：consult_primary 只调用主模型；unit_workspace /
+  // field_guide 也只在 prl 协作流程里由工具内部校验工作流权限。都必须确认
+  // 来源是 SDK，项目配置里的同名 MCP server 不能借这个前缀自动放行。
   if (
-    options.toolName === PRIMARY_CONSULT_TOOL
+    PRIMARY_COLLAB_TOOLS.has(options.toolName)
     && options.mcpServer?.source === "sdk"
   ) {
-    return "allow";
+    // 不可信仓库（default）下写工作区的动作仍要确认，只读评审/查询直接放行。
+    if (!(permission === "default" && isMutatingCollabTool(options.toolName, options.input))) {
+      return "allow";
+    }
+  }
+  // swarm 编排工具同样只由服务端处理工作流状态和独立单元工作区；工具内部会
+  // 校验 active()，非 swarm 工作流直接返回错误。
+  if (
+    options.toolName.startsWith(SWARM_CONSULT_TOOL_PREFIX)
+    && options.mcpServer?.source === "sdk"
+  ) {
+    if (!(permission === "default" && isMutatingCollabTool(options.toolName, options.input))) {
+      return "allow";
+    }
   }
   if (permission === "auto") return "ask";
 

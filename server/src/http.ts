@@ -3281,8 +3281,9 @@ function readRewindRequest(body: Record<string, unknown>): RewindRequest {
     && rawWorkflow !== "ser"
     && rawWorkflow !== "plan"
     && rawWorkflow !== "prl-role"
+    && rawWorkflow !== "swarm"
   ) {
-    throw new HttpError(400, "回滚重发只支持 prl、ser、plan、prl-role 或省略");
+    throw new HttpError(400, "回滚重发只支持 prl、ser、plan、prl-role、swarm 或省略");
   }
   return {
     messageId,

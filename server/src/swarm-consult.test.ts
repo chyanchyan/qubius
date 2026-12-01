@@ -45,9 +45,15 @@ function makeHarness(options: {
   active?: boolean;
   consultText?: string;
   diffText?: string;
-  mergeResults?: Record<number, { ok: boolean; conflicts: string[] }>;
+  mergeResults?: Record<number, { ok: boolean; conflicts: string[]; reason?: string }>;
   /** 项目级 swarm 单元上限；默认取服务端默认值 8。 */
   swarmMaxUnits?: number;
+  /** 工作流基线；传空串表示非 git 工作区。 */
+  baseCommit?: string;
+  /** 单元 diff 里清单外但确有改动的路径。 */
+  uncovered?: string[];
+  /** readUnitDiff 是否来自可用的独立工作区；false 表示已降级。 */
+  isolated?: boolean;
 } = {}): Harness {
   let state: SwarmWorkflowState = { ...(options.state ?? {}) };
   let active = options.active ?? true;
@@ -75,6 +81,8 @@ function makeHarness(options: {
     cwd: string;
     branch: string;
     baseCommit: string;
+    projectPath: string;
+    dataDir: string;
   }>();
   let seq = 0;
 
@@ -133,7 +141,7 @@ function makeHarness(options: {
     },
     beginWait: (input) => ({ ...input, startedAt: new Date().toISOString() }),
     endWait: () => undefined,
-    baseCommit: async () => "base-sha",
+    baseCommit: async () => options.baseCommit ?? "base-sha",
     createWorkspace: async (unitIndex) => {
       const workspace = {
         id: `ws-${unitIndex}`,
@@ -141,6 +149,8 @@ function makeHarness(options: {
         cwd: `/tmp/wt/u${unitIndex}`,
         branch: `swarm/u${unitIndex}`,
         baseCommit: "base-sha",
+        projectPath: "/tmp/project",
+        dataDir: "/tmp/qubius",
       };
       workspaces.set(unitIndex, workspace);
       return workspace;
@@ -151,7 +161,13 @@ function makeHarness(options: {
     workspace: (unitIndex) => workspaces.get(unitIndex),
     readUnitDiff: async () => {
       calls.readUnitDiff += 1;
-      return { text: options.diffText ?? "diff --git a/src/a.ts b/src/a.ts" };
+      return {
+        text: options.diffText ?? "diff --git a/src/a.ts b/src/a.ts",
+        ...(options.uncovered && options.uncovered.length > 0
+          ? { uncovered: options.uncovered }
+          : {}),
+        ...(options.isolated !== undefined ? { isolated: options.isolated } : {}),
+      };
     },
     readFullDiff: async () => {
       calls.readFullDiff += 1;
@@ -718,6 +734,77 @@ test("swarm_report_state 只列出已发生的步骤", async () => {
   assert.match(text, /合并顺序：1/);
   assert.match(text, /集成结论：未完成/);
   assert.match(text, /不要补写/);
+});
+
+test("非 git 工作区：拆解在调用主模型前拒绝，不消耗拆解预算", async () => {
+  const h = makeHarness({ baseCommit: "" });
+  const result = await runSwarmTool("swarm_decompose", { context: "简报" }, h.deps);
+  assert.equal(result.isError, true);
+  assert.match(textOf(result), /不是 git 仓库/);
+  assert.equal(h.calls.nextPlanCall, 0);
+  assert.equal(h.calls.consult, 0);
+});
+
+test("单元工作区不可用时拒绝评审，不调用主模型", async () => {
+  const h = makeHarness({
+    state: { decomposed: true, unitCount: 1, unitsMeta: { "1": { title: "A" } } },
+    isolated: false,
+  });
+  const result = await runSwarmTool("swarm_review_unit", { unitIndex: 1, unitTitle: "A" }, h.deps);
+  assert.equal(result.isError, true);
+  assert.match(textOf(result), /不可用/);
+  assert.equal(h.calls.consult, 0);
+  assert.equal(h.calls.recordReview, 0);
+});
+
+test("清单外改动存在时，主模型 PASS 被改为 CHANGES_REQUESTED", async () => {
+  const h = makeHarness({
+    state: {
+      decomposed: true,
+      unitCount: 1,
+      units: { "1": ["src/a.ts"] },
+      unitsMeta: { "1": { title: "A" } },
+    },
+    consultText: "结论：PASS",
+    uncovered: ["src/other.ts"],
+  });
+  const result = await runSwarmTool("swarm_review_unit", { unitIndex: 1, unitTitle: "A" }, h.deps);
+  assert.equal(result.isError, undefined);
+  assert.equal(h.state.verdicts?.["1"], "changes");
+  assert.match(textOf(result), /CHANGES_REQUESTED/);
+  assert.match(textOf(result), /src\/other\.ts/);
+});
+
+test("评审提示从拆解记录补契约 / 验收 / 避免范围", async () => {
+  const h = makeHarness({
+    state: {
+      decomposed: true,
+      unitCount: 1,
+      unitsMeta: {
+        "1": { title: "A", contract: "接口 C", acceptance: "验收 A", avoid: "别碰 X" },
+      },
+    },
+  });
+  await runSwarmTool("swarm_review_unit", { unitIndex: 1, unitTitle: "A" }, h.deps);
+  assert.match(h.lastConsultPrompt, /接口 C/);
+  assert.match(h.lastConsultPrompt, /验收 A/);
+  assert.match(h.lastConsultPrompt, /别碰 X/);
+});
+
+test("合并返回 reason 且无冲突时按失败原因报告，不标记冲突", async () => {
+  const h = makeHarness({
+    state: {
+      decomposed: true,
+      unitCount: 1,
+      unitsMeta: { "1": { title: "A" } },
+      verdicts: { "1": "pass" },
+    },
+    mergeResults: { 1: { ok: false, conflicts: [], reason: "单元 1 的工作区尚未创建" } },
+  });
+  const result = await runSwarmTool("swarm_merge_unit", { unitIndex: 1 }, h.deps);
+  assert.equal(result.isError, true);
+  assert.match(textOf(result), /工作区尚未创建/);
+  assert.equal(h.state.mergeConflicts, undefined);
 });
 
 /* ------------------------------------------------------------------ *

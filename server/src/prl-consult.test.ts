@@ -11,9 +11,12 @@ import {
   PRIMARY_CONSULT_SERVER_NAME,
   PRIMARY_CONSULT_TIMEOUT_MS,
   PRIMARY_CONSULT_TOOL_NAME,
+  PRIMARY_FIELD_GUIDE_TOOL_NAME,
+  PRIMARY_UNIT_WORKSPACE_TOOL_NAME,
   SER_DECOMPOSE_SYSTEM_PROMPT,
   SER_REVIEW_SYSTEM_PROMPT,
   createPrimaryConsultServer,
+  forceUncoveredChanges,
   formatPrlDecomposition,
   parsePrlUnitFiles,
   parsePrlVerdict,
@@ -27,6 +30,7 @@ import {
   runPrimaryConsult,
   serConsultGateError,
   serPrimaryCollabInstruction,
+  summarizePrlUsage,
 } from "./prl-consult.js";
 import type {
   PrlConsultKind,
@@ -172,15 +176,22 @@ interface RegisteredTool {
   }>;
 }
 
-function consultTool(
+function registeredTool(
   server: ReturnType<typeof createPrimaryConsultServer>,
+  name: string,
 ): RegisteredTool {
   const instance = server.instance as unknown as {
     _registeredTools: Record<string, RegisteredTool | undefined>;
   };
-  const registered = instance._registeredTools[PRIMARY_CONSULT_TOOL_NAME];
-  assert.ok(registered, "MCP server 里缺少 consult_primary 工具");
+  const registered = instance._registeredTools[name];
+  assert.ok(registered, `MCP server 里缺少 ${name} 工具`);
   return registered;
+}
+
+function consultTool(
+  server: ReturnType<typeof createPrimaryConsultServer>,
+): RegisteredTool {
+  return registeredTool(server, PRIMARY_CONSULT_TOOL_NAME);
 }
 
 test("三个 system prompt 明确要求拆解字段与固定结论", () => {
@@ -1210,7 +1221,7 @@ test("runPrimaryConsult 把空文本也按失败处理", async () => {
   assert.equal(calls.failures.length, 1);
 });
 
-test("createPrimaryConsultServer 的 schema 含九个字段并拒绝空 unitTitle", () => {
+test("createPrimaryConsultServer 的 schema 含十个字段并拒绝空 unitTitle", () => {
   const { deps } = makeDeps();
   const registered = consultTool(createPrimaryConsultServer(deps));
   const shape = registered.inputSchema.shape;
@@ -1218,6 +1229,7 @@ test("createPrimaryConsultServer 的 schema 含九个字段并拒绝空 unitTitl
   assert.deepEqual(
     Object.keys(shape).sort(),
     [
+      "allowUncovered",
       "context",
       "contract",
       "files",
@@ -1229,6 +1241,9 @@ test("createPrimaryConsultServer 的 schema 含九个字段并拒绝空 unitTitl
       "unitTitle",
     ].sort(),
   );
+  assert.equal(shape.allowUncovered!.safeParse(true).success, true);
+  assert.equal(shape.allowUncovered!.safeParse(undefined).success, true);
+  assert.equal(shape.allowUncovered!.safeParse("yes").success, false);
   assert.equal(shape.unitTitle!.safeParse("").success, false);
   assert.equal(shape.unitTitle!.safeParse("单元一").success, true);
   assert.equal(shape.unitTitle!.safeParse(undefined).success, true);
@@ -1312,6 +1327,9 @@ test("prlPrimaryCollabInstruction 覆盖 prl 协作步骤", () => {
   assert.ok(text.includes("受影响单元"));
   assert.ok(text.includes("重新调用 consult_primary"));
   assert.ok(text.includes('kind="review_unit"，round+1'));
+  // 集成退回修复后必须再次 merge，否则集成评审看不到修复。
+  assert.ok(text.includes("再次调用 unit_workspace"));
+  assert.ok(text.includes("未重新 merge"));
   assert.ok(text.includes("再重跑完整测试/类型检查/构建"));
   assert.ok(text.includes("最后对集成评审 round+1 复审"));
   assert.ok(text.includes("最终报告里要写明这个顺序"));
@@ -1402,6 +1420,22 @@ test("prlConsultGateError：集成评审要求全部单元 PASS 且无待复审�
     stale: [],
   };
   assert.equal(prlConsultGateError(allPass, { kind: "review_integration" }), undefined);
+
+  // 有独立工作区的单元必须合并回会话工作区，否则集成评审看不到改动。
+  const workspaces = { "1": {}, "2": {} };
+  const unmerged = prlConsultGateError(
+    { ...allPass, unitWorkspaces: workspaces, mergedUnits: ["1"] },
+    { kind: "review_integration" },
+  );
+  assert.match(unmerged ?? "", /还没有合并/);
+  assert.match(unmerged ?? "", /单元 2/);
+  assert.equal(
+    prlConsultGateError(
+      { ...allPass, unitWorkspaces: workspaces, mergedUnits: ["1", "2"] },
+      { kind: "review_integration" },
+    ),
+    undefined,
+  );
 
   const stale = prlConsultGateError(
     { ...allPass, stale: ["2", "2", "1"] },
@@ -1863,13 +1897,26 @@ test("runPrimaryConsult 按 deps.workflow 选择拆解提示词", async () => {
   assert.equal(fallback.calls.consults[0]!.systemPrompt, PRL_DECOMPOSE_SYSTEM_PROMPT);
 });
 
-test("formatPrlDecomposition 渲染 dependsOn 依赖字段", () => {
+test("formatPrlDecomposition 渲染 dependsOn 依赖字段并按写入口径归一", () => {
   const json = JSON.stringify([
-    { index: 1, title: "第二步", files: ["b.ts"], dependsOn: "单元 1" },
+    { index: 1, title: "第一步", files: ["a.ts"], dependsOn: [2] },
+    {
+      index: 2,
+      title: "第二步",
+      files: ["b.ts"],
+      // 自身/正向依赖丢弃；重复项去重排序，只展示合法的前向依赖。
+      dependsOn: ["单元 1", 1, 2, 9],
+    },
   ]);
   const formatted = formatPrlDecomposition(json);
-  assert.ok(formatted.includes("工作单元 1：第二步"));
+  assert.ok(formatted.includes("工作单元 1：第一步"));
+  assert.ok(formatted.includes("工作单元 2：第二步"));
+  // 单元 1 的 dependsOn 指向后面的单元 2，按端口径不展示。
+  assert.ok(
+    !/工作单元 1：第一步[\s\S]*?- 依赖：/.test(formatted.split("工作单元 2")[0] ?? ""),
+  );
   assert.ok(formatted.includes("- 依赖：单元 1"));
+  assert.ok(!formatted.includes("单元 9"));
 
   const noDepends = formatPrlDecomposition(
     JSON.stringify([{ index: 1, title: "单独", files: ["a.ts"] }]),
@@ -1914,4 +1961,470 @@ test("planPrimaryCollabInstruction 覆盖 plan 只读协作步骤", () => {
   ]) {
     assert.ok(text.includes(needle), `plan 协作说明缺少 ${needle}`);
   }
+});
+
+test("parsePrlUnitFiles 解析 dependsOn / shared / tier / model / effort", () => {
+  const json = JSON.stringify([
+    {
+      index: 1,
+      title: "第一步",
+      files: ["src/a.ts"],
+      dependsOn: "单元 1, 2",
+      shared: "src/shared.ts\nsrc/types.ts",
+      tier: "strong",
+      model: "opus",
+      effort: "high",
+    },
+    {
+      index: 2,
+      title: "第二步",
+      files: ["src/b.ts"],
+      dependsOn: [2, 3, "x", 0, 3.5],
+      shared: ["src/api.ts", "src/api.ts", "", 7],
+      tier: "cheap",
+    },
+  ]);
+  const units = parsePrlUnitFiles(json);
+  assert.ok(units);
+  // 自报 index 忽略，按位置归一；dependsOn 抽取整数、去重排序、丢自身/非法值。
+  assert.equal(units[0]!.index, 1);
+  assert.deepEqual(units[0]!.dependsOn, [2]);
+  assert.deepEqual(units[0]!.shared, ["src/shared.ts", "src/types.ts"]);
+  assert.equal(units[0]!.tier, "strong");
+  assert.equal(units[0]!.model, "opus");
+  assert.equal(units[0]!.effort, "high");
+  assert.equal(units[1]!.index, 2);
+  assert.deepEqual(units[1]!.dependsOn, [3]);
+  assert.deepEqual(units[1]!.shared, ["src/api.ts"]);
+  assert.equal(units[1]!.tier, "cheap");
+  assert.equal(units[1]!.model, undefined);
+  assert.equal(units[1]!.effort, undefined);
+});
+
+test("formatPrlDecomposition 渲染共享与模型建议字段", () => {
+  const formatted = formatPrlDecomposition(
+    JSON.stringify([
+      {
+        title: "共享契约",
+        files: ["src/a.ts"],
+        shared: ["src/shared.ts", "src/api.ts"],
+        tier: "strong",
+        model: "opus",
+        effort: "high",
+      },
+    ]),
+  );
+  assert.ok(formatted.includes("- 共享：src/shared.ts、src/api.ts"));
+  assert.ok(formatted.includes("- 模型建议：tier=strong / model=opus / effort=high"));
+
+  const plain = formatPrlDecomposition(
+    JSON.stringify([{ title: "没有建议", files: ["src/a.ts"] }]),
+  );
+  assert.ok(!plain.includes("- 共享："));
+  assert.ok(!plain.includes("- 模型建议："));
+});
+
+test("prlConsultGateError 要求依赖的前置单元先通过评审", () => {
+  const base: PrlGateState = {
+    decomposed: true,
+    unitCount: 3,
+    verdicts: {},
+    unitDeps: { "3": [1, 2] },
+  };
+  const blocked = prlConsultGateError(base, { kind: "review_unit", unitIndex: 3 });
+  assert.ok(blocked);
+  assert.match(blocked, /单元 1、单元 2/);
+  assert.match(blocked, /依赖的前置单元尚未通过评审/);
+  assert.match(blocked, /kind="review_unit"/);
+  // 没有依赖的单元照常放行。
+  assert.equal(
+    prlConsultGateError(base, { kind: "review_unit", unitIndex: 1 }),
+    undefined,
+  );
+  // 前置单元全部 pass 后放行。
+  assert.equal(
+    prlConsultGateError(
+      { ...base, verdicts: { "1": "pass", "2": "pass" } },
+      { kind: "review_unit", unitIndex: 3 },
+    ),
+    undefined,
+  );
+  // 只通过一个前置单元仍然阻塞，并点名未通过的单元。
+  const partial = prlConsultGateError(
+    { ...base, verdicts: { "1": "pass" } },
+    { kind: "review_unit", unitIndex: 3 },
+  );
+  assert.ok(partial);
+  assert.match(partial, /单元 2/);
+  assert.doesNotMatch(partial, /单元 1、/);
+});
+
+test("forceUncoveredChanges 改写为阻塞结论并提示共享文件", () => {
+  const text = "- [建议] src/a.ts:1 补充注释\n结论：PASS";
+  const forced = forceUncoveredChanges(text, ["src/extra.ts", "src/extra.ts"], {
+    sharedViolations: ["src/shared.ts"],
+  });
+  assert.ok(forced.includes("- [阻塞] 清单外改动"));
+  assert.equal((forced.match(/src\/extra\.ts/g) ?? []).length, 1);
+  assert.match(forced, /共享文件只能由主会话\/集成阶段修改/);
+  assert.match(forced, /src\/shared\.ts/);
+  assert.match(forced, /allowUncovered=true/);
+  // 正文建议保留，但旧 PASS 结论被替换。
+  assert.ok(forced.includes("- [建议] src/a.ts:1 补充注释"));
+  assert.ok(!forced.includes("结论：PASS"));
+  const parsed = parsePrlVerdict(forced);
+  assert.equal(parsed.pass, false);
+  assert.equal(parsed.unknown, false);
+});
+
+test("runPrimaryConsult：独立工作区清单外改动把 PASS 改为 CHANGES_REQUESTED", async () => {
+  const { deps, calls } = makeDeps({
+    consultText: "- [建议] src/x.ts:1 可以改名\n结论：PASS",
+    overrides: {
+      diff: async () => ({
+        text: "diff --git a/src/x.ts b/src/x.ts",
+        uncovered: ["src/extra.ts"],
+        isolated: true,
+        sharedViolations: ["src/shared.ts"],
+      }),
+    },
+  });
+  const result = await runPrimaryConsult(
+    { kind: "review_unit", unitIndex: 1, unitTitle: "单元一" },
+    deps,
+  );
+  assert.equal(result.isError, undefined);
+  assert.ok(result.text.includes("【判定】CHANGES_REQUESTED"));
+  assert.ok(result.text.includes("- [阻塞] 清单外改动"));
+  assert.ok(result.text.includes("src/extra.ts"));
+  assert.match(result.text, /共享文件只能由主会话\/集成阶段修改/);
+  assert.equal(calls.reviews.length, 1);
+  assert.equal(calls.reviews[0]!.verdict, "changes");
+  assert.ok(calls.reviews[0]!.text.includes("结论：CHANGES_REQUESTED"));
+});
+
+test("runPrimaryConsult：allowUncovered=true 保留 PASS 并注明已扩权", async () => {
+  const { deps, calls } = makeDeps({
+    consultText: "结论：PASS",
+    overrides: {
+      diff: async () => ({
+        text: "diff",
+        uncovered: ["src/extra.ts"],
+        isolated: true,
+      }),
+    },
+  });
+  const result = await runPrimaryConsult(
+    {
+      kind: "review_unit",
+      unitIndex: 1,
+      unitTitle: "单元一",
+      allowUncovered: true,
+    },
+    deps,
+  );
+  assert.ok(result.text.includes("【判定】PASS"));
+  assert.match(result.text, /allowUncovered=true/);
+  assert.equal(calls.reviews[0]!.verdict, "pass");
+});
+
+test("runPrimaryConsult：非 independent 工作区（isolated 非 true）仍只提示不强制", async () => {
+  const { deps, calls } = makeDeps({
+    consultText: "结论：PASS",
+    overrides: {
+      diff: async () => ({
+        text: "diff",
+        uncovered: ["src/extra.ts"],
+        isolated: false,
+      }),
+    },
+  });
+  const result = await runPrimaryConsult(
+    { kind: "review_unit", unitIndex: 1, unitTitle: "单元一" },
+    deps,
+  );
+  assert.ok(result.text.includes("【判定】PASS"));
+  assert.ok(result.text.includes("【未列入本单元但有改动的文件"));
+  assert.equal(calls.reviews[0]!.verdict, "pass");
+});
+
+test("prlConsultPrompt 注入共享决策记录与共享文件，plan 不注入", () => {
+  const prompt = prlConsultPrompt({
+    kind: "review_unit",
+    request: "需求",
+    unit: { index: 1, title: "单元一" },
+    fieldGuide: "接口 A 固定为字符串",
+    sharedFiles: ["./src/shared.ts", "/etc/passwd", "src/types.ts"],
+  });
+  assert.ok(prompt.includes("【共享决策记录】"));
+  assert.ok(prompt.includes("接口 A 固定为字符串"));
+  assert.ok(prompt.includes("【共享文件】"));
+  assert.ok(prompt.includes("src/shared.ts"));
+  assert.ok(prompt.includes("src/types.ts"));
+  assert.ok(!prompt.includes("/etc/passwd"));
+
+  const plan = prlConsultPrompt({
+    kind: "plan",
+    request: "需求",
+    fieldGuide: "接口 A 固定",
+    sharedFiles: ["src/shared.ts"],
+  });
+  assert.ok(!plan.includes("【共享决策记录】"));
+  assert.ok(!plan.includes("【共享文件】"));
+});
+
+test("runPrimaryConsult 通过 fieldGuide.read 注入共享决策", async () => {
+  const { deps, calls } = makeDeps({
+    consultText: "结论：PASS",
+    overrides: {
+      fieldGuide: {
+        read: () => "共享决策：错误码统一用字符串",
+        append: () => ({ text: "" }),
+      },
+    },
+  });
+  await runPrimaryConsult(
+    { kind: "review_unit", unitIndex: 1, unitTitle: "单元一" },
+    deps,
+  );
+  assert.ok(calls.consults[0]!.prompt.includes("【共享决策记录】"));
+  assert.ok(calls.consults[0]!.prompt.includes("错误码统一用字符串"));
+});
+
+test("summarizePrlUsage 汇总开发 / 评审 / 集成并处理缺失数据", () => {
+  const usage: TokenUsage = { input: 10, output: 5, cacheRead: 2, cacheWrite: 1 };
+  const summary = summarizePrlUsage({
+    unitCount: 2,
+    subagents: [
+      { description: "[wf:prl:1/2:dev] 改代码", tokens: 100, runs: 2 },
+      { description: "[wf:prl:2/2:dev] 补测试", tokens: 50 },
+      { description: "无标记的子 agent", tokens: 999 },
+    ],
+    messages: [
+      { kind: "review", unit: { index: 1, title: "一" }, usage },
+      { kind: "review", unit: { index: 1, title: "一" }, usage },
+      // 失败/中止的评审不计轮次和 token，避免虚增成本。
+      { kind: "review", unit: { index: 1, title: "一" }, usage, failed: true },
+      { kind: "review", integration: true, usage },
+      { kind: "review", integration: true, usage, failed: true },
+      { kind: "plan", usage },
+      { kind: "review" },
+    ],
+    rounds: { "review_unit:2": 3, review_integration: 2 },
+  });
+  // 每单元一行 + 集成评审 + 总计。
+  assert.equal(summary.lines.length, 4);
+  assert.match(summary.lines[0]!, /单元 1：开发 2 次 \/ 100 tokens；评审 2 轮，输入 26 \/ 输出 10 tokens/);
+  assert.match(summary.lines[1]!, /单元 2：开发 1 次 \/ 50 tokens；评审 3 轮，输入 0 \/ 输出 0 tokens/);
+  assert.match(summary.lines[2]!, /集成评审：2 轮，输入 13 \/ 输出 5 tokens/);
+  assert.match(summary.lines[3]!, /总计：开发 3 次 \/ 150 tokens；评审 7 轮，输入 39 \/ 输出 15 tokens/);
+  // 只统计 review 类的 usage；plan 和无 usage 的消息不进 totals。
+  assert.deepEqual(summary.totals, {
+    input: 30,
+    output: 15,
+    cacheRead: 6,
+    cacheWrite: 3,
+  });
+
+  // 没有数据时返回空 lines。
+  const empty = summarizePrlUsage({});
+  assert.deepEqual(empty.lines, []);
+  assert.deepEqual(empty.totals, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+});
+
+test("unit_workspace MCP 工具：未注入 isError，注入后按 action 调用", async () => {
+  const missing = registeredTool(
+    createPrimaryConsultServer(makeDeps().deps),
+    PRIMARY_UNIT_WORKSPACE_TOOL_NAME,
+  );
+  const missingResult = await missing.handler({ action: "create", unitIndex: 1 }, {});
+  assert.equal(missingResult.isError, true);
+  assert.match(missingResult.content?.[0]?.text ?? "", /未接入/);
+
+  const calls: Array<[string, unknown]> = [];
+  const { deps } = makeDeps({
+    overrides: {
+      unitWorkspace: {
+        create: async (input) => {
+          calls.push(["create", input]);
+          return { text: "created" };
+        },
+        remove: async (input) => {
+          calls.push(["remove", input]);
+          return { text: "removed" };
+        },
+        merge: async (input) => {
+          calls.push(["merge", input]);
+          return { text: "merged" };
+        },
+        diff: async (input) => {
+          calls.push(["diff", input]);
+          return { text: "diff text" };
+        },
+      },
+    },
+  });
+  const registered = registeredTool(
+    createPrimaryConsultServer(deps),
+    PRIMARY_UNIT_WORKSPACE_TOOL_NAME,
+  );
+  const shape = registered.inputSchema.shape;
+  assert.ok(shape);
+  assert.equal(shape.unitIndex!.safeParse(0).success, false);
+  assert.equal(shape.action!.safeParse("create").success, true);
+  assert.equal(shape.action!.safeParse("delete").success, false);
+
+  await registered.handler({ action: "create", unitIndex: 2, baseCommit: "abc1234" }, {});
+  await registered.handler({ action: "remove", unitIndex: 2 }, {});
+  await registered.handler({ action: "merge", unitIndex: 2 }, {});
+  const diffResult = await registered.handler(
+    { action: "diff", unitIndex: 2, files: ["src/a.ts"] },
+    {},
+  );
+  assert.equal(diffResult.content?.[0]?.text, "diff text");
+  assert.deepEqual(calls, [
+    ["create", { unitIndex: 2, baseCommit: "abc1234" }],
+    ["remove", { unitIndex: 2 }],
+    ["merge", { unitIndex: 2 }],
+    ["diff", { unitIndex: 2, files: ["src/a.ts"] }],
+  ]);
+});
+
+test("field_guide MCP 工具：未注入 isError，注入后 read/append", async () => {
+  const missing = registeredTool(
+    createPrimaryConsultServer(makeDeps().deps),
+    PRIMARY_FIELD_GUIDE_TOOL_NAME,
+  );
+  const missingResult = await missing.handler({ action: "read" }, {});
+  assert.equal(missingResult.isError, true);
+  assert.match(missingResult.content?.[0]?.text ?? "", /未接入/);
+
+  const appended: unknown[] = [];
+  const { deps } = makeDeps({
+    overrides: {
+      fieldGuide: {
+        read: () => "已有决策",
+        append: (entry) => {
+          appended.push(entry);
+          return { text: "追加后的文档" };
+        },
+      },
+    },
+  });
+  const registered = registeredTool(
+    createPrimaryConsultServer(deps),
+    PRIMARY_FIELD_GUIDE_TOOL_NAME,
+  );
+  const readResult = await registered.handler({ action: "read" }, {});
+  assert.equal(readResult.content?.[0]?.text, "已有决策");
+  const appendResult = await registered.handler(
+    { action: "append", unitIndex: 1, title: "接口", decision: "统一用字符串", files: ["src/a.ts"] },
+    {},
+  );
+  assert.equal(appendResult.content?.[0]?.text, "追加后的文档");
+  assert.deepEqual(appended, [
+    {
+      unitIndex: 1,
+      title: "接口",
+      decision: "统一用字符串",
+      files: ["src/a.ts"],
+    },
+  ]);
+});
+
+test("runPrimaryConsult 只在集成评审回复末尾追加成本摘要", async () => {
+  let reports = 0;
+  const { deps } = makeDeps({
+    consultText: "结论：PASS",
+    overrides: {
+      usageReport: () => {
+        reports += 1;
+        return "总计：开发 1 次 / 10 tokens；评审 1 轮，输入 2 / 输出 3 tokens";
+      },
+    },
+  });
+  const unit = await runPrimaryConsult(
+    { kind: "review_unit", unitIndex: 1, unitTitle: "单元一" },
+    deps,
+  );
+  assert.equal(reports, 0);
+  assert.ok(!unit.text.includes("【成本摘要】"));
+
+  const integration = await runPrimaryConsult({ kind: "review_integration" }, deps);
+  assert.equal(reports, 1);
+  assert.ok(integration.text.includes("【成本摘要】"));
+  assert.ok(integration.text.includes("总计：开发 1 次"));
+  // 判定行仍在，成本摘要追加在末尾。
+  assert.ok(integration.text.includes("【判定】PASS"));
+  assert.ok(integration.text.indexOf("【成本摘要】") > integration.text.indexOf("【判定】PASS"));
+});
+
+test("forceUncoveredChanges：只有共享文件违规时也生成阻塞结论", () => {
+  const forced = forceUncoveredChanges("结论：PASS", [], {
+    sharedViolations: ["src/shared.ts"],
+  });
+  assert.ok(forced.includes("- [阻塞] 共享文件只能由主会话/集成阶段修改"));
+  assert.ok(forced.includes("src/shared.ts"));
+  assert.ok(!forced.includes("清单外改动"));
+  const parsed = parsePrlVerdict(forced);
+  assert.equal(parsed.pass, false);
+  assert.equal(parsed.unknown, false);
+});
+
+test("runPrimaryConsult：共享文件违规无条件改判（即使 uncovered 为空）", async () => {
+  const { deps, calls } = makeDeps({
+    consultText: "结论：PASS",
+    overrides: {
+      diff: async () => ({
+        text: "diff --git a/src/shared.ts b/src/shared.ts",
+        uncovered: [],
+        isolated: true,
+        sharedViolations: ["src/shared.ts"],
+      }),
+    },
+  });
+  const result = await runPrimaryConsult(
+    { kind: "review_unit", unitIndex: 1, unitTitle: "单元一" },
+    deps,
+  );
+  assert.ok(result.text.includes("【判定】CHANGES_REQUESTED"));
+  assert.match(result.text, /共享文件只能由主会话\/集成阶段修改/);
+  assert.equal(calls.reviews[0]!.verdict, "changes");
+});
+
+test("runPrimaryConsult：allowUncovered=true 不能放行共享文件", async () => {
+  const { deps, calls } = makeDeps({
+    consultText: "结论：PASS",
+    overrides: {
+      diff: async () => ({
+        text: "diff --git a/src/shared.ts b/src/shared.ts",
+        uncovered: [],
+        isolated: true,
+        sharedViolations: ["src/shared.ts"],
+      }),
+    },
+  });
+  const result = await runPrimaryConsult(
+    {
+      kind: "review_unit",
+      unitIndex: 1,
+      unitTitle: "单元一",
+      allowUncovered: true,
+    },
+    deps,
+  );
+  assert.ok(result.text.includes("【判定】CHANGES_REQUESTED"));
+  assert.doesNotMatch(result.text, /【判定】PASS/);
+  assert.match(result.text, /共享文件只能由主会话\/集成阶段修改/);
+  assert.equal(calls.reviews[0]!.verdict, "changes");
+});
+
+test("summarizePrlUsage 同时统计 ser 开发标记", () => {
+  const summary = summarizePrlUsage({
+    unitCount: 1,
+    subagents: [{ description: "[wf:ser:1/1:dev] 串行开发", tokens: 42 }],
+  });
+  assert.equal(summary.lines.length, 2);
+  assert.match(summary.lines[0]!, /单元 1：开发 1 次 \/ 42 tokens/);
+  assert.match(summary.lines[1]!, /总计：开发 1 次 \/ 42 tokens/);
 });

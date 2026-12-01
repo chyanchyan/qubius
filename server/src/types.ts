@@ -422,6 +422,31 @@ export interface PrlWorkflowState {
    * 单元先用满 5 轮再被集成退回时，不能再和初始上限冲突导致死锁。
    */
   allowance?: Record<string, number>;
+  /** 单元 → 前置单元编号（拆解里的 dependsOn）；键为 1..unitCount。 */
+  unitDeps?: Record<string, number[]>;
+  /** 单元 → tier/model/effort 建议的简短描述（最多 120 字）。 */
+  unitTiers?: Record<string, string>;
+  /** 拆解声明的共享文件路径；只存经 normalizeReviewPaths 净化后的路径。 */
+  sharedFiles?: string[];
+  /** 共享决策文档（field guide），最多 FIELD_GUIDE_MAX_CHARS 个字符。 */
+  fieldGuide?: string;
+  /** prl 单元独立工作区；键为单元编号，值为创建时的句柄信息。 */
+  unitWorkspaces?: Record<
+    string,
+    {
+      id: string;
+      cwd: string;
+      branch: string;
+      baseCommit: string;
+      startedAt: string;
+      dataDir?: string;
+    }
+  >;
+  /**
+   * 已合并回会话工作区的单元编号（字符串）。有独立工作区的单元必须全部在这里
+   * 才能做集成评审；重新评审单元时会清掉它的标记，要求改完后重新合并。
+   */
+  mergedUnits?: string[];
   /**
    * 本轮协作工作流（prl / ser / plan）的触发消息和同轮插话补充；随对应
    * skill 的 workflow 字段保存，工作流结束或开启新一轮时重置。
@@ -446,7 +471,21 @@ export interface SwarmWorkflowState {
   /** 单元编号 → 依赖的前置单元编号。 */
   dependsOn?: Record<string, number[]>;
   /** 单元编号 → 标题/依赖/共享约定/分层等展示信息。 */
-  unitsMeta?: Record<string, { title?: string; dependsOn?: number[]; shared?: string; tier?: string }>;
+  unitsMeta?: Record<
+    string,
+    {
+      title?: string;
+      dependsOn?: number[];
+      shared?: string;
+      tier?: string;
+      /** 拆解给出的接口契约；评审时作为权威依据。 */
+      contract?: string;
+      /** 拆解给出的验收标准。 */
+      acceptance?: string;
+      /** 拆解给出的禁止触碰范围。 */
+      avoid?: string;
+    }
+  >;
   /** 单元编号 → 最近一次单元评审结论。 */
   verdicts?: Record<string, "pass" | "changes" | "unknown">;
   /** 服务端记录的真实评审轮次：`review_unit:<i>` / `review_integration`。 */
@@ -469,6 +508,8 @@ export interface SwarmWorkflowState {
   allowance?: Record<string, number>;
   /** 本轮工作流内调用主模型做拆解的累计次数。 */
   planCalls?: number;
+  /** 共享决策文档（field guide），最多 FIELD_GUIDE_MAX_CHARS 个字符。 */
+  fieldGuide?: string;
   /** 本轮触发消息和同轮插话补充；新工作流/切换工作流时重置。 */
   request?: { text: string; extra?: Array<{ id: string; text: string }> };
   /** 本轮结束原因。 */

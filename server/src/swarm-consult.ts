@@ -12,7 +12,6 @@ import {
   canUnitReview,
   DEFAULT_SWARM_MAX_UNITS,
   DEFAULT_SWARM_UNITS,
-  injectFieldGuide,
   MAX_SWARM_REVIEW_ROUNDS,
   nextMergeUnit,
   parseSwarmUnits,
@@ -22,9 +21,10 @@ import {
   SWARM_REVIEW_SYSTEM_PROMPT,
   swarmUnitLimit,
   type SwarmUnitSpec,
-  type UnitWorkspace,
 } from "./swarm-role.js";
+import { injectFieldGuide } from "./field-guide.js";
 import type { SwarmWorkflowState, TokenUsage } from "./types.js";
+import type { UnitWorkspace } from "./unit-workspace.js";
 import { normalizeReviewPaths } from "./worktree.js";
 
 /**
@@ -116,9 +116,11 @@ export interface SwarmConsultDeps {
   readUnitDiff: (
     unitIndex: number,
     options?: { files?: string[]; maxChars?: number },
-  ) => Promise<{ text: string; uncovered?: string[] }>;
+  ) => Promise<{ text: string; uncovered?: string[]; isolated?: boolean }>;
   /** 把单元分支合入会话工作区（target 由运行时固定）。 */
-  mergeUnit: (unitIndex: number) => Promise<{ ok: boolean; conflicts: string[] }>;
+  mergeUnit: (
+    unitIndex: number,
+  ) => Promise<{ ok: boolean; conflicts: string[]; reason?: string }>;
   /** 会话工作区相对 baseCommit 的全量 diff。 */
   readFullDiff: () => Promise<{ text: string; uncovered?: string[] }>;
   fieldGuideRead: () => Promise<string>;
@@ -227,6 +229,11 @@ export function formatSwarmDecomposition(units: SwarmUnitSpec[]): string {
     .join("\n\n");
 }
 
+/** field guide 注入段；空文档返回空串，避免在提示词里留下空小节。 */
+function guideSection(guide: string): string {
+  return injectFieldGuide("", guide).trim();
+}
+
 /** 拆解提示：原始需求 + 探索简报 + field guide + 硬约束。 */
 function buildDecomposePrompt(
   request: string,
@@ -238,7 +245,7 @@ function buildDecomposePrompt(
     `【原始需求】\n${capMessageText(request, REQUEST_MAX)}`,
     `【代码探索简报】\n${capMessageText(context, CONTEXT_MAX)}`,
   ];
-  const guide = injectFieldGuide(fieldGuide);
+  const guide = guideSection(fieldGuide);
   if (guide) sections.push(guide);
   sections.push(
     [
@@ -258,12 +265,14 @@ function filesText(files: string[]): string {
   return capMessageText(normalized.join("\n"), FILES_TEXT_MAX);
 }
 
-/** 单元评审提示：需求 + 单元 + 文件 + 契约 + 轮次 + 上轮阻塞 + field guide + diff。 */
+/** 单元评审提示：需求 + 单元 + 文件 + 契约/验收/避免 + 轮次 + 上轮阻塞 + field guide + diff。 */
 function buildUnitReviewPrompt(input: {
   request: string;
   index: number;
   title: string;
   contract?: string;
+  acceptance?: string;
+  avoid?: string;
   files: string[];
   round: number;
   issues?: string;
@@ -275,6 +284,12 @@ function buildUnitReviewPrompt(input: {
   if (input.contract?.trim()) {
     unitLines.push(`接口契约：\n${capMessageText(input.contract.trim(), CONTEXT_MAX)}`);
   }
+  if (input.acceptance?.trim()) {
+    unitLines.push(`验收标准：\n${capMessageText(input.acceptance.trim(), CONTEXT_MAX)}`);
+  }
+  if (input.avoid?.trim()) {
+    unitLines.push(`禁止触碰范围：\n${capMessageText(input.avoid.trim(), CONTEXT_MAX)}`);
+  }
   const sections = [
     `【原始需求】\n${capMessageText(input.request, REQUEST_MAX)}`,
     `【工作单元】\n${unitLines.join("\n")}`,
@@ -284,7 +299,7 @@ function buildUnitReviewPrompt(input: {
   if (input.issues?.trim()) {
     sections.push(`【上一轮阻塞问题】\n${capMessageText(input.issues.trim(), ISSUES_MAX)}`);
   }
-  const guide = injectFieldGuide(input.fieldGuide);
+  const guide = guideSection(input.fieldGuide);
   if (guide) sections.push(guide);
   if (input.uncovered && input.uncovered.length > 0) {
     sections.push(
@@ -328,7 +343,18 @@ function buildIntegrationPrompt(input: {
   if (input.issues?.trim()) {
     sections.push(`【上一轮阻塞问题】\n${capMessageText(input.issues.trim(), ISSUES_MAX)}`);
   }
-  const guide = injectFieldGuide(input.fieldGuide);
+  // 集成评审以各单元契约为依据；契约存在 workflow.swarm.unitsMeta 里，重载后仍在。
+  const contracts = input.units
+    .map((unit) => (
+      unit.contract?.trim()
+        ? `单元 ${unit.index}：${capMessageText(unit.contract.trim(), CONTEXT_MAX)}`
+        : ""
+    ))
+    .filter(Boolean);
+  if (contracts.length > 0) {
+    sections.push(`【单元契约】\n${capMessageText(contracts.join("\n\n"), CONTEXT_MAX * 2)}`);
+  }
+  const guide = guideSection(input.fieldGuide);
   if (guide) sections.push(guide);
   sections.push(
     `【合并后全量 diff】\n${input.diff.trim() ? capMessageText(input.diff, DIFF_MAX) : "（没有读到改动）"}`,
@@ -364,6 +390,9 @@ function unitsFromState(state: SwarmWorkflowState): SwarmUnitSpec[] {
       ...(state.dependsOn?.[String(index)] ? { dependsOn: state.dependsOn[String(index)] } : {}),
       ...(meta?.shared ? { shared: meta.shared } : {}),
       ...(meta?.tier ? { tier: meta.tier } : {}),
+      ...(meta?.contract ? { contract: meta.contract } : {}),
+      ...(meta?.acceptance ? { acceptance: meta.acceptance } : {}),
+      ...(meta?.avoid ? { avoid: meta.avoid } : {}),
     });
   }
   return units;
@@ -399,6 +428,14 @@ async function runDecompose(args: Record<string, unknown>, deps: SwarmConsultDep
     return textResult("swarm_decompose 参数错误：必须提供代码探索简报（context）。", true);
   }
   const maxUnits = clampMaxUnits(args.maxUnits, deps.getSwarmUnitLimit());
+  // 非 git 工作区无法创建单元 worktree：在消耗拆解预算和主模型调用之前拒绝。
+  const base = await deps.baseCommit().catch(() => undefined);
+  if (!base) {
+    return textResult(
+      "当前工作区不是 git 仓库或没有可用的 HEAD，swarm 无法创建单元 worktree；请改用普通对话或 prl。",
+      true,
+    );
+  }
   // 上限检查在调用主模型之前：超限直接拒绝，不产生费用。
   const call = deps.nextPlanCall();
   if (call.count > call.limit) {
@@ -409,8 +446,6 @@ async function runDecompose(args: Record<string, unknown>, deps: SwarmConsultDep
   }
   const token = deps.beginPlan("decompose");
   const request = deps.request()?.trim() || "（没有读到用户请求）";
-  // 首次拆解时确保工作流基线；非 git 仓库返回 undefined，不阻断拆解但要在结果里提示。
-  const base = await deps.baseCommit().catch(() => undefined);
   const wait = deps.beginWait({ stage: "decompose" });
   try {
     const fieldGuide = await deps.fieldGuideRead().catch(() => "");
@@ -460,11 +495,6 @@ async function runDecompose(args: Record<string, unknown>, deps: SwarmConsultDep
       "",
       `共 ${parsed.units.length} 个工作单元。下一步：对每个单元调用 swarm_create_workspace 建立独立 worktree，再并行开发。`,
     ];
-    if (!base) {
-      lines.push(
-        "注意：当前工作区没有可用的 git 基线（不是 git 仓库或没有 HEAD），创建单元 worktree 会失败；请向用户说明该限制。",
-      );
-    }
     return textResult(lines.join("\n"));
   } catch (error) {
     if (deps.signal.aborted) {
@@ -564,6 +594,12 @@ async function runReadUnitDiff(
       ...(files && files.length > 0 ? { files } : {}),
       ...(maxChars !== undefined ? { maxChars } : {}),
     });
+    if (diff.isolated === false) {
+      return textResult(
+        `单元 ${index} 的 worktree 不可用：${diff.text}。请重新调用 swarm_create_workspace 后再读取。`,
+        true,
+      );
+    }
     const sections = [`【单元 ${index} 的 worktree diff】`, diff.text];
     if (diff.uncovered && diff.uncovered.length > 0) {
       sections.push(
@@ -595,7 +631,10 @@ async function runReviewUnit(
   if (!title) {
     return textResult("swarm_review_unit 参数错误：必须提供工作单元标题（unitTitle）。", true);
   }
-  const contract = asString(args.contract)?.trim() || undefined;
+  const meta = state.unitsMeta?.[String(index)];
+  const contract = asString(args.contract)?.trim() || meta?.contract?.trim() || undefined;
+  const acceptance = asString(args.acceptance)?.trim() || meta?.acceptance?.trim() || undefined;
+  const avoid = asString(args.avoid)?.trim() || meta?.avoid?.trim() || undefined;
   const issues = asString(args.issues)?.trim() || undefined;
   const files = Array.isArray(args.files)
     ? normalizeReviewPaths(args.files.filter((item): item is string => typeof item === "string"))
@@ -614,13 +653,21 @@ async function runReviewUnit(
   }
   const wait = deps.beginWait({ stage: "review_unit", unitIndex: index, unitTitle: title, round });
   try {
-    let diff: { text: string; uncovered?: string[] };
+    let diff: { text: string; uncovered?: string[]; isolated?: boolean };
     try {
       diff = await deps.readUnitDiff(index, files.length > 0 ? { files } : {});
     } catch (error) {
       if (token !== undefined) deps.releaseToken(token);
       return textResult(
         `读取单元 ${index} 的 worktree diff 失败：${failureDetail(error)}。请先调用 swarm_create_workspace 并在该 cwd 内开发。`,
+        true,
+      );
+    }
+    // 工作区不可用时不能拿降级文本当 diff 评审，否则可能把没读到改动判成 PASS。
+    if (diff.isolated === false) {
+      if (token !== undefined) deps.releaseToken(token);
+      return textResult(
+        `单元 ${index} 的 worktree 不可用：${diff.text}。请重新调用 swarm_create_workspace 后再评审。`,
         true,
       );
     }
@@ -635,6 +682,8 @@ async function runReviewUnit(
         index,
         title,
         ...(contract ? { contract } : {}),
+        ...(acceptance ? { acceptance } : {}),
+        ...(avoid ? { avoid } : {}),
         files,
         round,
         ...(issues ? { issues } : {}),
@@ -664,7 +713,10 @@ async function runReviewUnit(
       return textResult(`主模型单元评审失败：${detail}`, true);
     }
     deps.noteOutput(text, startedAt);
-    const { verdict } = verdictOf(text);
+    const { verdict: parsedVerdict } = verdictOf(text);
+    const uncovered = diff.uncovered ?? [];
+    // 清单外仍有改动时不能直接 PASS：要么把路径补进 files，要么修掉越界改动。
+    const verdict = parsedVerdict === "pass" && uncovered.length > 0 ? "changes" : parsedVerdict;
     const usage = hasNonZeroUsage(result.usage) ? result.usage : undefined;
     const committed = deps.recordReview({
       text,
@@ -687,6 +739,11 @@ async function runReviewUnit(
       sections.push(
         `【清单外但有改动的文件（仅路径，下一轮可补进 files）】\n${capMessageText(diff.uncovered.join("\n"), FILES_TEXT_MAX)}`,
       );
+      if (parsedVerdict === "pass") {
+        sections.push(
+          "主模型给出了 PASS，但这些文件不在本单元清单里，服务端已把结论改为 CHANGES_REQUESTED；把路径补进 files 后复审，或修掉越界改动。",
+        );
+      }
     }
     if (verdict === "pass") {
       sections.push("该单元已 PASS。继续开发/评审其它单元；全部 PASS 后按依赖顺序调用 swarm_merge_unit。");
@@ -774,14 +831,21 @@ async function runMergeUnit(
     return textResult(confirmText(state, index));
   }
 
-  let result: { ok: boolean; conflicts: string[] };
+  let result: { ok: boolean; conflicts: string[]; reason?: string };
   try {
     result = await deps.mergeUnit(index);
   } catch (error) {
     return textResult(`合并单元 ${index} 失败：${failureDetail(error)}`, true);
   }
   if (!result.ok) {
-    const conflicts = result.conflicts.length > 0 ? result.conflicts : ["（未能读取冲突文件清单）"];
+    // 没有冲突路径说明不是合并冲突（工作区缺失、目标有未提交改动等）。
+    if (result.conflicts.length === 0) {
+      return textResult(
+        `合并单元 ${index} 失败：${result.reason ?? "未提供原因"}。请处理后重试。`,
+        true,
+      );
+    }
+    const conflicts = result.conflicts;
     // 冲突时适配层已 abort，不标记 merged、不把冲突写进主工作区。
     deps.patchState({ mergeConflicts: conflicts });
     return textResult(
@@ -1132,7 +1196,9 @@ export function createSwarmConsultServer(
         {
           unitIndex: z.number().int().min(1).describe("从 1 开始的工作单元序号"),
           unitTitle: z.string().min(1).describe("工作单元标题"),
-          contract: z.string().optional().describe("该单元的接口契约/验收标准"),
+          contract: z.string().optional().describe("该单元的接口契约/验收标准；缺省读取拆解记录"),
+          acceptance: z.string().optional().describe("该单元的验收标准；缺省读取拆解记录"),
+          avoid: z.string().optional().describe("该单元禁止触碰的范围；缺省读取拆解记录"),
           files: filesSchema,
           round: z
             .number()

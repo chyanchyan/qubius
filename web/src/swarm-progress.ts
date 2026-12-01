@@ -168,17 +168,26 @@ function devStatusFor(agents: Subagent[], index: number): SwarmUnitProgress["dev
   return "failed";
 }
 
-function hasUnitReviewMessage(session: Session, index: number): boolean {
+/**
+ * 本轮是否已有该单元的评审消息。只看当前 workflow.startedAt 之后的消息，
+ * 避免上一轮 swarm/prl 的评审让新一轮的单元提前显示「待评审」。
+ */
+function hasUnitReviewMessage(session: Session, index: number, startedAt: string): boolean {
   const messages = Array.isArray(session.messages) ? session.messages : [];
-  return messages.some(
-    (message) => message.kind === "review" && message.review?.unit?.index === index,
-  );
+  const startedMs = parseTime(startedAt);
+  return messages.some((message) => {
+    if (message.kind !== "review" || message.review?.unit?.index !== index) return false;
+    const atMs = parseTime(message.at);
+    if (atMs === undefined) return false;
+    return startedMs === undefined || atMs >= startedMs;
+  });
 }
 
 function reviewStatusFor(
   session: Session,
   swarm: SwarmWorkflowState | undefined,
   index: number,
+  startedAt: string,
 ): SwarmUnitProgress["review"] {
   const verdict = verdictOf(swarm, index);
   if (verdict === "pass") return "passed";
@@ -186,19 +195,53 @@ function reviewStatusFor(
   const planning = session.planning;
   if (planning?.stage === "review_unit" && planning.unitIndex === index) return "running";
   if (verdict === "unknown") return "waiting";
-  if (hasUnitReviewMessage(session, index)) return "waiting";
+  if (hasUnitReviewMessage(session, index, startedAt)) return "waiting";
   return "pending";
+}
+
+/** 下一个应合并的单元：未合并、依赖都已合并，按编号升序取第一个。 */
+function pendingMergeIndex(
+  swarm: SwarmWorkflowState | undefined,
+  unitTotal: number,
+): number | undefined {
+  if (!swarm?.decomposed || unitTotal <= 0) return undefined;
+  const merged = new Set((swarm.merged ?? []).map(String));
+  const depsFor = (index: number): number[] => {
+    const fromState = swarm.dependsOn?.[String(index)];
+    if (Array.isArray(fromState)) return fromState;
+    return swarm.unitsMeta?.[String(index)]?.dependsOn ?? [];
+  };
+  for (let index = 1; index <= unitTotal; index += 1) {
+    if (merged.has(String(index))) continue;
+    if (depsFor(index).every((dep) => merged.has(String(dep)))) return index;
+  }
+  return undefined;
+}
+
+/** 自动合并失败后 mergeConflicts 已回滚，但还没标记 mergeFailed：该单元显示冲突。 */
+function hasPendingConflict(
+  swarm: SwarmWorkflowState | undefined,
+  index: number,
+  nextIndex: number | undefined,
+): boolean {
+  const conflicts = Array.isArray(swarm?.mergeConflicts) ? swarm.mergeConflicts : [];
+  return conflicts.length > 0
+    && nextIndex === index
+    && !isMerged(swarm, index)
+    && !(typeof swarm?.mergeFailed === "string" && swarm.mergeFailed.trim());
 }
 
 function mergeStatusFor(
   swarm: SwarmWorkflowState | undefined,
   index: number,
+  nextIndex: number | undefined,
 ): SwarmUnitProgress["merge"] {
   if (mergeFailedFor(swarm, index)) {
     const conflicts = Array.isArray(swarm?.mergeConflicts) ? swarm.mergeConflicts : [];
     return conflicts.length > 0 ? "conflict" : "failed";
   }
   if (isMerged(swarm, index)) return "merged";
+  if (hasPendingConflict(swarm, index, nextIndex)) return "conflict";
   return "pending";
 }
 
@@ -227,10 +270,16 @@ function pauseMessage(session: Session): string {
   return tool ? `等待确认 · ${tool}` : "等待确认";
 }
 
-/** 仅有状态、没有拆解单元时，判断是否已经进入拆解阶段。 */
-function sawPlanMessage(session: Session): boolean {
+/** 仅有状态、没有拆解单元时，判断本轮是否已经进入拆解阶段。 */
+function sawPlanMessage(session: Session, startedAt: string): boolean {
   const messages = Array.isArray(session.messages) ? session.messages : [];
-  return messages.some((message) => message.kind === "plan");
+  const startedMs = parseTime(startedAt);
+  return messages.some((message) => {
+    if (message.kind !== "plan") return false;
+    const atMs = parseTime(message.at);
+    if (atMs === undefined) return false;
+    return startedMs === undefined || atMs >= startedMs;
+  });
 }
 
 function detailOf(phase: SwarmPhase, doneUnits: number, mergedUnits: number, unitTotal: number): string {
@@ -251,6 +300,7 @@ export function deriveSwarmProgress(session: Session, now: number): SwarmProgres
   const swarm = workflow.swarm;
   const agents = devAgentsOf(session, workflow.startedAt);
   const unitTotal = deriveUnitTotal(swarm, agents);
+  const nextMergeIndex = pendingMergeIndex(swarm, unitTotal);
 
   const units: SwarmUnitProgress[] = [];
   for (let index = 1; index <= unitTotal; index += 1) {
@@ -258,8 +308,8 @@ export function deriveSwarmProgress(session: Session, now: number): SwarmProgres
       index,
       title: titleFor(agents, index),
       dev: devStatusFor(agents, index),
-      review: reviewStatusFor(session, swarm, index),
-      merge: mergeStatusFor(swarm, index),
+      review: reviewStatusFor(session, swarm, index, workflow.startedAt),
+      merge: mergeStatusFor(swarm, index, nextMergeIndex),
       rounds: roundsOf(swarm, index),
     });
   }
@@ -282,7 +332,7 @@ export function deriveSwarmProgress(session: Session, now: number): SwarmProgres
   } else if (unitTotal === 0) {
     if (session.phase === "completed") {
       phase = "done";
-    } else if (session.planning?.stage === "decompose" || sawPlanMessage(session)) {
+    } else if (session.planning?.stage === "decompose" || sawPlanMessage(session, workflow.startedAt)) {
       phase = "decompose";
     } else {
       phase = "explore";
@@ -322,9 +372,13 @@ export function deriveSwarmProgress(session: Session, now: number): SwarmProgres
   const active = session.phase === "running" && !paused && !failed && !stopped;
 
   let message: string | undefined;
+  const conflictFiles = Array.isArray(swarm?.mergeConflicts) ? swarm.mergeConflicts : [];
+  const pendingConflict = !mergeFailed && conflictFiles.length > 0 && !swarm?.mergeComplete;
   if (failed) message = failureMessage(session, swarm);
   else if (stopped) message = "本轮已停止";
-  else if (paused) message = pauseMessage(session);
+  else if (pendingConflict) {
+    message = `合并冲突：${conflictFiles.join("、")}（已自动回滚，解决后 confirm 或标记失败）`;
+  } else if (paused) message = pauseMessage(session);
 
   const startedMs = parseTime(workflow.startedAt);
   const endFallback = Number.isFinite(now) ? now : (startedMs ?? 0);

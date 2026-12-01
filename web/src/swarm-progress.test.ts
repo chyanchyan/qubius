@@ -101,7 +101,7 @@ test("无单元时运行中为探索；decompose planning 或 plan 消息进入�
   const planMessage = deriveSwarmProgress(
     makeSession({
       workflow: { skill: "swarm", startedAt: START },
-      messages: [{ id: "m1", role: "assistant", text: "计划", kind: "plan" }],
+      messages: [{ id: "m1", role: "assistant", text: "计划", kind: "plan", at: START }],
     }),
     NOW,
   );
@@ -354,4 +354,53 @@ test("WORKFLOW_OPTIONS：swarm 紧跟 prl，带强调色和说明", () => {
   assert.ok(swarm);
   assert.equal(swarm.tone, "swarm");
   assert.match(swarm.description, /worktree/);
+});
+
+test("上一轮工作流的 plan/review 消息不污染新一轮 swarm 进度", () => {
+  const earlier = "2025-12-31T23:59:00.000Z";
+  const oldPlan: Transcript = {
+    id: "old-plan",
+    role: "assistant",
+    text: "",
+    kind: "plan",
+    at: earlier,
+  };
+  const oldReview = { ...reviewMessage(1), id: "old-review", at: earlier };
+
+  const exploring = deriveSwarmProgress(
+    swarmSession(undefined, { messages: [oldPlan] }),
+    NOW,
+  );
+  assert.equal(exploring?.phase, "explore");
+
+  const reviewing = deriveSwarmProgress(
+    swarmSession({ decomposed: true, unitCount: 1 }, { messages: [oldReview] }),
+    NOW,
+  );
+  assert.equal(reviewing?.units[0]?.review, "pending");
+});
+
+test("自动合并冲突（只有 mergeConflicts、未标 mergeFailed）显示冲突和冲突文件", () => {
+  const progress = deriveSwarmProgress(
+    swarmSession({
+      decomposed: true,
+      unitCount: 2,
+      verdicts: { "1": "pass", "2": "pass" },
+      merged: ["1"],
+      mergeOrder: ["1"],
+      mergeConflicts: ["src/a.ts", "src/b.ts"],
+    }),
+    NOW,
+  );
+  assert.equal(progress?.units[0]?.merge, "merged");
+  assert.equal(progress?.units[1]?.merge, "conflict");
+  assert.match(progress?.message ?? "", /合并冲突/);
+  assert.match(progress?.message ?? "", /src\/a\.ts/);
+});
+
+test("swarm 标签允许最多 256 个单元，prl 仍限制 50", () => {
+  assert.equal(parseAgentTag("[wf:swarm:60/60:dev] 大任务")?.total, 60);
+  assert.equal(parseAgentTag("[wf:swarm:256/256:dev] 上限")?.total, 256);
+  assert.equal(parseAgentTag("[wf:swarm:257/257:dev] 超出"), null);
+  assert.equal(parseAgentTag("[wf:prl:51/51:dev] 旧上限"), null);
 });

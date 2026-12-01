@@ -8,6 +8,8 @@ import { decideTool, isInside } from "./permissions.js";
 import {
   PRIMARY_CONSULT_SERVER_NAME,
   PRIMARY_CONSULT_TOOL_NAME,
+  PRIMARY_FIELD_GUIDE_TOOL_NAME,
+  PRIMARY_UNIT_WORKSPACE_TOOL_NAME,
 } from "./prl-consult.js";
 
 const root = path.resolve("session-worktree");
@@ -103,6 +105,91 @@ test("prl 主模型协作工具只调用主模型，在所有权限级别都直�
   assert.equal(
     decideTool({ toolName: "mcp__other__do_thing", input: {}, cwd: root }),
     "ask",
+  );
+});
+
+test("prl 单元工作区 / 共享决策工具：sdk 来源放行，project 来源不借用", () => {
+  const sdk = { name: PRIMARY_CONSULT_SERVER_NAME, source: "sdk" };
+  for (const tool of [PRIMARY_UNIT_WORKSPACE_TOOL_NAME, PRIMARY_FIELD_GUIDE_TOOL_NAME]) {
+    const toolName = `mcp__${PRIMARY_CONSULT_SERVER_NAME}__${tool}`;
+    for (const permission of ["default", "acceptEdits", "auto", "plan"] as const) {
+      assert.equal(
+        decideTool({
+          toolName,
+          input: { action: tool === "field_guide" ? "read" : "diff", unitIndex: 1 },
+          cwd: root,
+          permission,
+          mcpServer: sdk,
+        }),
+        "allow",
+        `${tool} 在 ${permission} 下应由 SDK 来源放行`,
+      );
+    }
+    // 项目/用户配置里的同名 MCP server 不能借用自动放行。
+    assert.equal(
+      decideTool({
+        toolName,
+        input: { action: tool === "field_guide" ? "read" : "diff", unitIndex: 1 },
+        cwd: root,
+        mcpServer: { name: PRIMARY_CONSULT_SERVER_NAME, source: "project" },
+      }),
+      "ask",
+      `${tool} 在 project 来源下应回退普通规则`,
+    );
+    assert.equal(
+      decideTool({
+        toolName,
+        input: { action: tool === "field_guide" ? "read" : "diff", unitIndex: 1 },
+        cwd: root,
+        permission: "plan",
+        mcpServer: { name: PRIMARY_CONSULT_SERVER_NAME, source: "project" },
+      }),
+      "deny",
+      `${tool} 在 plan + project 来源下应拒绝`,
+    );
+  }
+  // 同服务器下其它工具仍不能借用放行。
+  assert.equal(
+    decideTool({
+      toolName: `mcp__${PRIMARY_CONSULT_SERVER_NAME}__other_tool`,
+      input: {},
+      cwd: root,
+      mcpServer: sdk,
+    }),
+    "ask",
+  );
+  // 不可信仓库（default）下写动作仍需确认；acceptEdits 继续直接放行。
+  const unitTool = `mcp__${PRIMARY_CONSULT_SERVER_NAME}__${PRIMARY_UNIT_WORKSPACE_TOOL_NAME}`;
+  const guideTool = `mcp__${PRIMARY_CONSULT_SERVER_NAME}__${PRIMARY_FIELD_GUIDE_TOOL_NAME}`;
+  assert.equal(
+    decideTool({
+      toolName: unitTool,
+      input: { action: "create", unitIndex: 1 },
+      cwd: root,
+      permission: "default",
+      mcpServer: sdk,
+    }),
+    "ask",
+  );
+  assert.equal(
+    decideTool({
+      toolName: guideTool,
+      input: { action: "append", decision: "x" },
+      cwd: root,
+      permission: "default",
+      mcpServer: sdk,
+    }),
+    "ask",
+  );
+  assert.equal(
+    decideTool({
+      toolName: unitTool,
+      input: { action: "create", unitIndex: 1 },
+      cwd: root,
+      permission: "acceptEdits",
+      mcpServer: sdk,
+    }),
+    "allow",
   );
 });
 
@@ -930,6 +1017,66 @@ test("acceptEdits：非 git 工作区里的本地脚本仍放行", () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("swarm 编排工具：sdk 来源放行，project 来源与其它 MCP 仍按普通规则", () => {
+  const sdk = { name: "qubius-swarm", source: "sdk" };
+  for (const permission of ["default", "acceptEdits", "auto", "plan"] as const) {
+    assert.equal(
+      decideTool({
+        toolName: "mcp__qubius-swarm__swarm_review_unit",
+        input: { unitIndex: 1, unitTitle: "单元" },
+        cwd: root,
+        permission,
+        mcpServer: sdk,
+      }),
+      "allow",
+      `swarm 工具在 ${permission} 下应由 SDK 来源放行`,
+    );
+  }
+  assert.equal(
+    decideTool({
+      toolName: "mcp__qubius-swarm__swarm_create_workspace",
+      input: { unitIndex: 1 },
+      cwd: root,
+      permission: "default",
+      mcpServer: sdk,
+    }),
+    "ask",
+  );
+  assert.equal(
+    decideTool({
+      toolName: "mcp__qubius-swarm__swarm_create_workspace",
+      input: { unitIndex: 1 },
+      cwd: root,
+      permission: "acceptEdits",
+      mcpServer: sdk,
+    }),
+    "allow",
+  );
+  assert.equal(
+    decideTool({
+      toolName: "mcp__qubius-swarm__swarm_field_guide",
+      input: { action: "append", text: "x" },
+      cwd: root,
+      permission: "default",
+      mcpServer: sdk,
+    }),
+    "ask",
+  );
+  assert.equal(
+    decideTool({
+      toolName: "mcp__qubius-swarm__swarm_create_workspace",
+      input: { unitIndex: 1 },
+      cwd: root,
+      mcpServer: { name: "qubius-swarm", source: "project" },
+    }),
+    "ask",
+  );
+  assert.equal(
+    decideTool({ toolName: "mcp__other__swarm_review_unit", input: {}, cwd: root }),
+    "ask",
+  );
 });
 
 test("cwd 本身是软链接时，相对和绝对路径判定一致", () => {

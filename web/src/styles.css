@@ -19,6 +19,8 @@
   --warn: #e1c08d;
   --blue: #3b82f6;
   --violet: #a78bfa;
+  /* swarm 集群：冷色区分于 prl 橙、ser 蓝、plan 黄。 */
+  --swarm: #38bdf8;
   /* 控件里已填的值要比正文更亮，提示文字要明显更暗，
      这样一眼能分清「已经填了」和「还没填、只是占位」。 */
   --input-fg: #e6e6e6;

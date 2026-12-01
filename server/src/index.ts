@@ -319,6 +319,8 @@ const runtime = new Runtime(store, {
   maxConcurrent: settings.current.maxConcurrent,
   approvalTimeoutMinutes: settings.current.approvalTimeoutMinutes,
   fake,
+  /** prl 单元独立工作区和共享决策镜像都落在数据目录下。 */
+  dataDir: config.dataDir,
   permission: (projectId) => {
     const project = config.projects.find((item) => item.id === projectId);
     return resolvePermission(projectId, project?.permission ?? "acceptEdits", permissions.current);

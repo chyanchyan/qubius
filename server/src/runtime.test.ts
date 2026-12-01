@@ -7553,3 +7553,595 @@ test("prl-role：真实 git 仓库下子审核按单元文件过滤 diff，集�
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test("primaryConsultDeps：prl 未创建单元工作区时 diff 回退会话工作区", async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "rc-runtime-unit-fallback-"));
+  const cwd = path.join(base, "work");
+  const dataDir = path.join(base, "data");
+  fs.mkdirSync(cwd);
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" });
+  try {
+    execFileSync("git", ["init", "-q", "-b", "main", cwd], { encoding: "utf8" });
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.com");
+    fs.mkdirSync(path.join(cwd, "src"));
+    fs.writeFileSync(path.join(cwd, "src", "owned.ts"), "export const a = 1;\n");
+    git("add", "-A");
+    git("commit", "-qm", "init");
+    fs.writeFileSync(path.join(cwd, "src", "owned.ts"), "export const a = 2;\n");
+    fs.writeFileSync(path.join(cwd, "src", "extra.ts"), "export const b = 1;\n");
+
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+      dataDir,
+    });
+    store.create({ ...createInput("s1"), cwd, projectPath: cwd, git: true });
+    store.setWorkflow("s1", "prl");
+    store.patchWorkflow("s1", { prl: { decomposed: true, unitCount: 1 } });
+    const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
+
+    // 单元序号有值但没创建工作区：回退会话工作区 diff，不标记 isolated。
+    const result = await deps.diff(["src/owned.ts"], { unitIndex: 1 });
+    assert.equal(typeof result, "object");
+    if (typeof result !== "object") throw new Error("expected object diff");
+    assert.equal(result.isolated, undefined);
+    assert.deepEqual(result.uncovered, ["src/extra.ts"]);
+
+    // 对未创建的工作区直接 diff 明确报错。
+    const missing = await deps.unitWorkspace!.diff({ unitIndex: 1, files: ["src/owned.ts"] });
+    assert.equal(missing.isError, true);
+    assert.match(missing.text, /还没有创建独立工作区/);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：unit_workspace create→diff→merge 接线与依赖门禁", async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "rc-runtime-unit-"));
+  const cwd = path.join(base, "work");
+  const dataDir = path.join(base, "data");
+  fs.mkdirSync(cwd);
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" });
+  try {
+    execFileSync("git", ["init", "-q", "-b", "main", cwd], { encoding: "utf8" });
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.com");
+    fs.writeFileSync(path.join(cwd, "initial.txt"), "init\n");
+    git("add", "-A");
+    git("commit", "-qm", "init");
+    const initial = git("rev-parse", "HEAD").trim();
+
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+      dataDir,
+    });
+    store.create({ ...createInput("s1"), cwd, projectPath: cwd, git: true });
+    store.setWorkflow("s1", "prl");
+    // 单元 2 依赖单元 1；先不通过单元 1，验证 merge 门禁。
+    // unit.ts 同时是共享文件，用来验证「共享文件在 files 内也会被识别」。
+    store.patchWorkflow("s1", {
+      prl: {
+        decomposed: true,
+        unitCount: 2,
+        unitDeps: { "2": [1] },
+        sharedFiles: ["unit.ts"],
+      },
+    });
+    const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
+
+    const created = await deps.unitWorkspace!.create({
+      unitIndex: 2,
+      baseCommit: initial,
+    });
+    assert.equal(created.isError, undefined);
+    const state = store.require("s1").workflow?.prl;
+    const ws = state?.unitWorkspaces?.["2"];
+    assert.ok(ws, "create 应把单元工作区写进状态");
+    assert.equal(ws.baseCommit, initial);
+    assert.ok(fs.existsSync(ws.cwd));
+
+    // 在工作区里新增文件，diff 应读到内容且标记 isolated。
+    fs.writeFileSync(path.join(ws.cwd, "unit.ts"), "export const unit = 2;\n");
+    const unitDiff = await deps.unitWorkspace!.diff({
+      unitIndex: 2,
+      files: ["unit.ts"],
+    });
+    assert.equal(unitDiff.isError, undefined);
+    assert.match(unitDiff.text, /unit\.ts/);
+    assert.match(unitDiff.text, /export const unit = 2/);
+
+    // 单元工作区的 review diff 会识别共享文件违规，即使该文件在 files 清单内。
+    const reviewDiff = await deps.diff(["unit.ts"], { unitIndex: 2 });
+    assert.equal(typeof reviewDiff, "object");
+    if (typeof reviewDiff !== "object") throw new Error("expected object diff");
+    assert.equal(reviewDiff.isolated, true);
+    assert.deepEqual(reviewDiff.sharedViolations, ["unit.ts"]);
+    assert.deepEqual(reviewDiff.uncovered ?? [], []);
+
+    // 依赖门禁：单元 1 还没 pass，不能合并。
+    const blocked = await deps.unitWorkspace!.merge({ unitIndex: 2 });
+    assert.equal(blocked.isError, true);
+    assert.match(blocked.text, /单元 1/);
+    assert.match(blocked.text, /尚未通过评审/);
+
+    // 只通过前置单元、当前单元未 pass 时仍不能合并。
+    const onlyDepsPass = store.require("s1").workflow!.prl!;
+    store.patchWorkflow("s1", {
+      prl: { ...onlyDepsPass, verdicts: { "1": "pass" } },
+    });
+    const ownBlocked = await deps.unitWorkspace!.merge({ unitIndex: 2 });
+    assert.equal(ownBlocked.isError, true);
+    assert.match(ownBlocked.text, /最近一次评审结论不是 pass/);
+
+    // 单元 1、2 都 pass 后合并成功，并把改动落到会话工作区。顺带放入 stale /
+    // rounds / allowance，验证 remove 会清理该单元的全部复审状态。
+    const current = store.require("s1").workflow!.prl!;
+    store.patchWorkflow("s1", {
+      prl: {
+        ...current,
+        verdicts: { "1": "pass", "2": "pass" },
+        stale: ["2"],
+        rounds: { "review_unit:2": 3 },
+        allowance: { "review_unit:2": 1 },
+      },
+    });
+    const merged = await deps.unitWorkspace!.merge({ unitIndex: 2 });
+    assert.equal(merged.isError, undefined);
+    assert.match(merged.text, /已合入会话工作区/);
+    assert.ok(fs.existsSync(path.join(cwd, "unit.ts")));
+
+    // 清理后状态里不再有该工作区。
+    const removed = await deps.unitWorkspace!.remove({ unitIndex: 2 });
+    assert.equal(removed.isError, undefined);
+    assert.equal(
+      store.require("s1").workflow?.prl?.unitWorkspaces?.["2"],
+      undefined,
+    );
+    assert.equal(fs.existsSync(ws.cwd), false);
+    const afterRemove = store.require("s1").workflow?.prl;
+    assert.notEqual(afterRemove?.verdicts?.["2"], "pass");
+    // remove 同时清掉该单元的 stale（rounds/allowance 由 create 重建时重置）。
+    assert.ok(!(afterRemove?.stale ?? []).includes("2"));
+
+    // PASS → remove → 再 create 同一单元：旧 pass 不能再放行未经复审的新改动。
+    const recreated = await deps.unitWorkspace!.create({
+      unitIndex: 2,
+      baseCommit: initial,
+    });
+    assert.equal(recreated.isError, undefined);
+    const afterRecreate = store.require("s1").workflow?.prl;
+    assert.notEqual(afterRecreate?.verdicts?.["2"], "pass");
+    assert.ok(!(afterRecreate?.stale ?? []).includes("2"));
+    assert.equal(afterRecreate?.rounds?.["review_unit:2"], undefined);
+    assert.equal(afterRecreate?.allowance?.["review_unit:2"], undefined);
+    const remerge = await deps.unitWorkspace!.merge({ unitIndex: 2 });
+    assert.equal(remerge.isError, true);
+    assert.match(remerge.text, /最近一次评审结论不是 pass/);
+    // 未合并的新工作区不能直接清理：分支上的提交是唯一副本。
+    const removeRefused = await deps.unitWorkspace!.remove({ unitIndex: 2 });
+    assert.equal(removeRefused.isError, true);
+    assert.match(removeRefused.text, /还没有合并/);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：create 等待期间的重新拆解/并行写入按最新状态处理", async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "rc-runtime-unit-race-"));
+  const cwd = path.join(base, "work");
+  const dataDir = path.join(base, "data");
+  fs.mkdirSync(cwd);
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" });
+  try {
+    execFileSync("git", ["init", "-q", "-b", "main", cwd], { encoding: "utf8" });
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.com");
+    fs.writeFileSync(path.join(cwd, "initial.txt"), "init\n");
+    git("add", "-A");
+    git("commit", "-qm", "init");
+    const initial = git("rev-parse", "HEAD").trim();
+
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+      dataDir,
+    });
+    for (const id of ["s1", "s2", "s3", "s4", "s5"]) {
+      store.create({ ...createInput(id), cwd, projectPath: cwd, git: true });
+      store.setWorkflow(id, "prl");
+      store.patchWorkflow(id, { prl: { decomposed: true, unitCount: 1 } });
+    }
+    const internal = runtime as unknown as {
+      unitWorkspaces: Map<string, Map<number, unknown>>;
+    };
+
+    // 场景 1：create 等待期间重新拆解（planCalls 变化）→ 丢弃新工作区。
+    const deps1 = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
+    const creating1 = deps1.unitWorkspace!.create({
+      unitIndex: 1,
+      baseCommit: initial,
+    });
+    deps1.nextPlanCall!({ kind: "decompose" });
+    const discarded = await creating1;
+    assert.equal(discarded.isError, true);
+    assert.match(discarded.text, /重新拆解/);
+    assert.equal(
+      store.require("s1").workflow?.prl?.unitWorkspaces?.["1"],
+      undefined,
+    );
+    assert.ok(!internal.unitWorkspaces.get("s1")?.has(1));
+    assert.equal(
+      fs.existsSync(path.join(dataDir, "unit-worktrees", "p1", "s1", "unit-1")),
+      false,
+    );
+
+    // 场景 2：create 等待期间并行写入 fieldGuide → 不能被旧 state 覆盖。
+    const deps2 = primaryConsultDepsOf(runtime)("s2", new AbortController().signal);
+    const creating2 = deps2.unitWorkspace!.create({
+      unitIndex: 1,
+      baseCommit: initial,
+    });
+    const before = store.require("s2").workflow!.prl!;
+    store.patchWorkflow("s2", {
+      prl: { ...before, fieldGuide: "并行写入的共享决策" },
+    });
+    const created = await creating2;
+    assert.equal(created.isError, undefined);
+    const after = store.require("s2").workflow?.prl;
+    assert.equal(after?.fieldGuide, "并行写入的共享决策");
+    assert.ok(after?.unitWorkspaces?.["1"], "create 结果应合并进最新 state");
+    // 未合并的工作区不能由工具直接清理，避免删除唯一副本。
+    const refused = await deps2.unitWorkspace!.remove({ unitIndex: 1 });
+    assert.equal(refused.isError, true);
+    assert.match(refused.text, /还没有合并/);
+
+    // 场景 3：create 等待期间用户停止（workflow.endedAt 写入）→ 同样丢弃。
+    const deps3 = primaryConsultDepsOf(runtime)("s3", new AbortController().signal);
+    const creating3 = deps3.unitWorkspace!.create({
+      unitIndex: 1,
+      baseCommit: initial,
+    });
+    store.patchWorkflow("s3", { endedAt: new Date().toISOString() });
+    const stopped = await creating3;
+    assert.equal(stopped.isError, true);
+    assert.match(stopped.text, /工作流已结束/);
+    assert.equal(
+      store.require("s3").workflow?.prl?.unitWorkspaces?.["1"],
+      undefined,
+    );
+    assert.equal(
+      fs.existsSync(path.join(dataDir, "unit-worktrees", "p1", "s3", "unit-1")),
+      false,
+    );
+
+    // 场景 4：同 session+unit 的并发 create 被串行化，重复调用直接报错。
+    const deps4 = primaryConsultDepsOf(runtime)("s4", new AbortController().signal);
+    const first4 = deps4.unitWorkspace!.create({
+      unitIndex: 1,
+      baseCommit: initial,
+    });
+    const second4 = await deps4.unitWorkspace!.create({
+      unitIndex: 1,
+      baseCommit: initial,
+    });
+    assert.equal(second4.isError, true);
+    assert.match(second4.text, /正在创建/);
+    const first4Result = await first4;
+    assert.equal(first4Result.isError, undefined);
+    await deps4.unitWorkspace!.remove({ unitIndex: 1 });
+
+    // 场景 5：create 等待期间 rememberUnits 重写了 units（planCalls 不变），
+    // 旧计划的工作区同样不能落入新计划。
+    const deps5 = primaryConsultDepsOf(runtime)("s5", new AbortController().signal);
+    const creating5 = deps5.unitWorkspace!.create({
+      unitIndex: 1,
+      baseCommit: initial,
+    });
+    deps5.rememberUnits!([{ index: 1, title: "新计划", files: ["a.ts"] }]);
+    const discarded5 = await creating5;
+    assert.equal(discarded5.isError, true);
+    assert.match(discarded5.text, /重新拆解/);
+    assert.equal(
+      store.require("s5").workflow?.prl?.unitWorkspaces?.["1"],
+      undefined,
+    );
+    assert.equal(
+      fs.existsSync(path.join(dataDir, "unit-worktrees", "p1", "s5", "unit-1")),
+      false,
+    );
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：重新 rememberUnits 清空旧状态并清理旧单元工作区", async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "rc-runtime-unit-redecompose-"));
+  const dataDir = path.join(base, "data");
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+      dataDir,
+    });
+    store.create(createInput("s1"));
+    store.setWorkflow("s1", "prl");
+    store.patchWorkflow("s1", {
+      prl: {
+        decomposed: true,
+        unitCount: 1,
+        verdicts: { "1": "changes" },
+        stale: ["1"],
+        rounds: { "review_unit:1": 2 },
+        allowance: { "review_unit:1": 1 },
+        unitWorkspaces: {
+          "1": {
+            id: "p1/s1/unit-1",
+            cwd: path.join(base, "old-unit"),
+            branch: "qubius/s1-unit-1",
+            baseCommit: "abcdef1",
+            startedAt: "old-started-at",
+            dataDir,
+          },
+        },
+      },
+    });
+    const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
+    deps.rememberUnits!([
+      // 正向依赖（指向后面的单元）必须丢弃，否则按编号串行时永远等不到。
+      { index: 1, title: "新一", files: ["src/a.ts"], dependsOn: [2] },
+      {
+        index: 2,
+        title: "新二",
+        files: ["src/b.ts"],
+        // 1 是合法前置，2 是自依赖；只保留 1。
+        dependsOn: [1, 2],
+        shared: ["src/shared.ts"],
+        tier: "cheap",
+      },
+    ]);
+
+    const prl = store.require("s1").workflow?.prl;
+    assert.equal(prl?.unitCount, 2);
+    assert.deepEqual(prl?.verdicts, {});
+    assert.deepEqual(prl?.stale, []);
+    assert.deepEqual(prl?.rounds, {});
+    assert.deepEqual(prl?.allowance, {});
+    // 旧工作区句柄在同一 patch 里清空。
+    assert.deepEqual(prl?.unitWorkspaces, {});
+    // 依赖去自身、按位置归一；模型建议和共享文件同步写入。
+    assert.deepEqual(prl?.unitDeps, { "2": [1] });
+    assert.deepEqual(prl?.unitTiers, { "2": "cheap" });
+    assert.deepEqual(prl?.sharedFiles, ["src/shared.ts"]);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：重启后孤儿单元工作区可被扫描清理，create 可重建", async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "rc-runtime-orphan-"));
+  const cwd = path.join(base, "work");
+  const dataDir = path.join(base, "data");
+  fs.mkdirSync(cwd);
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" });
+  try {
+    execFileSync("git", ["init", "-q", "-b", "main", cwd], { encoding: "utf8" });
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.com");
+    fs.writeFileSync(path.join(cwd, "initial.txt"), "init\n");
+    git("add", "-A");
+    git("commit", "-qm", "init");
+    const initial = git("rev-parse", "HEAD").trim();
+
+    const store = new Store(dataDir);
+    const runtimeDeps = {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default" as const,
+      secrets: () => [],
+      providerExists: () => true,
+      dataDir,
+    };
+    const runtime1 = new Runtime(store, runtimeDeps);
+    store.create({ ...createInput("s1"), cwd, projectPath: cwd, git: true });
+    store.setWorkflow("s1", "prl");
+    store.patchWorkflow("s1", { prl: { decomposed: true, unitCount: 1 } });
+    const deps1 = primaryConsultDepsOf(runtime1)("s1", new AbortController().signal);
+    const created = await deps1.unitWorkspace!.create({ unitIndex: 1, baseCommit: initial });
+    assert.equal(created.isError, undefined);
+    const ws = store.require("s1").workflow?.prl?.unitWorkspaces?.["1"];
+    assert.ok(ws);
+    assert.ok(fs.existsSync(ws.cwd));
+
+    // 模拟重启：新 Runtime 实例内存表为空；新消息 previewWorkflow 又把整个
+    // workflow 替换成 {skill,startedAt}，旧 unitWorkspaces state 丢失。
+    const runtime2 = new Runtime(store, runtimeDeps);
+    // 新消息的 previewWorkflow/applyWorkflow 会写入新的 {skill,startedAt}，旧
+    // state 随之丢失；这里直接替换 prl state 模拟同一结果。
+    store.patchWorkflow("s1", { prl: { decomposed: true, unitCount: 1 } });
+    assert.equal(store.require("s1").workflow?.prl?.unitWorkspaces?.["1"], undefined);
+
+    const internal2 = runtime2 as unknown as {
+      cleanupOrphanUnitWorkspaces: (id: string) => Promise<void>;
+    };
+    await internal2.cleanupOrphanUnitWorkspaces("s1");
+    assert.equal(fs.existsSync(ws.cwd), false);
+    assert.equal(
+      execFileSync("git", ["-C", cwd, "branch", "--list", "qubius/s1-unit-1"], {
+        encoding: "utf8",
+      }).trim(),
+      "",
+    );
+
+    // 清理后可重新创建同一单元工作区（旧目录/分支不再冲突）。
+    const deps2 = primaryConsultDepsOf(runtime2)("s1", new AbortController().signal);
+    const recreated = await deps2.unitWorkspace!.create({
+      unitIndex: 1,
+      baseCommit: initial,
+    });
+    assert.equal(recreated.isError, undefined);
+    await deps2.unitWorkspace!.remove({ unitIndex: 1 });
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：field_guide 只在 prl 工作流可用", async () => {
+  const dataDir = tempDir();
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+      dataDir,
+    });
+    store.create(createInput("s1"));
+    store.setWorkflow("s1", "ser");
+    const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
+    assert.equal(deps.fieldGuide!.read(), "");
+    const appended = deps.fieldGuide!.append({ decision: "统一接口" });
+    assert.equal(appended.isError, true);
+    assert.match(appended.text, /只在 prl/);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("cleanupUnitWorkspaces：workflow 已落定也把已删句柄写回 state", async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "rc-runtime-cleanup-ended-"));
+  const dataDir = path.join(base, "data");
+  try {
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => "default",
+      secrets: () => [],
+      providerExists: () => true,
+      dataDir,
+    });
+    store.create(createInput("s1"));
+    store.setWorkflow("s1", "prl");
+    store.patchWorkflow("s1", {
+      endedAt: "2026-01-01T00:00:00.000Z",
+      prl: {
+        unitCount: 1,
+        unitWorkspaces: {
+          "1": {
+            id: "p1/s1/unit-1",
+            cwd: path.join(base, "gone-unit"),
+            branch: "qubius/s1-unit-1",
+            baseCommit: "abcdef1",
+            startedAt: store.require("s1").workflow!.startedAt,
+            dataDir,
+          },
+        },
+      },
+    });
+    const internal = runtime as unknown as {
+      cleanupUnitWorkspaces: (id: string) => Promise<void>;
+    };
+    await internal.cleanupUnitWorkspaces("s1");
+    const workflow = store.require("s1").workflow;
+    assert.ok(workflow?.endedAt);
+    assert.deepEqual(workflow?.prl?.unitWorkspaces, {});
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("primaryConsultDeps：只读（plan）权限拒绝工作区写操作，读取类 action 放行", async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "rc-runtime-plan-perm-"));
+  const cwd = path.join(base, "work");
+  const dataDir = path.join(base, "data");
+  fs.mkdirSync(cwd);
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" });
+  try {
+    execFileSync("git", ["init", "-q", "-b", "main", cwd], { encoding: "utf8" });
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.com");
+    fs.writeFileSync(path.join(cwd, "initial.txt"), "init\n");
+    git("add", "-A");
+    git("commit", "-qm", "init");
+    const initial = git("rev-parse", "HEAD").trim();
+
+    let permission: "default" | "plan" = "default";
+    const store = new Store(dataDir);
+    const runtime = new Runtime(store, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => permission,
+      secrets: () => [],
+      providerExists: () => true,
+      dataDir,
+    });
+    store.create({ ...createInput("s1"), cwd, projectPath: cwd, git: true });
+    store.setWorkflow("s1", "prl");
+    store.patchWorkflow("s1", { prl: { decomposed: true, unitCount: 1 } });
+    const deps = primaryConsultDepsOf(runtime)("s1", new AbortController().signal);
+    const created = await deps.unitWorkspace!.create({ unitIndex: 1, baseCommit: initial });
+    assert.equal(created.isError, undefined);
+    const state = store.require("s1").workflow!.prl!;
+    store.patchWorkflow("s1", { prl: { ...state, verdicts: { "1": "pass" } } });
+
+    permission = "plan";
+    const merge = await deps.unitWorkspace!.merge({ unitIndex: 1 });
+    assert.equal(merge.isError, true);
+    assert.match(merge.text, /只读（plan）/);
+    const remove = await deps.unitWorkspace!.remove({ unitIndex: 1 });
+    assert.equal(remove.isError, true);
+    assert.match(remove.text, /只读（plan）/);
+    const recreate = await deps.unitWorkspace!.create({ unitIndex: 1, baseCommit: initial });
+    assert.equal(recreate.isError, true);
+    assert.match(recreate.text, /只读（plan）/);
+    const append = deps.fieldGuide!.append({ decision: "写决策" });
+    assert.equal(append.isError, true);
+    assert.match(append.text, /只读（plan）/);
+
+    // 只读 action 不受影响。
+    const diff = await deps.unitWorkspace!.diff({ unitIndex: 1, files: ["initial.txt"] });
+    assert.equal(diff.isError, undefined);
+    assert.equal(deps.fieldGuide!.read(), "");
+
+    permission = "default";
+    // plan 限制解除后仍然不能直接删掉未合并的单元工作区（会丢提交）。
+    const cleaned = await deps.unitWorkspace!.remove({ unitIndex: 1 });
+    assert.equal(cleaned.isError, true);
+    assert.match(cleaned.text, /还没有合并/);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

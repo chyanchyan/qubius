@@ -49,6 +49,11 @@ export interface SwarmWorkflowState {
   units?: Record<string, string[]>;
   /** 单元依赖：单元下标 → 依赖的单元下标列表。 */
   dependsOn?: Record<string, number[]>;
+  /** 单元展示信息：标题、依赖、共享约定和分层。 */
+  unitsMeta?: Record<
+    string,
+    { title?: string; dependsOn?: number[]; shared?: string; tier?: string }
+  >;
   /** 单元评审结论。 */
   verdicts?: Record<string, "pass" | "changes" | "unknown">;
   /** 评审轮次："review_unit:1" / "review_integration"。 */

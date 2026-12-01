@@ -31,7 +31,7 @@ function errorText(reason: unknown, fallback: string): string {
 }
 
 /**
- * 单个项目的 swarm 单元上限：失焦或回车时保存，非法输入回退 8 并提示。
+ * 单个项目的 swarm 单元上限：失焦或回车时保存，非法输入不保存并提示。
  * 只影响 swarm 拆解，不碰全局并发上限或 prl 的拆解参数。
  */
 function SwarmLimitEditor({
@@ -53,10 +53,15 @@ function SwarmLimitEditor({
   async function save() {
     if (busy) return;
     const parsed = parseSwarmMaxUnitsInput(value);
+    // 非法输入只提示、不落库，避免把用户当前的配置悄悄改成默认 8。
+    if (parsed.error) {
+      setError(parsed.error);
+      return;
+    }
     setValue(String(parsed.value));
-    setError(parsed.error ?? "");
-    // 没有改值且没有非法输入时不重复请求。
-    if (!parsed.error && parsed.value === current) return;
+    setError("");
+    // 没有改值时不重复请求。
+    if (parsed.value === current) return;
     setBusy(true);
     try {
       const { project: updated } = await saveProjectSwarmMaxUnits(project.id, parsed.value);

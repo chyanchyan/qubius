@@ -1,59 +1,17 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import test from "node:test";
 import {
   affectedSwarmUnits,
-  appendFieldGuide,
   canIntegrationReview,
   canUnitMerge,
   canUnitReview,
-  createUnitWorkspace,
-  FIELD_GUIDE_MAX_BYTES,
-  injectFieldGuide,
-  mergeUnitWorkspace,
   nextMergeUnit,
   parseSwarmUnits,
   parseSwarmVerdict,
-  readFieldGuide,
-  readUnitDiff,
-  removeUnitWorkspace,
   swarmUnitLimit,
   topologicalSort,
   type SwarmGateState,
-  type UnitWorkspace,
 } from "./swarm-role.js";
-
-function runGit(dir: string, ...args: string[]): string {
-  return String(execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" })).trim();
-}
-
-/** 建一个临时 git 仓库并提交初始文件；测试结束后调用 cleanup 删除。 */
-function makeRepo(): {
-  root: string;
-  project: string;
-  baseCommit: string;
-  cleanup: () => void;
-} {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "qubius-swarm-test-"));
-  const project = path.join(root, "project");
-  fs.mkdirSync(project, { recursive: true });
-  runGit(project, "init", "-b", "main");
-  runGit(project, "config", "user.email", "swarm-test@example.com");
-  runGit(project, "config", "user.name", "Swarm Test");
-  fs.writeFileSync(path.join(project, "a.txt"), "line1\nline2\nline3\n");
-  runGit(project, "add", "-A");
-  runGit(project, "commit", "-m", "init");
-  const baseCommit = runGit(project, "rev-parse", "HEAD");
-  return {
-    root,
-    project,
-    baseCommit,
-    cleanup: () => fs.rmSync(root, { recursive: true, force: true }),
-  };
-}
 
 test("parseSwarmUnits 解析完整字段、净化 dependsOn 并保留共享/tier", () => {
   const text = [
@@ -368,126 +326,4 @@ test("canIntegrationReview 要求全部 PASS、全部合并、无失败和无 st
   const failed = canIntegrationReview(gateState({ merged: ["1", "2"], mergeFailed: "冲突" }));
   assert.equal(failed.ok, false);
   assert.match(failed.reason!, /合并失败/);
-});
-
-test("临时适配层：创建 worktree、读取 diff（含未跟踪与 uncovered）、合并、清理", async () => {
-  const repo = makeRepo();
-  const sessionId = `swarm-${process.pid}-${Date.now()}-a`;
-  let ws: UnitWorkspace | undefined;
-  try {
-    ws = await createUnitWorkspace({
-      projectPath: repo.project,
-      projectId: "p",
-      sessionId,
-      unitIndex: 1,
-      baseCommit: repo.baseCommit,
-    });
-    assert.equal(ws.unitIndex, 1);
-    assert.equal(ws.baseCommit, repo.baseCommit);
-    assert.equal(ws.branch, `qubius-swarm/${sessionId}/u1`);
-    assert.ok(ws.cwd.includes("qubius-swarm"));
-    assert.ok(fs.existsSync(path.join(ws.cwd, "a.txt")));
-
-    // 修改已跟踪文件，并新增一个未跟踪文件。
-    fs.writeFileSync(path.join(ws.cwd, "a.txt"), "line1\nCHANGED\nline3\n");
-    fs.writeFileSync(path.join(ws.cwd, "new.txt"), "brand new\n");
-
-    const full = await readUnitDiff(ws, {});
-    assert.match(full.text, /CHANGED/);
-    assert.match(full.text, /brand new/);
-    assert.equal(full.uncovered, undefined);
-
-    // 只过滤 a.txt：diff 不含 new.txt，且 new.txt 属于清单外改动。
-    const filtered = await readUnitDiff(ws, { files: ["a.txt"] });
-    assert.match(filtered.text, /CHANGED/);
-    assert.doesNotMatch(filtered.text, /brand new/);
-    assert.deepEqual(filtered.uncovered, ["new.txt"]);
-
-    // 提交单元改动后合并进目标工作区。
-    runGit(ws.cwd, "add", "-A");
-    runGit(ws.cwd, "commit", "-m", "unit change");
-    const merged = await mergeUnitWorkspace(ws, repo.project);
-    assert.deepEqual(merged, { ok: true, conflicts: [] });
-    assert.match(fs.readFileSync(path.join(repo.project, "a.txt"), "utf8"), /CHANGED/);
-    assert.equal(fs.readFileSync(path.join(repo.project, "new.txt"), "utf8"), "brand new\n");
-
-    await removeUnitWorkspace(ws);
-    assert.equal(fs.existsSync(ws.cwd), false);
-    assert.equal(runGit(repo.project, "branch", "--list", ws.branch), "");
-    ws = undefined;
-  } finally {
-    if (ws) await removeUnitWorkspace(ws).catch(() => undefined);
-    repo.cleanup();
-  }
-});
-
-test("临时适配层：合并冲突返回 conflicts 并回滚，目标工作区无冲突标记", async () => {
-  const repo = makeRepo();
-  const sessionId = `swarm-${process.pid}-${Date.now()}-b`;
-  let ws: UnitWorkspace | undefined;
-  try {
-    ws = await createUnitWorkspace({
-      projectPath: repo.project,
-      projectId: "p",
-      sessionId,
-      unitIndex: 1,
-      baseCommit: repo.baseCommit,
-    });
-    // 单元分支和主分支都改同一行，制造冲突。
-    fs.writeFileSync(path.join(ws.cwd, "a.txt"), "line1\nUNIT\nline3\n");
-    runGit(ws.cwd, "add", "-A");
-    runGit(ws.cwd, "commit", "-m", "unit change");
-
-    fs.writeFileSync(path.join(repo.project, "a.txt"), "line1\nMAIN\nline3\n");
-    runGit(repo.project, "add", "-A");
-    runGit(repo.project, "commit", "-m", "main change");
-
-    const before = fs.readFileSync(path.join(repo.project, "a.txt"), "utf8");
-    const result = await mergeUnitWorkspace(ws, repo.project);
-    assert.equal(result.ok, false);
-    assert.ok(result.conflicts.some((entry) => entry.includes("a.txt")));
-
-    const after = fs.readFileSync(path.join(repo.project, "a.txt"), "utf8");
-    assert.equal(after, before);
-    assert.doesNotMatch(after, /<{7}|={7}|>{7}/);
-    assert.equal(runGit(repo.project, "status", "--porcelain"), "");
-  } finally {
-    if (ws) await removeUnitWorkspace(ws).catch(() => undefined);
-    repo.cleanup();
-  }
-});
-
-test("field guide：初始为空、追加、超限截断保留最新、注入标题", async () => {
-  const sessionId = `swarm-fg-${process.pid}-${Date.now()}`;
-  const dir = path.join(os.tmpdir(), "qubius-swarm", sessionId);
-  try {
-    assert.equal(await readFieldGuide(sessionId), "");
-
-    const first = await appendFieldGuide(sessionId, "第一条决策");
-    assert.equal(first.ok, true);
-    assert.match(first.text, /第一条决策/);
-    assert.notEqual(first.truncated, true);
-
-    const second = await appendFieldGuide(sessionId, "第二条决策");
-    assert.match(second.text, /第一条决策/);
-    assert.match(second.text, /第二条决策/);
-
-    // 追加超长内容：从最旧截断，保留最新结尾。
-    const huge = `${"x".repeat(FIELD_GUIDE_MAX_BYTES + 4_000)}-最新结尾`;
-    const third = await appendFieldGuide(sessionId, huge);
-    assert.equal(third.ok, true);
-    assert.equal(third.truncated, true);
-    assert.ok(Buffer.byteLength(third.text, "utf8") <= FIELD_GUIDE_MAX_BYTES);
-    assert.match(third.text, /最新结尾/);
-    assert.match(third.text, /较早的 field guide 内容已截断/);
-    assert.doesNotMatch(third.text, /第一条决策/);
-    assert.equal(await readFieldGuide(sessionId), third.text);
-
-    assert.equal(injectFieldGuide(""), "");
-    const injected = injectFieldGuide("共享约定");
-    assert.match(injected, /【共享决策文件（field guide）】/);
-    assert.match(injected, /共享约定/);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
 });
