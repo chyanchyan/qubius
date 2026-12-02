@@ -45,7 +45,7 @@ curl -H "X-Qubius-Token: $(cat .qubius/data/auth-token)" http://127.0.0.1:8787/a
 
 ### 模型接口与设置
 
-页面「设置」里可保存多套接口，每套有名称、类型、地址、API key 和该地址上的多个模型名。开对话时选择一套接口、一个模型，再选 effort（`low` / `medium` / `high` / `xhigh` / `max`）。密钥写入 `dataDir/secrets.json`（权限尽量 `0600`），读取接口会返回保存的密钥明文，设置页的输入框默认以圆点隐藏，点眼睛按钮可以查看原文。
+页面「设置」里可保存多套接口，每套有名称、类型、地址、API key 和该地址上的多个模型名。开对话时选择一套接口、一个模型，再选 effort（`low` / `medium` / `high` / `xhigh` / `max`）。密钥写入 `dataDir/secrets.json`（权限尽量 `0600`），设置读取接口在通过鉴权的请求中返回已保存的密钥，供页面展示和切换。已保存的密钥默认以密文显示：保留前 4 位和后 4 位，中间用固定长度的圆点遮挡（如 `sk-a••••3f9d`）；密钥不足 8 位时整段遮挡，不显示首尾片段。输入框右侧的眼睛按钮始终可用，点一次显示完整明文，再点一次回到密文；切换只影响显示，不改动已保存的值。输入框留空保存表示沿用旧密钥；开始输入新密钥时按新值保存。
 
 接口类型有四种。**Anthropic 兼容**（默认）：地址作为 `ANTHROPIC_BASE_URL` 传给 Agent SDK。**Gemini**：只填 Gemini API key 和模型名；服务端在本机回环地址起一个适配服务，把 Anthropic Messages 请求翻译成 Gemini 原生 `generateContent`（含流式响应、工具调用、图片和 token 用量），再把结果翻译回 Anthropic 格式。Gemini 地址会自动补 `/v1beta`，一般保持默认的 `https://generativelanguage.googleapis.com`。修改接口类型或地址时，留空的密钥会沿用原来的值，不需要重新填写。agy 不使用地址和密钥，切到 agy 时这两项会被清空；cursor 不使用地址、API key 可选；从这两种切回其它类型需要重新填写地址和密钥。
 
