@@ -174,12 +174,26 @@ const HOP_BY_HOP = new Set([
   "upgrade",
 ]);
 
-/** Origin 的主机是否与请求 Host 完全一致（同源）。 */
+/** 浏览器看到的原始公网 Host：入口代理通过 X-Qubius-Public-Host 传入；直连时回退 Host。 */
+function requestPublicHost(req) {
+  const forwarded = headerValue(req.headers["x-qubius-public-host"]).trim();
+  return forwarded || headerValue(req.headers.host).trim();
+}
+
+/** 只有本机网关（回环或本机 LAN 地址）转发来的请求才可信任外层 X-Forwarded-For。 */
+function trustedIngress(req) {
+  const peer = (req.socket.remoteAddress || "").replace(/^::ffff:/, "");
+  const own = host.replace(/^::ffff:/, "");
+  return peer === "127.0.0.1" || peer === "::1" || (own !== "" && own !== "0.0.0.0" && peer === own);
+}
+
+/** Origin 的主机是否与浏览器看到的原始 Host 完全一致（同源）。 */
 function originMatchesHost(req) {
   const origin = headerValue(req.headers.origin);
-  if (!origin || origin === "null") return false;
+  const host = requestPublicHost(req);
+  if (!origin || origin === "null" || !host) return false;
   try {
-    return new URL(origin).host === headerValue(req.headers.host);
+    return new URL(origin).host === host;
   } catch {
     return false;
   }
@@ -196,7 +210,7 @@ function sameSite(req, { strictOrigin = true } = {}) {
   if (typeof origin === "string" && origin && !allowedOrigins.has(origin)) {
     // TLS 下可能用证书的 DNS 名访问（不在自动选出的局域网地址里）；
     // Origin 主机与请求 Host 一致时按同源放行，避免正常页面被 403。
-    return tlsOptions !== null && originMatchesHost(req);
+    return originMatchesHost(req);
   }
   return true;
 }
@@ -215,7 +229,7 @@ function loginOriginAllowed(req) {
   if (allowedOrigins.has(origin)) return true;
   try {
     const target = new URL(origin);
-    const host = headerValue(req.headers.host);
+    const host = requestPublicHost(req);
     return Boolean(host) && target.host === host;
   } catch {
     return false;
@@ -306,15 +320,20 @@ function forwardHeaders(req) {
   }
   // 上游用它做 fail-closed 的本机直连判定：必须始终存在且不能被客户端覆盖。
   headers["x-qubius-proxied"] = "1";
-  // 真实局域网客户端 IP，供上游按真实来源限速；IPv6 原样传递，不加映射。
-  const remoteAddress = req.socket.remoteAddress;
+  // 只有入口代理（VPS 写 X-Qubius-Public-Host）且对端是本机网关时才信任外层 XFF；
+  // 局域网直连仍用 socket 地址，避免客户端伪造。
+  const proxiedPublicHost = headerValue(req.headers["x-qubius-public-host"]).trim();
+  const forwardedFor = proxiedPublicHost && trustedIngress(req)
+    ? headerValue(req.headers["x-forwarded-for"]).split(",")[0].trim()
+    : "";
+  const remoteAddress = forwardedFor || req.socket.remoteAddress;
   if (remoteAddress) headers["x-forwarded-for"] = remoteAddress;
-  // 上游据此决定是否给 Cookie 加 Secure；TLS 模式由本代理终止。
-  headers["x-forwarded-proto"] = tlsOptions ? "https" : "http";
-  // 原始 Host（局域网地址）留给 server 在缺少 Sec-Fetch-Site 时做同源回退校验；
-  // Host 本身改写成上游回环地址，上游只监听 127.0.0.1。
-  const originalHost = req.headers.host;
-  if (typeof originalHost === "string" && originalHost) headers["x-forwarded-host"] = originalHost;
+  // 上游据此决定是否给 Cookie 加 Secure；保留入口代理声明的 https。
+  const forwardedProto = headerValue(req.headers["x-forwarded-proto"]).split(",")[0].trim().toLowerCase();
+  headers["x-forwarded-proto"] = tlsOptions ? "https" : (forwardedProto === "https" ? "https" : "http");
+  // 原始公网 Host 留给 server 做同源回退校验；Host 本身改写成上游回环地址。
+  const originalHost = requestPublicHost(req);
+  if (originalHost) headers["x-forwarded-host"] = originalHost;
   headers.host = `${upstreamHost}:${upstreamPort}`;
   return headers;
 }
@@ -352,7 +371,7 @@ function loginPage({ next, error }) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>qubius 局域网登录</title>
+<title>qubius 登录</title>
 <style>
   :root { color-scheme: light dark; }
   * { box-sizing: border-box; }
@@ -396,15 +415,15 @@ function loginPage({ next, error }) {
 <body>
 <main>
   <h1>qubius</h1>
-  <p class="hint">局域网入口</p>
+  <p class="hint">登录以继续</p>
   ${message}
-  <form method="post" action="${LOGIN_PATH}">
+  <form method="post" action="${LOGIN_PATH}" autocomplete="on">
     <input type="hidden" name="next" value="${htmlEscape(next)}">
-    <label>用户名<input name="username" autocomplete="username" maxlength="512" required autofocus></label>
-    <label>密码<input type="password" name="password" autocomplete="current-password" maxlength="512" required></label>
+    <label>用户名<input id="username" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="512" required autofocus></label>
+    <label>密码<input id="password" type="password" name="password" autocomplete="current-password" autocapitalize="none" maxlength="512" required></label>
     <button type="submit">登录</button>
   </form>
-  <p class="foot">登录状态保留 ${sessionDays} 天；修改局域网密码后需要重新登录。</p>
+  <p class="foot">登录状态保留 ${sessionDays} 天；修改登录密码后需要重新登录。</p>
 </main>
 </body>
 </html>`;
@@ -567,7 +586,11 @@ async function handleLogin(req, res, ip, url) {
 }
 
 const handler = (req, res) => {
-  const ip = req.socket.remoteAddress || "unknown";
+  const proxiedPublicHost = headerValue(req.headers["x-qubius-public-host"]).trim();
+  const forwardedFor = proxiedPublicHost && trustedIngress(req)
+    ? headerValue(req.headers["x-forwarded-for"]).split(",")[0].trim()
+    : "";
+  const ip = forwardedFor || req.socket.remoteAddress || "unknown";
   const gate = limiter.check(ip);
   if (!gate.allowed) {
     deny(res, 429, "尝试次数过多，请稍后再试\n", {

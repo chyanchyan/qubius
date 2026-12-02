@@ -10,6 +10,8 @@ dev.example.com {
 	handle @auth {
 		reverse_proxy 172.17.0.1:18080 {
 			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto https
+			header_up X-Qubius-Public-Host {http.request.host}
 			header_up X-Qubius-Proxied "1"
 			flush_interval -1
 		}
@@ -22,6 +24,8 @@ dev.example.com {
 		header +Set-Cookie "edgectl_dev=fedcba9876543210fedcba9876543210; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=86400"
 		reverse_proxy 172.17.0.1:18080 {
 			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto https
+			header_up X-Qubius-Public-Host {http.request.host}
 			header_up X-Qubius-Proxied "1"
 			flush_interval -1
 		}
@@ -33,6 +37,8 @@ app.example.com {
 	header Strict-Transport-Security "max-age=31536000"
 	reverse_proxy 172.17.0.1:18080 {
 		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto https
+		header_up X-Qubius-Public-Host {http.request.host}
 		header_up X-Qubius-Proxied "1"
 		flush_interval -1
 	}
@@ -46,6 +52,8 @@ qubius.example.com {
 	handle @auth {
 		reverse_proxy 172.17.0.1:18080 {
 			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto https
+			header_up X-Qubius-Public-Host {http.request.host}
 			header_up X-Qubius-Proxied "1"
 			flush_interval -1
 		}
@@ -58,6 +66,8 @@ qubius.example.com {
 		header +Set-Cookie "edgectl_dev=fedcba9876543210fedcba9876543210; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=86400"
 		reverse_proxy 172.17.0.1:18080 {
 			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto https
+			header_up X-Qubius-Public-Host {http.request.host}
 			header_up X-Qubius-Proxied "1"
 			flush_interval -1
 		}
@@ -72,6 +82,8 @@ co-qubius.example.com {
 	handle @auth {
 		reverse_proxy 172.17.0.1:18080 {
 			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto https
+			header_up X-Qubius-Public-Host {http.request.host}
 			header_up X-Qubius-Proxied "1"
 			flush_interval -1
 		}
@@ -84,6 +96,8 @@ co-qubius.example.com {
 		header +Set-Cookie "edgectl_dev=fedcba9876543210fedcba9876543210; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=86400"
 		reverse_proxy 172.17.0.1:18080 {
 			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto https
+			header_up X-Qubius-Public-Host {http.request.host}
 			header_up X-Qubius-Proxied "1"
 			flush_interval -1
 		}

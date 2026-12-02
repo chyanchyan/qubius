@@ -57,6 +57,11 @@ test("VPS 托管块做 Cookie 边界匹配、短 Cookie 与 HSTS 硬化", () => 
   // 每个 reverse_proxy 都覆盖真实客户端 XFF 并写入可信代理标记。
   // dev 站点各有两个 reverse_proxy（@auth + route），共 7 个。
   assert.equal(actual.split("header_up X-Forwarded-For {remote_host}").length - 1, 7);
+  assert.equal(actual.split("header_up X-Forwarded-Proto https").length - 1, 7);
+  assert.equal(
+    actual.split("header_up X-Qubius-Public-Host {http.request.host}").length - 1,
+    7,
+  );
   assert.equal(actual.split('header_up X-Qubius-Proxied "1"').length - 1, 7);
   // 每个站点块（含非 dev 站点）都有 HSTS。
   assert.equal(actual.split('header Strict-Transport-Security "max-age=31536000"').length - 1, 4);

@@ -35,6 +35,8 @@ function proxyLines(registry: EdgeRegistry, site: RegistrySite, indent: string):
   // 覆盖客户端自带的 XFF 和代理标记：VPS 看到的是真实公网客户端地址，
   // server 只信任这里写入的值来区分回环直连与可信 Edge 流量、计算限速 key。
   lines.push(`${indent}\theader_up X-Forwarded-For {remote_host}`);
+  lines.push(`${indent}\theader_up X-Forwarded-Proto https`);
+  lines.push(`${indent}\theader_up X-Qubius-Public-Host {http.request.host}`);
   lines.push(`${indent}\theader_up X-Qubius-Proxied "1"`);
   if (site.sse) lines.push(`${indent}\tflush_interval -1`);
   lines.push(`${indent}}`);
