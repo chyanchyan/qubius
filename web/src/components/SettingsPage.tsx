@@ -159,6 +159,14 @@ function blankProvider(): EditableProvider {
   };
 }
 
+/** 密文展示：保留前 4 位和后 4 位，中间用固定 4 个圆点遮挡；不足 8 位整段遮挡。 */
+function maskApiKey(value: string): string {
+  const key = value.trim();
+  if (!key) return "";
+  if (key.length <= 8) return "••••••••";
+  return `${key.slice(0, 4)}••••${key.slice(-4)}`;
+}
+
 function fromSettings(data: SettingsWithPricing): EditableProvider[] {
   return data.providers.map((provider) => {
     const models = provider.models.length > 0 ? [...provider.models] : [""];
@@ -168,7 +176,7 @@ function fromSettings(data: SettingsWithPricing): EditableProvider[] {
       name: provider.name,
       kind: provider.kind ?? "anthropic",
       baseUrl: provider.baseUrl,
-      // 服务端不再回发明文密钥；输入框留空表示沿用已保存的密钥。
+      // 服务端回发明文供密文展示和眼睛切换；留空保存表示沿用已保存的密钥。
       apiKey: provider.apiKey ?? "",
       hasApiKey: provider.hasApiKey,
       clearApiKey: false,
@@ -916,6 +924,8 @@ export function SettingsPage() {
         setRoleEdited(false);
       }
       setDirty(false);
+      // 保存后重新以密文展示，不在页面上继续暴露明文。
+      setRevealedKeys({});
       // 顶栏的「运行中 / 上限」跟着立即更新，不必等下次加载。
       window.dispatchEvent(new CustomEvent(SETTINGS_SAVED_EVENT, { detail: saved }));
       // 新增配置保存后 key 会从临时 UUID 变成服务端 id；把展开状态迁移过去，
@@ -1219,13 +1229,16 @@ export function SettingsPage() {
           aria-labelledby="settings-tab-models"
           hidden={tab !== "models"}
         >
-        <p className="muted">每套配置选择协议类型（Anthropic 兼容或 Gemini），填地址、密钥和多个模型名。密钥只保存在这台开发机上，服务端不会回显明文；已配置时留空表示不修改。出站代理由机器或部署环境的 HTTP(S)_PROXY 等环境变量统一决定，这里不单独配置。</p>
+        <p className="muted">每套配置选择协议类型（Anthropic 兼容或 Gemini），填地址、密钥和多个模型名。密钥只保存在这台开发机上；已保存的密钥默认只显示前 4 位和后 4 位，点右侧眼睛可查看或隐藏完整明文，已配置时留空表示不修改。出站代理由机器或部署环境的 HTTP(S)_PROXY 等环境变量统一决定，这里不单独配置。</p>
         {providers.map((provider, index) => {
           const result = testResults[provider.key];
           const balanceResult = balanceResults[provider.key];
           const hasKey = provider.hasApiKey || provider.apiKey.trim().length > 0;
-          // 服务端不回显已保存的明文密钥；只有用户自己刚输入了内容时才需要眼睛按钮。
-          const showReveal = provider.apiKey.length > 0;
+          // 已配置或刚输入密钥时眼睛按钮常驻；未显示的密钥按首尾 4 位密文呈现。
+          const revealed = Boolean(revealedKeys[provider.key]);
+          const showReveal = hasKey;
+          const maskedKey = maskApiKey(provider.apiKey);
+          const displayValue = revealed ? provider.apiKey : maskedKey;
           return (
           <details
             key={provider.key}
@@ -1306,10 +1319,11 @@ export function SettingsPage() {
                   <span className="secret-input">
                     <input
                       id={`provider-key-${provider.key}`}
-                      type={revealedKeys[provider.key] ? "text" : "password"}
+                      type="text"
                       autoComplete="off"
                       spellCheck={false}
-                      value={provider.apiKey}
+                      value={displayValue}
+                      readOnly={!revealed && provider.apiKey.trim().length > 0}
                       placeholder={provider.hasApiKey
                         ? "已配置密钥，留空不修改"
                         : provider.kind === "gemini"

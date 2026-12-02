@@ -758,7 +758,7 @@ export interface Provider {
   name: string;
   kind: ProviderKind;
   baseUrl: string;
-  /** 已保存的密钥明文；旧服务端可能不返回，按空字符串处理。 */
+  /** 已保存的密钥明文；设置页默认以首尾 4 位密文展示，眼睛按钮切换明文。旧服务端可能不返回。 */
   apiKey?: string;
   hasApiKey: boolean;
   models: string[];

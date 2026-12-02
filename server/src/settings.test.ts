@@ -30,12 +30,10 @@ function sample(): StoredSettings {
   };
 }
 
-test("对外设置不回发 API key 明文，只标记是否已配置", () => {
+test("对外设置回发 API key 明文，供设置页密文展示和眼睛切换", () => {
   const view = publicSettings(sample());
   assert.equal(view.providers[0]?.hasApiKey, true);
-  // 字段保留但为空，兼容旧前端；响应里不能出现任何密钥片段。
-  assert.equal(view.providers[0]?.apiKey, "");
-  assert.equal(JSON.stringify(view).includes(secret), false);
+  assert.equal(view.providers[0]?.apiKey, secret);
   assert.deepEqual(view.providers[0]?.models, ["sonnet", "opus"]);
 });
 
@@ -44,7 +42,7 @@ test("保存过密钥后，不带 apiKey 的保存不会清空密钥", () => {
   try {
     saveSettings(dir, sample());
 
-    // 模拟设置页提交：拿不到明文，providers 里不带 apiKey。
+    // 模拟设置页提交：留空表示沿用旧密钥。
     const next = applySettingsPatch(loadSettings(dir), {
       providers: [{
         id: "p1",
@@ -59,7 +57,7 @@ test("保存过密钥后，不带 apiKey 的保存不会清空密钥", () => {
     assert.equal(loaded.providers[0]?.apiKey, secret);
     assert.equal(loaded.providers[0]?.name, "官方-改名");
     assert.equal(publicSettings(loaded).providers[0]?.hasApiKey, true);
-    assert.equal(publicSettings(loaded).providers[0]?.apiKey, "");
+    assert.equal(publicSettings(loaded).providers[0]?.apiKey, secret);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -299,7 +297,7 @@ test("保存和重新加载会保留价格，0 也保留", () => {
     cacheRead: 0.3,
     cacheWrite: 0,
   });
-  assert.equal(view.providers[0]?.apiKey, "");
+  assert.equal(view.providers[0]?.apiKey, secret);
   assert.equal(view.providers[0]?.hasApiKey, true);
 });
 
@@ -651,7 +649,7 @@ test("旧的单密钥文件会变成一套接口配置", () => {
   assert.equal(again.providers[0]?.id, loaded.providers[0]?.id);
   const raw = JSON.parse(fs.readFileSync(path.join(dir, "secrets.json"), "utf8")) as Record<string, unknown>;
   assert.equal("apiKey" in raw, false);
-  assert.equal(publicSettings(again).providers[0]?.apiKey, "");
+  assert.equal(publicSettings(again).providers[0]?.apiKey, "sk-legacy-secret");
   assert.equal(publicSettings(again).providers[0]?.hasApiKey, true);
 });
 
@@ -943,7 +941,7 @@ test("分析库：query 参数里的密码不会出现在对外设置里", () =>
   // pg-connection-string 也接受 ?password= / ?sslpassword=；脱敏必须丢掉整个 query。
   const dsn = "postgres://u:secret@h/db?password=querysecret&sslpassword=hunter2";
   const view = publicSettings({ ...sample(), analytics: { postgresUrl: dsn } });
-  const json = JSON.stringify(view);
+  const json = JSON.stringify(view.analytics);
   assert.equal(view.analytics.configured, true);
   assert.equal(json.includes("secret"), false);
   assert.equal(json.includes("querysecret"), false);
