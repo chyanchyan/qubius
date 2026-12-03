@@ -75,9 +75,14 @@ export function createFailureLimiter({
     records.delete(ip);
   }
 
+  /** 清空所有 IP 的失败/锁定状态；局域网密码轮换后使用，避免旧失败继续锁人。 */
+  function reset() {
+    records.clear();
+  }
+
   function size() {
     return records.size;
   }
 
-  return { check, fail, succeed, size };
+  return { check, fail, succeed, reset, size };
 }

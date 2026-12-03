@@ -38,7 +38,7 @@ const LOGIN_BODY_TIMEOUT_MS = 10_000;
 /** 登录后跳转地址的长度上限；过长的 next 只会撑大表单和 Location。 */
 const MAX_NEXT_LENGTH = 2_000;
 
-function loadCredential() {
+function readCredential() {
   const raw = fs.readFileSync(credentialsFile, "utf8").trim();
   if (!/^[^:]+:.+$/.test(raw)) {
     throw new Error(`${credentialsFile} 应为 user:password`);
@@ -46,7 +46,22 @@ function loadCredential() {
   return raw;
 }
 
-const expected = Buffer.from(loadCredential());
+/** 签名密钥从凭据派生：不需要持久化额外文件，修改密码后旧 Cookie 自然全部失效。 */
+function deriveSessionKey(expected) {
+  return crypto
+    .createHash("sha256")
+    .update("qubius-lan-session-v1\u0000")
+    .update(expected)
+    .digest();
+}
+
+function credentialState(raw) {
+  const expected = Buffer.from(raw);
+  return { raw, expected, sessionKey: deriveSessionKey(expected) };
+}
+
+// 启动时凭据缺失或格式不对仍然直接失败（由 lan-proxy.sh 的重试/退出码处理）。
+let credential = credentialState(readCredential());
 const host = lanAddress();
 const port = Number(process.env.LAN_PROXY_PORT || 8787);
 
@@ -102,15 +117,29 @@ const limiter = createFailureLimiter({
 const sessionDays = envPositiveInt("LAN_PROXY_SESSION_DAYS", 30);
 const sessionMaxAgeMs = sessionDays * 24 * 60 * 60 * 1000;
 
-// 签名密钥从凭据派生：不需要持久化额外文件，修改密码后旧 Cookie 自然全部失效。
-const sessionKey = crypto
-  .createHash("sha256")
-  .update("qubius-lan-session-v1\u0000")
-  .update(expected)
-  .digest();
+/**
+ * 主副实例共用同一份 lan-proxy.credentials，但改密接口只会重启调用方实例的
+ * 局域网入口。这里在每个请求前重读凭据（文件只有几十字节），让另一个实例在
+ * 下一次请求时就用上新密码，同时会话密钥随之变化，旧 Cookie 自动失效，
+ * 不需要重启任何进程。读失败或格式不对（例如文件正在被替换）时保留旧凭据，
+ * 避免把所有人挡在门外。
+ */
+function refreshCredential() {
+  let raw;
+  try {
+    raw = readCredential();
+  } catch {
+    return;
+  }
+  if (raw === credential.raw) return;
+  credential = credentialState(raw);
+  // 与重启进程时的行为一致：改密后清空失败计数，避免刚改完密码就被旧失败锁住。
+  limiter.reset();
+  console.log(`${new Date().toISOString()} 局域网凭据已更新，旧登录 Cookie 失效`);
+}
 
 function signSessionExpiry(expiresAt) {
-  return crypto.createHmac("sha256", sessionKey).update(String(expiresAt)).digest("base64url");
+  return crypto.createHmac("sha256", credential.sessionKey).update(String(expiresAt)).digest("base64url");
 }
 
 function sessionCookie(expiresAt) {
@@ -154,13 +183,15 @@ function basicAuthorized(req) {
   const header = req.headers.authorization;
   if (typeof header !== "string" || !header.startsWith("Basic ")) return false;
   const given = Buffer.from(header.slice(6).trim(), "base64");
-  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+  return given.length === credential.expected.length
+    && crypto.timingSafeEqual(given, credential.expected);
 }
 
 /** 表单里的用户名/密码拼成与凭据文件相同的 `user:password` 做常量时间比较。 */
 function credentialsMatch(username, password) {
   const given = Buffer.from(`${username}:${password}`);
-  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+  return given.length === credential.expected.length
+    && crypto.timingSafeEqual(given, credential.expected);
 }
 
 const HOP_BY_HOP = new Set([
@@ -586,6 +617,8 @@ async function handleLogin(req, res, ip, url) {
 }
 
 const handler = (req, res) => {
+  // 改密接口可能只在另一个实例上执行；每次请求前检查凭据文件是否已更新。
+  refreshCredential();
   const proxiedPublicHost = headerValue(req.headers["x-qubius-public-host"]).trim();
   const forwardedFor = proxiedPublicHost && trustedIngress(req)
     ? headerValue(req.headers["x-forwarded-for"]).split(",")[0].trim()

@@ -274,7 +274,7 @@ async function withProxy(
     } catch (error) {
       throw new Error(`lan-proxy 没有启动：${error.message}\n${stderr}`);
     }
-    return await fn({ port: proxyPort, upstreamPort, seen, secure: tls });
+    return await fn({ port: proxyPort, upstreamPort, seen, secure: tls, credentials });
   } finally {
     child.kill("SIGTERM");
     if (child.exitCode === null) {
@@ -727,4 +727,58 @@ test("TLS 模式下转发 x-forwarded-proto=https 且 Cookie 带 Secure", async 
     assert.equal(seen.at(-1)["x-forwarded-proto"], "https");
     assert.match(setCookieHeader(res), /; Secure/);
   }, { tls: true });
+});
+
+test("凭据文件更新后热加载：新密码立即生效，旧密码和旧 Cookie 失效", async () => {
+  await withProxy(async ({ port, credentials }) => {
+    const first = await login(port, "user", "pass");
+    assert.equal(first.status, 303);
+    const oldCookie = cookiePair(first);
+
+    // 模拟另一个实例改密：共享的凭据文件被原子替换，本进程不重启。
+    fs.writeFileSync(credentials, "next:secret\n", { mode: 0o600 });
+
+    const oldPassword = await login(port, "user", "pass");
+    assert.equal(oldPassword.status, 401);
+    assert.match(oldPassword.body, /用户名或密码不正确/);
+
+    // 会话密钥随凭据变化，旧 Cookie 不能再访问上游。
+    const oldSession = await request(port, {
+      headers: { cookie: oldCookie, accept: "text/html" },
+    });
+    assert.equal(oldSession.status, 200);
+    assert.match(oldSession.body, /<form method="post" action="\/__lan_login"/);
+
+    const fresh = await login(port, "next", "secret");
+    assert.equal(fresh.status, 303);
+    const authed = await request(port, { headers: { cookie: cookiePair(fresh) } });
+    assert.equal(authed.status, 200);
+    assert.equal(authed.body, "upstream");
+  });
+});
+
+test("凭据文件暂时不可读或格式不对时继续使用旧凭据", async () => {
+  await withProxy(async ({ port, credentials }) => {
+    // 非原子写入可能被读到半截内容；解析失败时不能把所有人挡在门外。
+    fs.writeFileSync(credentials, "broken-without-colon\n", { mode: 0o600 });
+    const res = await login(port, "user", "pass");
+    assert.equal(res.status, 303);
+  });
+});
+
+test("凭据轮换会清空失败计数，不会刚改密就被旧失败锁住", async () => {
+  await withProxy(async ({ port, credentials }) => {
+    // maxFailures=3：先攒两次失败，再改密。
+    for (let index = 0; index < 2; index += 1) {
+      const res = await login(port, "user", "wrong");
+      assert.equal(res.status, 401);
+    }
+    fs.writeFileSync(credentials, "next:secret\n", { mode: 0o600 });
+    // 轮换请求本身会触发失败计数清零；新密码仍然可用。
+    const fresh = await login(port, "next", "secret");
+    assert.equal(fresh.status, 303);
+    // 再错一次仍是 401 而不是立刻 429，说明旧失败没有叠加到新凭据上。
+    const wrong = await login(port, "next", "wrong");
+    assert.equal(wrong.status, 401);
+  });
 });
