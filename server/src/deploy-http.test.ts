@@ -666,7 +666,7 @@ test("健康检查不再暴露令牌字段，旧的令牌接口已移除", async
   }
 });
 
-test("部署响应一次性返回登录密码，GET 只保留已设置状态", async () => {
+test("部署响应一次性返回登录密码，GET 回显已保存的密码供页面密文展示", async () => {
   const harness = await startHarness();
   try {
     makeFakeJob(harness.base);
@@ -698,11 +698,12 @@ test("部署响应一次性返回登录密码，GET 只保留已设置状态", a
     const credentials = path.join(harness.configDir, "lan-proxy.credentials");
     assert.equal(fs.readFileSync(credentials, "utf8"), "qubius:secret-pass-123\n");
 
-    // 后续 GET 不再包含密码，只告诉页面“已设置”。
+    // 后续 GET 的提交字段仍留空；当前密码单独回传，页面以密文回显。
     const next = await call<DeployState>(harness, "GET", "/api/deploy");
     assert.equal(next.data.form.lanEnabled, true);
     assert.equal(next.data.form.lanAuthPassword, "");
     assert.equal(next.data.form.lanAuthPasswordSet, true);
+    assert.equal(next.data.form.lanAuthPasswordCurrent, "secret-pass-123");
     assert.equal(next.data.current?.lan?.passwordSet, true);
     assert.equal("user" in (next.data.current?.lan ?? {}), false);
 
@@ -748,11 +749,12 @@ test("POST /api/deploy/lan-credentials 设置密码要求二次输入一致", as
       assert.equal(fs.statSync(credentials).mode & 0o777, 0o600);
     }
 
-    // 后续 GET 只返回“已设置”，不包含密码。
+    // 后续 GET 的提交字段留空，当前密码单独回传供页面密文回显。
     const state = await call<DeployState>(harness, "GET", "/api/deploy");
     assert.equal(state.data.form.lanEnabled, true);
     assert.equal(state.data.form.lanAuthPassword, "");
     assert.equal(state.data.form.lanAuthPasswordSet, true);
+    assert.equal(state.data.form.lanAuthPasswordCurrent, "long-enough-pass");
   } finally {
     await harness.close();
   }

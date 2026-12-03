@@ -130,6 +130,10 @@ function OptionalSettings({
   disabled: boolean;
   onUpdate: (patch: Partial<DeployForm>) => void;
 }) {
+  /** 用户是否动过密码框；没动过时以密文回显已保存的密码。 */
+  const [lanPasswordDirty, setLanPasswordDirty] = useState(false);
+  const lanPasswordDisplay = form.lanAuthPassword
+    || (lanPasswordDirty ? "" : (form.lanAuthPasswordCurrent ?? ""));
   return (
     <section className="wizard-optional" aria-labelledby="wizard-optional-title">
       <h3 id="wizard-optional-title">访问与运行</h3>
@@ -184,14 +188,17 @@ function OptionalSettings({
         {form.lanEnabled && (
           <>
             <label className="field">
-              局域网登录密码（新密码）
+              局域网登录密码
               <SecretInput
                 revealLabel="局域网登录密码"
-                value={form.lanAuthPassword}
+                value={lanPasswordDisplay}
                 placeholder={form.lanAuthPasswordSet ? "已设置，留空保持不变" : "留空自动生成"}
                 autoComplete="off"
                 disabled={disabled}
-                onChange={(event) => onUpdate({ lanAuthPassword: event.target.value })}
+                onChange={(event) => {
+                  setLanPasswordDirty(true);
+                  onUpdate({ lanAuthPassword: event.target.value });
+                }}
               />
             </label>
             <label className="field">

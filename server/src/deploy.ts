@@ -76,12 +76,17 @@ export interface DeployForm {
   limits: LimitsConfig;
   /** 是否启用外网/局域网登录入口（写 QUBIUS_START_LAN）。 */
   lanEnabled: boolean;
-  /** 新密码；留空表示沿用已保存的密码，首次启用时自动生成。GET 不返回已保存的值。 */
+  /** 新密码；留空表示沿用已保存的密码，首次启用时自动生成。 */
   lanAuthPassword: string;
   /** 提交时的二次确认密码；只用于校验，GET 不返回。 */
   lanAuthPasswordConfirm?: string;
   /** 服务端是否已有登录密码（GET 用，提交时忽略）。 */
   lanAuthPasswordSet?: boolean;
+  /**
+   * 已保存的登录密码（GET 用，提交时忽略）。
+   * 页面把它以密文回显在密码框里，点眼睛可查看明文；真实修改仍走 lanAuthPassword。
+   */
+  lanAuthPasswordCurrent?: string;
   archiveDir: string;
   archiveRetentionDays: number;
   nodeBin: string;
@@ -648,6 +653,7 @@ export function deriveDeployForm(
     lanEnabled,
     lanAuthPassword: "",
     lanAuthPasswordSet: Boolean(lanStored?.password),
+    lanAuthPasswordCurrent: lanStored?.password ?? "",
     archiveDir: archiveDirRaw ? resolveDir(configDir, archiveDirRaw) : "",
     archiveRetentionDays: parseIntOr(pick("QUBIUS_ARCHIVE_RETENTION_DAYS", "30"), 30),
     nodeBin: pick("QUBIUS_NODE_BIN", ""),

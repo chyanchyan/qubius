@@ -596,6 +596,11 @@ export function DeployPage() {
   const [savingLan, setSavingLan] = useState(false);
   /** 局域网密码保存成功后的行内提示。 */
   const [lanNotice, setLanNotice] = useState("");
+  /**
+   * 用户是否动过密码框。未动过时把已保存的密码以密文回显；
+   * 动过之后按输入值显示，清空即表示沿用已保存的密码。
+   */
+  const [lanPasswordDirty, setLanPasswordDirty] = useState(false);
 
   /** 部署响应里的一次性凭据；跨自动刷新保留，关闭后清除。 */
   const [oneTime, setOneTime] = useState<DeployOneTimeInfo | null>(() => readOneTimeInfo());
@@ -799,6 +804,7 @@ export function DeployPage() {
           )
           : cloneForm(data.form);
         setForm(nextForm);
+        setLanPasswordDirty(false);
         setProjectKeys(nextForm.projects.map(() => nextProjectKey++));
         // 用户主动切到完整表单后，本标签页内不再自动弹回向导。
         setShowWizard(
@@ -864,7 +870,13 @@ export function DeployPage() {
     setFormError("");
     try {
       const result = await setLanPassword(password, confirm);
-      update({ lanAuthPassword: "", lanAuthPasswordConfirm: "", lanAuthPasswordSet: true });
+      update({
+        lanAuthPassword: "",
+        lanAuthPasswordConfirm: "",
+        lanAuthPasswordSet: true,
+        lanAuthPasswordCurrent: password,
+      });
+      setLanPasswordDirty(false);
       setLanNotice("局域网登录密码已保存，新密码立即生效。");
       setResetSecret({
         title: "局域网登录密码已更新",
@@ -1360,6 +1372,10 @@ export function DeployPage() {
     publicHostSecondary: isWindows ? "仅本机使用可填 localhost" : "例如 code-bak.example.com",
     nodeBin: isWindows ? String.raw`C:\Program Files\nodejs\node.exe` : "留空时从 PATH / nvm 查找",
   };
+  // 没动过密码框时回显已保存的密码（浏览器按 type=password 显示密文）；
+  // 用户清空后保持空值，提交时留空表示沿用已保存的密码。
+  const lanPasswordDisplay = form.lanAuthPassword
+    || (lanPasswordDirty ? "" : (form.lanAuthPasswordCurrent ?? ""));
 
   if (showWizard) {
     return (
@@ -2089,13 +2105,14 @@ export function DeployPage() {
             </div>
             <TextField
               type="password"
-              label="局域网登录密码（新密码）"
-              value={form.lanAuthPassword}
+              label="局域网登录密码"
+              value={lanPasswordDisplay}
               placeholder={form.lanAuthPasswordSet ? "已设置，留空保持不变" : "8–128 位，留空自动生成"}
               disabled={!form.lanEnabled}
-              hint="8–128 个字符；留空表示部署时自动生成或沿用已保存密码。"
+              hint="已保存的密码以密文回显，点右侧眼睛可查看明文；要修改请直接输入新密码，留空表示沿用已保存密码。"
               onChange={(value) => {
                 setLanNotice("");
+                setLanPasswordDirty(true);
                 update({
                   lanAuthPassword: value,
                   lanAuthPasswordConfirm: value === "" ? "" : form.lanAuthPasswordConfirm,
