@@ -101,6 +101,49 @@ test("loadConfig 暴露令牌真实来源：config / env / default", () => {
   assert.equal(fromDefault.authTokenSource, "default");
 });
 
+test("machineId：config.yaml 优先于 QUBIUS_MACHINE_ID，最后回落 hostname", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "remote-coder-machine-"));
+  const file = path.join(dir, "config.yaml");
+
+  fs.writeFileSync(file, "listen: 127.0.0.1:8787\n");
+  const byHost = loadConfig(file, {});
+  assert.equal(byHost.machineId, os.hostname().trim());
+  assert.equal(byHost.machineIdSource, "hostname");
+
+  const byEnv = loadConfig(file, { QUBIUS_MACHINE_ID: " env-node " });
+  assert.equal(byEnv.machineId, "env-node");
+  assert.equal(byEnv.machineIdSource, "env");
+
+  fs.writeFileSync(file, "listen: 127.0.0.1:8787\nmachineId: cfg-node\n");
+  const byConfig = loadConfig(file, { QUBIUS_MACHINE_ID: "env-node" });
+  assert.equal(byConfig.machineId, "cfg-node");
+  assert.equal(byConfig.machineIdSource, "config");
+});
+
+test("显式 machineId 会校验长度、空白和控制字符", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "remote-coder-machine-"));
+  const file = path.join(dir, "config.yaml");
+  const write = (line: string) => fs.writeFileSync(file, `listen: 127.0.0.1:8787\n${line}\n`);
+
+  for (const invalid of [
+    'machineId: ""',
+    'machineId: "   "',
+    "machineId: 123",
+    `machineId: "${"x".repeat(129)}"`,
+    'machineId: "a\\u0001b"',
+  ]) {
+    write(invalid);
+    assert.throws(() => loadConfig(file, {}), /machineId/);
+  }
+
+  fs.writeFileSync(file, "listen: 127.0.0.1:8787\n");
+  assert.throws(() => loadConfig(file, { QUBIUS_MACHINE_ID: "   " }), /QUBIUS_MACHINE_ID/);
+  assert.throws(
+    () => loadConfig(file, { QUBIUS_MACHINE_ID: "x".repeat(129) }),
+    /QUBIUS_MACHINE_ID/,
+  );
+});
+
 test("approvalTimeoutMinutes 可配置，0 表示不自动拒绝，非法值会被拒绝", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "remote-coder-config-"));
   const file = path.join(dir, "config.yaml");

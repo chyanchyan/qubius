@@ -26,6 +26,8 @@ import type {
 export interface AnalyticsServiceOptions {
   /** primary / secondary，写入每条事件的 instance 列。 */
   instance: string;
+  /** 机器标识，写入每条事件的 machine 列；与 instance 是两个正交维度。 */
+  machineId: string;
   /** 初始 PostgreSQL DSN；缺省时服务处于 disabled。 */
   url?: string;
   /** 需要从错误信息/日志里脱敏的密钥（provider API key + DSN）。 */
@@ -159,6 +161,7 @@ async function withDeadline<T>(promise: Promise<T>, timeoutMs: number): Promise<
  */
 export class AnalyticsService implements AnalyticsServiceLike {
   private readonly instance: string;
+  private readonly machineId: string;
   private readonly sinkFactory: (
     url: string,
     secrets: () => readonly string[],
@@ -208,6 +211,7 @@ export class AnalyticsService implements AnalyticsServiceLike {
 
   constructor(options: AnalyticsServiceOptions) {
     this.instance = stripNul(options.instance);
+    this.machineId = stripNul(options.machineId);
     this.secretsProvider = options.secrets ?? (() => []);
     this.log = options.log ?? ((message) => console.warn(message));
     this.customSinkFactory = options.sinkFactory;
@@ -673,6 +677,7 @@ export class AnalyticsService implements AnalyticsServiceLike {
       eventId,
       createdAt,
       instance: redactSecrets(stripNul(this.instance), secrets),
+      machine: redactSecrets(stripNul(this.machineId), secrets),
       eventType: eventType as AnalyticsEvent["eventType"],
       sessionId,
       projectId: clean(event.projectId),

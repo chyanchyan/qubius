@@ -38,6 +38,9 @@ const CHAT_PROJECT_NAME = "普通对话";
 
 export type Role = "primary" | "secondary";
 
+/** 会话分析 machine 标识的来源，设置页据此展示覆盖方式。 */
+export type MachineIdSource = "config" | "env" | "hostname";
+
 /** 会话归档到机械盘；不配置时不会归档，也不会自动过期删除。 */
 export interface ArchiveConfig {
   /** 归档根目录；实例内容放在 <dir>/<instance>/ 下。 */
@@ -115,6 +118,13 @@ export interface AppConfig {
   projectsFile?: string;
   configDir: string;
   role: Role;
+  /**
+   * 解析后的生效机器标识，写入会话分析的 machine 列；loadConfig 始终填充，
+   * 旧测试夹具可以省略。hostname 拿不到时为空串。
+   */
+  machineId?: string;
+  /** 机器标识的来源：config.yaml > QUBIUS_MACHINE_ID > os.hostname()。 */
+  machineIdSource?: MachineIdSource;
   secondary?: SecondaryConfig;
   archive?: ArchiveConfig;
   /** 校验请求的 Host 头；未配置时使用 DEFAULT_ALLOWED_HOSTS（只允许回环主机）。 */
@@ -179,6 +189,7 @@ export function loadConfig(file: string, env: NodeJS.ProcessEnv = process.env): 
     console.warn(`[projects] ${projectsFile}：${extra.error}；忽略额外项目，保留 config.yaml 里的项目`);
   }
   const role = normalizeRole(record.role);
+  const machine = normalizeMachineId(record.machineId, env);
   const secondary = normalizeSecondary(record.secondary, role, configDir);
   const archive = normalizeArchive(record.archive, configDir, role);
   const allowedHosts = normalizeAllowedHosts(record.allowedHosts, env);
@@ -204,6 +215,8 @@ export function loadConfig(file: string, env: NodeJS.ProcessEnv = process.env): 
     projectsFile,
     configDir,
     role,
+    machineId: machine.id,
+    machineIdSource: machine.source,
     secondary,
     archive,
     allowedHosts,
@@ -365,6 +378,37 @@ function normalizeRole(value: unknown): Role {
   throw new Error("role 必须是 primary 或 secondary");
 }
 
+/**
+ * 机器标识：config.yaml 的 machineId 优先，其次 QUBIUS_MACHINE_ID，最后 os.hostname()。
+ * 显式配置（配置文件或环境变量）必须合法；hostname 拿不到时回落空串，不阻止启动。
+ */
+function normalizeMachineId(
+  value: unknown,
+  env: NodeJS.ProcessEnv,
+): { id: string; source: MachineIdSource } {
+  if (value !== undefined) {
+    return { id: validateMachineId(value, "machineId"), source: "config" };
+  }
+  const fromEnv = bootstrapEnv(env, "QUBIUS_MACHINE_ID");
+  if (fromEnv !== undefined) {
+    return { id: validateMachineId(fromEnv.trim(), "QUBIUS_MACHINE_ID"), source: "env" };
+  }
+  try {
+    return { id: os.hostname().trim(), source: "hostname" };
+  } catch {
+    return { id: "", source: "hostname" };
+  }
+}
+
+function validateMachineId(value: unknown, label: string): string {
+  if (typeof value !== "string") throw new Error(`${label} 必须是字符串`);
+  const id = value.trim();
+  if (!id) throw new Error(`${label} 不能为空`);
+  if (id.length > 128) throw new Error(`${label} 长度不能超过 128 个字符`);
+  if (/[\u0000-\u001f\u007f]/.test(id)) throw new Error(`${label} 不能包含控制字符`);
+  return id;
+}
+
 function normalizeSecondary(value: unknown, role: Role, configDir: string): SecondaryConfig | undefined {
   if (role !== "secondary") return undefined;
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -462,6 +506,8 @@ export function bootstrapConfig(
   const configDir = path.dirname(abs);
   const home = env.HOME || env.USERPROFILE || os.homedir();
   const role: Role = bootstrapEnv(env, "QUBIUS_SECONDARY") === "1" ? "secondary" : "primary";
+  // 没有配置文件时只能从环境变量取机器标识，再退回 hostname。
+  const machine = normalizeMachineId(undefined, env);
   const port = role === "secondary"
     ? bootstrapPort(env, "QUBIUS_SECONDARY_PORT", 8788)
     : bootstrapPort(env, "QUBIUS_PRIMARY_PORT", 8787);
@@ -507,6 +553,8 @@ export function bootstrapConfig(
     projectsFile,
     configDir,
     role,
+    machineId: machine.id,
+    machineIdSource: machine.source,
     secondary,
     archive: undefined,
     allowedHosts: normalizeAllowedHosts(undefined, env),

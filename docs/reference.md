@@ -20,6 +20,7 @@
 - `approvalTimeoutMinutes`：等待确认（提问/授权）的超时，默认 0（一直等待，不自动拒绝，界面上也不显示倒计时），范围 0–1440，大于 0 时超时自动拒绝。部署向导会写进 `QUBIUS_APPROVAL_TIMEOUT_MINUTES`，配置文件没写时也生效。这里只作为初始默认值；之后在页面「设置」修改，保存后对新的确认立即生效。
 - 局域网入口：部署页的「启用局域网入口」写 `QUBIUS_START_LAN` / `QUBIUS_LAN_USER`，凭据写到 `<configDir>/lan-proxy.credentials`（一行 `user:password`，`0600`）。密码只在部署响应的 `oneTime.lan` 里返回一次；`GET /api/deploy` 只返回用户名和 `lanAuthPasswordSet`。命令行 `make deploy-lan` 缺凭据时会自动生成并在终端打印一次。
 - `role`：`primary`（默认）或 `secondary`。副实例需要 `secondary.primaryRepo`；`secondary.primaryRef` 默认 `main`。
+- `machineId`：会话分析写入 PostgreSQL `qubius_events.machine` 的机器标识，默认取 `os.hostname()`，可用环境变量 `QUBIUS_MACHINE_ID` 覆盖；优先级是 `config.yaml` > 环境变量 > hostname。显式配置必须是 1–128 个字符且不含控制字符。它只影响分析入库，与 `role`（primary/secondary）是两个正交维度；启动时固定，设置页只读展示，修改后需重启。已有事件表会在下次写入前自动补 `machine` 列，历史行是空串（来源未知）。
 - `archive`：`dir` 是归档根目录，`retentionDays` 是会话列表的保留天数（作用于本机 SSD 副本），默认 30，到期后会话归档到这里（冷存储）并永久保留；`archive.instance` 默认主实例 `main`、副实例 `bak`。不配置则不归档、不自动删除旧会话。`retentionDays` 只作为初始默认值，之后可在页面「设置」修改；归档目录本身仍由部署配置决定。归档目录不存在时首次整理会自动创建，创建工作目录或写入探针失败才判为不可写，此时保留本机 SSD 上的会话并报告失败。
 
 ### 访问令牌（可选）

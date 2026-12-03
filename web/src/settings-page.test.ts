@@ -20,11 +20,13 @@ const {
   analyticsSavePatch,
   clearSettingsTabQuery,
   formatAnalyticsTestResult,
+  machineIdSourceLabel,
   onSettingsTabRequest,
   settingsCanSave,
   settingsTabFromRequest,
 } = await import(componentUrl) as {
   settingsCanSave: (loadState: "loading" | "ready" | "error", saving: boolean) => boolean;
+  machineIdSourceLabel: (source?: "config" | "env" | "hostname") => string;
   analyticsSavePatch: (state: {
     touched: boolean;
     cleared: boolean;
@@ -119,6 +121,14 @@ test("未修改分析连接串时不带 analytics 字段", () => {
     analyticsSavePatch({ touched: false, cleared: false, url: "postgres://x" }),
     undefined,
   );
+});
+
+test("机器标识展示区分覆盖来源", () => {
+  assert.match(machineIdSourceLabel("config"), /config\.yaml/);
+  assert.match(machineIdSourceLabel("env"), /QUBIUS_MACHINE_ID/);
+  assert.match(machineIdSourceLabel("hostname"), /os\.hostname/);
+  // 旧服务端没有来源字段时按默认 hostname 说明。
+  assert.match(machineIdSourceLabel(undefined), /os\.hostname/);
 });
 
 test("测试连接调用正确 API 并显示结果", async () => {

@@ -82,6 +82,8 @@ async function startHarness(options: {
     maxConcurrent: 1,
     configDir: base,
     role: "primary",
+    machineId: "test-host",
+    machineIdSource: "config",
     projects: [],
   };
   const settings = {
@@ -170,6 +172,20 @@ test("GET /api/analytics/status 未注入服务时返回 disabled", async () => 
       dropped: 0,
       written: 0,
     });
+  } finally {
+    await harness.close();
+  }
+});
+
+test("GET /api/settings 只读回手机器标识与覆盖来源", async () => {
+  const harness = await startHarness();
+  try {
+    const { status, data } = await call<{
+      analytics?: { machineId?: string; machineIdSource?: string };
+    }>(harness, "GET", "/api/settings");
+    assert.equal(status, 200);
+    assert.equal(data.analytics?.machineId, "test-host");
+    assert.equal(data.analytics?.machineIdSource, "config");
   } finally {
     await harness.close();
   }

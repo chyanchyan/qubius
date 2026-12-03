@@ -57,8 +57,23 @@ type EditablePricing = Record<PricingKey, string>;
 export type SettingsTab = "models" | "login" | "other";
 
 /** 服务端当前已保存的 PostgreSQL 分析配置；旧服务端没有该字段时视为未配置。 */
-type AnalyticsSaved = { configured: boolean; maskedUrl: string };
+type AnalyticsSaved = {
+  configured: boolean;
+  maskedUrl: string;
+  /** 启动配置解析出的机器标识；只读展示，不随设置保存。 */
+  machineId?: string;
+  machineIdSource?: "config" | "env" | "hostname";
+};
 const EMPTY_ANALYTICS: AnalyticsSaved = { configured: false, maskedUrl: "" };
+
+/** 机器标识覆盖方式的说明文案；未知来源按默认 hostname 展示。 */
+export function machineIdSourceLabel(
+  source?: "config" | "env" | "hostname",
+): string {
+  if (source === "config") return "来自 config.yaml 的 machineId";
+  if (source === "env") return "来自环境变量 QUBIUS_MACHINE_ID";
+  return "默认取 os.hostname()";
+}
 
 const SETTINGS_TABS: Array<{ id: SettingsTab; label: string }> = [
   { id: "models", label: "模型配置" },
@@ -1895,6 +1910,13 @@ export function SettingsPage() {
           配置后会把会话分析数据写入 PostgreSQL；连接串只保存在这台开发机上，服务端不回显明文。
           顶部数据库图标会显示运行状态（未配置时也常显灰色），点击可回到这里。
         </p>
+        {/* 机器标识是启动配置，只读展示；主/副实例共用同一台机器的标识。 */}
+        {analyticsSaved.machineId !== undefined && (
+          <p className="muted settings-analytics-machine">
+            机器标识：<code>{analyticsSaved.machineId || "（未获取）"}</code>
+            （{machineIdSourceLabel(analyticsSaved.machineIdSource)}，修改后需重启服务）
+          </p>
+        )}
         <label className="field">
           PostgreSQL 连接串
           <input

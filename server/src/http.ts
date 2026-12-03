@@ -806,8 +806,20 @@ function memoryMb(): {
   };
 }
 
-function settingsView(current: StoredSettings) {
-  return publicSettings(current);
+/**
+ * 设置页视图：分析库连接串只回发脱敏地址；机器标识来自启动配置（不是设置文件），
+ * 只读展示当前生效值和覆盖来源，保存设置时也不会回写。
+ */
+function settingsView(current: StoredSettings, config: AppConfig) {
+  const view = publicSettings(current);
+  return {
+    ...view,
+    analytics: {
+      ...view.analytics,
+      machineId: config.machineId ?? "",
+      machineIdSource: config.machineIdSource ?? "hostname",
+    },
+  };
 }
 
 export function createAppServer(options: {
@@ -1474,7 +1486,7 @@ export function createAppServer(options: {
       return;
     }
     if (url.pathname === "/api/settings" && method === "GET") {
-      sendJson(res, 200, settingsView(ctx.settings.current));
+      sendJson(res, 200, settingsView(ctx.settings.current, config));
       return;
     }
     if (url.pathname === "/api/settings" && method === "PUT") {
@@ -1513,7 +1525,7 @@ export function createAppServer(options: {
           );
         }
       }
-      sendJson(res, 200, settingsView(next));
+      sendJson(res, 200, settingsView(next, config));
       return;
     }
     if (url.pathname === "/api/settings/postgres/test" && method === "POST") {

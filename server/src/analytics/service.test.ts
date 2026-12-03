@@ -99,6 +99,7 @@ function makeService(
   const sinks: FakeSink[] = [];
   const service = new AnalyticsService({
     instance: "primary",
+    machineId: "test-host",
     url: URL_1,
     log: () => {},
     secrets: () => [],
@@ -134,6 +135,7 @@ test("record 入队、flush 批量写入并规范化顶层字段", async () => {
 
   const stored = sinks[0].written[0];
   assert.equal(stored.instance, "primary");
+  assert.equal(stored.machine, "test-host");
   assert.equal(stored.eventId, "e1");
   assert.equal(stored.sessionId, "session");
   assert.equal(stored.inputTokens, 2);
@@ -537,6 +539,7 @@ test("探活发现表缺失时回到 init 路径重建，而不是在探活里�
   const sinks: InitSink[] = [];
   const service = new AnalyticsService({
     instance: "primary",
+    machineId: "test-host",
     url: URL_1,
     log: () => {},
     secrets: () => [],
@@ -573,6 +576,7 @@ test("探活报表缺失后，空闲时下一轮 init 成功也会清除 probeEr
   const sinks: InitSink[] = [];
   const service = new AnalyticsService({
     instance: "primary",
+    machineId: "test-host",
     url: URL_1,
     log: () => {},
     secrets: () => [],
@@ -611,6 +615,7 @@ test("测试候选连接失败时错误信息不泄露候选 DSN 密码", async 
   // 用带密码的候选 DSN 构造错误信息，确认会被脱敏。
   const failing = new AnalyticsService({
     instance: "primary",
+    machineId: "test-host",
     url: URL_1,
     log: () => {},
     secrets: () => [],

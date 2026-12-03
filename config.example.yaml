@@ -6,6 +6,12 @@
 # 需要 secondary.primaryRepo 指向主实例的 checkout。
 # role: primary
 
+# 会话分析入库时记录的机器标识；默认取 os.hostname()。
+# 也可用环境变量 QUBIUS_MACHINE_ID 覆盖；优先级：这里 > 环境变量 > hostname。
+# 同一台机器的主/副实例共用一个值，与 instance（primary/secondary）是两个维度。
+# 显式配置必须是 1-128 个字符且不含控制字符。
+# machineId: my-workstation
+
 listen: 127.0.0.1:8787
 
 # 校验 /api 请求的 Host 头。未配置时默认 ["127.0.0.1", "localhost", "[::1]"]，

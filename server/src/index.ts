@@ -224,6 +224,7 @@ configureLimits(settings.current.limits);
 // 日志只说明是否启用，绝不打印 DSN 或密码。
 const analytics = new AnalyticsService({
   instance: config.role,
+  machineId: config.machineId ?? "",
   url: settings.current.analytics?.postgresUrl,
   secrets: () => [
     ...settings.current.providers.map((provider) => provider.apiKey),

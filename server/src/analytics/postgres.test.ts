@@ -20,6 +20,7 @@ test("serializeRows 只删除真实 NUL，保留字面 \\u0000 且 JSON 合法",
       sessionId: "se\u0000ssion",
       createdAt: "2026-12-01T00:00:00.000Z",
       instance: "primary",
+      machine: "host-a",
       detail: {
         literal,
         trailing,
@@ -37,9 +38,11 @@ test("serializeRows 只删除真实 NUL，保留字面 \\u0000 且 JSON 合法",
 
   const parsed = JSON.parse(json) as Array<{
     session_id: string;
+    machine: string;
     detail: Record<string, unknown>;
   }>;
   assert.equal(parsed[0].session_id, "session");
+  assert.equal(parsed[0].machine, "host-a");
   assert.equal(parsed[0].detail.literal, literal);
   assert.equal(parsed[0].detail.trailing, trailing);
   assert.equal(parsed[0].detail.real, "ab");
@@ -61,6 +64,7 @@ test(
       sessionId: `session-${eventId}`,
       createdAt: new Date().toISOString(),
       instance: "primary",
+      machine: "test-host",
       model: "test-model",
       inputTokens: 12,
       outputTokens: 3,
@@ -84,11 +88,12 @@ test(
       );
       assert.equal(count.rows[0]?.total, "1");
 
-      const stored = await verifier.query<{ detail: unknown; input_tokens: string }>(
-        "SELECT detail, input_tokens::text FROM qubius_events WHERE event_id = $1",
+      const stored = await verifier.query<{ detail: unknown; input_tokens: string; machine: string }>(
+        "SELECT detail, input_tokens::text, machine FROM qubius_events WHERE event_id = $1",
         [eventId],
       );
       assert.equal(stored.rows[0]?.input_tokens, "12");
+      assert.equal(stored.rows[0]?.machine, "test-host");
       assert.deepEqual(stored.rows[0]?.detail, {
         note: "helloworld",
         nested: { ok: true },

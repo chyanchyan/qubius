@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS qubius_events (
   created_at timestamptz NOT NULL,
   ingested_at timestamptz NOT NULL DEFAULT now(),
   instance text NOT NULL,
+  machine text NOT NULL DEFAULT '',
   event_type text NOT NULL,
   session_id text NOT NULL,
   project_id text,
@@ -43,6 +44,14 @@ CREATE TABLE IF NOT EXISTS qubius_events (
   detail jsonb NOT NULL DEFAULT '{}'::jsonb
 )`;
 
+/**
+ * 已有库补列：老版本建的表没有 machine。DEFAULT '' 让历史行表示「来源未知」，
+ * 并且以后漏填时也不会违反 NOT NULL。
+ */
+const ADD_MACHINE_COLUMN_SQL = `
+ALTER TABLE qubius_events
+  ADD COLUMN IF NOT EXISTS machine text NOT NULL DEFAULT ''`;
+
 const CREATE_INDEXES = [
   `CREATE INDEX IF NOT EXISTS qubius_events_created_at_idx ON qubius_events (created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS qubius_events_session_created_idx ON qubius_events (session_id, created_at)`,
@@ -52,14 +61,14 @@ const CREATE_INDEXES = [
 /** 单条写入的列定义，与 CREATE TABLE 中的列一一对应。 */
 const INSERT_SQL = `
 INSERT INTO qubius_events (
-  event_id, schema_version, created_at, instance, event_type, session_id,
+  event_id, schema_version, created_at, instance, machine, event_type, session_id,
   project_id, turn_id, subagent_id, workflow, provider_id, provider_name,
   model, effort, role, status, tool_name,
   input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
   duration_ms, ttft_ms, prompt_chars, detail
 )
 SELECT
-  x.event_id, COALESCE(x.schema_version, 1), x.created_at, x.instance, x.event_type,
+  x.event_id, COALESCE(x.schema_version, 1), x.created_at, x.instance, x.machine, x.event_type,
   x.session_id, x.project_id, x.turn_id, x.subagent_id, x.workflow, x.provider_id,
   x.provider_name, x.model, x.effort, x.role, x.status, x.tool_name,
   COALESCE(x.input_tokens, 0), COALESCE(x.output_tokens, 0),
@@ -67,7 +76,7 @@ SELECT
   x.duration_ms, x.ttft_ms, x.prompt_chars, COALESCE(x.detail, '{}'::jsonb)
 FROM jsonb_to_recordset($1::jsonb) AS x(
   event_id text, schema_version smallint, created_at timestamptz, instance text,
-  event_type text, session_id text, project_id text, turn_id text, subagent_id text,
+  machine text, event_type text, session_id text, project_id text, turn_id text, subagent_id text,
   workflow text, provider_id text, provider_name text, model text, effort text,
   role text, status text, tool_name text, input_tokens bigint, output_tokens bigint,
   cache_read_tokens bigint, cache_write_tokens bigint, duration_ms integer,
@@ -99,6 +108,7 @@ function toRow(event: AnalyticsEvent): Record<string, unknown> {
     schema_version: 1,
     created_at: event.createdAt,
     instance: event.instance ?? "",
+    machine: event.machine ?? "",
     event_type: event.eventType,
     session_id: event.sessionId,
     project_id: event.projectId ?? null,
@@ -175,6 +185,8 @@ export class PostgresSink implements AnalyticsSink {
       await client.query("SELECT pg_advisory_lock(hashtext($1))", [DDL_LOCK_KEY]);
       locked = true;
       await this.runDdl(client, CREATE_TABLE_SQL);
+      // 老库可能已有表但没有 machine 列；每次初始化都尝试补列。
+      await this.runDdl(client, ADD_MACHINE_COLUMN_SQL);
       for (const sql of CREATE_INDEXES) await this.runDdl(client, sql);
       this.initialized = true;
     } finally {

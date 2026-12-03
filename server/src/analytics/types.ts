@@ -18,6 +18,8 @@ export interface AnalyticsEvent {
   createdAt: string;
   /** primary / secondary；由 AnalyticsService 统一填充，埋点方可以省略。 */
   instance?: string;
+  /** 机器标识（config.yaml machineId / QUBIUS_MACHINE_ID / os.hostname()）；由 AnalyticsService 统一填充。 */
+  machine?: string;
   eventType: AnalyticsEventType;
   sessionId: string;
   projectId?: string;

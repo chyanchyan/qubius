@@ -823,7 +823,14 @@ export interface Settings {
   /** 设置页保存的 prl-role 默认四角色团队；没有配置时缺省。 */
   roleTeam?: RoleTeam;
   /** PostgreSQL 分析的脱敏配置；旧服务端没有这个字段。 */
-  analytics?: { configured: boolean; maskedUrl: string };
+  analytics?: {
+    configured: boolean;
+    maskedUrl: string;
+    /** 当前生效的机器标识（只读，来自启动配置）；旧服务端没有。 */
+    machineId?: string;
+    /** 机器标识的覆盖来源；旧服务端没有。 */
+    machineIdSource?: "config" | "env" | "hostname";
+  };
 }
 
 /** 与服务端 settings.ts 的 MAX_CONCURRENT_MIN / MAX_CONCURRENT_MAX / DEFAULT_MAX_CONCURRENT 保持一致。 */
