@@ -404,6 +404,7 @@ agent 用 Bash 的 `run_in_background` 启动下载、安装等耗时命令后�
 「命令行」页（`/terminal`）在浏览器里打开开发机的交互式 shell：
 
 - 顶栏「命令行」进入。新连接默认在运行服务的用户主目录启动 `$SHELL`（不可用时退回 `/bin/bash`）；在项目的会话列表页点「命令行」时，shell 改在该项目配置的仓库路径（`projects[].path`）下启动，页面 meta 会显示实际目录。是真实 PTY：`vim`、`top`、`Ctrl-C`、彩色输出和窗口尺寸自适应都正常。
+- 顶栏的「复制」「粘贴」按钮用于触屏等不方便用快捷键的设备。复制优先取选中内容；没有选中（例如触屏上不方便选中终端文本）时复制当前可见屏幕，不含滚动区。粘贴把剪贴板内容原样写入终端并遵守 bracketed paste，不会自动回车；局域网 HTTP 或权限被拒等读不到剪贴板的场景会弹出输入框，手动粘贴后点「发送」。
 - 每个浏览器连接对应一个独立 PTY；离开页面、刷新或点「重连」会结束旧 shell 并新开一个（不保留上次的目录和历史）。同时最多 4 个命令行，超出的连接提示后关闭。
 - 传输用普通 HTTP：`GET /api/terminal/<id>/stream` 是 SSE 输出，输入和尺寸用 POST。没走 WebSocket，是因为公网入口套了 HTTP Basic 认证，而 Safari 在 WebSocket 握手时不带缓存的 Basic 凭据；改成普通请求后 iPhone 上也能用，lan-proxy 也不需要额外转发 Upgrade。
 - 鉴权与 `/api` 完全一致：Host 白名单、跨站拦截、访问令牌（cookie `qubius_token` 或 `X-Qubius-Token`）都照常校验，创建、输入和输出流都要通过；失败时页面提示连接中断。
