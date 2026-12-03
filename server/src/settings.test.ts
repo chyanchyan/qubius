@@ -1025,3 +1025,95 @@ test("分析库：设置文件里的非法 URL 只丢弃该项，其余设置正
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("通用 CLI 接口：保存/读取可执行文件、参数模板、环境变量和输出格式", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-settings-cli-"));
+  try {
+    const next = applySettingsPatch(sample(), {
+      providers: [{
+        id: "p1",
+        name: "Codex",
+        kind: "cli",
+        baseUrl: "",
+        models: ["gpt-5-codex"],
+        cli: {
+          preset: "codex",
+          command: "codex",
+          args: ["exec", "--json", "--model", "{model}", "{prompt}"],
+          cwd: "subdir",
+          env: { OPENAI_API_KEY: "sk-cli", CODEX_HOME: "/tmp/codex-home" },
+          outputFormat: "jsonl",
+        },
+      }],
+    });
+    saveSettings(dir, next);
+    const loaded = loadSettings(dir);
+    const provider = loaded.providers[0];
+    assert.equal(provider?.kind, "cli");
+    assert.equal(provider?.baseUrl, "");
+    assert.equal(provider?.apiKey, "");
+    assert.deepEqual(provider?.cli, {
+      preset: "codex",
+      command: "codex",
+      args: ["exec", "--json", "--model", "{model}", "{prompt}"],
+      cwd: "subdir",
+      env: { OPENAI_API_KEY: "sk-cli", CODEX_HOME: "/tmp/codex-home" },
+      outputFormat: "jsonl",
+    });
+    const view = publicSettings(loaded).providers[0];
+    assert.equal(view?.hasApiKey, false);
+    assert.deepEqual(view?.cli?.env, { OPENAI_API_KEY: "sk-cli", CODEX_HOME: "/tmp/codex-home" });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("通用 CLI 接口：缺执行配置或非法环境变量名时拒绝保存", () => {
+  assert.throws(
+    () => applySettingsPatch(sample(), {
+      providers: [{
+        id: "p1",
+        name: "Codex",
+        kind: "cli",
+        baseUrl: "",
+        models: ["gpt-5-codex"],
+      }],
+    }),
+    /CLI 接口缺少执行配置/,
+  );
+  assert.throws(
+    () => applySettingsPatch(sample(), {
+      providers: [{
+        id: "p1",
+        name: "Codex",
+        kind: "cli",
+        baseUrl: "",
+        models: ["gpt-5-codex"],
+        cli: {
+          preset: "generic",
+          command: "my-cli",
+          args: ["{prompt}"],
+          env: { "BAD-NAME": "x" },
+          outputFormat: "text",
+        },
+      }],
+    }),
+    /环境变量名无效/,
+  );
+});
+
+test("通用 CLI 接口：Codex 预设省略参数时补默认 exec --json 参数", () => {
+  const next = applySettingsPatch(sample(), {
+    providers: [{
+      id: "p1",
+      name: "Codex",
+      kind: "cli",
+      baseUrl: "",
+      models: ["gpt-5-codex"],
+      cli: { preset: "codex", command: "", outputFormat: "jsonl" },
+    }],
+  });
+  assert.equal(next.providers[0]?.cli?.command, "codex");
+  assert.deepEqual(next.providers[0]?.cli?.args.slice(0, 3), ["exec", "--json", "--skip-git-repo-check"]);
+  assert.equal(next.providers[0]?.cli?.outputFormat, "jsonl");
+});

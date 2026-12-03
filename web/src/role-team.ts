@@ -102,6 +102,13 @@ function copyTeam(team: RoleTeam): RoleTeam {
   };
 }
 
+/** 团队里是否有角色绑定了通用 CLI 接口；这类接口暂不接角色团队。 */
+function teamReferencesCli(team: RoleTeam, providers: Provider[]): boolean {
+  return ROLE_FIELDS.some(({ key }) => (
+    providers.some((item) => item.id === team[key].providerId && item.kind === "cli")
+  ));
+}
+
 /**
  * 弹窗的初始团队优先级：服务端保留的上一支团队 → 设置页默认团队 →
  * 当前会话的接口/模型/effort。前两者只要四个角色完整就整队采用。
@@ -112,20 +119,30 @@ export function roleTeamDefaults(
   providers: Provider[],
   fallback: { providerId: string; model: string; effort: Effort },
 ): RoleTeam {
-  if (roleTeamComplete(runTeam) && !executorUsesTextOnly(runTeam as RoleTeam, providers)) {
+  // 通用 CLI agent 暂不接角色团队，避免把不支持的接口带进团队配置。
+  const usableProviders = providers.filter((item) => item.kind !== "cli");
+  if (
+    roleTeamComplete(runTeam)
+    && !teamReferencesCli(runTeam as RoleTeam, providers)
+    && !executorUsesTextOnly(runTeam as RoleTeam, usableProviders)
+  ) {
     return copyTeam(runTeam as RoleTeam);
   }
-  if (roleTeamComplete(settingsTeam) && !executorUsesTextOnly(settingsTeam as RoleTeam, providers)) {
+  if (
+    roleTeamComplete(settingsTeam)
+    && !teamReferencesCli(settingsTeam as RoleTeam, providers)
+    && !executorUsesTextOnly(settingsTeam as RoleTeam, usableProviders)
+  ) {
     return copyTeam(settingsTeam as RoleTeam);
   }
-  const binding = fallbackBinding(fallback, providers);
+  const binding = fallbackBinding(fallback, usableProviders);
   // 执行者要改文件、跑命令，本版不接 agy；回退到第一个接口时跳过纯文本接口。
-  const executorBinding = providers.some(
+  const executorBinding = usableProviders.some(
     (item) => item.id === binding.providerId && isTextOnlyProviderKind(item.kind),
   )
     ? fallbackBinding(
       { ...fallback, providerId: "" },
-      providers.filter((item) => !isTextOnlyProviderKind(item.kind)),
+      usableProviders.filter((item) => !isTextOnlyProviderKind(item.kind)),
     )
     : binding;
   return {

@@ -738,19 +738,43 @@ export interface ArchiveStatus {
 
 /**
  * anthropic：兼容 Anthropic Messages 的地址；gemini：走服务端内置适配层；
- * agy：本机 Antigravity CLI 无头模式；cursor：本机 Cursor CLI 无头模式。
- * agy 只能做纯文本调用，不能作为执行模型；cursor 可以作为普通模型在会话里
+ * agy：本机 Antigravity CLI 无头模式；cursor：本机 Cursor CLI 无头模式；
+ * cli：用户配置的通用本机 CLI agent（内置 Codex 预设）。
+ * agy 只能做纯文本调用，不能作为执行模型；cursor / cli 可以作为普通模型在会话里
  * 执行任务，也可以做纯文本角色。
  */
-export type ProviderKind = "anthropic" | "gemini" | "agy" | "cursor";
+export type ProviderKind = "anthropic" | "gemini" | "agy" | "cursor" | "cli";
 
 export function isTextOnlyProviderKind(kind: ProviderKind | undefined): boolean {
   return kind === "agy";
 }
 
-/** 走本机 CLI、不需要地址的接口类型（agy / cursor）。 */
+/** 走本机 CLI、不需要地址的接口类型（agy / cursor / cli）。 */
 export function isLocalCliProviderKind(kind: ProviderKind | undefined): boolean {
-  return kind === "agy" || kind === "cursor";
+  return kind === "agy" || kind === "cursor" || kind === "cli";
+}
+
+/** 自己维护工具循环的本机 CLI 接口（cursor / cli），没有 consult_primary 等 MCP 工具。 */
+export function isAgentCliProviderKind(kind: ProviderKind | undefined): boolean {
+  return kind === "cursor" || kind === "cli";
+}
+
+/** 可以参与 prl-role 角色团队的接口：纯文本 agy 只读角色可以，通用 CLI 暂不接。 */
+export function isRoleTeamProviderKind(kind: ProviderKind | undefined): boolean {
+  return !isTextOnlyProviderKind(kind) && kind !== "cli";
+}
+
+export type CliOutputFormat = "jsonl" | "text";
+export type CliPreset = "codex" | "generic";
+
+/** 通用 CLI agent 配置；参数模板支持 {model}、{prompt}、{cwd}。 */
+export interface ProviderCliConfig {
+  command: string;
+  args: string[];
+  cwd?: string;
+  env?: Record<string, string>;
+  outputFormat: CliOutputFormat;
+  preset: CliPreset;
 }
 
 export interface Provider {
@@ -762,6 +786,8 @@ export interface Provider {
   apiKey?: string;
   hasApiKey: boolean;
   models: string[];
+  /** 仅 cli：通用 CLI agent 的执行配置。 */
+  cli?: ProviderCliConfig;
 }
 
 /** 会话裁剪与请求体/历史分页上限；与服务端 LimitsConfig 保持一致。 */
@@ -962,6 +988,8 @@ export interface ProviderDraft {
   /** 仅 cursor：显式清空已保存的 API key（留空密钥默认表示沿用旧值）。 */
   clearApiKey?: boolean;
   models: string[];
+  /** 仅 cli：通用 CLI agent 的执行配置。 */
+  cli?: ProviderCliConfig;
 }
 
 export const EFFORTS: Effort[] = ["low", "medium", "high", "xhigh", "max"];

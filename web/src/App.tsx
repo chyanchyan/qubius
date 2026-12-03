@@ -160,6 +160,8 @@ import {
   restoreArchivedSession,
   saveMaxConcurrent,
   saveProjectPermission,
+  isAgentCliProviderKind,
+  isRoleTeamProviderKind,
   isTextOnlyProviderKind,
   sendMessage,
   SETTINGS_SAVED_EVENT,
@@ -2471,7 +2473,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
        需要在这里提示，避免误导。
        工作流按实际生效的取值判断：正文末尾的 token 优先于下拉。 */
     const effectiveWorkflow = detectWorkflowSkill(prompt) ?? workflowMode;
-    // cursor 执行模型没有 consult_primary，会退化为普通计划 + 执行，
+    // cursor / 通用 CLI 执行模型没有 consult_primary，会退化为普通计划 + 执行，
     // 不能再按「主模型节点评审」提示。
     const consultWorkflow = effectiveWorkflow === "prl"
       || effectiveWorkflow === "ser"
@@ -2479,7 +2481,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     const prlConsult = consultWorkflow && Boolean(
       executorProvider
       && !isTextOnlyProviderKind(executorProvider.kind)
-      && executorProvider.kind !== "cursor"
+      && !isAgentCliProviderKind(executorProvider.kind)
       && executorModel,
     );
     const consultHint = effectiveWorkflow === "plan"
@@ -2559,10 +2561,12 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
               onChange={setExecutorModel}
             />
           )}
-          {executorProvider?.kind === "cursor" ? (
-            /* cursor 执行模型没有主模型逐动作评审；显式说明，避免控件
+          {isAgentCliProviderKind(executorProvider?.kind) ? (
+            /* cursor / 通用 CLI 执行模型没有主模型逐动作评审；显式说明，避免控件
                直接消失让人以为配置丢了。 */
-            <span className="muted" role="status">Cursor 执行模型自行规划动作，不提供主模型逐动作评审</span>
+            <span className="muted" role="status">
+              {executorProvider?.kind === "cli" ? "CLI" : "Cursor"} 执行模型自行规划动作，不提供主模型逐动作评审
+            </span>
           ) : (
             <ChipSelect
               ariaLabel="主模型评审"
@@ -2578,10 +2582,12 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
             <span className="config-warning" role="status">主模型是纯文本问答模型，必须选择执行模型</span>
           )}
         </div>
-        {/* 行内配置区在窄屏收起；补一条只在窄屏显示的说明，避免 Cursor 模式下
+        {/* 行内配置区在窄屏收起；补一条只在窄屏显示的说明，避免 CLI 模式下
             用户以为「主模型评审」配置丢了。 */}
-        {executorProvider?.kind === "cursor" && (
-          <span className="executor-warning-narrow muted" role="status">Cursor 执行模型自行规划动作，不提供主模型逐动作评审</span>
+        {isAgentCliProviderKind(executorProvider?.kind) && (
+          <span className="executor-warning-narrow muted" role="status">
+            {executorProvider?.kind === "cli" ? "CLI" : "Cursor"} 执行模型自行规划动作，不提供主模型逐动作评审
+          </span>
         )}
         <div className="composer-config-drawer">
           <ComposerConfig
@@ -2617,7 +2623,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
                 disabled: !executorProviderId,
                 onChange: setExecutorModel,
               },
-              ...(executorProvider?.kind === "cursor" ? [] : [{
+              ...(isAgentCliProviderKind(executorProvider?.kind) ? [] : [{
                 label: "主模型评审",
                 value: reviewLevel,
                 options: REVIEW_OPTIONS,
@@ -4102,7 +4108,7 @@ function DetailPage({ sessionId, go, brand, terminal }: {
       && !workflowMode
       && (runningSkill === "prl" || runningSkill === "ser" || runningSkill === "plan")
       && !session.workflow?.endedAt;
-    // cursor 执行模型没有 consult_primary，会退化为普通计划 + 执行。
+    // cursor / 通用 CLI 执行模型没有 consult_primary，会退化为普通计划 + 执行。
     const consultWorkflow = effectiveWorkflow === "prl"
       || effectiveWorkflow === "ser"
       || effectiveWorkflow === "plan"
@@ -4111,7 +4117,7 @@ function DetailPage({ sessionId, go, brand, terminal }: {
       executor
       && executorProvider
       && !isTextOnlyProviderKind(executorProvider.kind)
-      && executorProvider.kind !== "cursor",
+      && !isAgentCliProviderKind(executorProvider.kind),
     );
     const consultHint = (effectiveWorkflow === "plan" || (!effectiveWorkflow && runningConsult && runningSkill === "plan"))
       ? "plan 模式下由主模型制定与修订计划，这里的逐动作评审不生效"
@@ -4218,7 +4224,7 @@ function DetailPage({ sessionId, go, brand, terminal }: {
               onChange={changeExecutorModel}
             />
           )}
-          {executorProvider?.kind !== "cursor" && (
+          {!isAgentCliProviderKind(executorProvider?.kind) && (
             <ChipSelect
               ariaLabel="主模型评审"
               title={prlConsult
@@ -4263,7 +4269,7 @@ function DetailPage({ sessionId, go, brand, terminal }: {
                 disabled: !executor,
                 onChange: changeExecutorModel,
               },
-              ...(executorProvider?.kind === "cursor" ? [] : [{
+              ...(isAgentCliProviderKind(executorProvider?.kind) ? [] : [{
                 label: "主模型评审",
                 value: session.reviewLevel ?? "off",
                 options: REVIEW_OPTIONS,
@@ -4539,7 +4545,7 @@ function DetailPage({ sessionId, go, brand, terminal }: {
           /* 阶段或开始时间变化时重挂载，让本地编辑表单重新读入服务端保存的参与者。 */
           key={session.id + ":" + (session.discussion?.phase ?? "none") + ":" + (session.discussion?.startedAt ?? "")}
           session={session}
-          providers={settings?.providers ?? []}
+          providers={settings?.providers?.filter((item) => item.kind !== "cli") ?? []}
           mode={workflowMode === "discuss" || workflowMode === "dis-prl" ? workflowMode : ""}
           onStart={onStartDiscussion}
           onError={setError}
@@ -4549,7 +4555,7 @@ function DetailPage({ sessionId, go, brand, terminal }: {
         <RoleTeamPanel
           key={session.id + ":" + (session.roleRun.startedAt ?? "")}
           session={session}
-          providers={settings?.providers ?? []}
+          providers={settings?.providers?.filter((item) => isRoleTeamProviderKind(item.kind)) ?? []}
           defaultTeam={settings?.roleTeam}
           onStart={onStartRoleRun}
           onError={setError}
@@ -4558,10 +4564,13 @@ function DetailPage({ sessionId, go, brand, terminal }: {
       <WorkflowDock
         key={session.id + ":" + (session.workflow?.startedAt ?? "")}
         session={session}
-        /* cursor 执行模型没有 consult_primary，和后端的 executionKind 判断保持一致。 */
+        /* cursor / 通用 CLI 执行模型没有 consult_primary，和后端的 executionKind 判断保持一致。 */
         consultCapable={
-          settings?.providers.find((item) => item.id === session.executor?.providerId)?.kind
-            !== "cursor"
+          !isAgentCliProviderKind(
+            settings?.providers.find(
+              (item) => item.id === (session.executor?.providerId ?? session.providerId),
+            )?.kind,
+          )
         }
       />
       {/* 输入框上方的固定栈自上而下：工作流/子任务进度 → 当前改动 → 排队/其他。 */}

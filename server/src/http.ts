@@ -155,7 +155,9 @@ import type { SessionEvent, Store } from "./store.js";
 import { TerminalLimitError } from "./terminal.js";
 import type { TerminalController } from "./terminal-http.js";
 import {
+  isAgentCliProviderKind,
   isEffort,
+  isLocalCliProviderKind,
   isReviewLevel,
   isTextOnlyProviderKind,
   type DiscussionParticipant,
@@ -3016,11 +3018,11 @@ export async function createSession(
   const executionProvider = executor
     ? findProvider(ctx.settings.current, executor.providerId)
     : provider;
-  // cursor 走本机 CLI 登录，API key 可选；其它接口仍然要求密钥。
+  // cursor / 通用 CLI 走本机 CLI 登录，API key 可选；其它接口仍然要求密钥。
   if (
     !fake
     && executionProvider !== undefined
-    && providerKind(executionProvider) !== "cursor"
+    && !isLocalCliProviderKind(providerKind(executionProvider))
     && !executionProvider.apiKey.trim()
   ) {
     throw new HttpError(400, "这套配置还没有 API key");
@@ -3028,7 +3030,7 @@ export async function createSession(
   // 主模型如果不是纯文本接口，规划也要走它自己的接口，同样需要 API key。
   if (
     !fake
-    && providerKind(provider) !== "cursor"
+    && !isLocalCliProviderKind(providerKind(provider))
     && !isTextOnlyProviderKind(providerKind(provider))
     && !provider.apiKey.trim()
   ) {
@@ -3377,8 +3379,8 @@ function resolveKeepImages(
   return out;
 }
 
-/** 这个会话当前是否由本机 cursor-agent 执行（没有 SDK transcript，也不能 fork SDK 会话）。 */
-function sessionExecutesViaCursor(
+/** 这个会话当前是否由本机 CLI（cursor-agent / 通用 CLI）执行（没有 SDK transcript，也不能 fork SDK 会话）。 */
+function sessionExecutesViaLocalCli(
   session: Pick<SessionCore, "providerId" | "executor">,
   settings: StoredSettings,
 ): boolean {
@@ -3386,7 +3388,7 @@ function sessionExecutesViaCursor(
     ? findProvider(settings, session.executor.providerId)
     : undefined;
   const provider = executor ?? findProvider(settings, session.providerId);
-  return provider !== undefined && providerKind(provider) === "cursor";
+  return provider !== undefined && isAgentCliProviderKind(providerKind(provider));
 }
 
 /** cursor 会话没有 SDK chain，回滚/分叉后把指针落到最后一条助手正文所在的本地 id。 */
@@ -3457,7 +3459,7 @@ async function rewindSession(
     }
     // cursor 执行过的会话没有 SDK transcript：回滚只截断对话，不 fork SDK 会话，
     // 也不能恢复文件检查点。下一轮 cursor 会按截断后的对话正文重新带上下文。
-    const cursorSession = sessionExecutesViaCursor(latest, ctx.settings.current);
+    const cursorSession = sessionExecutesViaLocalCli(latest, ctx.settings.current);
     // 讨论/角色团队的触发消息不经过 SDK transcript，没有对应的文件检查点。
     if (request.files && target.local) {
       throw new HttpError(409, "这条消息不经过代码检查点，只能回滚对话");
@@ -3655,7 +3657,7 @@ async function forkSession(
     const info = await describeProject(project);
     if (!info.available) throw new HttpError(409, "项目目录不存在");
     // cursor 执行过的会话没有 SDK transcript，只复制对话前缀，不 fork SDK 会话。
-    const cursorSession = sessionExecutesViaCursor(latest, ctx.settings.current);
+    const cursorSession = sessionExecutesViaLocalCli(latest, ctx.settings.current);
     // 真实模式必须有可以 fork 的源 transcript；假模式忽略 SDK 参数。
     if (!ctx.runtime.isFake() && !latest.claudeSessionId && !cursorSession) {
       throw new HttpError(409, "这个对话没有 SDK 上下文，无法分叉");
@@ -3921,8 +3923,8 @@ function readExecutor(
   if (isTextOnlyProviderKind(providerKind(provider))) {
     throw new HttpError(400, "执行模型必须使用支持工具的接口；agy 只能作为主模型或只读角色");
   }
-  // cursor 走本机 CLI 登录，API key 可选。
-  if (requireApiKey && providerKind(provider) !== "cursor" && !provider.apiKey.trim()) {
+  // cursor / 通用 CLI 走本机 CLI 登录，API key 可选。
+  if (requireApiKey && !isLocalCliProviderKind(providerKind(provider)) && !provider.apiKey.trim()) {
     throw new HttpError(400, "执行接口还没有 API key");
   }
   const model = typeof record.model === "string" ? record.model.trim() : "";
@@ -3979,6 +3981,10 @@ function readDiscussionParticipants(
     const providerId = typeof record.providerId === "string" ? record.providerId.trim() : "";
     const provider = findProvider(settings, providerId);
     if (!provider) throw new HttpError(400, `第 ${order} 个参与者的接口配置不存在`);
+    // 通用 CLI agent 还没有接进多模型讨论协议，避免把它当成 SDK 接口误用。
+    if (providerKind(provider) === "cli") {
+      throw new HttpError(400, `第 ${order} 个参与者暂不支持通用 CLI agent 接口`);
+    }
     const model = typeof record.model === "string" ? record.model.trim() : "";
     if (!provider.models.includes(model)) {
       throw new HttpError(400, `第 ${order} 个参与者的模型不在这套配置里`);

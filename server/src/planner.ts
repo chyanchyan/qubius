@@ -1,8 +1,9 @@
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { callAgyText, type AgyTextDeps } from "./agy.js";
+import { callCliText, type CliAgentDeps } from "./cli-agent.js";
 import { callCursorText, type CursorTextDeps } from "./cursor.js";
 import { createSdkDiscussant, discussantText, discussantUsage } from "./discussion.js";
-import type { Effort, ProviderKind, TokenUsage } from "./types.js";
+import type { Effort, ProviderCliConfig, ProviderKind, TokenUsage } from "./types.js";
 
 /**
  * 普通对话里的「主模型规划」。
@@ -62,6 +63,9 @@ export interface PlannerConsultOptions {
   agy?: AgyTextDeps;
   /** 便于测试注入假 runner/findCursor；cursor 接口使用。 */
   cursor?: CursorTextDeps;
+  /** 通用 CLI 接口的执行配置和可注入 runner；cli 接口使用。 */
+  cliConfig?: (providerId: string) => ProviderCliConfig | undefined;
+  cli?: CliAgentDeps;
   /** 便于测试注入假 query；普通接口使用。 */
   queryFn?: typeof query;
 }
@@ -92,6 +96,21 @@ export function createPlannerConsult(options: PlannerConsultOptions): PlannerCon
         timeoutMs: PLANNER_TIMEOUT_MS,
         signal: input.signal,
         ...(options.apiKey !== undefined ? { apiKey: options.apiKey } : {}),
+      });
+      return { text: result.text, ...(result.usage ? { usage: result.usage } : {}) };
+    };
+  }
+  if (options.providerKindOf?.(options.providerId) === "cli") {
+    const config = options.cliConfig?.(options.providerId);
+    if (!config) throw new Error("CLI 接口缺少执行配置，请到设置页填写可执行文件和参数");
+    return async (input) => {
+      const result = await callCliText(options.cli ?? {}, {
+        config,
+        model: options.model,
+        systemPrompt: input.systemPrompt,
+        prompt: input.prompt,
+        timeoutMs: PLANNER_TIMEOUT_MS,
+        signal: input.signal,
       });
       return { text: result.text, ...(result.usage ? { usage: result.usage } : {}) };
     };

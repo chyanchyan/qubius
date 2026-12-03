@@ -241,6 +241,104 @@ test("cursor 主模型：直接走 cursor-agent，不经过 SDK", async () => {
   }
 });
 
+test("通用 CLI 主模型：走配置的 CLI agent，正文、工具和 usage 映射到对话记录", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    const runtimeStore = new Store(dataDir);
+    store = runtimeStore;
+    const calls: Array<{ argv: string[]; cwd: string; env: NodeJS.ProcessEnv }> = [];
+    const runtime = new Runtime(runtimeStore, {
+      maxConcurrent: 1,
+      fake: false,
+      // 走到 SDK 会立刻抛错；这个用例必须完全由 CLI 后端完成。
+      credential: () => {
+        throw new Error("不应调用 SDK 凭据");
+      },
+      permission: () => "default",
+      secrets: () => [],
+      providerKindOf: () => "cli",
+      providerExists: () => true,
+      providerCli: () => ({
+        command: "codex",
+        args: ["exec", "--json", "--skip-git-repo-check", "--model", "{model}", "{prompt}"],
+        env: { OPENAI_API_KEY: "cli-key" },
+        outputFormat: "jsonl",
+        preset: "codex",
+      }),
+      cliAgent: {
+        findCommand: () => "/usr/bin/codex",
+        env: { PATH: "/usr/bin", OPENAI_API_KEY: "service-key" },
+        runner: async (input) => {
+          calls.push({ argv: input.argv, cwd: input.cwd, env: input.env });
+          input.onLine?.(JSON.stringify({ type: "thread.started", thread_id: "t1" }));
+          input.onLine?.(JSON.stringify({
+            type: "item.completed",
+            item: { id: "a1", type: "agent_message", text: "看完了" },
+          }));
+          input.onLine?.(JSON.stringify({
+            type: "item.started",
+            item: { id: "c1", type: "command_execution", command: "ls" },
+          }));
+          input.onLine?.(JSON.stringify({
+            type: "item.completed",
+            item: {
+              id: "c1",
+              type: "command_execution",
+              command: "ls",
+              aggregated_output: "a.txt\n",
+              exit_code: 0,
+            },
+          }));
+          input.onLine?.(JSON.stringify({
+            type: "turn.completed",
+            usage: { input_tokens: 10, cached_input_tokens: 2, output_tokens: 5 },
+          }));
+          return { stdout: "", stderr: "", exitCode: 0, timedOut: false, aborted: false };
+        },
+      },
+    });
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "qubius-cli-cwd-"));
+    try {
+      runtimeStore.create({ ...createInput("s1"), cwd, projectPath: cwd });
+      runtime.submit("s1", { text: "看看目录", images: [] });
+      await waitUntil(() => runtimeStore.get("s1")?.phase === "completed");
+
+      const session = runtimeStore.get("s1")!;
+      assert.equal(calls.length, 1);
+      // Codex 预设：带 exec --json，默认权限补 workspace-write 沙箱。
+      assert.equal(calls[0]!.argv[1], "exec");
+      assert.ok(calls[0]!.argv.includes("--json"));
+      assert.equal(calls[0]!.argv[calls[0]!.argv.indexOf("--sandbox") + 1], "workspace-write");
+      assert.equal(calls[0]!.cwd, cwd);
+      // 配置里的环境变量覆盖服务环境。
+      assert.equal(calls[0]!.env.OPENAI_API_KEY, "cli-key");
+
+      const tool = session.messages.find((item) => item.role === "tool");
+      assert.equal(tool?.toolName, "Bash");
+      assert.equal(tool?.result, "a.txt\n");
+      assert.equal(tool?.toolStatus, "ok");
+      const texts = session.messages
+        .filter((item) => item.role === "assistant")
+        .map((item) => item.text)
+        .join("\n");
+      assert.match(texts, /看完了/);
+      assert.deepEqual(
+        session.messages.find((item) => item.role === "assistant" && item.usage)?.usage,
+        { input: 10, output: 5, cacheRead: 2, cacheWrite: 0 },
+      );
+      assert.equal(session.lastResult, "success");
+
+      await runtime.stop("s1");
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 /** 讨论参与者：同接口不同模型，方便按名字区分审阅顺序。 */
 function discussionParticipant(name: string, model: string): DiscussionParticipant {
   return { name, providerId: "prov1", providerName: "服务商", model, effort: "high" };

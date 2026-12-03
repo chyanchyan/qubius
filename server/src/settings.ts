@@ -3,13 +3,19 @@ import fs from "node:fs";
 import path from "node:path";
 import { maskDsn, readPostgresUrl } from "./analytics/sanitize.js";
 import { writeFileAtomic } from "./atomic-file.js";
+import { CODEX_DEFAULT_ARGS, GENERIC_DEFAULT_ARGS } from "./cli-agent.js";
 import { DEFAULT_LIMITS, LIMIT_RULES, type LimitsConfig } from "./config.js";
 import {
+  isCliOutputFormat,
+  isCliPreset,
   isEffort,
   isLocalCliProviderKind,
   isProviderKind,
   isTextOnlyProviderKind,
+  type CliOutputFormat,
+  type CliPreset,
   type Effort,
+  type ProviderCliConfig,
   type ProviderKind,
   type PublicProvider,
   type PublicSettings,
@@ -33,6 +39,8 @@ export interface ProviderConfig {
   apiKey: string;
   models: string[];
   pricing?: ProviderPricing;
+  /** 仅 cli：通用 CLI agent 的执行配置。 */
+  cli?: ProviderCliConfig;
 }
 
 /** 读取接口类型；老设置文件没有 kind 字段时按 anthropic 处理。 */
@@ -261,14 +269,16 @@ export function saveSettings(dataDir: string, stored: StoredSettings): void {
         : {}),
       providers: settings.providers.map((provider) => {
         const pricing = cleanPricing(provider.pricing);
+        const kind = providerKind(provider);
         return {
           id: provider.id,
           name: provider.name,
-          kind: providerKind(provider),
+          kind,
           baseUrl: provider.baseUrl,
           apiKey: provider.apiKey,
           models: provider.models,
           ...(pricing ? { pricing } : {}),
+          ...(kind === "cli" && provider.cli ? { cli: cleanCliConfig(provider.cli) } : {}),
         };
       }),
     },
@@ -298,10 +308,11 @@ export function publicSettings(stored: StoredSettings): PublicSettingsView {
       : { configured: false, maskedUrl: "" },
     providers: settings.providers.map((provider) => {
       const pricing = cleanPricing(provider.pricing);
+      const kind = providerKind(provider);
       return {
         id: provider.id,
         name: provider.name,
-        kind: providerKind(provider),
+        kind,
         baseUrl: provider.baseUrl,
         // 设置读取接口在通过鉴权的请求中回发明文，供设置页以「前 4 位 + 后 4 位」
         // 的密文展示和眼睛按钮切换；留空保存仍表示沿用旧密钥。
@@ -309,6 +320,9 @@ export function publicSettings(stored: StoredSettings): PublicSettingsView {
         hasApiKey: provider.apiKey.trim().length > 0,
         models: [...provider.models],
         ...(pricing ? { pricing } : {}),
+        // 环境变量里的密钥由设置页按变量名掩码展示，和 API key 一样在鉴权后的
+        // 读取接口里回发明文，才能支持编辑和查看。
+        ...(kind === "cli" && provider.cli ? { cli: cleanCliConfig(provider.cli) } : {}),
       };
     }),
   };
@@ -583,6 +597,10 @@ export function readRoleTeam(value: unknown, providers: ProviderConfig[]): RoleT
     if (!providerId) throw new Error(`${field.label}缺少接口`);
     const provider = providers.find((item) => item.id === providerId);
     if (!provider) throw new Error(`${field.label}的接口不存在：${providerId}`);
+    // 通用 CLI agent 只接普通对话（主模型/执行模型），还没有接进角色团队的协议。
+    if (providerKind(provider) === "cli") {
+      throw new Error(`${field.label}暂不支持通用 CLI agent 接口，请换成其它接口`);
+    }
     if (field.key === "executor" && isTextOnlyProviderKind(providerKind(provider))) {
       throw new Error("执行模型暂不支持纯文本接口（agy），请换成其它接口");
     }
@@ -670,15 +688,20 @@ function readSavedProvider(value: unknown, tolerantPricing = false): ProviderCon
   if (typeof record.id !== "string" || !record.id.trim()) throw new Error("接口配置缺少 id");
   if (typeof record.name !== "string" || !record.name.trim()) throw new Error("接口配置缺少名称");
   const kind = readProviderKind(record.kind);
-  if (typeof record.baseUrl !== "string" || (!record.baseUrl.trim() && !isLocalCliProviderKind(kind))) {
+  const localCli = isLocalCliProviderKind(kind);
+  if (typeof record.baseUrl !== "string" || (!record.baseUrl.trim() && !localCli)) {
     throw new Error("接口配置缺少地址");
   }
-  if (typeof record.apiKey !== "string" && kind !== "cursor") throw new Error("接口配置缺少密钥");
+  if (typeof record.apiKey !== "string" && kind !== "cursor" && kind !== "cli") {
+    throw new Error("接口配置缺少密钥");
+  }
   if (!Array.isArray(record.models) || record.models.length === 0) throw new Error("接口配置缺少模型");
   const models = record.models.map((model) => {
     if (typeof model !== "string" || !model.trim()) throw new Error("接口配置里的模型名称无效");
     return model.trim();
   });
+  // cli 的可执行文件/参数模板必须能读回；坏掉的整条接口跳过，由加载降级处理。
+  const cli = kind === "cli" ? readCliConfig(record.cli) : undefined;
   let pricing: ProviderPricing | undefined;
   if (tolerantPricing) {
     // 加载旧文件时价格只是可选统计字段：坏了就丢掉这一项，不能连接口和密钥一起丢。
@@ -695,14 +718,15 @@ function readSavedProvider(value: unknown, tolerantPricing = false): ProviderCon
     id: record.id.trim(),
     name: record.name.trim(),
     kind,
-    baseUrl: isLocalCliProviderKind(kind) ? "" : record.baseUrl.trim(),
-    apiKey: kind === "agy"
+    baseUrl: localCli ? "" : record.baseUrl.trim(),
+    apiKey: kind === "agy" || kind === "cli"
       ? ""
       : kind === "cursor"
         ? (typeof record.apiKey === "string" ? record.apiKey : "")
         : record.apiKey as string,
     models,
     ...(pricing ? { pricing } : {}),
+    ...(cli ? { cli } : {}),
   };
 }
 
@@ -725,7 +749,7 @@ function readProviderList(value: unknown, current: ProviderConfig[]): ProviderCo
     if (names.has(name)) throw new Error(`配置名称重复：${name}`);
     names.add(name);
     const kind = readProviderKind(record.kind);
-    // agy 不需要地址和密钥；cursor 不需要地址、密钥可选。模型 ID 仍手填。
+    // agy / cli 不需要地址和密钥；cursor 不需要地址、密钥可选。模型 ID 仍手填。
     const baseUrl = isLocalCliProviderKind(kind) ? "" : normalizeBaseUrl(record.baseUrl);
     const models = readModels(record.models);
     const requestedId = typeof record.id === "string" ? record.id.trim() : "";
@@ -733,7 +757,7 @@ function readProviderList(value: unknown, current: ProviderConfig[]): ProviderCo
     if (requestedId && !existing) throw new Error("接口配置不存在");
     if (requestedId && ids.has(requestedId)) throw new Error("接口配置重复提交");
     // 留空表示沿用旧密钥；修改地址或类型时也一样沿用，不需要重新填写。
-    let apiKey = kind === "agy"
+    let apiKey = kind === "agy" || kind === "cli"
       ? ""
       : kind === "cursor"
         ? readCursorApiKey(record.apiKey, existing)
@@ -741,6 +765,7 @@ function readProviderList(value: unknown, current: ProviderConfig[]): ProviderCo
     // cursor 允许显式清除：clearApiKey:true 时无视「留空沿用旧值」直接置空。
     // 其它类型忽略该字段，保持原有语义。
     if (kind === "cursor" && record.clearApiKey === true) apiKey = "";
+    const cli = kind === "cli" ? readCliConfig(record.cli) : undefined;
     const pricing = readPricing(record.pricing);
     const id = existing?.id ?? randomUUID();
     ids.add(id);
@@ -752,6 +777,7 @@ function readProviderList(value: unknown, current: ProviderConfig[]): ProviderCo
       apiKey,
       models,
       ...(pricing ? { pricing } : {}),
+      ...(cli ? { cli } : {}),
     };
   });
 }
@@ -812,6 +838,107 @@ function readModels(value: unknown): string[] {
     models.push(model);
   }
   return models;
+}
+
+const CLI_COMMAND_MAX = 300;
+const CLI_ARG_MAX = 2_000;
+const CLI_ARGS_MAX = 64;
+const CLI_CWD_MAX = 500;
+const CLI_ENV_MAX = 64;
+const CLI_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const CLI_ENV_VALUE_MAX = 4_000;
+
+/** 按预设补默认值；显式填写的字段优先。 */
+export function readCliConfig(value: unknown): ProviderCliConfig {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("CLI 接口缺少执行配置");
+  }
+  const record = value as Record<string, unknown>;
+  const preset: CliPreset = record.preset === undefined
+    ? "generic"
+    : isCliPreset(record.preset)
+      ? record.preset
+      : (() => { throw new Error("CLI 预设只能是 codex 或 generic"); })();
+  const outputFormat: CliOutputFormat = record.outputFormat === undefined
+    ? (preset === "codex" ? "jsonl" : "text")
+    : isCliOutputFormat(record.outputFormat)
+      ? record.outputFormat
+      : (() => { throw new Error("CLI 输出格式只能是 jsonl 或 text"); })();
+  const defaultCommand = preset === "codex" ? "codex" : "";
+  const command = readCliText(record.command, "CLI 可执行文件", CLI_COMMAND_MAX) || defaultCommand;
+  if (!command) throw new Error("CLI 可执行文件不能为空");
+  const argsRaw = record.args === undefined
+    ? (preset === "codex" ? [...CODEX_DEFAULT_ARGS] : [...GENERIC_DEFAULT_ARGS])
+    : record.args;
+  if (!Array.isArray(argsRaw)) throw new Error("CLI 参数模板必须是字符串列表");
+  if (argsRaw.length > CLI_ARGS_MAX) throw new Error(`CLI 参数最多 ${CLI_ARGS_MAX} 个`);
+  const args = argsRaw.map((item) => {
+    if (typeof item !== "string") throw new Error("CLI 参数模板必须是字符串列表");
+    if (item.includes("\0")) throw new Error("CLI 参数含有不允许的字符");
+    if (item.length > CLI_ARG_MAX) throw new Error("CLI 参数过长");
+    return item;
+  });
+  const cwd = readCliText(record.cwd, "CLI 工作目录", CLI_CWD_MAX) || undefined;
+  const env = readCliEnv(record.env);
+  return {
+    command,
+    args,
+    ...(cwd === undefined ? {} : { cwd }),
+    ...(env ? { env } : {}),
+    outputFormat,
+    preset,
+  };
+}
+
+/** 可选文本字段：缺省/空串表示没有；含控制字符时拒绝。 */
+function readCliText(value: unknown, label: string, max: number): string {
+  if (value === undefined || value === null) return "";
+  if (typeof value !== "string") throw new Error(`${label}必须是字符串`);
+  const text = value.trim();
+  if (!text) return "";
+  if (text.length > max) throw new Error(`${label}太长（最多 ${max} 字）`);
+  if (/[\0\r\n]/.test(text)) throw new Error(`${label}不能换行`);
+  return text;
+}
+
+/** 环境变量对象：变量名必须是合法的 shell 标识符，值按原样保存。 */
+function readCliEnv(value: unknown): Record<string, string> | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("CLI 环境变量必须是键值对象");
+  }
+  const record = value as Record<string, unknown>;
+  const entries = Object.entries(record);
+  if (entries.length > CLI_ENV_MAX) throw new Error(`CLI 环境变量最多 ${CLI_ENV_MAX} 个`);
+  const env: Record<string, string> = {};
+  for (const [name, raw] of entries) {
+    if (!CLI_ENV_NAME.test(name)) throw new Error(`CLI 环境变量名无效：${name}`);
+    if (typeof raw !== "string") throw new Error(`CLI 环境变量 ${name} 的值必须是字符串`);
+    if (raw.includes("\0")) throw new Error(`CLI 环境变量 ${name} 的值含有不允许的字符`);
+    if (raw.length > CLI_ENV_VALUE_MAX) throw new Error(`CLI 环境变量 ${name} 的值过长`);
+    env[name] = raw;
+  }
+  return Object.keys(env).length > 0 ? env : undefined;
+}
+
+/** 写盘/对外展示前统一清洗：去空白、丢掉空变量名。 */
+export function cleanCliConfig(config: ProviderCliConfig): ProviderCliConfig {
+  const env = config.env
+    ? Object.fromEntries(
+      Object.entries(config.env)
+        .map(([name, value]) => [name.trim(), value] as const)
+        .filter(([name]) => name.length > 0),
+    )
+    : undefined;
+  const cwd = config.cwd?.trim();
+  return {
+    command: config.command.trim(),
+    args: config.args.map((arg) => arg.trim()),
+    ...(cwd ? { cwd } : {}),
+    ...(env && Object.keys(env).length > 0 ? { env } : {}),
+    outputFormat: config.outputFormat,
+    preset: config.preset,
+  };
 }
 
 /** Cursor 的 API key 可选：留空沿用旧值；仍为空表示用服务环境里的 CURSOR_API_KEY。 */

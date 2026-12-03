@@ -1,9 +1,16 @@
 import { query, type Options, type Query } from "@anthropic-ai/claude-agent-sdk";
 import { callAgyText, type AgyTextDeps } from "./agy.js";
+import { callCliText, type CliAgentDeps } from "./cli-agent.js";
 import { callCursorText, type CursorTextDeps } from "./cursor.js";
 import { claudeConnection, claudeEnv } from "./endpoint.js";
 import { clip } from "./status.js";
-import { isTextOnlyProviderKind, type ProviderKind, type SessionCore, type TokenUsage } from "./types.js";
+import {
+  isTextOnlyProviderKind,
+  type ProviderCliConfig,
+  type ProviderKind,
+  type SessionCore,
+  type TokenUsage,
+} from "./types.js";
 
 /**
  * 会话标题。
@@ -185,7 +192,7 @@ function titleUsage(raw: TitleRawUsage | undefined): TokenUsage | undefined {
 /**
  * 起一个一次性调用来总结标题：和主对话走同一套接口配置/鉴权。
  * anthropic / gemini 用 SDK（不加载项目设置、不启用内置工具、不落盘 session）；
- * agy / cursor 走本机 CLI 的纯文本调用，避免 cursor 执行会话没有密钥时总结失败。
+ * agy / cursor / cli 走本机 CLI 的纯文本调用，避免执行会话没有密钥时总结失败。
  */
 export function createSdkTitleSummarizer(deps: {
   credential: (providerId: string) => { apiKey: string; baseUrl: string };
@@ -193,10 +200,12 @@ export function createSdkTitleSummarizer(deps: {
   cursorApiKey?: (providerId: string) => string | undefined;
   agy?: AgyTextDeps;
   cursor?: CursorTextDeps;
+  cliConfig?: (providerId: string) => ProviderCliConfig | undefined;
+  cli?: CliAgentDeps;
 }): TitleSummarizer {
   return async (input) => {
     const kind = deps.providerKindOf?.(input.providerId);
-    if (kind === "agy" || kind === "cursor") {
+    if (kind === "agy" || kind === "cursor" || kind === "cli") {
       const abort = new AbortController();
       const timer = setTimeout(() => abort.abort(), TITLE_TIMEOUT_MS);
       timer.unref();
@@ -206,15 +215,17 @@ export function createSdkTitleSummarizer(deps: {
         else input.signal.addEventListener("abort", onAbort, { once: true });
       }
       try {
-        const result = kind === "agy"
-          ? await callAgyText(deps.agy ?? {}, {
+        let result: { text: string; usage?: TokenUsage };
+        if (kind === "agy") {
+          result = await callAgyText(deps.agy ?? {}, {
             model: input.model,
             systemPrompt: TITLE_SYSTEM_PROMPT,
             prompt: titlePrompt(input),
             timeoutMs: TITLE_TIMEOUT_MS,
             signal: abort.signal,
-          })
-          : await callCursorText(deps.cursor ?? {}, {
+          });
+        } else if (kind === "cursor") {
+          result = await callCursorText(deps.cursor ?? {}, {
             model: input.model,
             systemPrompt: TITLE_SYSTEM_PROMPT,
             prompt: titlePrompt(input),
@@ -222,6 +233,18 @@ export function createSdkTitleSummarizer(deps: {
             signal: abort.signal,
             ...(deps.cursorApiKey ? { apiKey: deps.cursorApiKey(input.providerId) ?? "" } : {}),
           });
+        } else {
+          const config = deps.cliConfig?.(input.providerId);
+          if (!config) throw new Error("CLI 接口缺少执行配置");
+          result = await callCliText(deps.cli ?? {}, {
+            config,
+            model: input.model,
+            systemPrompt: TITLE_SYSTEM_PROMPT,
+            prompt: titlePrompt(input),
+            timeoutMs: TITLE_TIMEOUT_MS,
+            signal: abort.signal,
+          });
+        }
         return {
           title: result.text,
           ...(result.usage ? { usage: result.usage } : {}),

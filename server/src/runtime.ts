@@ -60,6 +60,12 @@ import {
   type CursorAgentEvent,
   type CursorAgentTurnResult,
 } from "./cursor-agent.js";
+import {
+  runCliAgentTurn,
+  type CliAgentDeps,
+  type CliAgentEvent,
+  type CliTurnResult,
+} from "./cli-agent.js";
 import { decideTool, denyMessage, type PermissionLevel } from "./permissions.js";
 import {
   affectedRoleUnits,
@@ -122,6 +128,7 @@ import { entriesFromSdkMessages, recoverForkPoints } from "./session-rewind.js";
 import { capMessageText, capTailText, clip, detectWorkflowSkill, isActivePhase, isAgentActive, type SdkMessage } from "./status.js";
 import { MAX_PRL_UNITS, type Store } from "./store.js";
 import {
+  isAgentCliProviderKind,
   isLocalCliProviderKind,
   isTextOnlyProviderKind,
   type DiscussionKind,
@@ -134,6 +141,7 @@ import {
   type PendingRequest,
   type PlannerState,
   type PrlWorkflowState,
+  type ProviderCliConfig,
   type ProviderKind,
   type QueueEntry,
   type RoleBinding,
@@ -1239,6 +1247,10 @@ export class Runtime {
       providerApiKey?: (providerId: string) => string | undefined;
       /** cursor 执行模型的 runner/查找函数；测试可注入假实现，缺省用真实 CLI。 */
       cursorAgent?: CursorAgentDeps;
+      /** 通用 CLI 接口的执行配置（可执行文件、参数模板、环境变量等）。 */
+      providerCli?: (providerId: string) => ProviderCliConfig | undefined;
+      /** 通用 CLI 执行模型的 runner/查找函数；测试可注入假实现，缺省用真实 CLI。 */
+      cliAgent?: CliAgentDeps;
       /** qubius 数据目录；prl 单元独立工作区和共享决策镜像用它做根目录。 */
       dataDir?: string;
     },
@@ -1275,10 +1287,18 @@ export class Runtime {
     return !isTextOnlyProviderKind(this.deps.providerKindOf?.(providerId));
   }
 
-  /** 这一轮实际执行工具循环的接口类型；cursor 需要单独的执行后端。 */
+  /** 这一轮实际执行工具循环的接口类型；cursor / cli 需要单独的执行后端。 */
   private executionKind(session: SessionCore): ProviderKind | undefined {
     const execution = executionBinding(session, (providerId) => this.executorUsable(providerId));
     return this.deps.providerKindOf?.(execution.providerId);
+  }
+
+  /**
+   * 当前执行后端是否支持 Claude Agent SDK 的主模型咨询通道（consult_primary）。
+   * cursor / cli 自己维护工具循环、没有挂载这些 MCP 工具，工作流要退回普通执行。
+   */
+  private executionSupportsConsult(session: SessionCore): boolean {
+    return !isAgentCliProviderKind(this.executionKind(session));
   }
 
   /** 当前 query 启动时的配置是否已经过期（模型/技能/记忆开关/执行模型可用性）。 */
@@ -3243,9 +3263,13 @@ export class Runtime {
     try {
       if (!this.store.require(id).pending) this.store.beginTurn(id);
       if (this.deps.fake) await this.runFake(id, queue, abort.signal);
-      // cursor 执行模型走本机 cursor-agent 的 agent 模式，不走 Claude Agent SDK。
-      else if (this.executionKind(this.store.require(id)) === "cursor") await this.runCursor(id, queue, abort.signal);
-      else await this.runSdk(id, queue, abort.signal);
+      else {
+        // cursor / cli 执行模型走各自本机 CLI 的 agent 模式，不走 Claude Agent SDK。
+        const kind = this.executionKind(this.store.require(id));
+        if (kind === "cursor") await this.runCursor(id, queue, abort.signal);
+        else if (kind === "cli") await this.runCli(id, queue, abort.signal);
+        else await this.runSdk(id, queue, abort.signal);
+      }
       const session = this.store.get(id);
       if (abort.signal.aborted) this.markStopped(id);
       else if (session && (session.turnActive || isAgentActive(session.agentState)) && !this.releasing.has(id)) {
@@ -3321,13 +3345,13 @@ export class Runtime {
     // swarm 同样不走盲规划：执行模型先只读探索，再通过 swarm MCP 工具完成拆解、
     // 单元评审、合并和集成评审。只有当前 workflow 仍是未结束的 swarm、且本轮没有
     // 显式切到别的工作流时才注入协作说明，与工具内部 active() 口径一致。
-    // cursor 执行模型没有 MCP 工具，退回普通执行。
+    // cursor / cli 执行模型没有 MCP 工具，退回普通执行。
     const swarmState = session.workflow?.skill === "swarm" && session.workflow.endedAt === undefined
       ? (session.workflow.swarm ?? {})
       : undefined;
     const swarmActive = swarmState !== undefined
       && (skill === undefined || skill === "swarm")
-      && this.executionKind(session) !== "cursor";
+      && this.executionSupportsConsult(session);
     if (swarmActive) {
       // 触发消息快照与 prl 同义：首条写入 text，插话追加 extra，最多保留最近若干条。
       const existing = swarmState.request;
@@ -3359,12 +3383,12 @@ export class Runtime {
     // 进行中显式选另一种工作流时 setWorkflow 会 defer，当前 workflow 仍是原来的，
     // 此时不注入（consult_primary 也不可用）。插话（skill undefined）沿用当前
     // workflow 的协作说明。
-    // cursor 执行模型没有 consult_primary 这个 MCP 工具，逐步咨询会落空；
+    // cursor / cli 执行模型没有 consult_primary 这个 MCP 工具，逐步咨询会落空；
     // 这种情况下按普通执行处理，plan 仍由主模型给出。
     const consult = consultStateOf(session.workflow);
     const consultActive = consult !== undefined
       && (skill === undefined || skill === consult.skill)
-      && this.executionKind(session) !== "cursor";
+      && this.executionSupportsConsult(session);
     if (consultActive && consult) {
       // 真正触发本轮的 consult 消息在消费时写入；运行中的插话（skill undefined，
       // 同一 startedAt）不覆盖它，而是作为「同一轮补充要求」追加，让后续主模型
@@ -3438,6 +3462,8 @@ export class Runtime {
             providerKindOf: this.deps.providerKindOf,
             credential: this.deps.credential,
             apiKey: this.deps.providerApiKey?.(planner.providerId),
+            cliConfig: this.deps.providerCli,
+            cli: this.deps.cliAgent,
           })({
             systemPrompt: PLANNER_SYSTEM_PROMPT,
             prompt: auxPrompt,
@@ -3567,6 +3593,8 @@ export class Runtime {
             providerKindOf: this.deps.providerKindOf,
             credential: this.deps.credential,
             apiKey: this.deps.providerApiKey?.(planner.providerId),
+            cliConfig: this.deps.providerCli,
+            cli: this.deps.cliAgent,
           })({
             systemPrompt: REVIEW_SYSTEM_PROMPT,
             prompt: auxPrompt,
@@ -4813,6 +4841,8 @@ export class Runtime {
                 providerKindOf: this.deps.providerKindOf,
                 credential: this.deps.credential,
                 apiKey: this.deps.providerApiKey?.(planner.providerId),
+                cliConfig: this.deps.providerCli,
+                cli: this.deps.cliAgent,
               })({ systemPrompt: input.systemPrompt, prompt: input.prompt, signal: input.signal });
             },
             (output) => output.usage,
@@ -5831,6 +5861,190 @@ export class Runtime {
         if (result.usage && !flushed) {
           // 这一轮以工具调用收尾、没有正文可挂用量：单独把用量补到最近一条
           // 助手正文上，别让顶栏/统计漏算。
+          apply({ type: "system", subtype: "cursor_usage", usage: cursorRawUsage(result.usage) });
+        }
+        const resultMessage: SdkMessage = {
+          type: "result",
+          subtype: result.error ? "error" : "success",
+          ...(result.error ? { is_error: true, errors: [result.error] } : {}),
+          uuid: randomUUID(),
+          timestamp: stamp(),
+          parent_tool_use_id: null,
+        };
+        const applied = this.store.apply(id, resultMessage, runModel, execution);
+        const finished = applied && resultMessage.type === "result";
+        if (finished) this.maybeSummarizeTitle(id);
+        if (finished && queue.releaseNext() && this.store.get(id)) this.store.beginTurn(id);
+        this.releaseIdle();
+      }
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  /**
+   * 通用 CLI 执行模型的一轮：逐条消费队列消息，在会话自己的工作目录里跑
+   * 用户配置的 CLI agent，把正文流、工具调用和最终结果翻译成对话记录。
+   *
+   * 和 cursor 执行模型一样，CLI 自己维护工具上下文和文件状态，qubius 只把这一轮
+   * 的用户请求（含主模型计划、工作流说明）连同此前的对话正文交给它。SDK 专属
+   * 能力（确认面板、hooks 评审、文件检查点、consult_primary）不适用于 CLI 自己的
+   * 工具循环；项目权限只用于决定只读/跳过审批参数。
+   */
+  private async runCli(id: string, queue: PromptQueue, signal: AbortSignal): Promise<void> {
+    const session = this.store.require(id);
+    const execution = executionBinding(session, (providerId) => this.executorUsable(providerId));
+    const runModel = execution.model;
+    const config = this.deps.providerCli?.(execution.providerId);
+    if (!config) {
+      throw new Error("CLI 接口缺少执行配置，请在设置页填写可执行文件和参数");
+    }
+    const permission = this.deps.permission(session.projectId);
+    const abort = new AbortController();
+    const onAbort = () => abort.abort();
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+    const stamp = (): string => new Date().toISOString();
+    const apply = (message: SdkMessage): void => {
+      if (this.store.get(id)) this.store.apply(id, message, runModel, execution);
+    };
+    try {
+      for await (const message of queue.messages()) {
+        if (signal.aborted || this.releasing.has(id)) break;
+        const current = this.store.get(id);
+        if (!current) break;
+        if (!current.turnActive) this.store.beginTurn(id);
+        const uuid = message.uuid;
+        if (uuid) {
+          apply({
+            type: "user",
+            uuid,
+            parent_tool_use_id: null,
+            message: { role: "user", content: [{ type: "text", text: "" }] },
+          });
+        }
+        const latest = this.store.get(id);
+        if (!latest) break;
+        const transcriptId = uuid
+          ? latest.messages.find((item) => item.role === "user" && item.sdkUuid === uuid)?.id
+          : undefined;
+        const body = cursorPromptText(message.message.content).trim();
+        const context = plannerContext(
+          latest.messages.filter((item) => item.kind !== "plan"),
+          transcriptId,
+        );
+        const prompt = context ? `${context}\n\n---\n\n${body}` : body;
+
+        let pendingText = "";
+        let streamedText = "";
+        let sawText = false;
+        const flushText = (usage?: TokenUsage): boolean => {
+          const text = pendingText.trim();
+          pendingText = "";
+          if (!text) return false;
+          apply({
+            type: "assistant",
+            uuid: randomUUID(),
+            timestamp: stamp(),
+            parent_tool_use_id: null,
+            message: {
+              role: "assistant",
+              content: [{ type: "text", text }],
+              ...(usage ? { usage: cursorRawUsage(usage) } : {}),
+            },
+          });
+          return true;
+        };
+        const onEvent = (event: CliAgentEvent): void => {
+          if (event.kind === "text") {
+            if (!event.text) return;
+            sawText = true;
+            pendingText += event.text;
+            streamedText += event.text;
+            apply({
+              type: "stream_event",
+              parent_tool_use_id: null,
+              event: { type: "content_block_delta", delta: { type: "text_delta", text: event.text } },
+            });
+            return;
+          }
+          if (event.kind === "thinking") {
+            if (!event.text) return;
+            apply({
+              type: "stream_event",
+              parent_tool_use_id: null,
+              event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: event.text } },
+            });
+            return;
+          }
+          if (event.kind === "thinking-done") {
+            apply({ type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_stop" } });
+            return;
+          }
+          if (event.kind === "tool-start") {
+            flushText();
+            apply({
+              type: "assistant",
+              uuid: randomUUID(),
+              timestamp: stamp(),
+              parent_tool_use_id: null,
+              message: {
+                role: "assistant",
+                content: [{ type: "tool_use", id: event.id, name: event.name, input: event.input ?? {} }],
+              },
+            });
+            return;
+          }
+          apply({
+            type: "user",
+            timestamp: stamp(),
+            parent_tool_use_id: null,
+            message: {
+              role: "user",
+              content: [{
+                type: "tool_result",
+                tool_use_id: event.id,
+                content: event.output,
+                ...(event.ok ? {} : { is_error: true }),
+              }],
+            },
+          });
+        };
+
+        let result: CliTurnResult;
+        try {
+          result = await runCliAgentTurn(this.deps.cliAgent ?? {}, {
+            config,
+            cwd: latest.cwd,
+            model: runModel,
+            prompt,
+            plan: permission === "plan",
+            force: permission === "bypassPermissions" || permission === "auto",
+            signal: abort.signal,
+            onEvent,
+          });
+        } catch (error) {
+          flushText();
+          throw error;
+        }
+        if (result.aborted || abort.signal.aborted) {
+          flushText();
+          throw new Error("已停止");
+        }
+        const complete = result.text.trim();
+        const streamed = streamedText.trim();
+        if (!sawText) {
+          if (complete) pendingText = result.text;
+        } else if (
+          complete
+          && streamed
+          && complete.length > streamed.length
+          && complete.startsWith(streamed)
+        ) {
+          pendingText += complete.slice(streamed.length);
+        }
+        const flushed = flushText(result.usage);
+        if (result.usage && !flushed) {
           apply({ type: "system", subtype: "cursor_usage", usage: cursorRawUsage(result.usage) });
         }
         const resultMessage: SdkMessage = {

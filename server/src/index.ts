@@ -310,6 +310,8 @@ const providerKindOf = (providerId: string): ProviderKind => {
 };
 const providerExists = (providerId: string): boolean => findProvider(settings.current, providerId) !== undefined;
 const providerApiKey = (providerId: string): string | undefined => findProvider(settings.current, providerId)?.apiKey;
+/** 通用 CLI 接口的执行配置；其它类型没有。 */
+const providerCli = (providerId: string) => findProvider(settings.current, providerId)?.cli;
 const runtime = new Runtime(store, {
   maxConcurrent: settings.current.maxConcurrent,
   approvalTimeoutMinutes: settings.current.approvalTimeoutMinutes,
@@ -329,6 +331,7 @@ const runtime = new Runtime(store, {
       credential,
       providerKindOf,
       cursorApiKey: providerApiKey,
+      cliConfig: providerCli,
     }),
   }),
   // 多模型讨论的每次发言都是一次独立模型调用；假运行使用运行时内置的假实现。
@@ -342,6 +345,7 @@ const runtime = new Runtime(store, {
   providerKindOf,
   providerExists,
   providerApiKey,
+  providerCli,
   secrets: () => settings.current.providers.map((provider) => provider.apiKey),
   skills: {
     filter: (projectId) => enabledSkillFilter({

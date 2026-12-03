@@ -27,9 +27,12 @@ import {
   startCursorLogin,
   testAnalyticsPostgres,
   type AgyLoginResult,
+  type CliOutputFormat,
+  type CliPreset,
   type Effort,
   type Limits,
   type PostgresTestResultView,
+  type ProviderCliConfig,
   type ProviderDraft,
   type ProviderKind,
   type RoleBinding,
@@ -105,6 +108,21 @@ type ProviderWithPricing = Settings["providers"][number] & { pricing?: ProviderP
 type SettingsWithPricing = Omit<Settings, "providers"> & { providers: ProviderWithPricing[] };
 type ProviderDraftWithPricing = ProviderDraft & { pricing?: ProviderPricing };
 
+interface EditableCliEnvVar {
+  key: string;
+  value: string;
+}
+
+interface EditableCliConfig {
+  preset: CliPreset;
+  command: string;
+  /** 参数模板：每行一个参数，支持 {model}、{prompt}、{cwd}。 */
+  argsText: string;
+  cwd: string;
+  env: EditableCliEnvVar[];
+  outputFormat: CliOutputFormat;
+}
+
 interface EditableProvider {
   key: string;
   id?: string;
@@ -119,6 +137,62 @@ interface EditableProvider {
   /** 和 models 一一对应的本地 id：删除中间模型时保持输入框身份，避免焦点错位。 */
   modelKeys: string[];
   pricing: EditablePricing;
+  cli: EditableCliConfig;
+}
+
+/** Codex 预设的默认参数；和 server/src/cli-agent.ts 保持一致。 */
+const CODEX_ARGS_TEXT = [
+  "exec",
+  "--json",
+  "--skip-git-repo-check",
+  "--model",
+  "{model}",
+  "{prompt}",
+].join("\n");
+
+function defaultCliConfig(preset: CliPreset = "codex"): EditableCliConfig {
+  return {
+    preset,
+    command: preset === "codex" ? "codex" : "",
+    argsText: preset === "codex" ? CODEX_ARGS_TEXT : "{prompt}",
+    cwd: "",
+    env: [],
+    outputFormat: preset === "codex" ? "jsonl" : "text",
+  };
+}
+
+function cliFromSaved(cli: ProviderCliConfig | undefined): EditableCliConfig {
+  if (!cli) return defaultCliConfig("codex");
+  return {
+    preset: cli.preset,
+    command: cli.command,
+    argsText: cli.args.join("\n"),
+    cwd: cli.cwd ?? "",
+    env: Object.entries(cli.env ?? {}).map(([key, value]) => ({ key, value })),
+    outputFormat: cli.outputFormat,
+  };
+}
+
+function cliToDraft(cli: EditableCliConfig): ProviderCliConfig {
+  const env: Record<string, string> = {};
+  for (const row of cli.env) {
+    const key = row.key.trim();
+    if (key) env[key] = row.value;
+  }
+  const cwd = cli.cwd.trim();
+  return {
+    command: cli.command.trim(),
+    args: cli.argsText.split("\n").map((line) => line.trim()).filter(Boolean),
+    ...(cwd ? { cwd } : {}),
+    ...(Object.keys(env).length > 0 ? { env } : {}),
+    outputFormat: cli.outputFormat,
+    preset: cli.preset,
+  };
+}
+
+/** 变量名像密钥时在设置页掩码显示；只影响展示，不改变保存的值。 */
+function isSecretEnvName(name: string): boolean {
+  return /key|token|secret|password|passwd|credential|auth/i.test(name);
 }
 
 /** 切换类型时只替换仍是当前类型默认值的地址，用户自己填过的保持不动。 */
@@ -127,6 +201,7 @@ const DEFAULT_BASE_URL: Record<ProviderKind, string> = {
   gemini: "https://generativelanguage.googleapis.com",
   agy: "",
   cursor: "",
+  cli: "",
 };
 
 function emptyPricing(): EditablePricing {
@@ -169,6 +244,7 @@ function blankProvider(): EditableProvider {
     models: [""],
     modelKeys: [localId("model")],
     pricing: emptyPricing(),
+    cli: defaultCliConfig("codex"),
   };
 }
 
@@ -196,6 +272,7 @@ function fromSettings(data: SettingsWithPricing): EditableProvider[] {
       models,
       modelKeys: models.map(() => localId("model")),
       pricing: pricingToDraft(provider.pricing),
+      cli: cliFromSaved(provider.cli),
     };
   });
 }
@@ -253,6 +330,8 @@ function roleProviderOptions(
 ): RoleProviderOption[] {
   const options: RoleProviderOption[] = providers
     .filter((provider): provider is EditableProvider & { id: string } => Boolean(provider.id))
+    // 通用 CLI agent 暂不接角色团队；执行角色还不接纯文本接口（agy）。
+    .filter((provider) => provider.kind !== "cli")
     .filter((provider) => role !== "executor" || !isTextOnlyProviderKind(provider.kind))
     .map((provider) => ({
       id: provider.id,
@@ -301,7 +380,7 @@ function roleRowsFromTeam(
   providers: EditableProvider[],
   defaultEffort: Effort,
 ): RoleBinding[] {
-  const first = providers.find((provider) => Boolean(provider.id));
+  const first = providers.find((provider) => Boolean(provider.id) && provider.kind !== "cli");
   const placeholder: RoleBinding = {
     providerId: first?.id ?? "",
     providerName: first?.name.trim() ?? "",
@@ -321,6 +400,9 @@ function validateRoleTeam(team: RoleTeam, providers: EditableProvider[]): string
     const provider = providers.find((item) => item.id === binding.providerId);
     if (!provider) {
       return `${field.label}的接口为空或已不存在，请重新选择。`;
+    }
+    if (provider.kind === "cli") {
+      return `${field.label}暂不支持通用 CLI agent 接口，请换成其它接口。`;
     }
     const models = provider.models.map((item) => item.trim()).filter(Boolean);
     const model = binding.model.trim();
@@ -469,6 +551,8 @@ export function SettingsPage() {
   const [balanceResults, setBalanceResults] = useState<Record<string, ProviderBalanceResult>>({});
   /** 每套配置的 API key 是否显示明文；默认隐藏，眼睛按钮切换。 */
   const [revealedKeys, setRevealedKeys] = useState<Record<string, boolean>>({});
+  /** CLI 接口里变量名像密钥的环境变量是否显示明文；键是 `${provider.key}:${index}`。 */
+  const [revealedEnv, setRevealedEnv] = useState<Record<string, boolean>>({});
   /** prl-role 默认团队：四行编辑值常驻（未设置时是占位值）。 */
   const [roleRows, setRoleRows] = useState<RoleBinding[]>([]);
   /** 真正会写进保存请求的默认团队；null 表示清除，弹窗退回会话当前模型。 */
@@ -786,14 +870,16 @@ export function SettingsPage() {
     // 浏览器无法聚焦隐藏控件，只会静默中止提交。这里显式校验并展开卡片。
     const invalidIndex = providers.findIndex(
       (provider) => !provider.name.trim()
-        || (!isLocalCliProviderKind(provider.kind) && !provider.baseUrl.trim()),
+        || (!isLocalCliProviderKind(provider.kind) && !provider.baseUrl.trim())
+        || (provider.kind === "cli" && !provider.cli.command.trim()),
     );
     if (invalidIndex !== -1) {
       const provider = providers[invalidIndex];
       if (!provider) return;
       const nameMissing = !provider.name.trim();
-      const field = nameMissing ? "name" : "baseUrl";
-      const fieldLabel = nameMissing ? "名称" : "地址";
+      const cliCommandMissing = provider.kind === "cli" && !provider.cli.command.trim();
+      const field = nameMissing ? "name" : cliCommandMissing ? "cliCommand" : "baseUrl";
+      const fieldLabel = nameMissing ? "名称" : cliCommandMissing ? "可执行文件" : "地址";
       setError(`配置 ${invalidIndex + 1} 的${fieldLabel}不能为空，请填写后再保存。`);
       // 先切回模型配置标签页，再展开并聚焦出错的输入框。
       setTab("models");
@@ -884,6 +970,7 @@ export function SettingsPage() {
         if (provider.kind === "cursor" && provider.clearApiKey && !provider.apiKey.trim()) {
           draft.clearApiKey = true;
         }
+        if (provider.kind === "cli") draft.cli = cliToDraft(provider.cli);
         const pricing = pricingFromDraft(provider.pricing);
         if (pricing) draft.pricing = pricing;
         return draft;
@@ -1221,7 +1308,7 @@ export function SettingsPage() {
               <span className="settings-provider-index">配置 {index + 1}</span>
               <span className="settings-provider-name">{provider.name.trim() || "未命名配置"}</span>
               <span className="settings-provider-key" data-on={hasKey}>
-                {provider.kind === "agy"
+                {provider.kind === "agy" || provider.kind === "cli"
                   ? "无需密钥"
                   : provider.kind === "cursor"
                     ? (hasKey ? "已配置密钥" : "可选密钥")
@@ -1249,13 +1336,18 @@ export function SettingsPage() {
                   const baseUrl = !current || current === DEFAULT_BASE_URL[provider.kind]
                     ? DEFAULT_BASE_URL[kind]
                     : provider.baseUrl;
-                  update(provider.key, { kind, baseUrl });
+                  // 第一次切到通用 CLI 时补一套 Codex 默认配置，省得从空表单填起。
+                  const cli = kind === "cli" && !provider.cli.command.trim()
+                    ? defaultCliConfig("codex")
+                    : provider.cli;
+                  update(provider.key, { kind, baseUrl, cli });
                 }}
               >
                 <option value="anthropic">Anthropic 兼容</option>
                 <option value="gemini">Gemini</option>
                 <option value="agy">Antigravity（agy）</option>
                 <option value="cursor">Cursor（cursor-agent）</option>
+                <option value="cli">通用 CLI Agent（Codex 等）</option>
               </select>
             </label>
             {!isLocalCliProviderKind(provider.kind) && (
@@ -1276,7 +1368,7 @@ export function SettingsPage() {
                 </p>
               </>
             )}
-            {provider.kind !== "agy" && (
+            {provider.kind !== "agy" && provider.kind !== "cli" && (
               <>
                 <div className="field">
                   <label htmlFor={`provider-key-${provider.key}`}>API key</label>
@@ -1362,6 +1454,166 @@ export function SettingsPage() {
                 )}
               </>
             )}
+            {provider.kind === "cli" && (
+              <div className="stack cli-config">
+                <label className="field">
+                  预设
+                  <select
+                    value={provider.cli.preset}
+                    onChange={(event) => {
+                      const preset = event.target.value as CliPreset;
+                      const next = defaultCliConfig(preset);
+                      const usingDefaultCommand = !provider.cli.command.trim() || provider.cli.command === "codex";
+                      const usingDefaultArgs = !provider.cli.argsText.trim()
+                        || provider.cli.argsText === CODEX_ARGS_TEXT
+                        || provider.cli.argsText === "{prompt}";
+                      update(provider.key, {
+                        cli: {
+                          ...provider.cli,
+                          preset,
+                          command: usingDefaultCommand ? next.command : provider.cli.command,
+                          argsText: usingDefaultArgs ? next.argsText : provider.cli.argsText,
+                          outputFormat: usingDefaultArgs ? next.outputFormat : provider.cli.outputFormat,
+                        },
+                      });
+                    }}
+                  >
+                    <option value="codex">Codex CLI（codex exec --json）</option>
+                    <option value="generic">通用（自定义参数模板）</option>
+                  </select>
+                </label>
+                <label className="field">
+                  可执行文件
+                  <input
+                    ref={(element) => { fieldRefs.current[`${provider.key}:cliCommand`] = element; }}
+                    value={provider.cli.command}
+                    placeholder="codex 或 /usr/local/bin/codex"
+                    spellCheck={false}
+                    onChange={(event) => update(provider.key, {
+                      cli: { ...provider.cli, command: event.target.value },
+                    })}
+                  />
+                </label>
+                <p className="muted">
+                  填命令名时在 PATH 里查找，也可以填绝对路径；找不到时运行会提示安装或修改路径。
+                </p>
+                <label className="field">
+                  参数模板
+                  <textarea
+                    value={provider.cli.argsText}
+                    rows={6}
+                    spellCheck={false}
+                    onChange={(event) => update(provider.key, {
+                      cli: { ...provider.cli, argsText: event.target.value },
+                    })}
+                  />
+                </label>
+                <p className="muted">
+                  每行一个参数，支持 <code>{"{model}"}</code>、<code>{"{prompt}"}</code>、<code>{"{cwd}"}</code>；
+                  没有 <code>{"{prompt}"}</code> 时提示词自动追加到末尾。Codex 预设会按授权级别补
+                  <code>--sandbox</code> / 跳过审批参数，用户模板里已有时不再重复添加。
+                </p>
+                <label className="field">
+                  工作目录（可选）
+                  <input
+                    value={provider.cli.cwd}
+                    placeholder="留空用会话工作区；相对路径按会话工作区解析"
+                    spellCheck={false}
+                    onChange={(event) => update(provider.key, {
+                      cli: { ...provider.cli, cwd: event.target.value },
+                    })}
+                  />
+                </label>
+                <div className="stack">
+                  <span className="muted">环境变量</span>
+                  {provider.cli.env.map((row, envIndex) => {
+                    const revealKey = `${provider.key}:${envIndex}`;
+                    const secret = isSecretEnvName(row.key);
+                    const revealed = Boolean(revealedEnv[revealKey]);
+                    const setRow = (patch: Partial<EditableCliEnvVar>) => {
+                      const env = provider.cli.env.map((item, index) => (
+                        index === envIndex ? { ...item, ...patch } : item
+                      ));
+                      update(provider.key, { cli: { ...provider.cli, env } });
+                    };
+                    return (
+                      <div className="model-row" key={revealKey}>
+                        <input
+                          value={row.key}
+                          aria-label={`环境变量名 ${envIndex + 1}`}
+                          placeholder="OPENAI_API_KEY"
+                          spellCheck={false}
+                          onChange={(event) => setRow({ key: event.target.value })}
+                        />
+                        <span className="secret-input">
+                          <input
+                            type={secret && !revealed ? "password" : "text"}
+                            value={row.value}
+                            aria-label={`环境变量值 ${envIndex + 1}`}
+                            placeholder="值"
+                            spellCheck={false}
+                            autoComplete="off"
+                            onChange={(event) => setRow({ value: event.target.value })}
+                          />
+                          {secret && (
+                            <button
+                              type="button"
+                              className="secret-toggle"
+                              aria-label={revealed ? "隐藏环境变量明文" : "显示环境变量明文"}
+                              title={revealed ? "隐藏环境变量明文" : "显示环境变量明文"}
+                              aria-pressed={revealed}
+                              onClick={() => setRevealedEnv((current) => ({
+                                ...current,
+                                [revealKey]: !current[revealKey],
+                              }))}
+                            >
+                              {revealed ? "隐藏" : "显示"}
+                            </button>
+                          )}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => update(provider.key, {
+                            cli: {
+                              ...provider.cli,
+                              env: provider.cli.env.filter((_, index) => index !== envIndex),
+                            },
+                          })}
+                        >
+                          移除
+                        </button>
+                      </div>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => update(provider.key, {
+                      cli: { ...provider.cli, env: [...provider.cli.env, { key: "", value: "" }] },
+                    })}
+                  >
+                    添加环境变量
+                  </button>
+                  <p className="muted">
+                    变量名含 KEY / TOKEN / SECRET / PASSWORD 等字样时默认掩码显示；
+                    点「显示」可查看明文。变量名留空的条目保存时丢弃。
+                  </p>
+                </div>
+                <label className="field">
+                  输出格式
+                  <select
+                    value={provider.cli.outputFormat}
+                    onChange={(event) => update(provider.key, {
+                      cli: { ...provider.cli, outputFormat: event.target.value as CliOutputFormat },
+                    })}
+                  >
+                    <option value="jsonl">JSONL（逐事件解析正文、工具和用量）</option>
+                    <option value="text">纯文本（stdout 原样作为回答）</option>
+                  </select>
+                </label>
+              </div>
+            )}
             <div className="stack">
               <span className="muted">模型</span>
               {provider.models.map((model, modelIndex) => (
@@ -1411,7 +1663,9 @@ export function SettingsPage() {
                     ? "先在本页顶部「本机 CLI 登录」Tab 里登录；模型 ID 以 agy 中可用的为准。agy 可作为普通对话的主模型（此时必须再选一个执行模型），也可用于 prl-role 只读角色和多模型讨论；它本身不能调用工具，不能作为执行模型。"
                     : provider.kind === "cursor"
                       ? "本机 cursor-agent 的模型 ID。可以在本页顶部「本机 CLI 登录」Tab 的「Cursor 登录」里登录，或填 Cursor API key（这里或服务环境变量 CURSOR_API_KEY）；cursor 可以像普通模型一样作为主模型或执行模型，在自己的会话工作区里读写文件、执行命令，也可用于 prl-role 只读角色和多模型讨论。"
-                      : "模型名会原样传给接口。"}
+                      : provider.kind === "cli"
+                        ? "CLI agent 接受的模型 ID，会替换参数模板里的 {model}。Codex 预设填 Codex 的模型名（例如 gpt-5-codex）；留空或模板里没有 {model} 时不追加 --model。CLI 可作为普通对话的主模型或执行模型；暂时不接多模型讨论和角色团队。"
+                        : "模型名会原样传给接口。"}
               </p>
             </div>
             <div className="stack">

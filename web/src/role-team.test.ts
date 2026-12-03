@@ -263,3 +263,31 @@ test("roleUnitStatusText：各阶段文案", () => {
   );
   assert.equal(roleUnitStatusText({ index: 1, title: "单元", phase: "stopped", round: 1 }), "已停止");
 });
+
+test("defaultRoleTeam：通用 CLI agent 暂不接角色团队，回退时整体跳过", () => {
+  const providers: Provider[] = [
+    {
+      ...provider("c1", "Codex", ["gpt-5-codex"]),
+      kind: "cli",
+      baseUrl: "",
+      hasApiKey: false,
+      cli: { preset: "codex", command: "codex", args: ["exec", "{prompt}"], outputFormat: "jsonl" },
+    },
+    provider("p1", "接口一", ["m1"]),
+  ];
+  // 服务端保存的团队引用了 CLI 接口时不能直接沿用，要回退到可用接口。
+  const saved = team({
+    orchestrator: binding("c1", "Codex", "gpt-5-codex"),
+    executor: binding("c1", "Codex", "gpt-5-codex"),
+    subReviewer: binding("c1", "Codex", "gpt-5-codex"),
+    integrationReviewer: binding("c1", "Codex", "gpt-5-codex"),
+  });
+  const result = defaultRoleTeam(saved, providers, {
+    providerId: "c1",
+    model: "gpt-5-codex",
+    effort: "high",
+  });
+  for (const field of ROLE_FIELDS) {
+    assert.equal(result[field.key].providerId, "p1");
+  }
+});

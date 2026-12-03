@@ -8,12 +8,13 @@ export type Effort = (typeof EFFORTS)[number];
 /**
  * 接口配置的协议类型：anthropic 是兼容 Anthropic Messages 的地址，
  * gemini 走服务内置的 Gemini 适配层，agy 走本机 Antigravity CLI 的无头模式，
- * cursor 走本机 Cursor CLI 的无头模式。agy 只能做纯文本调用（prl-role
- * 只读角色、多模型讨论、普通对话主模型规划）；cursor 既能在这些只读场景做
- * 纯文本调用，也能作为普通模型在会话工作区里以 agent 模式读写文件和执行命令。
- * 老设置文件没有这个字段，按 anthropic 处理。
+ * cursor 走本机 Cursor CLI 的无头模式，cli 走用户配置的任意本机 CLI agent
+ * （内置 Codex 预设）。agy 只能做纯文本调用（prl-role 只读角色、多模型讨论、
+ * 普通对话主模型规划）；cursor / cli 既能在这些只读场景做纯文本调用，也能作为
+ * 普通模型在会话工作区里以 agent 模式读写文件和执行命令。老设置文件没有这个
+ * 字段，按 anthropic 处理。
  */
-export const PROVIDER_KINDS = ["anthropic", "gemini", "agy", "cursor"] as const;
+export const PROVIDER_KINDS = ["anthropic", "gemini", "agy", "cursor", "cli"] as const;
 
 export type ProviderKind = (typeof PROVIDER_KINDS)[number];
 
@@ -27,11 +28,51 @@ export function isTextOnlyProviderKind(kind: ProviderKind | undefined): boolean 
 }
 
 /**
- * 走本机 CLI、不需要地址（可选 API key）的接口类型（agy / cursor）。
+ * 走本机 CLI、不需要地址（可选 API key）的接口类型（agy / cursor / cli）。
  * 用于设置页的地址/密钥校验，和执行能力无关。
  */
 export function isLocalCliProviderKind(kind: ProviderKind | undefined): boolean {
-  return kind === "agy" || kind === "cursor";
+  return kind === "agy" || kind === "cursor" || kind === "cli";
+}
+
+/**
+ * 自己维护工具循环的本机 CLI 接口（cursor / cli）。这类接口没有 Claude Agent
+ * SDK 的 MCP 工具、咨询通道和 SDK transcript，运行时需要走单独的 run 分支。
+ */
+export function isAgentCliProviderKind(kind: ProviderKind | undefined): boolean {
+  return kind === "cursor" || kind === "cli";
+}
+
+/** 通用 CLI agent 的输出格式。 */
+export const CLI_OUTPUT_FORMATS = ["jsonl", "text"] as const;
+export type CliOutputFormat = (typeof CLI_OUTPUT_FORMATS)[number];
+
+export function isCliOutputFormat(value: unknown): value is CliOutputFormat {
+  return typeof value === "string" && (CLI_OUTPUT_FORMATS as readonly string[]).includes(value);
+}
+
+/** 内置预设：codex 会补齐 Codex CLI 的 exec --json 参数和沙箱开关。 */
+export const CLI_PRESETS = ["codex", "generic"] as const;
+export type CliPreset = (typeof CLI_PRESETS)[number];
+
+export function isCliPreset(value: unknown): value is CliPreset {
+  return typeof value === "string" && (CLI_PRESETS as readonly string[]).includes(value);
+}
+
+/**
+ * 通用 CLI agent 配置。参数模板支持 {model}、{prompt}、{cwd} 占位符；
+ * 没有 {prompt} 时把提示词追加到参数末尾。
+ */
+export interface ProviderCliConfig {
+  /** 可执行文件：绝对路径，或 PATH 里的命令名。 */
+  command: string;
+  args: string[];
+  /** 可选工作目录：绝对路径，或相对会话工作区的路径；缺省用会话工作区。 */
+  cwd?: string;
+  /** 追加到子进程环境里的变量（例如 OPENAI_API_KEY）。 */
+  env?: Record<string, string>;
+  outputFormat: CliOutputFormat;
+  preset: CliPreset;
 }
 
 /** setup：多模型讨论已经创建，正在等用户配置参与模型。 */
@@ -747,6 +788,8 @@ export interface PublicProvider {
   apiKey: string;
   hasApiKey: boolean;
   models: string[];
+  /** 仅 cli：可执行文件、参数模板、工作目录、环境变量和输出格式。 */
+  cli?: ProviderCliConfig;
 }
 
 export interface PublicSettings {
