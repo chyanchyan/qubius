@@ -174,9 +174,14 @@ export function isWatchInBoard(watch: BatchWatch): boolean {
     || (watch.status === "failed" && !watch.reviewSessionId);
 }
 
-/** 只有还没开始审核整合（脚本监听中或暂停）的任务才能增减被监听的会话。 */
-export function watchCanEditTargets(watch: BatchWatch): boolean {
-  return watch.status === "waiting" || watch.status === "paused";
+/**
+ * 只有还没开始审核整合的任务才能修改设置（监听会话、审核模型、收尾动作等）：
+ * 脚本监听中、暂停，以及启动整合审核就失败（还没有审核会话）的任务。
+ */
+export function watchCanEditSettings(watch: BatchWatch): boolean {
+  return watch.status === "waiting"
+    || watch.status === "paused"
+    || (watch.status === "failed" && !watch.reviewSessionId);
 }
 
 /** 列表行标题：优先用来源会话的当前标题，方便和普通会话条目放在一起识别。 */

@@ -1,21 +1,21 @@
 import { memo, useState } from "react";
-import { PHASE_LABEL, type Session } from "../api";
+import { PHASE_LABEL, type Provider, type Session } from "../api";
 import {
   cancelBatchWatch,
   resumeBatchWatch,
-  updateBatchWatchTargets,
+  updateBatchWatch,
   type BatchWatch,
 } from "../api-batch-watch";
 import {
   WATCH_STATUS_LABEL,
   summarizeActions,
-  watchCanEditTargets,
+  watchCanEditSettings,
   watchReadyCount,
   watchTitle,
 } from "../batch-watch";
 import { effortLabel } from "../format";
 import { Notice } from "../ui";
-import { WatchTargetsEditor } from "./WatchTargetsEditor";
+import { WatchEditor } from "./WatchEditor";
 import "./WatchBoardRow.css";
 
 type ActionKey = "" | "resume" | "skip" | "cancel";
@@ -31,6 +31,7 @@ export const WatchBoardRow = memo(function WatchBoardRow({
   projectId,
   watch,
   sessions,
+  providers,
   onChanged,
   onOpenPanel,
   go,
@@ -38,6 +39,7 @@ export const WatchBoardRow = memo(function WatchBoardRow({
   projectId: string;
   watch: BatchWatch;
   sessions: readonly Session[];
+  providers: readonly Provider[];
   onChanged: () => Promise<void> | void;
   onOpenPanel?: () => void;
   go: (to: string) => void;
@@ -55,7 +57,7 @@ export const WatchBoardRow = memo(function WatchBoardRow({
   const canResume = paused || failed;
   const hasBlockers = (watch.pausedSessionIds?.length ?? 0) > 0;
   const canCancel = watch.status === "waiting" || watch.status === "paused";
-  const canEdit = watchCanEditTargets(watch);
+  const canEdit = watchCanEditSettings(watch);
 
   async function run(key: Exclude<ActionKey, "">, action: () => Promise<unknown>): Promise<void> {
     if (busy) return;
@@ -143,13 +145,13 @@ export const WatchBoardRow = memo(function WatchBoardRow({
           {error && <Notice tone="error" onDismiss={() => setError("")}>{error}</Notice>}
 
           {editing ? (
-            <WatchTargetsEditor
+            <WatchEditor
               sessions={sessions}
-              targets={watch.targetViews}
-              initialSessionIds={watch.targetViews.map((target) => target.sessionId)}
+              watch={watch}
+              providers={providers}
               busy={Boolean(busy)}
-              onSave={async (sessionIds) => {
-                await updateBatchWatchTargets(projectId, watch.id, sessionIds);
+              onSave={async (input) => {
+                await updateBatchWatch(projectId, watch.id, input);
                 await onChanged();
                 /* 和创建后收起整合面板一致：保存成功即折叠整层详情，
                    编辑表单随详情一起消失，列表回到紧凑状态。 */
@@ -174,7 +176,7 @@ export const WatchBoardRow = memo(function WatchBoardRow({
               )}
               {canEdit && (
                 <button type="button" className="btn" disabled={Boolean(busy)} onClick={() => setEditing(true)}>
-                  编辑监听会话
+                  编辑监听设置
                 </button>
               )}
               {canResume && (

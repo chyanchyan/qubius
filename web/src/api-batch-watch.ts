@@ -63,6 +63,16 @@ export interface CreateBatchWatchInput {
   extraPrompt?: string;
 }
 
+/** 修改监听设置：未提供的字段保持原值，extraPrompt 传 null 表示清空。 */
+export interface UpdateBatchWatchInput {
+  sessionIds?: string[];
+  providerId?: string;
+  model?: string;
+  effort?: Effort;
+  actions?: BatchWatchActions;
+  extraPrompt?: string | null;
+}
+
 export function getBatchWatches(
   projectId: string,
   signal?: AbortSignal,
@@ -82,16 +92,16 @@ export function createBatchWatch(
   );
 }
 
-/** 修改等待/暂停中的监听任务被监听的会话集合。 */
-export function updateBatchWatchTargets(
+/** 修改尚未开始审核整合的监听任务设置（监听会话、审核模型、收尾动作等）。 */
+export function updateBatchWatch(
   projectId: string,
   watchId: string,
-  sessionIds: readonly string[],
+  body: UpdateBatchWatchInput,
   signal?: AbortSignal,
 ): Promise<{ watch: BatchWatch }> {
   return request<{ watch: BatchWatch }>(
     `/api/projects/${projectId}/batch-watches/${watchId}`,
-    { method: "PATCH", body: JSON.stringify({ sessionIds }) },
+    { method: "PATCH", body: JSON.stringify(body) },
     signal,
   );
 }

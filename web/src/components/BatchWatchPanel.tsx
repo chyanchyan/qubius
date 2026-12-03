@@ -5,7 +5,7 @@ import {
   createBatchWatch,
   deleteBatchWatch,
   resumeBatchWatch,
-  updateBatchWatchTargets,
+  updateBatchWatch,
   type BatchMergeMode,
   type BatchWatch,
   type BatchWatchActions,
@@ -18,14 +18,14 @@ import {
   paginateWatches,
   summarizeActions,
   toggleWatchAction,
-  watchCanEditTargets,
+  watchCanEditSettings,
   watchExcludedSessionIds,
   watchTitle,
 } from "../batch-watch";
 import { effortLabel, effortOptionLabel, formatMessageFullTime, formatRelativeTime } from "../format";
 import { Notice, useDialogs } from "../ui";
 import { useNow } from "../useNow";
-import { WatchTargetsEditor } from "./WatchTargetsEditor";
+import { WatchEditor } from "./WatchEditor";
 import "./BatchWatchPanel.css";
 
 const NOW_REFRESH_MS = 30_000;
@@ -429,12 +429,13 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
                         </p>
 
                         {editingId === watch.id ? (
-                          <WatchTargetsEditor
+                          <WatchEditor
                             sessions={sessions}
-                            targets={watch.targetViews}
+                            watch={watch}
+                            providers={providers}
                             busy={busyAnywhere}
-                            onSave={async (sessionIds) => {
-                              await updateBatchWatchTargets(projectId, watch.id, sessionIds);
+                            onSave={async (input) => {
+                              await updateBatchWatch(projectId, watch.id, input);
                               setEditingId("");
                               await onRefresh();
                             }}
@@ -495,14 +496,14 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
 
                         {editingId !== watch.id && (
                           <div className="actions">
-                            {watchCanEditTargets(watch) && (
+                            {watchCanEditSettings(watch) && (
                               <button
                                 type="button"
                                 className="btn"
                                 disabled={busyAnywhere}
                                 onClick={() => setEditingId(watch.id)}
                               >
-                                编辑监听会话
+                                编辑监听设置
                               </button>
                             )}
                             {watch.reviewSessionId && (

@@ -3048,6 +3048,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
                 projectId={projectId}
                 watch={entry.watch}
                 sessions={sessions}
+                providers={settings?.providers?.filter((item) => !isTextOnlyProviderKind(item.kind)) ?? []}
                 onChanged={refreshWatches}
                 onOpenPanel={() => setShowBatchWatch(true)}
                 go={go}

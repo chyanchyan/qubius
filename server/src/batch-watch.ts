@@ -128,6 +128,19 @@ export interface CreateBatchWatchInput {
   extraPrompt?: string;
 }
 
+/** 修改监听任务设置的增量字段：未提供的字段保持原值。 */
+export interface UpdateBatchWatchInput {
+  /** 不传表示保持当前监听会话集合不变。 */
+  sessionIds?: string[];
+  providerId?: string;
+  providerName?: string;
+  model?: string;
+  effort?: Effort;
+  actions?: BatchWatchActions;
+  /** 传 null 或空串清空额外要求，不传表示保持当前值。 */
+  extraPrompt?: string | null;
+}
+
 export interface CollectedTargetSnapshot {
   sessionId: string;
   title: string;
@@ -996,18 +1009,63 @@ export class BatchWatchManager {
   }
 
   /**
-   * 修改等待中或已暂停任务的监听会话集合：
-   * - 已有的目标保留原始 title/branch/skipped 快照；
-   * - 新加入的目标按当前 Store 中的会话补全快照；
+   * 修改尚未开始审核整合的监听任务的设置：
+   * - 监听会话：已有的目标保留原始 title/branch/skipped 快照，新加入的按当前 Store 补全；
+   * - 审核接口 / 模型 / effort、收尾动作与额外说明：未提供的字段保持原值；
    * - 更新后回到 waiting 并立即重新求值（可能重新进入 waiting/paused/reviewing）。
    */
-  async updateTargets(watchId: string, sessionIds: string[]): Promise<BatchWatchView> {
+  async update(watchId: string, input: UpdateBatchWatchInput): Promise<BatchWatchView> {
     const watch = this.deps.watchStore.get(watchId);
     if (!watch) throw new BatchWatchError(404, "找不到批量监听任务");
-    if (watch.status !== "waiting" && watch.status !== "paused") {
-      throw new BatchWatchError(409, "只有等待中或已暂停的监听任务才能修改监听会话");
+    // 已经启动过审核整合会话的任务不再接受修改：改动不会影响已发出的 prompt。
+    const editable = watch.status === "waiting"
+      || watch.status === "paused"
+      || (watch.status === "failed" && !watch.reviewSessionId);
+    if (!editable) {
+      throw new BatchWatchError(409, "只有等待中、已暂停或启动失败的监听任务才能修改设置");
     }
 
+    const targets = input.sessionIds === undefined
+      ? watch.targets
+      : this.resolveTargets(watch, input.sessionIds);
+
+    let extraPrompt = watch.extraPrompt;
+    if (input.extraPrompt !== undefined) {
+      const trimmed = input.extraPrompt === null ? "" : input.extraPrompt.trim();
+      if (trimmed.length > MAX_EXTRA_PROMPT) {
+        throw new BatchWatchError(400, `额外要求不能超过 ${MAX_EXTRA_PROMPT} 字`);
+      }
+      extraPrompt = trimmed || undefined;
+    }
+
+    this.deps.watchStore.update(watchId, (current) => ({
+      ...current,
+      targets,
+      ...(input.providerId !== undefined ? { providerId: input.providerId } : {}),
+      ...(input.providerName !== undefined ? { providerName: input.providerName } : {}),
+      ...(input.model !== undefined ? { model: input.model } : {}),
+      ...(input.effort !== undefined ? { effort: input.effort } : {}),
+      ...(input.actions !== undefined ? { actions: input.actions } : {}),
+      extraPrompt,
+      status: "waiting",
+      pauseReason: undefined,
+      pausedSessionIds: undefined,
+      lastError: undefined,
+      finishedAt: undefined,
+    }));
+
+    const evaluated = await this.evaluate(watchId);
+    if (!evaluated) throw new BatchWatchError(404, "找不到批量监听任务");
+    return evaluated;
+  }
+
+  /** 只修改监听会话集合（兼容旧调用方）。 */
+  async updateTargets(watchId: string, sessionIds: string[]): Promise<BatchWatchView> {
+    return this.update(watchId, { sessionIds });
+  }
+
+  /** 校验并归一化监听会话集合，已存在于该任务的目标保留原始快照。 */
+  private resolveTargets(watch: BatchWatchRecord, sessionIds: string[]): BatchWatchTarget[] {
     const uniqueIds = [...new Set(sessionIds.map((id) => id.trim()).filter(Boolean))];
     if (uniqueIds.length === 0) throw new BatchWatchError(400, "至少选择一个要监听的会话");
     if (uniqueIds.length > MAX_WATCH_SESSIONS) {
@@ -1018,7 +1076,8 @@ export class BatchWatchManager {
     if (!project) throw new BatchWatchError(404, "找不到项目");
 
     const existing = new Map(watch.targets.map((target) => [target.sessionId, target]));
-    const targets: BatchWatchTarget[] = uniqueIds.map((sessionId) => {
+
+    return uniqueIds.map((sessionId) => {
       // 已在任务里的目标保留原快照：来源会话即使已被归档/删除，
       // 也允许继续保留（或由用户在编辑器里取消勾选移除）。
       const previous = existing.get(sessionId);
@@ -1033,20 +1092,6 @@ export class BatchWatchManager {
         ...(session.branch ? { branch: session.branch } : {}),
       };
     });
-
-    this.deps.watchStore.update(watchId, (current) => ({
-      ...current,
-      targets,
-      status: "waiting",
-      pauseReason: undefined,
-      pausedSessionIds: undefined,
-      lastError: undefined,
-      finishedAt: undefined,
-    }));
-
-    const evaluated = await this.evaluate(watchId);
-    if (!evaluated) throw new BatchWatchError(404, "找不到批量监听任务");
-    return evaluated;
   }
 
   cancel(watchId: string): BatchWatchView {
@@ -1150,11 +1195,69 @@ export async function handleBatchWatchRoutes(ctx: FeatureContext): Promise<Featu
 
     if (!action && ctx.method === "PATCH") {
       const body = asRecord(await ctx.readJson(ctx.req));
-      const rawIds = body.sessionIds;
-      if (!Array.isArray(rawIds) || !rawIds.every((id) => typeof id === "string")) {
-        throw new BatchWatchError(400, "sessionIds 必须是字符串数组");
+      const patch: UpdateBatchWatchInput = {};
+
+      if (body.sessionIds !== undefined) {
+        const rawIds = body.sessionIds;
+        if (!Array.isArray(rawIds) || !rawIds.every((id) => typeof id === "string")) {
+          throw new BatchWatchError(400, "sessionIds 必须是字符串数组");
+        }
+        patch.sessionIds = rawIds;
       }
-      const watch = await manager.updateTargets(watchId, rawIds);
+
+      // 审核接口 / 模型：任何一项变化都按当前接口配置重新校验并补齐 providerName。
+      if (body.providerId !== undefined || body.model !== undefined) {
+        let providerId = existing.providerId;
+        if (body.providerId !== undefined) {
+          if (typeof body.providerId !== "string" || !body.providerId.trim()) {
+            throw new BatchWatchError(400, "providerId 必须是非空字符串");
+          }
+          providerId = body.providerId.trim();
+        }
+        const provider = findProvider(ctx.settings.current, providerId);
+        if (!provider) throw new BatchWatchError(400, "这套接口配置已不存在，请重新选择");
+        // 监听的整合审核会新建普通对话；纯文本接口不能作为这里的审核模型。
+        if (isTextOnlyProviderKind(providerKind(provider))) {
+          throw new BatchWatchError(400, "监听的整合审核需要能调用工具的接口；agy 等纯文本接口不能作为审核模型");
+        }
+        let model = existing.model;
+        if (body.model !== undefined) {
+          if (typeof body.model !== "string" || !body.model.trim()) {
+            throw new BatchWatchError(400, "model 必须是非空字符串");
+          }
+          model = body.model.trim();
+        }
+        if (!provider.models.includes(model)) {
+          throw new BatchWatchError(400, "审核模型不在这套配置里");
+        }
+        patch.providerId = provider.id;
+        patch.providerName = provider.name;
+        patch.model = model;
+      }
+
+      if (body.effort !== undefined) {
+        if (!isEffort(body.effort)) {
+          throw new BatchWatchError(400, "effort 必须是 low、medium、high、xhigh 或 max");
+        }
+        patch.effort = body.effort;
+      }
+
+      if (body.actions !== undefined) {
+        patch.actions = normalizeBatchActions(body.actions);
+      }
+
+      if (body.extraPrompt !== undefined) {
+        if (body.extraPrompt !== null && typeof body.extraPrompt !== "string") {
+          throw new BatchWatchError(400, "extraPrompt 必须是字符串或 null");
+        }
+        patch.extraPrompt = body.extraPrompt;
+      }
+
+      if (Object.keys(patch).length === 0) {
+        throw new BatchWatchError(400, "没有可修改的设置");
+      }
+
+      const watch = await manager.update(watchId, patch);
       return { status: 200, body: { watch } };
     }
 

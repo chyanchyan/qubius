@@ -10,7 +10,7 @@ import {
   paginateWatches,
   summarizeActions,
   toggleWatchAction,
-  watchCanEditTargets,
+  watchCanEditSettings,
   watchExcludedSessionIds,
   watchReadyCount,
   watchReviewSessionIds,
@@ -81,7 +81,7 @@ test("监听任务的列表标题、就绪进度与可编辑状态", () => {
   assert.equal(watchTitle(watch), "监听 · 会话一 等 2 个会话");
   assert.equal(watchReadyCount(watch), 1);
   assert.equal(isWatchInBoard(watch), true);
-  assert.equal(watchCanEditTargets(watch), true);
+  assert.equal(watchCanEditSettings(watch), true);
 
   const single = makeWatch({
     targetViews: [{
@@ -94,22 +94,25 @@ test("监听任务的列表标题、就绪进度与可编辑状态", () => {
   });
   assert.equal(watchTitle(single), "监听 · 最新标题");
 
-  // 进入审核整合后仍作为列表条目保留（胶囊显示「审核整合中」），但不能改监听会话。
+  // 进入审核整合后仍作为列表条目保留（胶囊显示「审核整合中」），但不能改设置。
   const reviewing = makeWatch({ status: "reviewing" });
   assert.equal(isWatchInBoard(reviewing), true);
-  assert.equal(watchCanEditTargets(reviewing), false);
+  assert.equal(watchCanEditSettings(reviewing), false);
 
   // 暂停的任务仍在列表里，可以继续编辑。
   const paused = makeWatch({ status: "paused" });
   assert.equal(isWatchInBoard(paused), true);
-  assert.equal(watchCanEditTargets(paused), true);
+  assert.equal(watchCanEditSettings(paused), true);
 
-  // 启动整合审核就失败的任务没有审核会话代表，必须留在列表里让用户看到原因。
+  // 启动整合审核就失败的任务没有审核会话代表，必须留在列表里让用户看到原因，
+  // 并且允许先改好设置再重试。
   const failed = makeWatch({ status: "failed" });
   assert.equal(isWatchInBoard(failed), true);
-  assert.equal(watchCanEditTargets(failed), false);
+  assert.equal(watchCanEditSettings(failed), true);
+  // 审核会话已经创建后失败/停止的任务不能再改设置，改动不会影响已发出的 prompt。
   const failedReview = makeWatch({ status: "failed", reviewSessionId: "review-1" });
   assert.equal(isWatchInBoard(failedReview), false);
+  assert.equal(watchCanEditSettings(failedReview), false);
 });
 
 test("toggleWatchAction 保持动作组合的一致性", () => {

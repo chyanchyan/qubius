@@ -1,0 +1,124 @@
+.we {
+  display: flex;
+  flex-direction: column;
+  gap: calc(6px * var(--control-scale));
+  padding: calc(8px * var(--control-scale));
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--input);
+}
+
+.we-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--fs-12);
+}
+
+.we-picker {
+  display: flex;
+  flex-direction: column;
+  gap: calc(2px * var(--control-scale));
+  max-height: calc(220px * var(--control-scale));
+  overflow: auto;
+}
+
+.we-option {
+  display: flex;
+  align-items: center;
+  gap: calc(6px * var(--control-scale));
+  min-width: 0;
+  padding: calc(2px * var(--control-scale)) calc(4px * var(--control-scale));
+  border-radius: 4px;
+  font-size: var(--fs-12);
+}
+
+.we-option:hover {
+  background: color-mix(in srgb, var(--blue) 8%, transparent);
+}
+
+.we-option[data-missing="true"] {
+  opacity: 0.7;
+}
+
+.we-option input {
+  flex: none;
+  margin: 0;
+}
+
+.we-title {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.we-phase {
+  flex: none;
+  color: var(--muted);
+  font-size: var(--fs-11);
+}
+
+.we-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: calc(8px * var(--control-scale));
+}
+
+.we-grid .field select {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--input);
+  padding: calc(6px * var(--control-scale)) calc(8px * var(--control-scale));
+}
+
+.we-actions-box {
+  display: flex;
+  flex-direction: column;
+  gap: calc(6px * var(--control-scale));
+}
+
+.we-actions-label {
+  color: var(--muted);
+  font-size: var(--fs-12);
+}
+
+.we-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: calc(10px * var(--control-scale));
+  font-size: var(--fs-12);
+}
+
+.we-check,
+.we-inline-select,
+.we-inline-input {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(5px * var(--control-scale));
+}
+
+.we-check input {
+  width: auto;
+  margin: 0;
+}
+
+.we-inline-select select,
+.we-inline-input input {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--input);
+  padding: calc(3px * var(--control-scale)) calc(6px * var(--control-scale));
+  font-size: var(--fs-12);
+}
+
+.we-inline-input input {
+  width: calc(92px * var(--control-scale));
+}
+
+.we-textarea {
+  resize: vertical;
+  min-height: calc(52px * var(--control-scale));
+}

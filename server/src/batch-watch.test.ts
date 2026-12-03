@@ -625,7 +625,7 @@ test("updateTargets 在审核开始后返回 409", async () => {
       () => manager.updateTargets(watch.id, [idA]),
       (error: unknown) => error instanceof BatchWatchError
         && error.status === 409
-        && /只有等待中或已暂停/.test(error.message),
+        && /只有等待中、已暂停或启动失败/.test(error.message),
     );
   } finally {
     manager.stop();
@@ -660,6 +660,77 @@ test("updateTargets 拒绝空会话列表与不属于项目的会话", async () 
     await assert.rejects(
       () => manager.updateTargets("00000000-0000-0000-0000-000000000000", [idA]),
       (error: unknown) => error instanceof BatchWatchError && error.status === 404,
+    );
+  } finally {
+    manager.stop();
+  }
+});
+
+test("update 修改监听会话、审核模型、收尾动作和额外说明", async () => {
+  const h = createUpdateHarness();
+  const idA = "aaaaaaaa-6666-6666-6666-666666666666";
+  const idB = "bbbbbbbb-7777-7777-7777-777777777777";
+  createFakeSession(h.store, idA, "p1", "会话 A");
+  createFakeSession(h.store, idB, "p1", "会话 B");
+  const manager = h.makeManager();
+
+  try {
+    const watch = createWatch(manager, [idA]);
+    const updated = await manager.update(watch.id, {
+      sessionIds: [idA, idB],
+      providerId: "prov1",
+      providerName: "接口一",
+      model: "model-review",
+      effort: "max",
+      actions: {
+        commit: true,
+        mergeMode: "rebase",
+        push: true,
+        deploy: false,
+        baseBranch: "develop",
+      },
+      extraPrompt: "  合入后按项目规范递增版本号  ",
+    });
+    assert.equal(updated.status, "waiting");
+    assert.deepEqual(updated.targets.map((t) => t.sessionId), [idA, idB]);
+    assert.equal(updated.model, "model-review");
+    assert.equal(updated.effort, "max");
+    assert.deepEqual(updated.actions, {
+      commit: true,
+      mergeMode: "rebase",
+      push: true,
+      deploy: false,
+      baseBranch: "develop",
+    });
+    assert.equal(updated.extraPrompt, "合入后按项目规范递增版本号");
+
+    // 只改指定字段：其余设置保持上一次的值；extraPrompt 传 null 清空。
+    const cleared = await manager.update(watch.id, { extraPrompt: null });
+    assert.equal(cleared.extraPrompt, undefined);
+    assert.equal(cleared.actions.mergeMode, "rebase");
+    assert.equal(cleared.model, "model-review");
+    assert.deepEqual(cleared.targets.map((t) => t.sessionId), [idA, idB]);
+
+    // 启动审核就失败（没有审核会话）的任务允许改设置后重试。
+    h.watchStore.update(watch.id, (current) => ({
+      ...current,
+      status: "failed",
+      lastError: "启动失败",
+    }));
+    const recovered = await manager.update(watch.id, { effort: "low" });
+    assert.equal(recovered.status, "waiting");
+    assert.equal(recovered.effort, "low");
+    assert.equal(recovered.lastError, undefined);
+
+    // 审核会话已经创建后失败/停止的任务不能改设置。
+    h.watchStore.update(watch.id, (current) => ({
+      ...current,
+      status: "failed",
+      reviewSessionId: "cccccccc-8888-8888-8888-888888888888",
+    }));
+    await assert.rejects(
+      () => manager.update(watch.id, { effort: "high" }),
+      (error: unknown) => error instanceof BatchWatchError && error.status === 409,
     );
   } finally {
     manager.stop();
@@ -784,7 +855,32 @@ test("HTTP 路由支持创建、查询、取消和删除批量监听任务", asy
     assert.equal(patchedWatch.targets.length, 2);
     assert.deepEqual(patchedWatch.targets.map((t) => t.title), ["任务一", "任务二"]);
 
-    // 空列表与非法 body 均返回 400。
+    // PATCH 也可以修改 Merge / Rebase 等全部设置。
+    const reconfigured = await req("PATCH", `/api/projects/p1/batch-watches/${watch.id}`, {
+      providerId: "prov1",
+      model: "model-review",
+      effort: "max",
+      actions: { commit: true, mergeMode: "rebase", push: true, deploy: false, baseBranch: "main" },
+      extraPrompt: "重点检查移动端",
+    });
+    assert.equal(reconfigured.status, 200);
+    const reconfiguredWatch = reconfigured.json.watch as {
+      effort: string;
+      actions: { mergeMode: string; push: boolean };
+      extraPrompt: string;
+    };
+    assert.equal(reconfiguredWatch.effort, "max");
+    assert.equal(reconfiguredWatch.actions.mergeMode, "rebase");
+    assert.equal(reconfiguredWatch.actions.push, true);
+    assert.equal(reconfiguredWatch.extraPrompt, "重点检查移动端");
+
+    // 互相矛盾的收尾动作、空 body 与非法 body 均返回 400。
+    const invalidActions = await req("PATCH", `/api/projects/p1/batch-watches/${watch.id}`, {
+      actions: { commit: false, mergeMode: "merge", push: false, deploy: false },
+    });
+    assert.equal(invalidActions.status, 400);
+    const noopPatch = await req("PATCH", `/api/projects/p1/batch-watches/${watch.id}`, {});
+    assert.equal(noopPatch.status, 400);
     const emptyPatch = await req("PATCH", `/api/projects/p1/batch-watches/${watch.id}`, { sessionIds: [] });
     assert.equal(emptyPatch.status, 400);
     const invalidPatch = await req("PATCH", `/api/projects/p1/batch-watches/${watch.id}`, { sessionIds: "not-array" });
