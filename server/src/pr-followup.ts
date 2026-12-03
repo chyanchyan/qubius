@@ -460,7 +460,9 @@ export function buildFollowUpPrompt(
   status: PullRequestStatus,
   failed: PullRequestCheck[],
   comments: PullRequestComment[],
+  options: { diagnostic?: boolean } = {},
 ): FollowUpPrompt | null {
+  const diagnostic = options.diagnostic === true;
   const parts: string[] = [`[自动跟进] ${prLabel(provider, status)} 有更新。`];
   if (failed.length > 0) {
     parts.push("", `有 ${failed.length} 项检查失败：`);
@@ -468,7 +470,9 @@ export function buildFollowUpPrompt(
       const link = check.url ? `：${check.url}` : "";
       parts.push(`- ${check.name}（${check.conclusion ?? check.status}）${link}`);
     }
-    parts.push("请查看失败日志，定位并修复问题；修好后说明改了什么。");
+    parts.push(diagnostic
+      ? "请查看失败日志，分析失败原因并给出修复建议。"
+      : "请查看失败日志，定位并修复问题；修好后说明改了什么。");
   }
   if (comments.length > 0) {
     parts.push("", `收到 ${comments.length} 条新的评审评论：`);
@@ -477,7 +481,9 @@ export function buildFollowUpPrompt(
       const body = truncateText(comment.body, MAX_COMMENT_BODY);
       parts.push(`- ${author}：${body}`);
     }
-    parts.push("请阅读这些评论，按意见修改代码；不确定的地方先在回复里说明。");
+    parts.push(diagnostic
+      ? "请阅读这些评论，分析需要调整的地方并给出建议；不要修改代码。"
+      : "请阅读这些评论，按意见修改代码；不确定的地方先在回复里说明。");
   }
   if (failed.length === 0 && comments.length === 0) return null;
   parts.push(
@@ -574,7 +580,13 @@ export async function runFollowUp(
     return { triggered: false, skipped: "rate", error };
   }
 
-  const built = buildFollowUpPrompt(input.provider, input.status, newFailed, pendingComments);
+  const built = buildFollowUpPrompt(
+    input.provider,
+    input.status,
+    newFailed,
+    pendingComments,
+    { diagnostic: settings.mode === "new" },
+  );
   if (!built) return { triggered: false };
 
   store.recordAttempt(input.sessionId, now);

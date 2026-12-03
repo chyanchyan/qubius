@@ -261,6 +261,7 @@ test("mode=new 用当前接口和模型新建会话，并把摘要作为首条�
   assert.match(value.title, /#12/);
   assert.match(value.title, /诊断/);
   assert.match(value.prompt, /请补充测试/);
+  assert.match(value.prompt, /分析需要调整的地方/);
   assert.match(value.prompt, /不要修改文件/);
 });
 

@@ -35,7 +35,7 @@ export type FollowUpMode = "session" | "new";
 /** 自动跟进配置；默认关闭。 */
 export interface FollowUpSettings {
   enabled: boolean;
-  /** session：发给当前会话；new：新建会话处理。 */
+  /** session：发给当前会话；new：新建只做诊断的会话。 */
   mode: FollowUpMode;
   onChecks: boolean;
   onComments: boolean;
