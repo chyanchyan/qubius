@@ -69,6 +69,8 @@ import { getBatchWatches, type BatchWatch } from "./api-batch-watch";
 import { activeWatchCount, isWatchInBoard } from "./batch-watch";
 import { startDiscussion } from "./api-discussion";
 import { AccessModeIcon, AnalyticsBadge, FontSizeIcon, MoreIcon, RefreshIcon } from "./header-icons";
+import { PullToRefresh } from "./components/PullToRefresh";
+import { supportsPullToRefresh } from "./pull-to-refresh";
 import {
   getMergeStatus,
   getSessionLanding,
@@ -635,6 +637,9 @@ export function App() {
   const compact = fontPercent > 100;
   /* 一次连接里地址栏不会变，启动时判断一次访问模式即可。 */
   const accessMode = useMemo(() => accessModeForHost(window.location.hostname), []);
+  /* 手机/平板用下拉刷新，顶栏不再重复放刷新按钮；命令行页刷新会重建 PTY，
+     手势容易误触，保留按钮继续作为显式入口。 */
+  const pullRefresh = useMemo(supportsPullToRefresh, []);
   const [path, setPath] = useState(window.location.pathname);
   /* 全局订阅一次，用于并发/输出速度等运行指标。 */
   const attention = useGlobalAttention();
@@ -1001,24 +1006,29 @@ export function App() {
             align="right"
             items={moreItems}
           />
-          {/* iOS 主屏 PWA 没有地址栏，也没有原生下拉刷新，部署后需要顶栏里的
-              刷新入口。index.html 走 no-cache + ETag，reload 会重新校验并拿到新构建。
-              放在最右侧，任何页面都能重新加载。 */}
-          <button
-            type="button"
-            className="nav-btn"
-            aria-label="刷新页面"
-            title="重新加载页面"
-            onClick={() => window.location.reload()}
-          >
-            <span className="bar-btn-text" aria-hidden="true">刷新</span>
-            <RefreshIcon className="bar-btn-icon" />
-          </button>
+          {/* 桌面保留顶栏刷新入口：窗口模式下不一定能一眼找到浏览器刷新。
+              手机/平板改为内容区下拉刷新（含 iOS 主屏 PWA），不再重复放按钮；
+              命令行页刷新会重建 PTY，手势容易误触，仍保留按钮。
+              index.html 走 no-cache + ETag，reload 会重新校验并拿到新构建。 */}
+          {(!pullRefresh || path === "/terminal") && (
+            <button
+              type="button"
+              className="nav-btn"
+              aria-label="刷新页面"
+              title="重新加载页面"
+              onClick={() => window.location.reload()}
+            >
+              <span className="bar-btn-text" aria-hidden="true">刷新</span>
+              <RefreshIcon className="bar-btn-icon" />
+            </button>
+          )}
         </nav>
       </header>
       {/* 路由内容的可聚焦地标：skip link 的目标，也是页面滚动容器（.page/.chat）
           的 flex 父级。放在 header 之后保持原有「顶栏固定、内容占满剩余高度」布局。 */}
       <main id="main" tabIndex={-1} className="app-main">
+        {/* 手机/平板：内容滚到顶部后继续下拉，松手刷新整页。命令行页不启用。 */}
+        <PullToRefresh enabled={pullRefresh && path !== "/terminal"} />
         {lazyRoute ? (
           <RouteErrorBoundary key={path}>
             <Suspense fallback={<RouteFallback />}>
