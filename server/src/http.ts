@@ -2807,6 +2807,18 @@ export function createAppServer(options: {
       inbox: ctx.inbox,
       agents: ctx.agents,
       projectContexts: ctx.projectContexts,
+      // PR/MR 自动跟进 mode=new：复用正常建会话流程（含 worktree、首条消息）。
+      createFollowUpSession: async (input) => {
+        const project = findProject(config, input.projectId);
+        const created = await createSession(project, {
+          prompt: input.prompt,
+          title: input.title,
+          providerId: input.providerId,
+          model: input.model,
+          effort: input.effort,
+        }, ctx);
+        return { id: created.id };
+      },
       readJson,
       sendJson,
     });

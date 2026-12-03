@@ -10,7 +10,11 @@ import {
   getPullRequest,
   initialAsyncFlags,
   resetSessionFlags,
+  setAutoMerge,
+  updateFollowUp,
   type AsyncFlagState,
+  type AutoMergeMethod,
+  type FollowUpInput,
   type PullRequestCheck,
   type PullRequestStatus,
 } from "../api-pull-request";
@@ -35,6 +39,36 @@ function safeHttpUrl(value?: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+const AUTO_MERGE_METHODS: AutoMergeMethod[] = ["squash", "merge", "rebase"];
+
+function autoMergeMethodLabel(method?: string): string {
+  switch ((method ?? "").toLowerCase()) {
+    case "squash":
+      return "squash";
+    case "merge":
+      return "merge";
+    case "rebase":
+      return "rebase";
+    case "pipeline":
+      return "流水线通过后合并";
+    default:
+      return method || "";
+  }
+}
+
+function isOpenState(state?: string): boolean {
+  const value = (state ?? "").toLowerCase();
+  return value === "open" || value === "opened";
+}
+
+/** 本地时间显示上次跟进；解析失败时原样展示。 */
+function timeLabel(value?: string): string {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString();
 }
 
 function stateLabel(state?: string): string {
@@ -173,6 +207,9 @@ export function PullRequestPanel({ sessionId }: { sessionId: string }) {
   const [body, setBody] = useState("");
   const [base, setBase] = useState("");
   const [agentBusy, setAgentBusy] = useState(false);
+  const [autoBusy, setAutoBusy] = useState(false);
+  const [autoMethod, setAutoMethod] = useState<AutoMergeMethod>("squash");
+  const [followBusy, setFollowBusy] = useState(false);
 
   const mountedRef = useRef(true);
   const flagRef = useRef<AsyncFlagState>(initialAsyncFlags());
@@ -238,6 +275,8 @@ export function PullRequestPanel({ sessionId }: { sessionId: string }) {
       setError("");
       // 不支持 PR/MR 的仓库没必要继续轮询。
       if (!next.supported) setMonitor(false);
+      // 自动跟进由轮询触发；开启后自动进入监视，避免面板打开却不再检查。
+      if (next.supported && next.followUp?.enabled) setMonitor(true);
       if (silent && before && previousSignature && previousSignature !== nextSignature) {
         setNotice(describeChange(before, next));
       }
@@ -264,6 +303,8 @@ export function PullRequestPanel({ sessionId }: { sessionId: string }) {
     creatingRef.current = false;
     setCreating(false);
     setAgentBusy(false);
+    setAutoBusy(false);
+    setFollowBusy(false);
     setStatus(null);
     statusRef.current = null;
     signatureRef.current = "";
@@ -293,6 +334,72 @@ export function PullRequestPanel({ sessionId }: { sessionId: string }) {
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, [monitor, load]);
+
+  // 仓库返回允许方式时只显示这些；否则先给三种，由服务端最终校验。
+  const methodOptions = status?.autoMerge?.allowedMethods?.length
+    ? status.autoMerge.allowedMethods
+    : AUTO_MERGE_METHODS;
+  const effectiveMethod = methodOptions.includes(autoMethod) ? autoMethod : methodOptions[0] ?? "squash";
+
+  async function changeAutoMerge(enabled: boolean): Promise<void> {
+    if (autoBusy) return;
+    const current = statusRef.current;
+    if (!current) return;
+    const requestSession = sessionId;
+    const belongs = (): boolean => mountedRef.current && sessionIdRef.current === requestSession;
+    setAutoBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const next = await setAutoMerge(requestSession, {
+        enabled,
+        // GitLab 只有流水线自动合并，不需要方式；GitHub 用当前下拉选择。
+        ...(enabled && current.host === "github" ? { method: effectiveMethod } : {}),
+      });
+      if (!belongs()) return;
+      setStatus(next);
+      statusRef.current = next;
+      signatureRef.current = statusSignature(next);
+      if (next.error) {
+        setError(next.error);
+      } else {
+        setNotice(enabled ? "已开启自动合并" : "已关闭自动合并");
+      }
+    } catch (reason) {
+      if (belongs()) setError(errorText(reason, "设置自动合并失败"));
+    } finally {
+      if (mountedRef.current) setAutoBusy(false);
+    }
+  }
+
+  async function changeFollowUp(patch: FollowUpInput): Promise<void> {
+    if (followBusy) return;
+    const current = statusRef.current;
+    if (!current?.followUp) return;
+    const requestSession = sessionId;
+    const belongs = (): boolean => mountedRef.current && sessionIdRef.current === requestSession;
+    setFollowBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const { followUp } = await updateFollowUp(requestSession, patch);
+      if (!belongs()) return;
+      const next = { ...current, followUp };
+      setStatus(next);
+      statusRef.current = next;
+      if (followUp.enabled) {
+        // 自动跟进依赖轮询；显式开启后自动监视。
+        setMonitor(true);
+        setNotice("已开启自动跟进：同一检查轮次或评论只处理一次");
+      } else {
+        setNotice("已关闭自动跟进");
+      }
+    } catch (reason) {
+      if (belongs()) setError(errorText(reason, "保存自动跟进设置失败"));
+    } finally {
+      if (mountedRef.current) setFollowBusy(false);
+    }
+  }
 
   async function submit(event: FormEvent): Promise<void> {
     event.preventDefault();
@@ -391,6 +498,11 @@ export function PullRequestPanel({ sessionId }: { sessionId: string }) {
   const merge = mergeableLabel(status?.mergeable);
   const failedChecks = status?.checks.filter(isFailedCheck) ?? [];
   const showMonitor = status?.supported !== false;
+  const autoMerge = status?.autoMerge;
+  const followUp = status?.followUp;
+  const showAutoMerge = Boolean(
+    status?.exists && autoMerge?.supported && isOpenState(status.state),
+  );
   const statusUrl = safeHttpUrl(status?.url);
   // 创建成功但随后读取状态失败时，服务端仍会带 created + url；保留链接入口。
   const showCreatedLink = status?.exists === false && status.created === true && Boolean(statusUrl);
@@ -489,6 +601,127 @@ export function PullRequestPanel({ sessionId }: { sessionId: string }) {
                 >
                   {agentBusy ? "发送中…" : "让 agent 处理失败检查"}
                 </button>
+              )}
+            </div>
+          )}
+
+          {showAutoMerge && autoMerge && (
+            <div className="pr-automation">
+              <div className="pr-auto-row">
+                <span className="pr-auto-title">自动合并</span>
+                <span className={autoMerge.enabled ? "pr-badge pr-merge-ok" : "pr-badge"}>
+                  {autoMerge.enabled
+                    ? `已开启${autoMerge.method ? `（${autoMergeMethodLabel(autoMerge.method)}）` : ""}`
+                    : "未开启"}
+                </span>
+                {autoMerge.enabled && status.host === "gitlab" && (
+                  <span className="pr-hint">流水线成功后自动合并</span>
+                )}
+              </div>
+              <div className="pr-auto-controls">
+                {!autoMerge.enabled && status.host === "github" && (
+                  <label className="pr-auto-option">
+                    <span>方式</span>
+                    <select
+                      value={effectiveMethod}
+                      disabled={autoBusy}
+                      onChange={(event) => setAutoMethod(event.target.value as AutoMergeMethod)}
+                    >
+                      {methodOptions.map((method) => (
+                        <option key={method} value={method}>{method}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                <button
+                  type="button"
+                  className="pr-auto-button"
+                  disabled={autoBusy}
+                  onClick={() => void changeAutoMerge(!autoMerge.enabled)}
+                >
+                  {autoBusy
+                    ? "处理中…"
+                    : autoMerge.enabled
+                      ? "关闭自动合并"
+                      : "开启自动合并"}
+                </button>
+              </div>
+              {!autoMerge.enabled && status.host === "gitlab" && (
+                <p className="pr-hint">开启后使用 GitLab「流水线成功后合并」。</p>
+              )}
+            </div>
+          )}
+
+          {followUp && (
+            <div className="pr-automation">
+              <div className="pr-auto-row">
+                <label className="pr-auto-toggle">
+                  <input
+                    type="checkbox"
+                    checked={followUp.enabled}
+                    disabled={followBusy}
+                    onChange={(event) => void changeFollowUp({ enabled: event.target.checked })}
+                  />
+                  <span className="pr-auto-title">自动跟进</span>
+                </label>
+                <span className={followUp.enabled ? "pr-badge pr-merge-ok" : "pr-badge"}>
+                  {followUp.enabled ? "已开启" : "已关闭"}
+                </span>
+                {followBusy && <span className="pr-hint">保存中…</span>}
+              </div>
+              <div className="pr-auto-controls">
+                <label className="pr-auto-option">
+                  <span>方式</span>
+                  <select
+                    value={followUp.mode}
+                    disabled={followBusy || !followUp.enabled}
+                    onChange={(event) => void changeFollowUp({
+                      enabled: followUp.enabled,
+                      mode: event.target.value as "session" | "new",
+                    })}
+                  >
+                    <option value="session">发给当前会话</option>
+                    <option value="new">新建会话</option>
+                  </select>
+                </label>
+                <label className="pr-auto-check">
+                  <input
+                    type="checkbox"
+                    checked={followUp.onChecks}
+                    disabled={followBusy || !followUp.enabled}
+                    onChange={(event) => void changeFollowUp({
+                      enabled: followUp.enabled,
+                      onChecks: event.target.checked,
+                    })}
+                  />
+                  检查失败
+                </label>
+                <label className="pr-auto-check">
+                  <input
+                    type="checkbox"
+                    checked={followUp.onComments}
+                    disabled={followBusy || !followUp.enabled}
+                    onChange={(event) => void changeFollowUp({
+                      enabled: followUp.enabled,
+                      onComments: event.target.checked,
+                    })}
+                  />
+                  新评论
+                </label>
+              </div>
+              {followUp.enabled && (
+                <p className="pr-hint">
+                  检查失败或收到新评审评论时自动发给 agent；同一轮次或同一条评论只处理一次。
+                </p>
+              )}
+              {followUp.lastError && (
+                <p className="pr-error" role="alert">自动跟进失败：{followUp.lastError}</p>
+              )}
+              {followUp.lastNotice && (
+                <p className="pr-hint">
+                  上次自动跟进：{followUp.lastNotice}
+                  {followUp.lastRunAt ? `（${timeLabel(followUp.lastRunAt)}）` : ""}
+                </p>
               )}
             </div>
           )}

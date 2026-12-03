@@ -15,6 +15,16 @@ import type { ScheduleStore } from "./schedules.js";
 import type { StoredSettings } from "./settings.js";
 import type { Store } from "./store.js";
 
+/** PR/MR 自动跟进按 mode=new 新建会话时交给 http.ts 的创建参数。 */
+export interface FollowUpSessionInput {
+  projectId: string;
+  prompt: string;
+  title: string;
+  providerId: string;
+  model: string;
+  effort: string;
+}
+
 /**
  * 放在 http.ts 之外的独立功能路由。
  *
@@ -39,6 +49,11 @@ export interface FeatureContext {
   inbox?: InboxStore;
   agents?: AgentStore;
   projectContexts?: ProjectContextStore;
+  /**
+   * 新建会话（PR/MR 自动跟进 mode=new 用）。由 http.ts 注入以免功能模块
+   * 反向依赖 http.ts 造成循环引用；缺省时该模式返回友好错误。
+   */
+  createFollowUpSession?: (input: FollowUpSessionInput) => Promise<{ id: string }>;
   readJson: (req: IncomingMessage) => Promise<unknown>;
   sendJson: (res: ServerResponse, status: number, body: unknown) => void;
 }

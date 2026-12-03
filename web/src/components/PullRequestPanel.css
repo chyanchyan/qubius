@@ -185,6 +185,80 @@ a.pr-check-name:hover { text-decoration: underline; }
   color: var(--red);
 }
 
+.pr-automation {
+  display: flex;
+  flex-direction: column;
+  gap: calc(6px * var(--control-scale));
+  padding: calc(7px * var(--control-scale)) calc(9px * var(--control-scale));
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  min-width: 0;
+}
+
+.pr-auto-row {
+  display: flex;
+  align-items: center;
+  gap: calc(7px * var(--control-scale));
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.pr-auto-title {
+  font-weight: 600;
+  font-size: var(--fs-12);
+}
+
+.pr-auto-toggle,
+.pr-auto-check {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(5px * var(--control-scale));
+  color: var(--fg);
+  font-size: var(--fs-11);
+}
+
+.pr-auto-controls {
+  display: flex;
+  align-items: center;
+  gap: calc(8px * var(--control-scale));
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.pr-auto-option {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(5px * var(--control-scale));
+  color: var(--muted);
+  font-size: var(--fs-11);
+}
+
+.pr-auto-option select {
+  min-height: calc(24px * var(--control-scale));
+  padding: 0 calc(6px * var(--control-scale));
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--input);
+  color: var(--fg);
+}
+
+.pr-auto-button {
+  min-height: calc(26px * var(--control-scale));
+  padding: 0 calc(10px * var(--control-scale));
+  border: 1px solid color-mix(in srgb, var(--green) 45%, var(--line));
+  border-radius: 6px;
+  background: transparent;
+  color: var(--green);
+}
+
+.pr-auto-button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--green) 12%, transparent);
+}
+
+.pr-auto-button:disabled {
+  opacity: 0.6;
+}
+
 .pr-form {
   display: flex;
   flex-direction: column;

@@ -3,6 +3,15 @@ import { promisify } from "node:util";
 import { childEnv } from "./child-env.js";
 import type { FeatureContext, FeatureHandler, FeatureResult } from "./feature-routes.js";
 import { GitActionBusyError, withGitAction } from "./git-lock.js";
+import {
+  PullRequestFollowUpStore,
+  checkRoundKey,
+  commentKey,
+  parseFollowUpSettings,
+  runFollowUp,
+  type FollowUpView,
+  type RunFollowUpResult,
+} from "./pr-followup.js";
 import { isSessionBusy } from "./session-lock.js";
 import type { SessionCore } from "./types.js";
 import { isSessionBranch, redactGitCredentials } from "./worktree.js";
@@ -15,15 +24,19 @@ const exec = promisify(execFile);
  * 路由契约（由 web 端一起使用）：
  * - GET  /api/sessions/<id>/pull-request
  * - POST /api/sessions/<id>/pull-request
+ * - POST /api/sessions/<id>/pull-request/auto-merge
+ * - GET  /api/sessions/<id>/pull-request/follow-up
+ * - POST /api/sessions/<id>/pull-request/follow-up
  *
  * 通过本机已登录的 gh / glab CLI 操作，不在 qubius 里保存托管平台 token。
  * 托管平台命令走可注入的 CommandRunner，测试不需要真的装 gh/glab。
  */
 
-const ROUTE_RE = /^\/api\/sessions\/([^/]+)\/pull-request$/;
+const ROUTE_RE = /^\/api\/sessions\/([^/]+)\/pull-request(?:\/(auto-merge|follow-up))?$/;
 const REMOTE_TIMEOUT_MS = 10_000;
 const BRANCH_TIMEOUT_MS = 10_000;
 const VIEW_TIMEOUT_MS = 20_000;
+const AUTO_MERGE_TIMEOUT_MS = 60_000;
 const PUSH_TIMEOUT_MS = 120_000;
 const CREATE_TIMEOUT_MS = 120_000;
 const MAX_TITLE = 200;
@@ -37,9 +50,16 @@ const GH_VIEW_ARGS = [
   "pr",
   "view",
   "--json",
-  "number,url,state,title,mergeable,statusCheckRollup,headRefName,baseRefName",
+  "number,url,state,title,mergeable,statusCheckRollup,headRefName,baseRefName,"
+    + "headRefOid,autoMergeRequest,comments,reviews",
 ];
 const GLAB_VIEW_ARGS = ["mr", "view", "--output", "json"];
+const GH_REPO_MERGE_ARGS = [
+  "repo",
+  "view",
+  "--json",
+  "mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed",
+];
 
 /** 一个检查项的归一化结果；status/conclusion 统一小写。 */
 export interface PullRequestCheck {
@@ -47,6 +67,28 @@ export interface PullRequestCheck {
   status: string;
   conclusion: string | null;
   url?: string;
+}
+
+/** 托管平台上的一条评论或 review 正文；只保留渲染和自动跟进需要的字段。 */
+export interface PullRequestComment {
+  id: string;
+  author?: string;
+  body: string;
+  url?: string;
+  createdAt?: string;
+  kind: "comment" | "review";
+}
+
+export type AutoMergeMethod = "squash" | "merge" | "rebase";
+
+/** 当前 PR/MR 的自动合并状态。 */
+export interface AutoMergeState {
+  supported: boolean;
+  enabled: boolean;
+  /** GitHub 为 squash/merge/rebase；GitLab 的流水线自动合并为 pipeline。 */
+  method?: string;
+  /** GitHub 仓库允许的方式，只在开启/关闭操作后返回。 */
+  allowedMethods?: AutoMergeMethod[];
 }
 
 /** GET/POST 共用的响应体。 */
@@ -60,6 +102,13 @@ export interface PullRequestStatus {
   state?: string;
   title?: string;
   mergeable?: string;
+  /** 当前 head commit；自动跟进用它判断是不是新的检查轮次。 */
+  headSha?: string;
+  autoMerge?: AutoMergeState;
+  /** 最多保留最近若干条；只有启用自动跟进时才读取评论。 */
+  comments?: PullRequestComment[];
+  /** 当前会话的自动跟进配置和上次结果。 */
+  followUp?: FollowUpView;
   checks: PullRequestCheck[];
   error?: string;
   /** 只在 POST 成功创建后出现。 */
@@ -133,6 +182,27 @@ export function parseRemoteHost(remoteUrl: string): string | null {
   if (colon >= 0) authority = authority.slice(0, colon);
   const host = authority.toLowerCase();
   return host || null;
+}
+
+/**
+ * 从远端 URL 取项目路径（`owner/repo` 或 GitLab 的 `group/sub/repo`），
+ * 去掉首尾斜杠和 `.git`。GitLab API 需要它来定位 notes。
+ */
+export function parseRemoteProjectPath(remoteUrl: string): string | null {
+  const text = (remoteUrl || "").trim();
+  if (!text) return null;
+  let rest: string | null = null;
+  const scheme = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]+(\/[^?#]*)?/i.exec(text);
+  if (scheme) {
+    rest = scheme[1] ?? "";
+  } else {
+    // scp 风格：git@github.com:owner/repo.git；排除 https:// 之类带双斜杠的地址。
+    const scp = /^(?:[^@/\s]+@)?[^:/\s]+:(?!\/\/)(.+)$/.exec(text);
+    if (scp) rest = scp[1] ?? "";
+  }
+  if (rest === null) return null;
+  const project = rest.replace(/^\/+/, "").replace(/\/+$/, "").replace(/\.git$/i, "");
+  return project || null;
 }
 
 /** github.* / gitlab（含自建域名）识别；其它托管平台不支持。 */
@@ -227,6 +297,167 @@ export function normalizeGithubChecks(raw: unknown): PullRequestCheck[] {
   return checks;
 }
 
+function authorName(value: unknown): string | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  return asString(record.login) ?? asString(record.username) ?? asString(record.name);
+}
+
+/** 评论 id 统一成字符串；兼容数字 databaseId 和字符串 node id。 */
+function commentId(record: Record<string, unknown>): string {
+  for (const value of [record.id, record.fullDatabaseId, record.databaseId]) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+    if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  }
+  return "";
+}
+
+function commentTimestamp(record: Record<string, unknown>): string | undefined {
+  const raw = asString(record.createdAt)
+    ?? asString(record.created_at)
+    ?? asString(record.submittedAt)
+    ?? asString(record.updatedAt);
+  return raw && !Number.isNaN(Date.parse(raw)) ? new Date(raw).toISOString() : undefined;
+}
+
+const MAX_COMMENTS = 30;
+
+/**
+ * 把 GitHub PR 的 comments（issue 评论）和 reviews（review 正文）归一化。
+ * 空正文（纯 approval / request changes）不当作评论，避免自动跟进空消息。
+ */
+export function normalizeGithubComments(
+  commentsRaw: unknown,
+  reviewsRaw: unknown,
+): PullRequestComment[] {
+  const result: PullRequestComment[] = [];
+  const push = (item: unknown, kind: "comment" | "review"): void => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return;
+    const record = item as Record<string, unknown>;
+    const body = asString(record.body);
+    if (!body) return;
+    // GitHub 评论 id 可能是数字（issue comment）或字符串（review node id）。
+    const id = commentId(record);
+    if (!id) return;
+    const url = firstWebUrl(record.url, record.html_url);
+    const createdAt = commentTimestamp(record);
+    // gh pr view 用 author；gh api 的 review comment 用 user。
+    const author = authorName(record.author) ?? authorName(record.user);
+    result.push({
+      id,
+      ...(author ? { author } : {}),
+      body: truncateCommentBody(body),
+      ...(url ? { url } : {}),
+      ...(createdAt ? { createdAt } : {}),
+      kind,
+    });
+  };
+  if (Array.isArray(commentsRaw)) for (const item of commentsRaw) push(item, "comment");
+  if (Array.isArray(reviewsRaw)) for (const item of reviewsRaw) push(item, "review");
+  return result.slice(-MAX_COMMENTS);
+}
+
+/** GitLab notes（如果 glab 返回了 notes 数组）归一化；system note 不算评论。 */
+export function normalizeGitlabNotes(raw: unknown): PullRequestComment[] {
+  if (!Array.isArray(raw)) return [];
+  const result: PullRequestComment[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    if (record.system === true) continue;
+    const body = asString(record.body);
+    if (!body) continue;
+    const id = commentId(record);
+    if (!id) continue;
+    const url = firstWebUrl(record.web_url, record.url);
+    const createdAt = commentTimestamp(record);
+    const author = authorName(record.author);
+    result.push({
+      id,
+      ...(author ? { author } : {}),
+      body: truncateCommentBody(body),
+      ...(url ? { url } : {}),
+      ...(createdAt ? { createdAt } : {}),
+      kind: "comment",
+    });
+  }
+  return result.slice(-MAX_COMMENTS);
+}
+
+function truncateCommentBody(body: string): string {
+  return body.length > 2_000 ? `${body.slice(0, 2_000)}…` : body;
+}
+
+/** GitHub autoMergeRequest：非空对象表示已开启，mergeMethod 是仓库允许的方式。 */
+export function parseGithubAutoMerge(raw: unknown): AutoMergeState {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { supported: true, enabled: false };
+  }
+  const record = raw as Record<string, unknown>;
+  const method = asString(record.mergeMethod)?.toLowerCase();
+  return { supported: true, enabled: true, ...(method ? { method } : {}) };
+}
+
+/** GitLab：merge_when_pipeline_succeeds / auto_merge_enabled 任一为 true 即已开启。 */
+export function parseGitlabAutoMerge(record: Record<string, unknown>): AutoMergeState {
+  const enabled = record.merge_when_pipeline_succeeds === true || record.auto_merge_enabled === true;
+  return enabled
+    ? { supported: true, enabled: true, method: "pipeline" }
+    : { supported: true, enabled: false };
+}
+
+/** gh repo view 的三个布尔字段 → 允许的合并方式。 */
+export function parseGithubMergeMethods(raw: unknown): AutoMergeMethod[] {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+  const record = raw as Record<string, unknown>;
+  const methods: AutoMergeMethod[] = [];
+  if (record.squashMergeAllowed === true) methods.push("squash");
+  if (record.mergeCommitAllowed === true) methods.push("merge");
+  if (record.rebaseMergeAllowed === true) methods.push("rebase");
+  return methods;
+}
+
+/** 自动合并命令；值统一用独立参数，编号只接受十进制数字。 */
+export function autoMergeCommandArgs(
+  provider: "github" | "gitlab",
+  input: { enabled: boolean; method?: string; number: number },
+): string[] {
+  const number = String(input.number);
+  if (provider === "github") {
+    if (!input.enabled) return ["pr", "merge", number, "--disable-auto"];
+    const method = input.method === "merge" || input.method === "rebase" || input.method === "squash"
+      ? input.method
+      : "squash";
+    return ["pr", "merge", number, "--auto", `--${method}`];
+  }
+  if (input.enabled) return ["mr", "merge", number, "--auto-merge", "--yes"];
+  return [
+    "api",
+    "--method",
+    "POST",
+    `projects/:full_path/merge_requests/${number}/cancel_merge_when_pipeline_succeeds`,
+  ];
+}
+
+/** GitLab MR notes 接口；项目路径按 GitLab API 要求做 URL 编码。 */
+export function gitlabNotesArgs(projectPath: string, number: number): string[] {
+  const encoded = encodeURIComponent(projectPath);
+  return [
+    "api",
+    `projects/${encoded}/merge_requests/${number}/notes?per_page=20&order_by=created_at&sort=desc`,
+  ];
+}
+
+/** GitHub PR 行级 review comment；gh pr view 的 reviews 只有正文，没有行内评论。 */
+export function githubReviewCommentsArgs(projectPath: string, number: number): string[] {
+  // 每个路径段单独编码，保留分隔的 /：repos/owner/repo/pulls/1/comments。
+  const encoded = projectPath.split("/").map((part) => encodeURIComponent(part)).join("/");
+  return [
+    "api",
+    `repos/${encoded}/pulls/${number}/comments?per_page=20&sort=created&direction=desc`,
+  ];
+}
+
 /** GitLab pipeline 的终态映射；其余 completed 语义外的状态按原值小写保留。 */
 const GITLAB_PIPELINE_CONCLUSIONS: Record<string, string> = {
   success: "success",
@@ -304,6 +535,9 @@ interface ParsedView {
   state?: string;
   title?: string;
   mergeable?: string;
+  headSha?: string;
+  autoMerge?: AutoMergeState;
+  comments?: PullRequestComment[];
   checks: PullRequestCheck[];
 }
 
@@ -323,6 +557,11 @@ function parseGithubView(stdout: string): ParsedView | null {
   if (title) parsed.title = title;
   const mergeable = asString(record.mergeable);
   if (mergeable) parsed.mergeable = mergeable.toLowerCase();
+  const headSha = asString(record.headRefOid);
+  if (headSha) parsed.headSha = headSha;
+  parsed.autoMerge = parseGithubAutoMerge(record.autoMergeRequest);
+  const comments = normalizeGithubComments(record.comments, record.reviews);
+  if (comments.length > 0) parsed.comments = comments;
   return parsed;
 }
 
@@ -346,6 +585,11 @@ function parseGitlabView(stdout: string): ParsedView | null {
   if (title) parsed.title = title;
   const mergeable = mapGitlabMergeable(item);
   if (mergeable) parsed.mergeable = mergeable;
+  const headSha = asString(item.sha) ?? asString(item.head_sha);
+  if (headSha) parsed.headSha = headSha;
+  parsed.autoMerge = parseGitlabAutoMerge(item);
+  const notes = normalizeGitlabNotes(item.notes ?? item.user_notes);
+  if (notes.length > 0) parsed.comments = notes;
   return parsed;
 }
 
@@ -408,6 +652,8 @@ interface Target {
   supported: boolean;
   host: string | null;
   provider: "github" | "gitlab" | null;
+  /** origin 的项目路径；GitLab notes 接口需要。 */
+  remotePath?: string | null;
   error?: string;
 }
 
@@ -454,13 +700,70 @@ async function resolveTarget(run: CommandRunner, session: SessionCore): Promise<
   if (!provider) {
     return { supported: false, host, provider: null, error: `不支持的托管平台：${host}` };
   }
-  return { supported: true, host, provider };
+  return { supported: true, host, provider, remotePath: parseRemoteProjectPath(remoteUrl) };
+}
+
+interface ReadStatusOptions {
+  /** 启用评论自动跟进时才额外读取 GitLab notes（GitHub 本来就在 view 里）。 */
+  includeComments?: boolean;
+  remotePath?: string | null;
+}
+
+/** glab mr view 之外补一次 notes；失败不影响主状态。 */
+async function readGitlabComments(
+  run: CommandRunner,
+  cwd: string,
+  remotePath: string | null | undefined,
+  number: number,
+): Promise<PullRequestComment[]> {
+  if (!remotePath) return [];
+  try {
+    const { stdout } = await run.run("glab", gitlabNotesArgs(remotePath, number), {
+      cwd,
+      timeoutMs: VIEW_TIMEOUT_MS,
+    });
+    return normalizeGitlabNotes(JSON.parse(stdout));
+  } catch {
+    return [];
+  }
+}
+
+/** gh pr view 之外补一次行级 review comment；失败不影响主状态。 */
+async function readGithubComments(
+  run: CommandRunner,
+  cwd: string,
+  remotePath: string | null | undefined,
+  number: number,
+): Promise<PullRequestComment[]> {
+  if (!remotePath) return [];
+  try {
+    const { stdout } = await run.run("gh", githubReviewCommentsArgs(remotePath, number), {
+      cwd,
+      timeoutMs: VIEW_TIMEOUT_MS,
+    });
+    return normalizeGithubComments(JSON.parse(stdout), undefined);
+  } catch {
+    return [];
+  }
+}
+
+/** 合并两批评论并按 id 去重，保留最近 MAX_COMMENTS 条。 */
+function mergeComments(
+  current: PullRequestComment[],
+  extra: PullRequestComment[],
+): PullRequestComment[] {
+  const byId = new Map<string, PullRequestComment>();
+  for (const comment of [...current, ...extra]) {
+    if (comment.id) byId.set(comment.id, comment);
+  }
+  return [...byId.values()].slice(-MAX_COMMENTS);
 }
 
 async function readStatus(
   run: CommandRunner,
   provider: "github" | "gitlab",
   cwd: string,
+  options: ReadStatusOptions = {},
 ): Promise<PullRequestStatus> {
   const command = cliName(provider);
   const args = provider === "github" ? GH_VIEW_ARGS : GLAB_VIEW_ARGS;
@@ -474,6 +777,12 @@ async function readStatus(
     }
     if (!parsed) {
       return { supported: true, host: provider, exists: false, checks: [] };
+    }
+    if (options.includeComments && typeof parsed.number === "number") {
+      const extra = provider === "gitlab"
+        ? await readGitlabComments(run, cwd, options.remotePath, parsed.number)
+        : await readGithubComments(run, cwd, options.remotePath, parsed.number);
+      if (extra.length > 0) parsed.comments = mergeComments(parsed.comments ?? [], extra);
     }
     return { supported: true, host: provider, exists: true, ...parsed };
   } catch (error) {
@@ -597,9 +906,51 @@ async function createPullRequest(
   }
 }
 
+export interface AutoMergeInput {
+  enabled: boolean;
+  method?: AutoMergeMethod;
+}
+
+/** 校验 auto-merge 请求；方法只接受 GitLab/GitHub 共有的三种。 */
+export function parseAutoMergeInput(value: unknown): { input?: AutoMergeInput; error?: string } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return { error: "请求体必须是 JSON 对象" };
+  }
+  const record = value as Record<string, unknown>;
+  if (typeof record.enabled !== "boolean") return { error: "enabled 必须是布尔值" };
+  let method: AutoMergeMethod | undefined;
+  if (record.method !== undefined) {
+    if (record.method !== "squash" && record.method !== "merge" && record.method !== "rebase") {
+      return { error: "method 必须是 squash、merge 或 rebase" };
+    }
+    method = record.method;
+  }
+  return { input: { enabled: record.enabled, ...(method ? { method } : {}) } };
+}
+
+function autoMergeActionLabel(enabled: boolean): string {
+  return enabled ? "开启自动合并" : "关闭自动合并";
+}
+
+/** CLI 失败统一映射：缺 CLI / 未登录给安装登录提示，其余带原始 stderr 摘要。 */
+function cliActionError(
+  provider: "github" | "gitlab",
+  failure: RunnerFailure,
+  action: string,
+): string {
+  if (isMissingCli(failure)) return missingCliMessage(provider);
+  if (AUTH_RE.test(failure.text)) return authMessage(provider);
+  const detail = truncate(failure.text) || "命令执行失败";
+  return `${action}失败：${detail}`;
+}
+
 export interface PullRequestHandlerOptions {
   /** 测试注入的命令执行器；缺省走本机真实 CLI。 */
   run?: CommandRunner;
+  /** 测试注入的自动跟进记录；缺省按 ctx.config.dataDir 创建并复用。 */
+  followUpStore?: PullRequestFollowUpStore;
+  /** 测试注入时钟，影响去重 TTL 和限流。 */
+  now?: () => Date;
 }
 
 /**
@@ -608,23 +959,275 @@ export interface PullRequestHandlerOptions {
  */
 export function createPullRequestHandler(options: PullRequestHandlerOptions = {}): FeatureHandler {
   const run = options.run ?? defaultCommandRunner;
+  const now = options.now ?? (() => new Date());
+  // 同一个 dataDir 只建一个 store，避免每个请求都重读文件。
+  const followUpStores = new Map<string, PullRequestFollowUpStore>();
+  // 同一会话只允许一个自动跟进在跑，轮询并发时共用结果。
+  const followUpInFlight = new Map<string, Promise<RunFollowUpResult>>();
+
+  function followUpStore(ctx: FeatureContext): PullRequestFollowUpStore {
+    if (options.followUpStore) return options.followUpStore;
+    const dataDir = ctx.config.dataDir;
+    let store = followUpStores.get(dataDir);
+    if (!store) {
+      store = new PullRequestFollowUpStore(dataDir, now);
+      followUpStores.set(dataDir, store);
+    }
+    return store;
+  }
+
+  function sendToSession(ctx: FeatureContext): (id: string, prompt: string) => Promise<{ ok: boolean; error?: string }> {
+    return async (id, prompt) => {
+      const check = ctx.runtime.canSubmit(id);
+      if (!check.ok) return { ok: false, error: check.error };
+      ctx.runtime.submit(id, { text: prompt, images: [] });
+      return { ok: true };
+    };
+  }
+
+  async function performFollowUp(
+    ctx: FeatureContext,
+    session: SessionCore,
+    provider: "github" | "gitlab",
+    status: PullRequestStatus,
+    store: PullRequestFollowUpStore,
+  ): Promise<RunFollowUpResult> {
+    const existing = followUpInFlight.get(session.id);
+    if (existing) return existing;
+    const job = runFollowUp(
+      store,
+      {
+        sessionId: session.id,
+        projectId: session.projectId,
+        provider,
+        providerId: session.providerId,
+        model: session.model,
+        effort: session.effort,
+        status,
+        sendToSession: sendToSession(ctx),
+        ...(ctx.createFollowUpSession ? { createSession: ctx.createFollowUpSession } : {}),
+      },
+      now(),
+    ).finally(() => followUpInFlight.delete(session.id));
+    followUpInFlight.set(session.id, job);
+    return job;
+  }
+
+  /** 读取一次状态；启用评论跟进时顺带读取评论。 */
+  async function readSessionStatus(
+    ctx: FeatureContext,
+    session: SessionCore,
+    target: Target & { provider: "github" | "gitlab" },
+    store: PullRequestFollowUpStore,
+  ): Promise<PullRequestStatus> {
+    const settings = store.settings(session.id);
+    const status = await readStatus(run, target.provider, session.cwd, {
+      includeComments: settings.enabled && settings.onComments,
+      remotePath: target.remotePath,
+    });
+    status.followUp = store.view(session.id);
+    return status;
+  }
+
+  /** GET 时顺带执行自动跟进；失败只记录到 followUp/error，不影响状态读取。 */
+  async function applyFollowUp(
+    ctx: FeatureContext,
+    session: SessionCore,
+    target: Target & { provider: "github" | "gitlab" },
+    status: PullRequestStatus,
+    store: PullRequestFollowUpStore,
+  ): Promise<void> {
+    if (!store.settings(session.id).enabled || !status.exists) return;
+    const result = await performFollowUp(ctx, session, target.provider, status, store);
+    status.followUp = store.view(session.id);
+    if (result.error && !status.error) {
+      status.error = result.error.startsWith("自动跟进")
+        ? result.error
+        : `自动跟进失败：${result.error}`;
+    }
+  }
+
+  async function handleAutoMerge(
+    ctx: FeatureContext,
+    session: SessionCore,
+    target: Target & { provider: "github" | "gitlab" },
+    store: PullRequestFollowUpStore,
+    raw: unknown,
+  ): Promise<FeatureResult> {
+    if (ctx.method !== "POST") {
+      return { status: 405, body: { error: "不支持的请求方法" } };
+    }
+    const parsed = parseAutoMergeInput(raw);
+    if (!parsed.input) return { status: 400, body: { error: parsed.error ?? "参数不正确" } };
+    const provider = target.provider;
+    const status = await readSessionStatus(ctx, session, target, store);
+    if (!status.exists) {
+      return {
+        status: 400,
+        body: { ...status, error: `当前分支还没有 ${providerLabel(provider)}，先创建再设置自动合并` },
+      };
+    }
+    if (typeof status.number !== "number") {
+      return { status: 400, body: { ...status, error: "无法读取 PR/MR 编号" } };
+    }
+
+    let method = parsed.input.method;
+    let allowedMethods: AutoMergeMethod[] | undefined;
+    if (parsed.input.enabled && provider === "github") {
+      try {
+        const { stdout } = await run.run("gh", GH_REPO_MERGE_ARGS, {
+          cwd: session.cwd,
+          timeoutMs: VIEW_TIMEOUT_MS,
+        });
+        allowedMethods = parseGithubMergeMethods(JSON.parse(stdout));
+      } catch (error) {
+        const failure = readFailure(error);
+        const detail = isMissingCli(failure)
+          ? missingCliMessage(provider)
+          : AUTH_RE.test(failure.text)
+            ? authMessage(provider)
+            : `读取仓库合并设置失败：${truncate(failure.text) || "命令执行失败"}`;
+        return { status: 200, body: { ...status, error: detail } };
+      }
+      if (allowedMethods.length === 0) {
+        return { status: 200, body: { ...status, error: "仓库没有允许的合并方式，无法开启自动合并" } };
+      }
+      if (!method) method = allowedMethods[0];
+      if (!allowedMethods.includes(method)) {
+        return {
+          status: 400,
+          body: {
+            ...status,
+            error: `仓库不允许 ${method} 合并，可用方式：${allowedMethods.join("、")}`,
+          },
+        };
+      }
+    }
+
+    const action = autoMergeActionLabel(parsed.input.enabled);
+    const args = autoMergeCommandArgs(provider, {
+      enabled: parsed.input.enabled,
+      ...(method ? { method } : {}),
+      number: status.number,
+    });
+    try {
+      await run.run(cliName(provider), args, {
+        cwd: session.cwd,
+        timeoutMs: AUTO_MERGE_TIMEOUT_MS,
+      });
+    } catch (error) {
+      const failure = readFailure(error);
+      const next = await readSessionStatus(ctx, session, target, store);
+      return { status: 200, body: { ...next, error: cliActionError(provider, failure, action) } };
+    }
+
+    const next = await readSessionStatus(ctx, session, target, store);
+    if (next.autoMerge && allowedMethods) next.autoMerge.allowedMethods = allowedMethods;
+    return { status: 200, body: next };
+  }
+
+  async function handleFollowUpConfig(
+    ctx: FeatureContext,
+    session: SessionCore,
+    store: PullRequestFollowUpStore,
+  ): Promise<FeatureResult> {
+    if (ctx.method === "GET") {
+      return { status: 200, body: { followUp: store.view(session.id) } };
+    }
+    if (ctx.method !== "POST") {
+      return { status: 405, body: { error: "不支持的请求方法" } };
+    }
+    if (isSessionBusy(session.id)) {
+      return { status: 409, body: { error: "对话正在归档或清理，请稍后再试" } };
+    }
+    let raw: unknown;
+    try {
+      raw = await ctx.readJson(ctx.req);
+    } catch {
+      return { status: 400, body: { error: "请求体不是合法的 JSON" } };
+    }
+    const previous = store.settings(session.id);
+    const parsed = parseFollowUpSettings(raw, previous);
+    if (!parsed.settings) {
+      return { status: 400, body: { error: parsed.error ?? "参数不正确" } };
+    }
+    const next = parsed.settings;
+    // 从关闭切到开启时，把当前失败检查和新评论记为已处理，避免立刻把历史
+    // 事件再发给 agent。读取失败不阻止保存配置。
+    const baseline: { checkKey?: string; commentIds?: string[] } = {};
+    if (next.enabled && !previous.enabled) {
+      const target = await resolveTarget(run, session);
+      if (target.supported && target.provider) {
+        const provider = target.provider;
+        try {
+          const status = await readStatus(run, provider, session.cwd, {
+            includeComments: next.onComments,
+            remotePath: target.remotePath,
+          });
+          if (status.exists) {
+            if (next.onChecks) {
+              const key = checkRoundKey(provider, status);
+              if (key) baseline.checkKey = key;
+            }
+            if (next.onComments) {
+              baseline.commentIds = (status.comments ?? []).map((comment) =>
+                commentKey(provider, status, comment)
+              );
+            }
+          }
+        } catch {
+          // 基线读取失败不影响开关本身。
+        }
+      }
+    }
+    const view = store.setSettings(session.id, next, baseline, now());
+    return { status: 200, body: { followUp: view } };
+  }
+
   return async (ctx: FeatureContext): Promise<FeatureResult | null> => {
     const match = ROUTE_RE.exec(ctx.url.pathname);
     if (!match) return null;
     const sessionId = match[1] ?? "";
     if (!sessionId) return null;
+    const action = match[2] ?? "";
     if (ctx.method !== "GET" && ctx.method !== "POST") {
       return { status: 405, body: { error: "不支持的请求方法" } };
     }
     const session = ctx.store.get(sessionId);
     if (!session) return { status: 404, body: { error: "找不到对话" } };
+    const store = followUpStore(ctx);
 
-    if (ctx.method === "GET") {
+    if (action === "follow-up") {
+      return handleFollowUpConfig(ctx, session, store);
+    }
+
+    if (action === "auto-merge") {
       const target = await resolveTarget(run, session);
       if (!target.supported || !target.provider) {
         return { status: 200, body: unsupportedStatus(target) };
       }
-      return { status: 200, body: await readStatus(run, target.provider, session.cwd) };
+      let raw: unknown;
+      if (ctx.method === "POST") {
+        try {
+          raw = await ctx.readJson(ctx.req);
+        } catch {
+          return { status: 400, body: { error: "请求体不是合法的 JSON" } };
+        }
+      }
+      return handleAutoMerge(ctx, session, { ...target, provider: target.provider }, store, raw);
+    }
+
+    if (ctx.method === "GET") {
+      const target = await resolveTarget(run, session);
+      if (!target.supported || !target.provider) {
+        const status = unsupportedStatus(target);
+        status.followUp = store.view(session.id);
+        return { status: 200, body: status };
+      }
+      const resolved = { ...target, provider: target.provider };
+      const status = await readSessionStatus(ctx, session, resolved, store);
+      await applyFollowUp(ctx, session, resolved, status, store);
+      return { status: 200, body: status };
     }
 
     // POST：创建 PR/MR。运行/排队/等确认时先拒绝，避免推送和 agent 抢分支；
@@ -669,6 +1272,7 @@ export function createPullRequestHandler(options: PullRequestHandlerOptions = {}
         return { ok: true, status: await createPullRequest(run, provider, session, input) };
       });
       if (!outcome.ok) return { status: outcome.status, body: { error: outcome.error } };
+      outcome.status.followUp = store.view(session.id);
       return { status: 200, body: outcome.status };
     } catch (error) {
       if (error instanceof GitActionBusyError) {

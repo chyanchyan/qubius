@@ -8,6 +8,47 @@ export interface PullRequestCheck {
   url?: string;
 }
 
+/** 托管平台上的一条评论或 review 正文。 */
+export interface PullRequestComment {
+  id: string;
+  author?: string;
+  body: string;
+  url?: string;
+  createdAt?: string;
+  kind: "comment" | "review";
+}
+
+export type AutoMergeMethod = "squash" | "merge" | "rebase";
+
+/** 当前 PR/MR 的自动合并状态。 */
+export interface AutoMergeState {
+  supported: boolean;
+  enabled: boolean;
+  /** GitHub 为 squash/merge/rebase；GitLab 的流水线自动合并为 pipeline。 */
+  method?: string;
+  /** 仓库允许的方式，只在开启/关闭操作后返回。 */
+  allowedMethods?: AutoMergeMethod[];
+}
+
+export type FollowUpMode = "session" | "new";
+
+/** 自动跟进配置；默认关闭。 */
+export interface FollowUpSettings {
+  enabled: boolean;
+  /** session：发给当前会话；new：新建会话处理。 */
+  mode: FollowUpMode;
+  onChecks: boolean;
+  onComments: boolean;
+  minIntervalMs: number;
+  maxPerHour: number;
+}
+
+export interface FollowUpState extends FollowUpSettings {
+  lastRunAt?: string;
+  lastError?: string;
+  lastNotice?: string;
+}
+
 /** GET/POST /api/sessions/<id>/pull-request 的响应。 */
 export interface PullRequestStatus {
   supported: boolean;
@@ -19,6 +60,13 @@ export interface PullRequestStatus {
   state?: string;
   title?: string;
   mergeable?: string;
+  /** 当前 head commit；自动跟进用它判断新的检查轮次。 */
+  headSha?: string;
+  autoMerge?: AutoMergeState;
+  /** 只有启用自动跟进的评论项时才返回。 */
+  comments?: PullRequestComment[];
+  /** 当前会话的自动跟进配置和上次结果。 */
+  followUp?: FollowUpState;
   checks: PullRequestCheck[];
   /** CLI 缺失/未登录、推送失败等可预期问题；不是 HTTP 错误。 */
   error?: string;
@@ -33,10 +81,22 @@ export interface CreatePullRequestInput {
   base?: string;
 }
 
+export interface AutoMergeInput {
+  enabled: boolean;
+  /** GitHub 仓库允许的合并方式；GitLab 忽略。 */
+  method?: AutoMergeMethod;
+}
+
+export type FollowUpInput = Partial<Omit<FollowUpSettings, "enabled">> & { enabled: boolean };
+
 // 服务端 GET 需要 remote 10s + view 20s，客户端留出余量。
 const GET_TIMEOUT_MS = 45_000;
 // 服务端 POST 需要 remote 10s + push 120s + create 120s + view 20s。
 const CREATE_TIMEOUT_MS = 300_000;
+// auto-merge 需要 remote + view + repo view + merge + view。
+const AUTO_MERGE_TIMEOUT_MS = 150_000;
+// 保存自动跟进配置时服务端可能读一次状态做基线。
+const FOLLOW_UP_TIMEOUT_MS = 60_000;
 
 export function getPullRequest(sessionId: string, signal?: AbortSignal): Promise<PullRequestStatus> {
   return request(
@@ -57,6 +117,44 @@ export function createPullRequest(
     { method: "POST", body: JSON.stringify(input) },
     signal,
     CREATE_TIMEOUT_MS,
+  );
+}
+
+export function setAutoMerge(
+  sessionId: string,
+  input: AutoMergeInput,
+  signal?: AbortSignal,
+): Promise<PullRequestStatus> {
+  return request(
+    `/api/sessions/${sessionId}/pull-request/auto-merge`,
+    { method: "POST", body: JSON.stringify(input) },
+    signal,
+    AUTO_MERGE_TIMEOUT_MS,
+  );
+}
+
+export function getFollowUp(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<{ followUp: FollowUpState }> {
+  return request(
+    `/api/sessions/${sessionId}/pull-request/follow-up`,
+    undefined,
+    signal,
+    FOLLOW_UP_TIMEOUT_MS,
+  );
+}
+
+export function updateFollowUp(
+  sessionId: string,
+  input: FollowUpInput,
+  signal?: AbortSignal,
+): Promise<{ followUp: FollowUpState }> {
+  return request(
+    `/api/sessions/${sessionId}/pull-request/follow-up`,
+    { method: "POST", body: JSON.stringify(input) },
+    signal,
+    FOLLOW_UP_TIMEOUT_MS,
   );
 }
 

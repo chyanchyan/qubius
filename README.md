@@ -13,7 +13,7 @@ qubius 是一个自托管的 Claude Agent 网页控制台。它运行在你自�
 - **每个对话一个 git worktree**：git 项目的每个对话都在独立的 worktree 和分支（`qubius/<对话 id>`）里工作，互不干扰；页面上可以直接查看改动、提交和推送。
 - **worktree 自动准备**：git 项目可以配置 setup 命令、共享目录（例如 `node_modules`）和要复制进新 worktree 的 `.env` 等文件；仓库根也可以放 `.worktreeinclude`。新建、分叉和归档恢复时自动准备，失败就清理掉半成品 worktree。
 - **行级 Diff 评论**：在「Diff」面板的任意改动行上留评论，标记解决后一次性把未解决意见发给 agent 修改。
-- **PR / MR 与检查**：本机已登录 `gh` / `glab` 时，可以直接从 Git 面板创建 GitHub PR 或 GitLab MR，查看检查和合并状态，监视变化，并把失败检查交给 agent 处理。
+- **PR / MR 与检查**：本机已登录 `gh` / `glab` 时，可以直接从 Git 面板创建 GitHub PR 或 GitLab MR，查看检查和合并状态，监视变化，并把失败检查交给 agent 处理；支持 GitHub 自动合并（按仓库允许的 squash/merge/rebase）和 GitLab「流水线成功后合并」，以及默认关闭的自动跟进。
 - **多模型并行对比**：同一个 prompt 可以选多个接口/模型；git 项目各开一个独立 worktree，非 git/isolated 项目各开一个独立目录，对比状态、成本和改动后再决定保留哪个。
 - **CLI 与 MCP**：`node tools/qubius.mjs` 可以在脚本里创建对话、发消息、等待结果；`node tools/qubius-mcp.mjs` 把 qubius 作为 MCP server 暴露给其他 agent。
 - **消息回滚与分叉**：每条用户消息的「⋯」菜单可以回滚到它之前（可同时按检查点恢复 agent 用编辑工具改过的文件）、编辑后重新发送，或分叉出一个保留这条消息及之前内容的新对话；git 项目分叉时会新建独立 worktree 和分支。
@@ -262,7 +262,7 @@ code.example.com {
 - **Git**：在详情页的「Git」面板查看改动、提交或推送。只能操作对话自己的分支，而且要等这一轮结束。
 - **worktree 准备**：在项目配置里写 `worktree.setup`、`worktree.sharedDirectories` 和 `worktree.include`，或者在仓库根放 `.worktreeinclude`；新建 git 对话后会自动执行。路径必须是仓库内的相对路径，只处理被 gitignore 的路径；setup 失败会让创建失败并删除新 worktree。
 - **Diff 评论**：展开「Diff」面板后，在改动行上点评论按钮留意见；可以标记解决或删除。点「发送给 agent」会把所有未解决评论拼成一条带文件和行号的 prompt。
-- **PR / MR**：在 Git 面板创建 PR/MR 会先推送当前分支（普通 push，不 force），再调用本机 `gh` / `glab`。开启「监视」后页面可见时每 30 秒刷新一次，检查失败时可以把摘要发给 agent。
+- **PR / MR**：在 Git 面板创建 PR/MR 会先推送当前分支（普通 push，不 force），再调用本机 `gh` / `glab`。开启「监视」后页面可见时每 30 秒刷新一次，检查失败时可以把摘要发给 agent。面板还可以开启/关闭自动合并，以及可选的「自动跟进」：检查失败或收到新评审评论时，把摘要发给当前会话或新建会话；默认关闭，同一检查轮次/评论只处理一次，并带最小间隔和每小时上限。
 - **多模型对比**：输入区下方点「多模型」，选 2–4 个接口/模型组合；git 项目每个组合各建一个独立 worktree，非 git/isolated 项目各建一个独立目录。创建完成后可以在对比面板里看状态、成本和改动，记录保存在服务端，跨设备可见。
 - **CLI / MCP**：`node tools/qubius.mjs session create --project <id> --prompt "..."` 可从脚本建对话；`QUBIUS_URL` 指定服务地址（默认本机回环，不需要令牌）。MCP 用 `node tools/qubius-mcp.mjs` 直接启动（不要用 `npm run` 启动，npm 的输出会污染 stdio）。
 - **定时任务**：在项目页设置 prompt、模型和间隔（5 分钟到 7 天），每次到点会新建一个普通对话来执行。

@@ -1,15 +1,37 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import type { FeatureContext, FeatureResult } from "./feature-routes.js";
 import { withGitAction } from "./git-lock.js";
 import {
+  PullRequestFollowUpStore,
+  DEFAULT_FOLLOW_UP_SETTINGS,
+  buildFollowUpPrompt,
+  checkRoundKey,
+  commentKey,
+  parseFollowUpSettings,
+  runFollowUp,
+} from "./pr-followup.js";
+import {
+  autoMergeCommandArgs,
   createCommandArgs,
   createPullRequestHandler,
   defaultCommandRunner,
   detectProvider,
+  githubReviewCommentsArgs,
+  gitlabNotesArgs,
   normalizeGithubChecks,
+  normalizeGithubComments,
+  normalizeGitlabNotes,
   normalizeGitlabPipeline,
+  parseAutoMergeInput,
+  parseGithubAutoMerge,
+  parseGithubMergeMethods,
+  parseGitlabAutoMerge,
   parseRemoteHost,
+  parseRemoteProjectPath,
   safeWebUrl,
   type CommandOutput,
   type CommandRunner,
@@ -56,6 +78,9 @@ function makeContext(options: {
   session?: SessionCore | null;
   body?: unknown;
   readJsonError?: Error;
+  dataDir?: string;
+  runtime?: Partial<FeatureContext["runtime"]>;
+  createFollowUpSession?: FeatureContext["createFollowUpSession"];
 }): FeatureContext {
   const session = options.session === undefined ? makeSession() : options.session;
   const context = {
@@ -63,12 +88,14 @@ function makeContext(options: {
     res: {} as FeatureContext["res"],
     url: new URL(options.pathname ?? "/api/sessions/s1/pull-request", "http://127.0.0.1"),
     method: options.method,
-    config: {} as FeatureContext["config"],
+    // 每个测试用独立的临时 dataDir，自动跟进记录不会互相污染。
+    config: { dataDir: options.dataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "qubius-pr-")) } as FeatureContext["config"],
     store: {
       get: (id: string) => (session && id === session.id ? session : undefined),
     },
-    runtime: {} as FeatureContext["runtime"],
+    runtime: (options.runtime ?? {}) as FeatureContext["runtime"],
     settings: { current: {} } as FeatureContext["settings"],
+    ...(options.createFollowUpSession ? { createFollowUpSession: options.createFollowUpSession } : {}),
     readJson: async () => {
       if (options.readJsonError) throw options.readJsonError;
       return options.body;
@@ -100,7 +127,14 @@ function failure(stderr: string, code = "1"): Error {
 }
 
 async function invoke(runner: CommandRunner, ctx: FeatureContext): Promise<FeatureResult> {
-  const result = await createPullRequestHandler({ run: runner })(ctx);
+  return invokeWith(createPullRequestHandler({ run: runner }), ctx);
+}
+
+async function invokeWith(
+  handler: ReturnType<typeof createPullRequestHandler>,
+  ctx: FeatureContext,
+): Promise<FeatureResult> {
+  const result = await handler(ctx);
   assert.ok(result, "应该匹配 PR 路由");
   return result;
 }
@@ -360,7 +394,7 @@ test("GET 返回 GitHub PR、状态和检查", async () => {
   ]);
   assert.deepEqual(called(calls), [
     ["git", "-c", "core.fsmonitor=false", "remote", "get-url", "origin"],
-    ["gh", "pr", "view", "--json", "number,url,state,title,mergeable,statusCheckRollup,headRefName,baseRefName"],
+    ["gh", "pr", "view", "--json", "number,url,state,title,mergeable,statusCheckRollup,headRefName,baseRefName,headRefOid,autoMergeRequest,comments,reviews"],
   ]);
 });
 
@@ -604,7 +638,7 @@ test("POST 先 push 再 gh pr create，并返回最新状态和 created=true", a
     ["git", "-c", "core.fsmonitor=false", "rev-parse", "--abbrev-ref", "HEAD"],
     ["git", "push", "-u", "origin", "HEAD"],
     ["gh", "pr", "create", "--title=提交标题", "--body=说明正文", "--base=main"],
-    ["gh", "pr", "view", "--json", "number,url,state,title,mergeable,statusCheckRollup,headRefName,baseRefName"],
+    ["gh", "pr", "view", "--json", "number,url,state,title,mergeable,statusCheckRollup,headRefName,baseRefName,headRefOid,autoMergeRequest,comments,reviews"],
   ]);
 });
 
@@ -876,4 +910,510 @@ test("不匹配的路径返回 null，不支持的方法返回 405", async () =>
 
   const method = await invoke(runner, makeContext({ method: "DELETE" }));
   assert.equal(method.status, 405);
+});
+
+test("从远端地址取项目路径", () => {
+  assert.equal(parseRemoteProjectPath("git@github.com:owner/repo.git"), "owner/repo");
+  assert.equal(parseRemoteProjectPath("https://github.com/owner/repo"), "owner/repo");
+  assert.equal(parseRemoteProjectPath("https://gitlab.com/group/sub/repo.git"), "group/sub/repo");
+  assert.equal(parseRemoteProjectPath("ssh://git@gitlab.example.com:2222/group/repo.git"), "group/repo");
+  assert.equal(parseRemoteProjectPath("git@gitlab.com:group/repo"), "group/repo");
+  assert.equal(parseRemoteProjectPath(" /srv/git/repo.git "), null);
+  assert.equal(parseRemoteProjectPath(""), null);
+});
+
+test("自动合并命令按平台和方式构造", () => {
+  assert.deepEqual(
+    autoMergeCommandArgs("github", { enabled: true, method: "squash", number: 42 }),
+    ["pr", "merge", "42", "--auto", "--squash"],
+  );
+  assert.deepEqual(
+    autoMergeCommandArgs("github", { enabled: true, method: "rebase", number: 42 }),
+    ["pr", "merge", "42", "--auto", "--rebase"],
+  );
+  // 缺省方式回退到 squash，避免 gh 因缺少策略报错。
+  assert.deepEqual(
+    autoMergeCommandArgs("github", { enabled: true, number: 42 }),
+    ["pr", "merge", "42", "--auto", "--squash"],
+  );
+  assert.deepEqual(
+    autoMergeCommandArgs("github", { enabled: false, number: 42 }),
+    ["pr", "merge", "42", "--disable-auto"],
+  );
+  assert.deepEqual(
+    autoMergeCommandArgs("gitlab", { enabled: true, method: "merge", number: 7 }),
+    ["mr", "merge", "7", "--auto-merge", "--yes"],
+  );
+  assert.deepEqual(
+    autoMergeCommandArgs("gitlab", { enabled: false, number: 7 }),
+    [
+      "api",
+      "--method",
+      "POST",
+      "projects/:full_path/merge_requests/7/cancel_merge_when_pipeline_succeeds",
+    ],
+  );
+});
+
+test("解析仓库允许的合并方式、GitHub/GitLab 自动合并状态", () => {
+  assert.deepEqual(
+    parseGithubMergeMethods({
+      squashMergeAllowed: true,
+      mergeCommitAllowed: false,
+      rebaseMergeAllowed: true,
+    }),
+    ["squash", "rebase"],
+  );
+  assert.deepEqual(parseGithubMergeMethods(null), []);
+  assert.deepEqual(parseGithubMergeMethods({}), []);
+
+  assert.deepEqual(parseGithubAutoMerge(null), { supported: true, enabled: false });
+  assert.deepEqual(parseGithubAutoMerge({ mergeMethod: "SQUASH" }), {
+    supported: true,
+    enabled: true,
+    method: "squash",
+  });
+  assert.deepEqual(parseGithubAutoMerge({}), { supported: true, enabled: true });
+  assert.deepEqual(parseGitlabAutoMerge({ merge_when_pipeline_succeeds: true }), {
+    supported: true,
+    enabled: true,
+    method: "pipeline",
+  });
+  assert.deepEqual(parseGitlabAutoMerge({ auto_merge_enabled: true }), {
+    supported: true,
+    enabled: true,
+    method: "pipeline",
+  });
+  assert.deepEqual(parseGitlabAutoMerge({}), { supported: true, enabled: false });
+});
+
+test("解析 auto-merge 请求参数", () => {
+  assert.deepEqual(parseAutoMergeInput({ enabled: true, method: "merge" }), {
+    input: { enabled: true, method: "merge" },
+  });
+  assert.deepEqual(parseAutoMergeInput({ enabled: false }), { input: { enabled: false } });
+  assert.match(parseAutoMergeInput(null).error ?? "", /JSON/);
+  assert.match(parseAutoMergeInput({ enabled: "yes" }).error ?? "", /enabled/);
+  assert.match(parseAutoMergeInput({ enabled: true, method: "fast-forward" }).error ?? "", /method/);
+});
+
+test("归一化 GitHub 评论和 review，空正文被忽略", () => {
+  const comments = normalizeGithubComments(
+    [
+      { id: 1, body: "看这里", author: { login: "alice" }, url: "https://github.com/o/r/pull/1#c1" },
+      { id: 2, body: "" },
+      null,
+    ],
+    [
+      { id: "R1", body: "整体不错", author: { login: "bob" }, submittedAt: "2026-01-01T00:00:00Z" },
+      { id: "R2", body: "  " },
+    ],
+  );
+  assert.deepEqual(comments, [
+    { id: "1", author: "alice", body: "看这里", url: "https://github.com/o/r/pull/1#c1", kind: "comment" },
+    {
+      id: "R1",
+      author: "bob",
+      body: "整体不错",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      kind: "review",
+    },
+  ]);
+  assert.deepEqual(normalizeGithubComments(undefined, undefined), []);
+});
+
+test("归一化 GitLab notes，system note 不算评论", () => {
+  assert.deepEqual(
+    normalizeGitlabNotes([
+      { id: 11, body: "请补测试", author: { username: "alice" }, web_url: "https://gitlab.com/g/r/-/mr/7#n11" },
+      { id: 12, body: "added 1 commit", system: true },
+      { id: 13, body: "" },
+    ]),
+    [
+      {
+        id: "11",
+        author: "alice",
+        body: "请补测试",
+        url: "https://gitlab.com/g/r/-/mr/7#n11",
+        kind: "comment",
+      },
+    ],
+  );
+  assert.deepEqual(normalizeGitlabNotes(null), []);
+});
+
+test("gitlabNotesArgs 对项目路径做 URL 编码", () => {
+  assert.deepEqual(gitlabNotesArgs("group/sub/repo", 7), [
+    "api",
+    "projects/group%2Fsub%2Frepo/merge_requests/7/notes?per_page=20&order_by=created_at&sort=desc",
+  ]);
+  assert.deepEqual(githubReviewCommentsArgs("owner/repo", 12), [
+    "api",
+    "repos/owner/repo/pulls/12/comments?per_page=20&sort=created&direction=desc",
+  ]);
+});
+
+test("GET 解析 headSha、autoMergeRequest 和评论", async () => {
+  const { runner } = fakeRunner((command) => {
+    if (command === "git") return githubRemote();
+    return {
+      stdout: JSON.stringify({
+        number: 42,
+        url: "https://github.com/owner/repo/pull/42",
+        state: "OPEN",
+        headRefOid: "abc123",
+        autoMergeRequest: { mergeMethod: "SQUASH" },
+        statusCheckRollup: [{ name: "ci", status: "COMPLETED", conclusion: "FAILURE" }],
+        comments: [{ id: 9, body: "请修复", author: { login: "alice" } }],
+        reviews: [],
+      }),
+      stderr: "",
+    };
+  });
+  const result = await invoke(runner, makeContext({ method: "GET" }));
+  const body = result.body as PullRequestStatus;
+  assert.equal(body.headSha, "abc123");
+  assert.deepEqual(body.autoMerge, { supported: true, enabled: true, method: "squash" });
+  assert.deepEqual(body.comments, [
+    { id: "9", author: "alice", body: "请修复", kind: "comment" },
+  ]);
+});
+
+test("POST 开启 GitHub auto-merge：先验证仓库允许方式再执行", async () => {
+  let viewCalls = 0;
+  const { runner, calls } = fakeRunner((command, args) => {
+    if (command === "git") return githubRemote();
+    if (command === "gh" && args[0] === "pr" && args[1] === "view") {
+      viewCalls += 1;
+      return {
+        stdout: JSON.stringify({
+          number: 12,
+          url: "https://github.com/owner/repo/pull/12",
+          state: "OPEN",
+          headRefOid: "abc",
+          ...(viewCalls > 1 ? { autoMergeRequest: { mergeMethod: "SQUASH" } } : {}),
+          statusCheckRollup: [],
+        }),
+        stderr: "",
+      };
+    }
+    if (command === "gh" && args[0] === "repo" && args[1] === "view") {
+      return {
+        stdout: JSON.stringify({
+          squashMergeAllowed: true,
+          mergeCommitAllowed: false,
+          rebaseMergeAllowed: false,
+        }),
+        stderr: "",
+      };
+    }
+    if (command === "gh" && args[0] === "pr" && args[1] === "merge") {
+      return { stdout: "", stderr: "" };
+    }
+    throw new Error(`unexpected ${command} ${args.join(" ")}`);
+  });
+
+  const result = await invoke(
+    runner,
+    makeContext({
+      method: "POST",
+      pathname: "/api/sessions/s1/pull-request/auto-merge",
+      body: { enabled: true, method: "squash" },
+    }),
+  );
+  assert.equal(result.status, 200);
+  const body = result.body as PullRequestStatus;
+  assert.equal(body.error, undefined);
+  assert.deepEqual(body.autoMerge, {
+    supported: true,
+    enabled: true,
+    method: "squash",
+    allowedMethods: ["squash"],
+  });
+  const flat = called(calls);
+  assert.ok(
+    flat.some((item) =>
+      item[0] === "gh" && item[1] === "repo" && item[2] === "view"
+      && item.join(" ").includes("squashMergeAllowed")
+    ),
+  );
+  assert.ok(
+    flat.some((item) =>
+      item[0] === "gh" && item[1] === "pr" && item[2] === "merge"
+      && item[3] === "12" && item[4] === "--auto" && item[5] === "--squash"
+    ),
+  );
+});
+
+test("仓库不允许的合并方式直接返回 400，不执行 merge", async () => {
+  const { runner, calls } = fakeRunner((command, args) => {
+    if (command === "git") return githubRemote();
+    if (command === "gh" && args[0] === "pr" && args[1] === "view") {
+      return {
+        stdout: JSON.stringify({ number: 12, state: "OPEN", statusCheckRollup: [] }),
+        stderr: "",
+      };
+    }
+    if (command === "gh" && args[0] === "repo" && args[1] === "view") {
+      return {
+        stdout: JSON.stringify({
+          squashMergeAllowed: true,
+          mergeCommitAllowed: false,
+          rebaseMergeAllowed: false,
+        }),
+        stderr: "",
+      };
+    }
+    throw new Error(`不该执行 ${command} ${args.join(" ")}`);
+  });
+
+  const result = await invoke(
+    runner,
+    makeContext({
+      method: "POST",
+      pathname: "/api/sessions/s1/pull-request/auto-merge",
+      body: { enabled: true, method: "rebase" },
+    }),
+  );
+  assert.equal(result.status, 400);
+  assert.match((result.body as PullRequestStatus).error ?? "", /不允许 rebase/);
+  assert.ok(!called(calls).some((item) => item[1] === "pr" && item[2] === "merge"));
+});
+
+test("auto-merge 失败时返回 CLI 原始错误摘要", async () => {
+  const { runner } = fakeRunner((command, args) => {
+    if (command === "git") return githubRemote();
+    if (command === "gh" && args[0] === "pr" && args[1] === "view") {
+      return {
+        stdout: JSON.stringify({ number: 12, state: "OPEN", statusCheckRollup: [] }),
+        stderr: "",
+      };
+    }
+    if (command === "gh" && args[0] === "repo" && args[1] === "view") {
+      return {
+        stdout: JSON.stringify({
+          squashMergeAllowed: true,
+          mergeCommitAllowed: true,
+          rebaseMergeAllowed: true,
+        }),
+        stderr: "",
+      };
+    }
+    if (command === "gh" && args[0] === "pr" && args[1] === "merge") {
+      throw failure("GraphQL: Auto merge is not allowed for this repository (enable_auto_merge=disabled)");
+    }
+    throw new Error(`unexpected ${command} ${args.join(" ")}`);
+  });
+
+  const result = await invoke(
+    runner,
+    makeContext({
+      method: "POST",
+      pathname: "/api/sessions/s1/pull-request/auto-merge",
+      body: { enabled: true, method: "squash" },
+    }),
+  );
+  assert.equal(result.status, 200);
+  assert.match(
+    (result.body as PullRequestStatus).error ?? "",
+    /开启自动合并失败：GraphQL: Auto merge is not allowed/,
+  );
+});
+
+test("GitLab 打开自动跟进后额外读取 notes，并把评论随状态返回", async () => {
+  const store = new PullRequestFollowUpStore(fs.mkdtempSync(path.join(os.tmpdir(), "qubius-pr-followup-")));
+  const mr = {
+    iid: 7,
+    web_url: "https://gitlab.com/group/repo/-/merge_requests/7",
+    state: "opened",
+    sha: "sha-7",
+    head_pipeline: { status: "success" },
+    notes: [],
+  };
+  const comments = [
+    { id: 11, body: "请补测试", author: { username: "alice" }, web_url: "https://gitlab.com/group/repo/-/merge_requests/7#note_11" },
+  ];
+  // 先把这两条评论标成已处理，避免这次 GET 触发自动跟进。
+  const current = {
+    supported: true,
+    host: "gitlab",
+    exists: true,
+    number: 7,
+    headSha: "sha-7",
+    checks: [{ name: "pipeline", status: "completed", conclusion: "success" }],
+    comments: normalizeGitlabNotes(comments),
+  } as PullRequestStatus;
+  store.setSettings(
+    "s1",
+    { ...DEFAULT_FOLLOW_UP_SETTINGS, enabled: true },
+    { commentIds: current.comments!.map((comment) => commentKey("gitlab", current, comment)) },
+  );
+
+  const { runner, calls } = fakeRunner((command, args) => {
+    if (command === "git") return { stdout: "git@gitlab.com:group/repo.git\n", stderr: "" };
+    if (command === "glab" && args[0] === "mr" && args[1] === "view") {
+      return { stdout: JSON.stringify(mr), stderr: "" };
+    }
+    if (command === "glab" && args[0] === "api") {
+      return { stdout: JSON.stringify(comments), stderr: "" };
+    }
+    throw new Error(`unexpected ${command} ${args.join(" ")}`);
+  });
+  const handler = createPullRequestHandler({ run: runner, followUpStore: store });
+  const result = await invokeWith(handler, makeContext({ method: "GET" }));
+  const body = result.body as PullRequestStatus;
+  assert.equal(body.followUp?.enabled, true);
+  assert.deepEqual(body.comments, [
+    {
+      id: "11",
+      author: "alice",
+      body: "请补测试",
+      url: "https://gitlab.com/group/repo/-/merge_requests/7#note_11",
+      kind: "comment",
+    },
+  ]);
+  assert.ok(
+    called(calls).some((item) =>
+      item[0] === "glab" && item[1] === "api"
+      && item[2] === "projects/group%2Frepo/merge_requests/7/notes?per_page=20&order_by=created_at&sort=desc"
+    ),
+  );
+});
+
+test("自动跟进默认关闭；开启后同一检查轮次只触发一次，新 head 再触发", async () => {
+  const store = new PullRequestFollowUpStore(fs.mkdtempSync(path.join(os.tmpdir(), "qubius-pr-followup-")));
+  let clock = new Date("2026-01-01T00:00:00.000Z");
+  let headSha = "aaa";
+  const submitted: string[] = [];
+  const runtime = {
+    canSubmit: () => ({ ok: true }),
+    submit: (_id: string, prompt: { text: string }) => {
+      submitted.push(prompt.text);
+    },
+  } as unknown as FeatureContext["runtime"];
+  const { runner, calls } = fakeRunner((command, args) => {
+    if (command === "git") return githubRemote();
+    if (command === "gh" && args[0] === "pr" && args[1] === "view") {
+      return {
+        stdout: JSON.stringify({
+          number: 12,
+          url: "https://github.com/owner/repo/pull/12",
+          state: "OPEN",
+          headRefOid: headSha,
+          statusCheckRollup: [{ name: "build", status: "COMPLETED", conclusion: "FAILURE" }],
+        }),
+        stderr: "",
+      };
+    }
+    throw new Error(`unexpected ${command} ${args.join(" ")}`);
+  });
+  const handler = createPullRequestHandler({ run: runner, followUpStore: store, now: () => clock });
+
+  // 默认关闭：GET 不发送任何消息。
+  const off = await invokeWith(handler, makeContext({ method: "GET", runtime }));
+  assert.equal((off.body as PullRequestStatus).followUp?.enabled, false);
+  assert.equal(submitted.length, 0);
+
+  // 开启时把当前失败轮次记为基线，不会立刻把历史失败发给 agent。
+  const enabled = await invokeWith(
+    handler,
+    makeContext({ method: "POST", pathname: "/api/sessions/s1/pull-request/follow-up", body: { enabled: true } }),
+  );
+  assert.equal((enabled.body as { followUp: { enabled: boolean } }).followUp.enabled, true);
+  assert.equal(submitted.length, 0);
+
+  clock = new Date(clock.getTime() + 120_000);
+  const same = await invokeWith(handler, makeContext({ method: "GET", runtime }));
+  assert.equal((same.body as PullRequestStatus).followUp?.enabled, true);
+  assert.equal(submitted.length, 0, "同一检查轮次不重复发送");
+
+  headSha = "bbb";
+  clock = new Date(clock.getTime() + 120_000);
+  const next = await invokeWith(handler, makeContext({ method: "GET", runtime }));
+  assert.equal(submitted.length, 1);
+  assert.match(submitted[0] ?? "", /build/);
+  assert.match((next.body as PullRequestStatus).followUp?.lastNotice ?? "", /已自动跟进/);
+  // 基线读取、轮询和跟进都只走本机 gh，不访问网络。
+  assert.ok(called(calls).some((item) => item[1] === "pr" && item[2] === "view"));
+});
+
+test("follow-up 配置校验非法输入", async () => {
+  const store = new PullRequestFollowUpStore(fs.mkdtempSync(path.join(os.tmpdir(), "qubius-pr-followup-")));
+  const { runner, calls } = fakeRunner(() => ({ stdout: "", stderr: "" }));
+  const handler = createPullRequestHandler({ run: runner, followUpStore: store });
+  const invalid = await invokeWith(
+    handler,
+    makeContext({ method: "POST", pathname: "/api/sessions/s1/pull-request/follow-up", body: { enabled: "1" } }),
+  );
+  assert.equal(invalid.status, 400);
+  assert.deepEqual(calls, []);
+
+  const get = await invokeWith(
+    handler,
+    makeContext({ method: "GET", pathname: "/api/sessions/s1/pull-request/follow-up" }),
+  );
+  assert.deepEqual(get.body, { followUp: DEFAULT_FOLLOW_UP_SETTINGS });
+});
+
+test("GitHub 自动跟进额外读取行级 review comment，并据此触发", async () => {
+  const store = new PullRequestFollowUpStore(fs.mkdtempSync(path.join(os.tmpdir(), "qubius-pr-followup-")));
+  store.setSettings("s1", { ...DEFAULT_FOLLOW_UP_SETTINGS, enabled: true }, {});
+  const submitted: string[] = [];
+  const runtime = {
+    canSubmit: () => ({ ok: true }),
+    submit: (_id: string, prompt: { text: string }) => {
+      submitted.push(prompt.text);
+    },
+  } as unknown as FeatureContext["runtime"];
+  const { runner, calls } = fakeRunner((command, args) => {
+    if (command === "git") return githubRemote();
+    if (command === "gh" && args[0] === "pr" && args[1] === "view") {
+      return {
+        stdout: JSON.stringify({
+          number: 12,
+          url: "https://github.com/owner/repo/pull/12",
+          state: "OPEN",
+          headRefOid: "abc",
+          statusCheckRollup: [],
+        }),
+        stderr: "",
+      };
+    }
+    if (command === "gh" && args[0] === "api") {
+      return {
+        stdout: JSON.stringify([
+          {
+            id: 77,
+            body: "行内意见：这里会越界",
+            user: { login: "carol" },
+            html_url: "https://github.com/owner/repo/pull/12#discussion_r77",
+            created_at: "2026-01-01T00:00:00Z",
+          },
+        ]),
+        stderr: "",
+      };
+    }
+    throw new Error(`unexpected ${command} ${args.join(" ")}`);
+  });
+  const handler = createPullRequestHandler({ run: runner, followUpStore: store });
+  const result = await invokeWith(handler, makeContext({ method: "GET", runtime }));
+  const body = result.body as PullRequestStatus;
+  assert.deepEqual(body.comments, [
+    {
+      id: "77",
+      author: "carol",
+      body: "行内意见：这里会越界",
+      url: "https://github.com/owner/repo/pull/12#discussion_r77",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      kind: "comment",
+    },
+  ]);
+  assert.equal(submitted.length, 1);
+  assert.match(submitted[0] ?? "", /行内意见/);
+  assert.ok(
+    called(calls).some((item) =>
+      item[0] === "gh" && item[1] === "api"
+      && item[2] === "repos/owner/repo/pulls/12/comments?per_page=20&sort=created&direction=desc"
+    ),
+  );
 });
