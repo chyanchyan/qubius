@@ -82,6 +82,7 @@ import { isActivePhase } from "./project-activity";
 import { patchSession } from "./api-sessions";
 import { projectDraftKey, sessionDraftKey } from "./drafts";
 import { useGlobalAttention } from "./global-attention";
+import { autoReadSessionInbox, shouldAutoReadInbox } from "./inbox-auto-read";
 import { useInboxAttention } from "./inbox-attention";
 import { isTouchPointer } from "./pointer";
 import { runMeta } from "./run-meta";
@@ -3421,6 +3422,18 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
   const historyLoadingRef = useRef(false);
   const historyAbort = useRef<AbortController | null>(null);
   const scrollFrame = useRef(0);
+
+  /* 会话就在当前窗口里，本轮结束（完成/失败/停止）时用户已经看到了，
+     不再把收件箱条目改成未读。只认非终态 → 终态的转换：直接打开一个
+     早已结束的会话不改变它的未读状态。 */
+  const inboxPhase = useRef<Phase | undefined>(undefined);
+  useEffect(() => {
+    const next = session?.phase;
+    if (!next) return;
+    const previous = inboxPhase.current;
+    inboxPhase.current = next;
+    if (shouldAutoReadInbox(previous, next)) void autoReadSessionInbox(sessionId);
+  }, [sessionId, session?.phase]);
 
   function reload(): Promise<Session | null> {
     if (reloadInFlight.current) return reloadInFlight.current;
