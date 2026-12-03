@@ -2,6 +2,38 @@
 
 每个版本包含一句摘要和改动列表，规则见 `CLAUDE.md`。
 
+## [2.0.0] - 2026-12-03
+
+外网与局域网入口统一为一份密码登录，移除 API 访问令牌和 Basic 认证。
+
+### 登录与认证
+
+- 外网和局域网访问统一使用 lan-proxy 的密码表单，登录页只要求密码；登录状态默认保留 30 天。
+- 服务端不再生成或校验 API 访问令牌，移除 `X-Qubius-Token`、`Authorization: Bearer`、`qubius_token` cookie 以及 `/api/auth/login`、`/api/auth/logout`、`/api/config/token`、`/api/deploy/auth-token/reset`。
+- lan-proxy 不再接受 Basic 认证，也不再返回 `WWW-Authenticate` 挑战，只有密码表单登录。
+- 旧配置里的 `auth`、`authToken`、`QUBIUS_AUTH`、`QUBIUS_AUTH_TOKEN` 不再生效；已有的 `auth-token` 文件可以删除。
+
+### 密码设置
+
+- 部署页可以直接设置外网/局域网共用的登录密码，要求输入两次且一致，长度 8–128 个字符。
+- 部署向导启用登录入口时也支持填写并确认新密码；留空仍会自动生成并在部署后显示一次。
+- 修改密码后主副实例立即使用新密码，旧登录状态全部失效，不需要重启服务。
+
+### 公网入口
+
+- edgectl 管理的公网站点改为 `auth: none`，由 lan-proxy 统一登录；没有 `auth: dev` 站点时不再要求 edge dev 认证密钥。
+- 部署页和公网入口相关文案同步为密码登录。
+
+### 部署与命令行
+
+- 部署脚本、CLI 和环境变量说明移除访问令牌相关步骤；`make deploy-lan` 只提示一次自动生成的登录密码。
+- `tools/qubius.mjs` / MCP 本机直连不再需要令牌，移除 `--token` 及相关环境变量。
+
+### 兼容性
+
+- 依赖访问令牌或 Basic 认证的脚本/代理需要改为先登录获取 Cookie，或通过本机回环/SSH 隧道直连。
+- `POST /api/deploy/lan-credentials/reset` 改为 `POST /api/deploy/lan-credentials`，body 为 `{ password, confirm }`；`GET /api/deploy` 不再返回令牌相关字段。
+
 ## [1.17.2] - 2026-12-03
 
 局域网入口在凭据文件变化后立即生效，主副实例改密不再需要各自重启。
