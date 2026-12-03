@@ -22,8 +22,9 @@ import "./TerminalPage.css";
  * 开发机命令行页：xterm.js 渲染，服务端一个会话对应一个真实 PTY。
  * 传输用普通 HTTP（SSE 输出 + POST 输入），这样经过带 Basic 认证的
  * Caddy / lan-proxy 时 Safari 也不会卡在 WebSocket 握手上。
- * 进入页面即新建 shell：带 project 时在该项目仓库路径下启动，否则用用户主目录；
- * 离开页面或点「重连」会换一个新 shell。
+ * 进入页面即新建 shell：带 session 时在该会话自己的 worktree / 隔离目录下启动，
+ * 带 project 时在项目仓库路径下启动，否则用用户主目录；离开页面或点「重连」
+ * 会换一个新 shell。
  */
 
 type Status = "connecting" | "open" | "closed";
@@ -84,7 +85,7 @@ function errorText(error: unknown): string {
   return error.message || "连接中断";
 }
 
-export function TerminalPage({ project = "" }: { project?: string }) {
+export function TerminalPage({ project = "", session = "" }: { project?: string; session?: string }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -230,6 +231,7 @@ export function TerminalPage({ project = "" }: { project?: string }) {
         }
         const created = await createTerminal(term.cols, term.rows, {
           project,
+          session,
           signal: controller.signal,
         });
         if (cancelled) {
@@ -278,7 +280,7 @@ export function TerminalPage({ project = "" }: { project?: string }) {
       // 主动回收服务端 PTY；断网时服务端也会在 SSE 关闭后自行清理。
       if (sessionId) void closeTerminal(sessionId).catch(() => {});
     };
-  }, [attempt, project]);
+  }, [attempt, project, session]);
 
   const reconnect = useCallback(() => setAttempt((value) => value + 1), []);
   const focusTerminal = useCallback(() => termRef.current?.focus(), []);

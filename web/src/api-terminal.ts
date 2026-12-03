@@ -42,12 +42,12 @@ async function postJson(url: string, body: string, method = "POST"): Promise<voi
 export async function createTerminal(
   cols: number,
   rows: number,
-  options: { project?: string; signal?: AbortSignal } = {},
+  options: { project?: string; session?: string; signal?: AbortSignal } = {},
 ): Promise<TerminalInfo> {
   const response = await fetch("/api/terminal", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: terminalCreateBody(cols, rows, options.project),
+    body: terminalCreateBody(cols, rows, options.project, options.session),
     signal: options.signal,
   });
   if (!response.ok) throw await failure(response);

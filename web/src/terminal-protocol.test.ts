@@ -88,6 +88,11 @@ test("请求体是 JSON 且尺寸为正整数", () => {
     project: "repo",
   });
   assert.deepEqual(JSON.parse(terminalCreateBody(120, 40, "")), { cols: 120, rows: 40 });
+  assert.deepEqual(JSON.parse(terminalCreateBody(120, 40, "", "abc-123")), {
+    cols: 120,
+    rows: 40,
+    session: "abc-123",
+  });
   assert.deepEqual(JSON.parse(terminalCreateBody(0, Number.NaN)), { cols: 1, rows: 1 });
   assert.deepEqual(JSON.parse(terminalInputBody("echo 你好\n")), {
     data: "echo 你好\n",

@@ -75,6 +75,10 @@ interface Harness {
   ptys: FakePty[];
   /** 配置里可用的项目仓库目录。 */
   projectPath: string;
+  /** 测试里直接建会话用。 */
+  store: Store;
+  /** 临时数据目录，用来放模拟的 worktree。 */
+  dataDir: string;
   close(): Promise<void>;
 }
 
@@ -148,6 +152,8 @@ async function startHarness(options: {
     configDir: base,
     ptys,
     projectPath,
+    store,
+    dataDir,
     async close() {
       terminal.closeAll();
       await new Promise<void>((resolve) => {
@@ -428,6 +434,65 @@ test("未知或不可用的项目不会创建命令行", async (t) => {
   });
   assert.equal(unavailable.status, 400);
   assert.match(String(unavailable.json.error), /项目目录不可用/);
+  assert.equal(harness.ptys.length, 0);
+});
+
+test("按会话 id 创建命令行时在会话工作目录启动", async (t) => {
+  const harness = await startHarness();
+  t.after(() => harness.close());
+  const worktree = path.join(harness.dataDir, "worktrees", "repo", "session-1");
+  fs.mkdirSync(worktree, { recursive: true });
+  const id = "00000000-0000-4000-8000-000000000001";
+  harness.store.create({
+    id,
+    projectId: "repo",
+    projectPath: harness.projectPath,
+    title: "会话",
+    providerId: "provider",
+    providerName: "接口",
+    model: "model",
+    effort: "high",
+    cwd: worktree,
+    branch: `qubius/${id}`,
+    git: true,
+    prompt: "开始",
+  });
+  const created = await request(harness.port, "POST", "/api/terminal", {
+    body: { cols: 100, rows: 30, session: id },
+  });
+  assert.equal(created.status, 201);
+  assert.equal(created.json.cwd, worktree);
+  assert.equal(harness.ptys.length, 1);
+});
+
+test("未知会话或工作目录不存在时不会创建命令行", async (t) => {
+  const harness = await startHarness();
+  t.after(() => harness.close());
+
+  const unknown = await request(harness.port, "POST", "/api/terminal", {
+    body: { cols: 80, rows: 24, session: "00000000-0000-4000-8000-0000000000ff" },
+  });
+  assert.equal(unknown.status, 404);
+
+  const id = "00000000-0000-4000-8000-000000000002";
+  harness.store.create({
+    id,
+    projectId: "repo",
+    projectPath: harness.projectPath,
+    title: "已归档",
+    providerId: "provider",
+    providerName: "接口",
+    model: "model",
+    effort: "high",
+    cwd: path.join(harness.dataDir, "missing-worktree"),
+    git: true,
+    prompt: "开始",
+  });
+  const unavailable = await request(harness.port, "POST", "/api/terminal", {
+    body: { cols: 80, rows: 24, session: id },
+  });
+  assert.equal(unavailable.status, 400);
+  assert.match(String(unavailable.json.error), /会话工作目录不可用/);
   assert.equal(harness.ptys.length, 0);
 });
 

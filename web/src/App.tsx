@@ -591,25 +591,31 @@ export function App() {
       return reason instanceof Error ? reason.message : "保存失败";
     }
   }, []);
-  /* 命令行页的项目上下文放在 query（/terminal?project=<id>）里：
-     从项目页点「命令行」时据此让 PTY 在项目仓库路径下启动。 */
+  /* 命令行页的上下文放在 query 里：`?session=<id>` 在会话自己的 worktree（或
+     隔离目录）下启动，`?project=<id>` 在项目仓库路径下启动，都没有时用主目录。 */
   const [terminalProject, setTerminalProject] = useState(
     () => new URLSearchParams(window.location.search).get("project") ?? "",
   );
+  const [terminalSession, setTerminalSession] = useState(
+    () => new URLSearchParams(window.location.search).get("session") ?? "",
+  );
   useEffect(() => {
     const onPop = () => {
+      const params = new URLSearchParams(window.location.search);
       setPath(window.location.pathname);
-      setTerminalProject(new URLSearchParams(window.location.search).get("project") ?? "");
+      setTerminalProject(params.get("project") ?? "");
+      setTerminalSession(params.get("session") ?? "");
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
   const go = useCallback((to: string) => {
     window.history.pushState({}, "", to);
-    // 路由匹配只看 pathname；query 里的 project 单独保存给命令行页。
+    // 路由匹配只看 pathname；query 里的终端上下文单独保存给命令行页。
     const url = new URL(to, window.location.origin);
     setPath(url.pathname);
     setTerminalProject(url.searchParams.get("project") ?? "");
+    setTerminalSession(url.searchParams.get("session") ?? "");
   }, []);
 
   /* 项目配置已从设置页并入主页的「管理项目」弹窗；旧链接用 replace 跳过去，
@@ -680,13 +686,16 @@ export function App() {
 
   const project = path.match(/^\/projects\/([a-z0-9][a-z0-9-]{0,62})$/);
   const session = path.match(/^\/sessions\/([0-9a-f-]{36})$/i);
-  /* 在项目的会话列表页点「命令行」时带上项目 id，终端在项目仓库路径下启动。 */
+  /* 在会话详情页点「命令行」时优先在该会话自己的工作目录启动，项目页则用
+     项目仓库路径；都没有时用主目录。 */
   const projectId = project?.[1] ?? "";
+  const sessionId = session?.[1] ?? "";
   const openTerminal = useCallback(() => {
     // 已经在命令行页时重复点击不换掉当前终端会话。
     if (path === "/terminal") return;
-    go(projectId ? `/terminal?project=${encodeURIComponent(projectId)}` : "/terminal");
-  }, [go, path, projectId]);
+    if (sessionId) go(`/terminal?session=${encodeURIComponent(sessionId)}`);
+    else go(projectId ? `/terminal?project=${encodeURIComponent(projectId)}` : "/terminal");
+  }, [go, path, projectId, sessionId]);
 
   /* Keep the tab title in sync with the route. Pages that load their own data
      refine it once it arrives (project name, session title). 统一走 title.ts，
@@ -729,10 +738,19 @@ export function App() {
        实例信息未知时仍渲染，兼容没有 terminal 字段的旧服务端。 */
     page = terminalEnabled === false
       ? <TerminalDisabledPage />
-      : <TerminalPage project={terminalProject} />;
+      : <TerminalPage project={terminalProject} session={terminalSession} />;
   } else if (project) page = <BoardPage key={project[1]} projectId={project[1] || ""} go={go} brand={brand} />;
-  else if (session) page = <DetailPage key={session[1]} sessionId={session[1] || ""} go={go} brand={brand} />;
-  else page = <ProjectsPage go={go} />;
+  else if (session) {
+    page = (
+      <DetailPage
+        key={session[1]}
+        sessionId={session[1] || ""}
+        go={go}
+        brand={brand}
+        terminal={terminalEnabled !== false}
+      />
+    );
+  } else page = <ProjectsPage go={go} />;
 
   /* 只有低频页面是异步 chunk；error boundary 也只包它们。key 随 path 变化，
      切到别的路由时不会把旧的失败状态带过去；真正恢复仍靠刷新重新拿 index.html。 */
@@ -3181,7 +3199,13 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   );
 }
 
-function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: string) => void; brand: string }) {
+function DetailPage({ sessionId, go, brand, terminal }: {
+  sessionId: string;
+  go: (to: string) => void;
+  brand: string;
+  /** 服务端是否开启命令行；关闭时工作目录不可点击。 */
+  terminal: boolean;
+}) {
   const dialogs = useDialogs();
   const [session, setSession] = useState<Session | null>(null);
   /* 对话展开程度：详细（逐行平铺）/ 简要（活动组折叠，进行中展开）/ 精简（默认，始终折叠）。 */
@@ -4391,6 +4415,18 @@ function DetailPage({ sessionId, go, brand }: { sessionId: string; go: (to: stri
           </div>
           <span className="chat-sub" title={session.branch || session.cwd}>
             <span className="chat-sub-project">{projectName || session.projectId}</span>
+            {/* 会话自己的工作目录（git 项目是 worktree）：点击到命令行页在该目录
+                启动 shell。手机/平板隐藏，避免挤占标题行。 */}
+            {session.cwd && (terminal
+              ? (
+                <button
+                  type="button"
+                  className="chat-sub-cwd mono"
+                  title={`打开命令行：${session.cwd}`}
+                  onClick={() => go(`/terminal?session=${encodeURIComponent(session.id)}`)}
+                >{session.cwd}</button>
+              )
+              : <span className="chat-sub-cwd mono" title={session.cwd}>{session.cwd}</span>)}
             {session.agentName && <span> · Agent：{session.agentName}</span>}
           </span>
         </div>

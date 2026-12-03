@@ -1123,11 +1123,24 @@ export function createAppServer(options: {
       const terminal = ctx.terminal;
       if (!terminal) throw new HttpError(404, "命令行已关闭");
       const body = asRecord(await readJson(req));
-      /* 从项目页点「命令行」时带上 project，PTY 直接在该项目仓库路径下打开。
-         只接受配置里的项目 id，避免把任意路径暴露给终端。 */
+      /* 从项目页点「命令行」时带上 project，PTY 直接在该项目仓库路径下打开；
+         从会话详情点工作目录时带上 session，在会话自己的 worktree（或隔离目录）
+         下打开。两者都只接受服务端已知的 id，避免把任意路径暴露给终端。 */
+      const sessionId = typeof body.session === "string" ? body.session.trim() : "";
       const projectId = typeof body.project === "string" ? body.project.trim() : "";
       let cwd: string | undefined;
-      if (projectId) {
+      if (sessionId) {
+        const target = store.get(sessionId);
+        if (!target) throw new HttpError(404, "对话不存在");
+        let available = false;
+        try {
+          available = fs.statSync(target.cwd).isDirectory();
+        } catch {
+          available = false;
+        }
+        if (!available) throw new HttpError(400, `会话工作目录不可用：${target.cwd}`);
+        cwd = target.cwd;
+      } else if (projectId) {
         const project = config.projects.find((item) => item.id === projectId);
         if (!project) throw new HttpError(404, "项目不存在");
         let available = false;

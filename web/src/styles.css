@@ -756,6 +756,34 @@ button.agent-badge:hover:not(:disabled) { border-color: var(--muted); color: var
   white-space: nowrap;
 }
 
+/* 标题下的工作目录：git 会话是自己的 worktree，其余是隔离目录。
+   点一下到命令行页在该目录启动 shell；手机/平板整行放不下，直接隐藏。 */
+.chat-title .chat-sub .chat-sub-cwd {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--muted);
+  font-size: inherit;
+  line-height: inherit;
+  text-align: left;
+}
+
+button.chat-sub-cwd:hover:not(:disabled) {
+  background: none;
+  color: var(--fg);
+  text-decoration: underline;
+}
+
+@media (pointer: coarse) {
+  .chat-title .chat-sub .chat-sub-cwd { display: none; }
+}
+
 .phase-label { font-size: var(--fs-12); white-space: nowrap; }
 .phase-label[data-phase="running"],
 .phase-label[data-phase="completed"] { color: var(--green); }

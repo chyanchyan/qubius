@@ -92,11 +92,17 @@ function positiveDimension(value: number): number {
   return Math.max(1, Math.trunc(value));
 }
 
-export function terminalCreateBody(cols: number, rows: number, project = ""): string {
+export function terminalCreateBody(
+  cols: number,
+  rows: number,
+  project = "",
+  session = "",
+): string {
   return JSON.stringify({
     cols: positiveDimension(cols),
     rows: positiveDimension(rows),
     ...(project ? { project } : {}),
+    ...(session ? { session } : {}),
   });
 }
 
