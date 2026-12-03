@@ -1500,6 +1500,8 @@ export function DeployPage() {
   const busy = phase === "submitting" || phase === "running" || phase === "restarting";
   const links = endpointsFor(submittedForm ?? form);
   const isWindows = deployState.platform === "win32";
+  /** 已配置或自动识别出的 GitHub 仓库；没有配置 GitHub 连接时为空串。 */
+  const resolvedGithubRepo = githubVersion?.repo || deployState.githubRepo || "";
   // Windows 与 Linux 的默认目录习惯不同，占位符跟着平台走。
   const placeholders = {
     primaryDir: isWindows ? String.raw`C:\src\qubius` : "/srv/qubius",
@@ -1866,6 +1868,12 @@ export function DeployPage() {
             <dt>当前版本</dt>
             <dd className="mono">{githubVersion?.current ? `v${githubVersion.current}` : "—"}</dd>
           </div>
+          {resolvedGithubRepo && (
+            <div>
+              <dt>GitHub 仓库</dt>
+              <dd className="mono">{resolvedGithubRepo}</dd>
+            </div>
+          )}
           <div>
             <dt>GitHub 版本</dt>
             <dd

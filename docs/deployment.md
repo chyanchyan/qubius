@@ -27,7 +27,7 @@
 - 发版时改 `version`：先把开发分支合入 main，再在最新 main 上直接编辑根 `package.json`，或在仓库根执行 `npm version patch|minor|major --no-git-tag-version --workspaces=false`，然后正常构建部署。不要在开发分支里改版本号，分支落后 main 时会拿到过期版本。
 - 版本号和更新说明只在收尾工作流（`tt` / `ttb` / `ttbm`）触发时更新，且发生在合入 main 之后、推送 main 之前；普通开发不提前递增，也不在 `CHANGELOG.md` 里写未发布条目。每个版本在 `CHANGELOG.md` 记录一句摘要和改动列表。
 - `qubius-land.sh` 的 `*-finish` 步骤会校验本地版本严格高于 `origin/main`，多会话同时收尾时漏递增版本会直接失败。
-- 页面位置：顶栏品牌名下方用很小的字显示版本号（手机上同样显示）；部署页的「当前环境」展示当前版本与 GitHub 镜像版本的对照，每个实例卡片也显示各自版本和 HEAD，便于确认主/副实例是否一致。
+- 页面位置：顶栏品牌名下方用很小的字显示版本号（手机上同样显示）；部署页的「当前环境」展示当前版本与 GitHub 镜像版本的对照，配置了 GitHub 连接（`QUBIUS_GITHUB_REPO` 或可识别的 GitHub remote）时会额外显示解析出的 `owner/repo`，每个实例卡片也显示各自版本和 HEAD，便于确认主/副实例是否一致。
 - GitHub 对照读取镜像仓库 `main` 分支的 `package.json`。镜像仓库优先用 `QUBIUS_GITHUB_REPO`（接受 `owner/repo` 或完整 GitHub URL），其次名为 `github` 的 remote，最后扫描所有 remote（优先 `origin`）里的第一个 github.com 地址。部署页「GitHub 仓库」可以直接修改这个值，保存后立即生效、不触发重新部署；一键「更新并部署」在找不到 github 远端时也会用它作为拉取地址。拉取失败只在部署页显示原因，不影响部署。
 - 同一版本号可能对应多次提交，用提交短 sha 区分具体构建。开发环境（tsx 直接跑 `server/src`）没有 `build.json`，版本号回退到当前 checkout 的 `package.json`。
 
