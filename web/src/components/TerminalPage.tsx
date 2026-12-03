@@ -9,11 +9,13 @@ import {
   resizeTerminal,
   sendTerminalInput,
 } from "../api-terminal";
+import { readClipboard, writeClipboard } from "../clipboard";
 import {
   chunkTerminalInput,
   TerminalStreamParser,
   type TerminalServerMessage,
 } from "../terminal-protocol";
+import { textToCopy, visibleScreenText } from "../terminal-clipboard";
 import "./TerminalPage.css";
 
 /**
@@ -25,16 +27,24 @@ import "./TerminalPage.css";
  */
 
 type Status = "connecting" | "open" | "closed";
+type FeedbackTone = "ok" | "warn" | "error";
 
 interface ReadyInfo {
   shell: string;
   cwd: string;
 }
 
+interface Feedback {
+  text: string;
+  tone: FeedbackTone;
+}
+
 const MONO_FONT = 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace';
 const BASE_FONT_SIZE = 13;
 /** 尺寸变化后等一小会儿再提交，避免拖动窗口时连续 POST。 */
 const RESIZE_DEBOUNCE_MS = 120;
+/** 终端里复制/粘贴提示的停留时间。 */
+const FEEDBACK_MS = 1600;
 
 /** xterm 的字号是像素值，跟着顶栏的全局字号缩放走。 */
 function terminalFontSize(): number {
@@ -85,6 +95,14 @@ export function TerminalPage({ project = "" }: { project?: string }) {
   const [notice, setNotice] = useState("");
   const [ready, setReady] = useState<ReadyInfo | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [feedback, setFeedback] = useState<Feedback | null>(null);
+  /** 读不到剪贴板时的手动粘贴面板。 */
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [pasteDraft, setPasteDraft] = useState("");
+  const pasteAreaRef = useRef<HTMLTextAreaElement | null>(null);
+  /** 点「复制」时的选区快照：xterm 失焦可能已经清掉选中。 */
+  const pressedSelectionRef = useRef("");
+  const feedbackTimer = useRef<number | undefined>(undefined);
 
   // xterm 实例只创建一次；尺寸变化和字号变化都在这里处理。
   useEffect(() => {
@@ -266,6 +284,79 @@ export function TerminalPage({ project = "" }: { project?: string }) {
   const focusTerminal = useCallback(() => termRef.current?.focus(), []);
   const clearTerminal = useCallback(() => termRef.current?.clear(), []);
 
+  const flash = useCallback((text: string, tone: FeedbackTone) => {
+    setFeedback({ text, tone });
+    if (feedbackTimer.current !== undefined) window.clearTimeout(feedbackTimer.current);
+    feedbackTimer.current = window.setTimeout(() => {
+      feedbackTimer.current = undefined;
+      setFeedback(null);
+    }, FEEDBACK_MS);
+  }, []);
+
+  useEffect(() => () => {
+    if (feedbackTimer.current !== undefined) window.clearTimeout(feedbackTimer.current);
+  }, []);
+
+  const copyTerminal = useCallback(async () => {
+    const term = termRef.current;
+    if (!term) return;
+    const selection = pressedSelectionRef.current || term.getSelection();
+    pressedSelectionRef.current = "";
+    /* 触屏上没有选区时复制当前屏幕，至少能让用户把输出拷出去。 */
+    const text = textToCopy(selection, visibleScreenText(term.buffer.active, term.rows));
+    if (!text) {
+      flash("没有可复制的内容", "warn");
+      return;
+    }
+    const ok = await writeClipboard(text);
+    flash(ok ? "已复制" : "复制失败", ok ? "ok" : "error");
+  }, [flash]);
+
+  const pasteIntoTerminal = useCallback((text: string) => {
+    const term = termRef.current;
+    if (!term || !text) return;
+    /* term.paste 与浏览器原生粘贴一致（会遵守 bracketed paste），不会自动回车。 */
+    term.paste(text);
+    term.focus();
+  }, []);
+
+  const closePastePanel = useCallback(() => {
+    setPasteOpen(false);
+    setPasteDraft("");
+  }, []);
+
+  const sendPasteDraft = useCallback(() => {
+    const text = pasteDraft;
+    if (!text) return;
+    closePastePanel();
+    pasteIntoTerminal(text);
+  }, [closePastePanel, pasteDraft, pasteIntoTerminal]);
+
+  const pasteFromClipboard = useCallback(async () => {
+    if (status !== "open") return;
+    const text = await readClipboard();
+    if (text === null) {
+      /* 局域网 HTTP 或权限被拒：弹出输入框让用户手动粘贴。 */
+      setPasteDraft("");
+      setPasteOpen(true);
+      return;
+    }
+    if (!text) {
+      flash("剪贴板为空", "warn");
+      return;
+    }
+    pasteIntoTerminal(text);
+  }, [flash, pasteIntoTerminal, status]);
+
+  const snapshotSelection = useCallback(() => {
+    pressedSelectionRef.current = termRef.current?.getSelection() ?? "";
+  }, []);
+
+  /* 手动粘贴面板打开后把焦点交给输入框，物理键盘可以直接 Ctrl+V。 */
+  useEffect(() => {
+    if (pasteOpen) pasteAreaRef.current?.focus();
+  }, [pasteOpen]);
+
   const meta = ready
     ? `${ready.shell} · ${ready.cwd}`
     : status === "open"
@@ -281,12 +372,29 @@ export function TerminalPage({ project = "" }: { project?: string }) {
         </div>
         <div className="terminal-actions">
           <button type="button" onClick={focusTerminal}>键盘</button>
+          <button
+            type="button"
+            onClick={() => void copyTerminal()}
+            onPointerDown={snapshotSelection}
+            title="复制选中的文本；没有选中时复制当前屏幕"
+          >复制</button>
+          <button
+            type="button"
+            onClick={() => void pasteFromClipboard()}
+            disabled={status !== "open" || pasteOpen}
+            title="把剪贴板内容粘贴到命令行（不会自动回车）"
+          >粘贴</button>
           <button type="button" onClick={clearTerminal}>清屏</button>
           <button type="button" onClick={reconnect} disabled={status === "connecting"}>重连</button>
         </div>
       </div>
       <div className="terminal-body">
         <div className="terminal-host" ref={hostRef} />
+        {feedback && (
+          <div className="terminal-feedback" data-tone={feedback.tone} role="status">
+            {feedback.text}
+          </div>
+        )}
         {status !== "open" && (
           <div className="terminal-overlay" role="status">
             <p className="terminal-overlay-title">
@@ -295,6 +403,52 @@ export function TerminalPage({ project = "" }: { project?: string }) {
             {status === "closed" && (
               <button type="button" className="btn-primary" onClick={reconnect}>重新连接</button>
             )}
+          </div>
+        )}
+        {pasteOpen && status === "open" && (
+          <div
+            className="terminal-paste-backdrop"
+            onPointerDown={(event) => {
+              if (event.target === event.currentTarget) closePastePanel();
+            }}
+          >
+            <div
+              className="terminal-paste-panel"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="terminal-paste-title"
+            >
+              <h2 id="terminal-paste-title" className="terminal-paste-title">粘贴到命令行</h2>
+              <p className="terminal-paste-hint">
+                浏览器不允许直接读取剪贴板，请在这里粘贴内容，再点「发送」。内容会原样送进终端，不会自动回车。
+              </p>
+              <textarea
+                ref={pasteAreaRef}
+                className="terminal-paste-input"
+                value={pasteDraft}
+                onChange={(event) => setPasteDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    closePastePanel();
+                  } else if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+                    event.preventDefault();
+                    sendPasteDraft();
+                  }
+                }}
+                aria-label="要粘贴到命令行的内容"
+                placeholder="长按输入框，或按 Ctrl+V / ⌘V 粘贴"
+                rows={4}
+                spellCheck={false}
+                autoFocus
+              />
+              <div className="terminal-paste-actions">
+                <button type="button" onClick={closePastePanel}>取消</button>
+                <button type="button" className="btn-primary" disabled={!pasteDraft} onClick={sendPasteDraft}>
+                  发送
+                </button>
+              </div>
+            </div>
           </div>
         )}
       </div>

@@ -55,6 +55,28 @@
   white-space: nowrap;
 }
 
+/* 复制/粘贴的短暂结果提示，浮在终端右上角，不改变工具栏宽度。 */
+.terminal-feedback {
+  position: absolute;
+  top: calc(8px * var(--control-scale));
+  right: calc(10px * var(--control-scale));
+  z-index: 6;
+  max-width: min(70%, 320px);
+  padding: calc(4px * var(--control-scale)) calc(10px * var(--control-scale));
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--menu);
+  box-shadow: 0 6px 20px rgb(0 0 0 / 35%);
+  color: var(--fg);
+  font-size: var(--fs-12);
+  line-height: 1.4;
+  pointer-events: none;
+}
+
+.terminal-feedback[data-tone="ok"] { border-color: color-mix(in srgb, var(--green) 55%, var(--line)); }
+.terminal-feedback[data-tone="warn"] { border-color: color-mix(in srgb, var(--warn) 55%, var(--line)); }
+.terminal-feedback[data-tone="error"] { border-color: color-mix(in srgb, var(--error) 55%, var(--line)); }
+
 .terminal-body {
   position: relative;
   flex: 1;
@@ -92,4 +114,68 @@
   max-width: 42ch;
   line-height: 1.5;
   color: var(--fg);
+}
+
+/* 浏览器读不到剪贴板时的手动粘贴面板。 */
+.terminal-paste-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: calc(16px * var(--control-scale));
+  background: color-mix(in srgb, var(--bg) 72%, transparent);
+}
+
+.terminal-paste-panel {
+  display: flex;
+  flex-direction: column;
+  gap: calc(10px * var(--control-scale));
+  width: min(520px, 100%);
+  max-height: 100%;
+  overflow: auto;
+  padding: calc(14px * var(--control-scale)) calc(16px * var(--control-scale));
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--elev);
+  box-shadow: 0 18px 48px rgb(0 0 0 / 45%);
+}
+
+.terminal-paste-title {
+  margin: 0;
+  font-size: var(--fs-15);
+  font-weight: 600;
+}
+
+.terminal-paste-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--fs-12);
+  line-height: 1.5;
+}
+
+.terminal-paste-input {
+  width: 100%;
+  min-height: calc(96px * var(--control-scale));
+  resize: vertical;
+  padding: calc(8px * var(--control-scale));
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--input);
+  color: var(--input-fg, var(--fg));
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: var(--fs-12);
+  line-height: 1.4;
+}
+
+.terminal-paste-input:focus-visible {
+  outline: 2px solid var(--orange);
+  outline-offset: 1px;
+}
+
+.terminal-paste-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: calc(8px * var(--control-scale));
 }
