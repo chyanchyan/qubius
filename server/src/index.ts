@@ -43,6 +43,7 @@ import { GeminiBridge } from "./gemini-bridge.js";
 import { findProvider, loadSettings, providerKind } from "./settings.js";
 import type { ProviderKind } from "./types.js";
 import { enabledSkillFilter, SkillSettings } from "./skills.js";
+import { McpSettings } from "./mcp-servers.js";
 import { configureLimits, isActivePhase } from "./status.js";
 import { Store } from "./store.js";
 import { TerminalManager } from "./terminal.js";
@@ -274,6 +275,8 @@ try {
 const inboxStore = new InboxStore(config.dataDir);
 // 技能开关与来源域发现共用同一个 store；HTTP 改开关，运行时在下一轮 query 里读过滤列表。
 const skillStore = new SkillSettings(config.dataDir);
+// MCP 管理页的启用/停用状态；运行时在启动 query 时转成 disallowedTools。
+const mcpStore = new McpSettings(config.dataDir);
 const claudeConfigDir = defaultSdkConfigDir();
 // Gemini 接口不能让 SDK 直连（协议不同），统一指向本机适配服务。
 // 启动失败只影响 Gemini 配置；Anthropic 兼容配置照常可用。
@@ -348,6 +351,9 @@ const runtime = new Runtime(store, {
       projectId,
     }),
     version: () => skillStore.version,
+  },
+  mcpServers: {
+    disabled: (projectId) => mcpStore.disabledNamesForProject(projectId),
   },
   // 系统提示附加内容：agent 档案指令（选过 agent 且档案仍存在时）加上所在项目的
   // 持久上下文。两者任一可用就挂钩子，version 取两者之和。
@@ -509,6 +515,7 @@ const server = createAppServer({
   setupRequired,
   configFile,
   skills: { store: skillStore, configDir: claudeConfigDir },
+  mcpServers: { store: mcpStore },
   sdkConfigDir: claudeConfigDir,
   shutdownToken,
   shutdown: (reason) => runShutdown(reason, 0),

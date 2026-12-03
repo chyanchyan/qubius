@@ -416,6 +416,21 @@ agent 用 Bash 的 `run_in_background` 启动下载、安装等耗时命令后�
 只列出磁盘上的技能，Claude Code 内置技能不在这个页面里。接口：`GET /api/skills`、`GET|PUT|PATCH /api/skills/<域>/<名字>`、`POST /api/skills`。
 
 「安装技能」支持 HTTPS Git 地址、`owner/repo` 简写（按 GitHub 展开）和本地目录，可指定子目录、分支/标签和目标目录名；只复制包含 SKILL.md 的目录，不执行仓库内容，并拒绝符号链接、路径穿越、非普通文件以及超过 200 个文件 / 8 MB 的技能。名称冲突时返回 409，可改名或覆盖；覆盖和更新前会把旧目录备份到 `<dataDir>/skill-backups/<域>/<技能名>/<时间戳>`，不写入技能目录。安装记录存在 `<dataDir>/skills-installed.json`，只有有记录且目录匹配的技能才能更新/卸载；本地改过的技能在更新时需要显式确认。接口：`GET /api/skills/registry`、`POST /api/skills/registry/install`、`POST /api/skills/registry/update`、`POST /api/skills/registry/uninstall`。
+### MCP 服务器页
+
+「MCP」页（`/mcp`）合并展示 Claude Code 的三个 MCP 来源：
+
+- 用户级：`<CLAUDE_CONFIG_DIR>/.claude.json`（默认 `~/.claude.json`）顶层的 `mcpServers`。
+- 项目本地：同一个文件里 `projects[<项目主检出路径>].mcpServers`。
+- 项目级：项目根目录的 `.mcp.json`，通常随仓库共享。
+
+stdio 条目可以编辑 `command`、`args`、`env`，写入直接改原文件并保留条目上的 `type`、`timeout`、`headers` 等其它字段，以及文件原有缩进、顶层其它键和结尾换行；写入是原子替换，权限固定 0600。URL 类型（http/sse/ws）只读展示，不能编辑。读取接口里的 env 值一律返回掩码 `********`；保存时把掩码原样提交表示沿用原密钥，删掉某个键表示删除该变量。
+
+启用/停用不修改 MCP 源文件，状态存在 `<dataDir>/mcp-servers.json`；运行时在启动 query 时把停用名字转成 `disallowedTools`（`mcp__<名字>`），所以对之后的新会话或下一轮重启生效，不中断进行中的对话。Claude CLI 仍可能启动被停用的服务器进程，只是模型看不到也用不了它的工具。只有项目 `.mcp.json` 里的条目支持删除，用户级和项目本地条目只能编辑，避免误删本机配置。
+
+「测试连通性」会启动一次 stdio 服务器（换行分隔的 JSON-RPC）或向 URL 发一次 initialize，握手成功后尽力列出工具；超时、启动失败会返回摘要，摘要里的 env/headers 值会先脱敏。项目 `.mcp.json` 是符号链接时列表和写入都会拒绝，避免不可信仓库把读写引到项目目录之外。
+
+接口：`GET /api/mcp-servers`、`PUT|PATCH|DELETE /api/mcp-servers/<域>/<名字>`、`POST /api/mcp-servers/<域>/<名字>/test`。
 
 ### Git、用量、推送
 

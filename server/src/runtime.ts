@@ -1168,6 +1168,14 @@ export class Runtime {
         version: () => number;
       };
       /**
+       * MCP 开关：返回这个项目当前应停用的 MCP 服务器名。每次启动 query 时
+       * 转成 `disallowedTools`（`mcp__<name>`），停用只影响之后启动/重启的
+       * 对话，不中断正在进行的会话。
+       */
+      mcpServers?: {
+        disabled: (projectId: string) => string[];
+      };
+      /**
        * 「普通对话」的全局会话记忆。enabled 决定本次 query 是否挂载；
        * index 在启动 query 时注入系统提示，server 提供按需搜索/读取工具。
        */
@@ -5871,6 +5879,8 @@ export class Runtime {
     ].filter(Boolean).join("\n\n");
     const mcpServers: Record<string, McpSdkServerConfigWithInstance> = {};
     if (sessionMemory) mcpServers[SESSION_MEMORY_SERVER_NAME] = sessionMemory.server(session);
+    // 管理页停用的外部 MCP 服务器：disallowedTools 只按名字匹配，同名条目会一起停用。
+    const disabledMcpServerNames = this.deps.mcpServers?.disabled(session.projectId) ?? [];
     // 执行模型可用就挂载主模型协作工具；是否真的允许调用由工具内部的 active() 决定
     // （workflow 在启动 query 时可能还没设置，非 prl / ser / plan / swarm 时工具会直接返回错误）。
     if (executorActive) {
@@ -5913,6 +5923,10 @@ export class Runtime {
       },
       // 只读的 in-process 工具：会话记忆，按开关挂载。
       ...(Object.keys(mcpServers).length > 0 ? { mcpServers } : {}),
+      // 管理页停用的外部 MCP：从模型上下文里移除对应服务器，并拒绝其工具调用。
+      ...(disabledMcpServerNames.length > 0
+        ? { disallowedTools: disabledMcpServerNames.map((name) => `mcp__${name}`) }
+        : {}),
       hooks: reviewHooks,
       abortController,
       env: claudeEnv(process.env, apiKey, connection),
@@ -6044,6 +6058,13 @@ export class Runtime {
   ): Promise<PermissionResult> {
     const session = this.store.require(id);
     const permission = this.deps.permission(session.projectId);
+    // 管理页停用的 MCP：即使 disallowedTools 漏掉了，也在工具调用处兜底拒绝。
+    if (
+      toolOptions.mcpServer
+      && this.deps.mcpServers?.disabled(session.projectId).includes(toolOptions.mcpServer.name)
+    ) {
+      return { behavior: "deny", message: "这个 MCP 服务器已在 qubius 的 MCP 页面停用" };
+    }
     const decision = decideTool({
       toolName,
       input,

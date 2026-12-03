@@ -206,6 +206,9 @@ const AgentsPage = lazy(() =>
 const SkillsPage = lazy(() =>
   import("./components/SkillsPage").then((module) => ({ default: module.SkillsPage })),
 );
+const McpServersPage = lazy(() =>
+  import("./components/McpServersPage").then((module) => ({ default: module.McpServersPage })),
+);
 const TerminalPage = lazy(() =>
   import("./components/TerminalPage").then((module) => ({ default: module.TerminalPage })),
 );
@@ -711,6 +714,7 @@ export function App() {
     else if (path === "/deploy") setBaseTitle(`部署 · ${brand}`, 0, force);
     else if (path === "/settings") setBaseTitle(`设置 · ${brand}`, 0, force);
     else if (path === "/skills") setBaseTitle(`技能 · ${brand}`, 0, force);
+    else if (path === "/mcp") setBaseTitle(`MCP 服务器 · ${brand}`, 0, force);
     else if (path === "/inbox") setBaseTitle(`收件箱 · ${brand}`, 0, force);
     else if (path === "/agents") setBaseTitle(`Agent · ${brand}`, 0, force);
     else if (project) setBaseTitle(`${project[1]} · ${brand}`, 0, force);
@@ -731,6 +735,7 @@ export function App() {
   } else if (path === "/deploy") page = <DeployPage />;
   else if (path === "/settings") page = <SettingsPage />;
   else if (path === "/skills") page = <SkillsPage />;
+  else if (path === "/mcp") page = <McpServersPage />;
   else if (path === "/inbox") page = <InboxPage go={go} />;
   else if (path === "/agents") page = <AgentsPage />;
   else if (path === "/terminal") {
@@ -755,7 +760,8 @@ export function App() {
   /* 只有低频页面是异步 chunk；error boundary 也只包它们。key 随 path 变化，
      切到别的路由时不会把旧的失败状态带过去；真正恢复仍靠刷新重新拿 index.html。 */
   const lazyRoute = path === "/overview" || path === "/deploy" || path === "/settings"
-    || path === "/skills" || path === "/inbox" || path === "/agents" || path === "/terminal";
+    || path === "/skills" || path === "/mcp" || path === "/inbox" || path === "/agents"
+    || path === "/terminal";
 
   /* 顶栏导航的单一来源：桌面 .bar-scroll 和窄屏「更多」菜单都由它生成，
      避免两处手写入口失步（此前收件箱只出现在「更多」里）。 */
@@ -776,6 +782,7 @@ export function App() {
       : []),
     { id: "agents", label: "Agent", to: "/agents", onSelect: () => go("/agents"), secondary: true },
     { id: "skills", label: "技能", to: "/skills", onSelect: () => go("/skills"), secondary: true },
+    { id: "mcp", label: "MCP", to: "/mcp", onSelect: () => go("/mcp"), secondary: true },
     { id: "deploy", label: "部署", to: "/deploy", onSelect: () => go("/deploy"), secondary: true },
     { id: "settings", label: "设置", to: "/settings", onSelect: () => go("/settings"), secondary: true },
   ];

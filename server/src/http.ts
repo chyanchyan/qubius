@@ -131,6 +131,14 @@ import {
   type InstallSkillRequest,
   type SkillRegistryOptions,
 } from "./skills-registry.js";
+import {
+  deleteMcpServer,
+  listMcpServers,
+  McpError,
+  McpSettings,
+  testMcpServer,
+  writeMcpServer,
+} from "./mcp-servers.js";
 import { isSessionBusy, tryLockSession, unlockSession } from "./session-lock.js";
 import {
   applySettingsPatch,
@@ -304,6 +312,11 @@ function throwSkillError(error: unknown): never {
   if (error instanceof SkillError) {
     throw new HttpError(error.status, error.message, undefined, error.details);
   }
+  throw error;
+}
+
+function throwMcpError(error: unknown): never {
+  if (error instanceof McpError) throw new HttpError(error.status, error.message);
   throw error;
 }
 
@@ -758,6 +771,11 @@ export function createAppServer(options: {
     /** 仅测试：允许从本地 git 仓库路径安装，避免访问真实网络。 */
     allowLocalGitSources?: boolean;
   };
+  /**
+   * MCP 服务器管理；globalConfigFile 用于测试时指向临时的 `.claude.json`。
+   * 未注入时按数据目录和 `$CLAUDE_CONFIG_DIR` / `~` 推导。
+   */
+  mcpServers?: { store: McpSettings; configDir?: string; globalConfigFile?: string };
   /** 读取子任务 transcript 的 Claude 配置目录；测试时指向临时目录。 */
   sdkConfigDir?: string;
   /** 当前配置文件的绝对路径；/api/deploy 用它展示「配置在哪」（支持 --config 自定义路径）。 */
@@ -796,6 +814,16 @@ export function createAppServer(options: {
     dataDir: config.dataDir,
     skills: skillsOptions(),
     ...(options.skills?.allowLocalGitSources ? { allowLocalGitSources: true } : {}),
+  });
+  /** MCP 开关同样落在 dataDir；来源文件由 listMcpServers 按项目路径解析。 */
+  const mcpStore = options.mcpServers?.store ?? new McpSettings(config.dataDir);
+  const mcpOptions = () => ({
+    config,
+    ...(options.mcpServers?.configDir ? { configDir: options.mcpServers.configDir } : {}),
+    ...(options.mcpServers?.globalConfigFile
+      ? { globalConfigFile: options.mcpServers.globalConfigFile }
+      : {}),
+    disabled: mcpStore.snapshot(),
   });
   /**
    * 运行期上限以设置文件为准（首次启动时继承 config.yaml）；测试夹具没有这些字段时
@@ -1575,6 +1603,99 @@ export function createAppServer(options: {
       throw new HttpError(405, "不支持的方法");
     }
     if (url.pathname.startsWith("/api/skills/")) {
+      throw new HttpError(404, "没有这个接口");
+    }
+    if (url.pathname === "/api/mcp-servers" && method === "GET") {
+      sendJson(res, 200, listMcpServers(mcpOptions()));
+      return;
+    }
+    /** 路径里的域 id（可能是 `project:xxx`）和服务器名都要按单段解码。 */
+    const decodeMcpPath = (match: RegExpMatchArray): { domainId: string; name: string } => {
+      try {
+        return {
+          domainId: decodeURIComponent(match[1] ?? ""),
+          name: decodeURIComponent(match[2] ?? ""),
+        };
+      } catch {
+        throw new HttpError(400, "MCP 配置路径不合法");
+      }
+    };
+    const mcpTestPath = url.pathname.match(/^\/api\/mcp-servers\/([^/]+)\/([^/]+)\/test$/);
+    if (mcpTestPath) {
+      if (method !== "POST") throw new HttpError(405, "不支持的方法");
+      const { domainId, name } = decodeMcpPath(mcpTestPath);
+      try {
+        const result = await testMcpServer(mcpOptions(), domainId, name);
+        sendJson(res, 200, { result });
+      } catch (error) {
+        throwMcpError(error);
+      }
+      return;
+    }
+    const mcpPath = url.pathname.match(/^\/api\/mcp-servers\/([^/]+)\/([^/]+)$/);
+    if (mcpPath) {
+      const { domainId, name } = decodeMcpPath(mcpPath);
+      if (method === "PUT") {
+        const body = bodyRecord(await readJson(req));
+        const command = requireString(body, "command", "command");
+        if (!Array.isArray(body.args)) throw new HttpError(400, "args 必须是字符串数组");
+        if (!body.env || typeof body.env !== "object" || Array.isArray(body.env)) {
+          throw new HttpError(400, "env 必须是键值对象");
+        }
+        const expectedUpdatedAt = body.expectedUpdatedAt;
+        if (expectedUpdatedAt !== undefined && typeof expectedUpdatedAt !== "string") {
+          throw new HttpError(400, "expectedUpdatedAt 必须是字符串");
+        }
+        try {
+          const server = writeMcpServer(mcpOptions(), domainId, name, {
+            command,
+            args: body.args,
+            env: body.env as Record<string, string>,
+            ...(expectedUpdatedAt ? { expectedUpdatedAt } : {}),
+          });
+          sendJson(res, 200, { server });
+        } catch (error) {
+          throwMcpError(error);
+        }
+        return;
+      }
+      if (method === "PATCH") {
+        const body = await readJson(req);
+        const enabled = requireBoolean(body, "enabled", "enabled");
+        // 只允许切换真实存在的条目，避免把拼错的 key 写进状态文件。
+        const current = listMcpServers(mcpOptions());
+        const exists = current.servers.some((server) => server.domain === domainId && server.name === name);
+        if (!exists) throw new HttpError(404, "没有这个 MCP 服务器");
+        mcpStore.setEnabled(domainId, name, enabled);
+        const refreshed = listMcpServers(mcpOptions());
+        const server = refreshed.servers.find((item) => item.domain === domainId && item.name === name);
+        if (!server) throw new HttpError(404, "没有这个 MCP 服务器");
+        sendJson(res, 200, { server });
+        return;
+      }
+      if (method === "DELETE") {
+        const body = bodyRecord(await readJson(req));
+        const expectedUpdatedAt = body.expectedUpdatedAt;
+        if (expectedUpdatedAt !== undefined && typeof expectedUpdatedAt !== "string") {
+          throw new HttpError(400, "expectedUpdatedAt 必须是字符串");
+        }
+        try {
+          deleteMcpServer(
+            mcpOptions(),
+            domainId,
+            name,
+            expectedUpdatedAt && expectedUpdatedAt.trim() ? expectedUpdatedAt.trim() : undefined,
+          );
+          mcpStore.forget(domainId, name);
+          sendJson(res, 200, { ok: true });
+        } catch (error) {
+          throwMcpError(error);
+        }
+        return;
+      }
+      throw new HttpError(405, "不支持的方法");
+    }
+    if (url.pathname.startsWith("/api/mcp-servers/")) {
       throw new HttpError(404, "没有这个接口");
     }
     if (url.pathname === "/api/push") {

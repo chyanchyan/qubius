@@ -1,0 +1,220 @@
+/* MCP 服务器页：按来源域分组，条目用 <details> 展开编辑。颜色走全局变量。 */
+
+.mcp-summary-line {
+  margin: 0 0 calc(12px * var(--control-scale));
+  color: var(--muted);
+  font-size: var(--fs-12);
+}
+
+.mcp-domain {
+  display: flex;
+  flex-direction: column;
+  gap: calc(8px * var(--control-scale));
+  margin-bottom: calc(16px * var(--control-scale));
+  padding: calc(10px * var(--control-scale));
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--elev);
+}
+
+.mcp-domain-head {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: calc(8px * var(--control-scale));
+}
+
+.mcp-domain-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.mcp-domain-title h2 {
+  margin: 0;
+  font-size: var(--fs-13);
+  font-weight: 600;
+}
+
+.mcp-domain-path {
+  margin: calc(2px * var(--control-scale)) 0 0;
+  color: var(--muted);
+  font-size: var(--fs-11);
+  overflow-wrap: anywhere;
+}
+
+.mcp-domain-note {
+  margin: calc(2px * var(--control-scale)) 0 0;
+  font-size: var(--fs-11);
+}
+
+.mcp-domain-count {
+  color: var(--muted);
+  font-size: var(--fs-12);
+  white-space: nowrap;
+}
+
+.mcp-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: calc(6px * var(--control-scale));
+}
+
+.mcp-item {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface, var(--bg));
+}
+
+.mcp-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: calc(6px * var(--control-scale));
+  padding: calc(6px * var(--control-scale)) calc(8px * var(--control-scale));
+  cursor: pointer;
+  user-select: none;
+}
+
+.mcp-summary::before {
+  content: "▸";
+  flex: none;
+  color: var(--muted);
+  font-size: var(--fs-11);
+}
+
+.mcp-item[open] > .mcp-summary::before {
+  content: "▾";
+}
+
+.mcp-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.mcp-chip {
+  flex: none;
+  padding: 0 calc(6px * var(--control-scale));
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: var(--fs-11);
+  line-height: 1.7;
+}
+
+.mcp-description {
+  flex: 1;
+  min-width: 0;
+  color: var(--muted);
+  font-size: var(--fs-11);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mcp-state {
+  flex: none;
+  color: var(--muted);
+  font-size: var(--fs-11);
+}
+
+.mcp-state[data-on="true"] {
+  color: var(--green, var(--fg));
+}
+
+.mcp-state[data-on="false"] {
+  color: var(--warn, var(--muted));
+}
+
+.mcp-body {
+  display: flex;
+  flex-direction: column;
+  gap: calc(8px * var(--control-scale));
+  padding: 0 calc(8px * var(--control-scale)) calc(10px * var(--control-scale));
+}
+
+.mcp-meta {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--fs-11);
+  overflow-wrap: anywhere;
+}
+
+.mcp-danger {
+  color: var(--error, #c0392b);
+}
+
+.mcp-tools {
+  display: block;
+  margin-top: calc(2px * var(--control-scale));
+  color: var(--muted);
+  font-size: var(--fs-11);
+  overflow-wrap: anywhere;
+}
+
+.mcp-env-rows {
+  display: flex;
+  flex-direction: column;
+  gap: calc(4px * var(--control-scale));
+}
+
+.mcp-env-row {
+  display: flex;
+  align-items: center;
+  gap: calc(4px * var(--control-scale));
+}
+
+.mcp-env-key {
+  flex: 0 0 32%;
+  min-width: 0;
+}
+
+.mcp-env-value {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+}
+
+.mcp-env-remove {
+  flex: none;
+  white-space: nowrap;
+}
+
+.mcp-env-hint,
+.mcp-mask-hint {
+  margin: 0;
+  font-size: var(--fs-11);
+}
+
+.mcp-readonly {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: calc(2px * var(--control-scale)) calc(8px * var(--control-scale));
+  margin: 0;
+  font-size: var(--fs-12);
+}
+
+.mcp-readonly dt {
+  color: var(--muted);
+}
+
+.mcp-readonly dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 720px) {
+  .mcp-env-row {
+    flex-wrap: wrap;
+  }
+
+  .mcp-env-key {
+    flex: 1 1 40%;
+  }
+
+  .mcp-env-value {
+    flex: 1 1 50%;
+  }
+}
