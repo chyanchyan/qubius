@@ -1,0 +1,59 @@
+/* 手机/平板下拉刷新：指示器叠在内容区顶部，按 --ptr-offset 跟手下移。
+   内容区（.app-main）是定位父级，见 styles.css。 */
+.ptr-indicator {
+  position: absolute;
+  z-index: 20;
+  top: calc(6px * var(--control-scale));
+  left: 50%;
+  display: inline-flex;
+  align-items: center;
+  gap: calc(6px * var(--control-scale));
+  padding: calc(5px * var(--control-scale)) calc(10px * var(--control-scale));
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--menu);
+  color: var(--muted);
+  font-size: var(--fs-12);
+  white-space: nowrap;
+  box-shadow: 0 6px 18px #00000066;
+  pointer-events: none;
+  opacity: 0;
+  /* 静止时停在内容区顶部且透明；拉起后按位移下移，不压到顶栏上。 */
+  transform: translate(-50%, var(--ptr-offset, 0px));
+  transition: opacity 160ms ease, transform 220ms ease;
+}
+
+/* 跟手阶段不要位移过渡，否则指示器会落后于手指。 */
+.ptr-indicator[data-state="pulling"],
+.ptr-indicator[data-state="ready"] {
+  opacity: 1;
+  transition: opacity 80ms ease;
+}
+
+.ptr-indicator[data-state="ready"] {
+  color: var(--orange);
+}
+
+.ptr-indicator[data-state="refreshing"] {
+  opacity: 1;
+  color: var(--orange);
+  transition: opacity 120ms ease, transform 160ms ease;
+}
+
+.ptr-icon {
+  width: calc(14px * var(--control-scale));
+  height: calc(14px * var(--control-scale));
+  flex: none;
+}
+
+.ptr-indicator[data-state="ready"] .ptr-icon { transform: rotate(180deg); }
+.ptr-indicator[data-state="refreshing"] .ptr-icon { animation: ptr-spin 0.9s linear infinite; }
+
+@keyframes ptr-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ptr-indicator { transition: none; }
+  .ptr-indicator[data-state="refreshing"] .ptr-icon { animation-duration: 2.4s; }
+}
