@@ -259,7 +259,9 @@ test("mode=new 用当前接口和模型新建会话，并把摘要作为首条�
   assert.equal(value.model, "model-x");
   assert.equal(value.effort, "high");
   assert.match(value.title, /#12/);
+  assert.match(value.title, /诊断/);
   assert.match(value.prompt, /请补充测试/);
+  assert.match(value.prompt, /不要修改文件/);
 });
 
 test("开启时把当前失败检查和评论记为基线，不立即重复处理", async () => {

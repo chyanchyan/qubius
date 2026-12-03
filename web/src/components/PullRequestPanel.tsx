@@ -681,7 +681,7 @@ export function PullRequestPanel({ sessionId }: { sessionId: string }) {
                     })}
                   >
                     <option value="session">发给当前会话</option>
-                    <option value="new">新建会话</option>
+                    <option value="new">新建诊断会话</option>
                   </select>
                 </label>
                 <label className="pr-auto-check">

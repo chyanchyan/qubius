@@ -53,8 +53,8 @@ const PROCESSED_TTL_MS = 7 * 24 * 60 * 60_000;
 const MAX_SESSIONS = 200;
 /** 每个会话最多保留 500 条处理记录。 */
 const MAX_PROCESSED_PER_SESSION = 500;
-/** 运行时间戳只保留最近 20 条，用于一小时限流。 */
-const MAX_RUNS = 20;
+/** 运行时间戳只保留最近 60 条，用于一小时限流（与 maxPerHour 上限一致）。 */
+const MAX_RUNS = 60;
 /** 单条评论正文截断长度，避免 prompt 过大。 */
 const MAX_COMMENT_BODY = 1_200;
 /** 一次跟进最多带上多少条新评论。 */
@@ -582,10 +582,13 @@ export async function runFollowUp(
   try {
     if (settings.mode === "new") {
       if (!input.createSession) throw new Error("服务端未配置新建会话");
+      // 新会话基于项目主检出，不在 PR 分支上；只让它做诊断，避免把修复提交
+      // 到一个和 PR 无关的新分支里。
+      const prompt = `${built.prompt}\n\n这是独立的诊断会话：只分析失败原因并给出修复建议，不要修改文件、不要提交、不要推送。`;
       const created = await input.createSession({
         projectId: input.projectId,
-        prompt: built.prompt,
-        title: `PR/MR 自动跟进${input.status.number ? ` #${input.status.number}` : ""}`,
+        prompt,
+        title: `PR/MR 自动跟进（诊断）${input.status.number ? ` #${input.status.number}` : ""}`,
         providerId: input.providerId,
         model: input.model,
         effort: input.effort,
