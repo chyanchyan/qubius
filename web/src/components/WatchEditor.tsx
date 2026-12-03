@@ -11,6 +11,7 @@ import type {
   BatchMergeMode,
   BatchWatch,
   BatchWatchActions,
+  BatchWatchPostReview,
 } from "../api-batch-watch";
 import {
   MAX_WATCH_SESSIONS,
@@ -35,6 +36,8 @@ export interface WatchEditorSaveInput {
   model: string;
   effort: Effort;
   actions: BatchWatchActions;
+  /** 集成评审设置；enabled 为 false 表示整合完成后不再单独评审。 */
+  postReview: BatchWatchPostReview;
   /** null 表示清空额外审核说明。 */
   extraPrompt: string | null;
 }
@@ -75,11 +78,28 @@ export const WatchEditor = memo(function WatchEditor({
   });
   const [effort, setEffort] = useState<Effort>(watch.effort);
   const [actions, setActions] = useState<BatchWatchActions>(() => ({ ...watch.actions }));
+  const [postReviewEnabled, setPostReviewEnabled] = useState(watch.postReview?.enabled === true);
+  const [postReviewProviderId, setPostReviewProviderId] = useState(() => {
+    const provider = providers.find((item) => item.id === watch.postReview?.providerId)
+      ?? providers.find((item) => item.id === watch.providerId)
+      ?? providers[0];
+    return provider?.id ?? "";
+  });
+  const [postReviewModel, setPostReviewModel] = useState(() => {
+    const provider = providers.find((item) => item.id === watch.postReview?.providerId)
+      ?? providers.find((item) => item.id === watch.providerId)
+      ?? providers[0];
+    const stored = watch.postReview?.model;
+    if (!provider) return stored ?? watch.model;
+    return stored && provider.models.includes(stored) ? stored : (provider.models[0] ?? "");
+  });
+  const [postReviewEffort, setPostReviewEffort] = useState<Effort>(watch.postReview?.effort ?? watch.effort);
   const [extraPrompt, setExtraPrompt] = useState(watch.extraPrompt ?? "");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
 
   const currentProvider = providers.find((item) => item.id === providerId);
+  const currentPostReviewProvider = providers.find((item) => item.id === postReviewProviderId);
 
   // 接口配置可能晚于编辑器到达或被删除：保持当前选择有效，模型回落到第一项。
   useEffect(() => {
@@ -95,6 +115,21 @@ export const WatchEditor = memo(function WatchEditor({
       current && provider.models.includes(current) ? current : (provider.models[0] ?? ""),
     );
   }, [providers, providerId]);
+
+  // 集成评审的接口选择同样随接口列表变化回落，避免保存时提交已失效的配置。
+  useEffect(() => {
+    if (providers.length === 0) return;
+    const provider = providers.find((item) => item.id === postReviewProviderId);
+    if (!provider) {
+      const fallback = providers.find((item) => item.id === providerId) ?? providers[0]!;
+      setPostReviewProviderId(fallback.id);
+      setPostReviewModel(fallback.models[0] ?? "");
+      return;
+    }
+    setPostReviewModel((current) =>
+      current && provider.models.includes(current) ? current : (provider.models[0] ?? ""),
+    );
+  }, [providers, postReviewProviderId, providerId]);
 
   const options = useMemo<EditorOption[]>(() => {
     const known = watch.targetViews.map((target) => ({
@@ -130,6 +165,12 @@ export const WatchEditor = memo(function WatchEditor({
     setModel(provider?.models[0] ?? "");
   }
 
+  function choosePostReviewProvider(nextProviderId: string): void {
+    const provider = providers.find((item) => item.id === nextProviderId);
+    setPostReviewProviderId(nextProviderId);
+    setPostReviewModel(provider?.models[0] ?? "");
+  }
+
   async function save(): Promise<void> {
     if (saving) return;
     if (selected.size === 0) {
@@ -146,6 +187,13 @@ export const WatchEditor = memo(function WatchEditor({
       setError("这套配置还没有模型，先在设置里添加");
       return;
     }
+    if (postReviewEnabled) {
+      const reviewProvider = providers.find((item) => item.id === postReviewProviderId);
+      if (!reviewProvider || !postReviewModel) {
+        setError("集成评审需要选择可用的接口和模型");
+        return;
+      }
+    }
     setSaving(true);
     setError("");
     try {
@@ -155,6 +203,12 @@ export const WatchEditor = memo(function WatchEditor({
         model: resolvedModel,
         effort,
         actions,
+        postReview: {
+          enabled: postReviewEnabled,
+          providerId: postReviewProviderId,
+          model: postReviewModel,
+          effort: postReviewEffort,
+        },
         extraPrompt: extraPrompt.trim() || null,
       });
     } catch (reason) {
@@ -296,6 +350,68 @@ export const WatchEditor = memo(function WatchEditor({
             部署
           </label>
         </div>
+      </div>
+
+      <div className="we-actions-box">
+        <label className="we-check we-post-review-toggle">
+          <input
+            type="checkbox"
+            checked={postReviewEnabled}
+            disabled={disabled}
+            onChange={(event) => setPostReviewEnabled(event.target.checked)}
+          />
+          集成评审
+        </label>
+        <span className="we-actions-label">
+          整合完成后，用指定模型只读评审集成分支相对 {actions.baseBranch || "main"} 的整体改动（默认不勾选）
+        </span>
+        {postReviewEnabled && (
+          <div className="we-actions-row">
+            <label className="we-inline-select">
+              评审接口
+              <select
+                aria-label="集成评审接口"
+                value={postReviewProviderId}
+                disabled={disabled || providers.length === 0}
+                onChange={(event) => choosePostReviewProvider(event.target.value)}
+              >
+                {providers.length === 0 && <option value="">无可用配置</option>}
+                {providers.map((item) => (
+                  <option key={item.id} value={item.id}>{item.name}</option>
+                ))}
+              </select>
+            </label>
+            <label className="we-inline-select">
+              评审模型
+              <select
+                aria-label="集成评审模型"
+                value={postReviewModel}
+                disabled={disabled || !currentPostReviewProvider || currentPostReviewProvider.models.length === 0}
+                onChange={(event) => setPostReviewModel(event.target.value)}
+              >
+                {(!currentPostReviewProvider || currentPostReviewProvider.models.length === 0) && (
+                  <option value="">无可用模型</option>
+                )}
+                {(currentPostReviewProvider?.models ?? []).map((item) => (
+                  <option key={item} value={item}>{item}</option>
+                ))}
+              </select>
+            </label>
+            <label className="we-inline-select">
+              Effort
+              <select
+                aria-label="集成评审 Effort"
+                value={postReviewEffort}
+                disabled={disabled}
+                onChange={(event) => setPostReviewEffort(event.target.value as Effort)}
+              >
+                {EFFORTS.map((item) => (
+                  <option key={item} value={item}>{effortOptionLabel(item)}</option>
+                ))}
+              </select>
+            </label>
+          </div>
+        )}
       </div>
 
       <div className="field">

@@ -17,6 +17,7 @@ import {
   defaultWatchSessionIds,
   paginateWatches,
   summarizeActions,
+  summarizePostReview,
   toggleWatchAction,
   watchCanEditSettings,
   watchExcludedSessionIds,
@@ -112,6 +113,11 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
     deploy: false,
     baseBranch: "main",
   });
+  /* 集成评审默认不勾选；勾选后用下面单独选择的接口/模型评审集成分支相对主分支的整体改动。 */
+  const [postReviewEnabled, setPostReviewEnabled] = useState(false);
+  const [postReviewProviderId, setPostReviewProviderId] = useState(defaultProviderId);
+  const [postReviewModel, setPostReviewModel] = useState(defaultModel);
+  const [postReviewEffort, setPostReviewEffort] = useState<Effort>(defaultEffort);
   const [extraPrompt, setExtraPrompt] = useState("");
   /* 面板分成「新建监听」和「历史监听」两个标签：默认只露出建表单，历史记录
      单独翻页查看，避免记录越积越多把面板撑满、把提交按钮挤到很远。 */
@@ -182,7 +188,21 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
     });
   }, [sessions]);
 
+  // 集成评审的接口配置可能晚于面板到达或被删除：保持选择有效，模型回落到第一项。
+  useEffect(() => {
+    const provider = providers.find((item) => item.id === postReviewProviderId)
+      ?? providers.find((item) => item.id === defaultProviderId)
+      ?? providers[0];
+    if (!provider) return;
+    if (provider.id !== postReviewProviderId) setPostReviewProviderId(provider.id);
+    if (!provider.models.includes(postReviewModel)) {
+      const nextModel = provider.models.includes(defaultModel) ? defaultModel : (provider.models[0] ?? "");
+      if (nextModel !== postReviewModel) setPostReviewModel(nextModel);
+    }
+  }, [providers, postReviewProviderId, postReviewModel, defaultProviderId, defaultModel]);
+
   const currentProvider = providers.find((item) => item.id === providerId);
+  const currentPostReviewProvider = providers.find((item) => item.id === postReviewProviderId);
 
   function markBusy(key: string): void {
     setBusy((current) => {
@@ -223,6 +243,12 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
     setModel(provider?.models[0] ?? "");
   }
 
+  function choosePostReviewProvider(nextProviderId: string): void {
+    const provider = providers.find((item) => item.id === nextProviderId);
+    setPostReviewProviderId(nextProviderId);
+    setPostReviewModel(provider?.models[0] ?? "");
+  }
+
   async function onCreate(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     if (busyAnywhere) return;
@@ -244,6 +270,13 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
       setError("这套配置还没有模型，先在设置里添加");
       return;
     }
+    if (postReviewEnabled) {
+      const reviewProvider = providers.find((item) => item.id === postReviewProviderId);
+      if (!reviewProvider || !postReviewModel) {
+        setError("集成评审需要选择可用的接口和模型");
+        return;
+      }
+    }
     const key = "create";
     markBusy(key);
     setError("");
@@ -255,6 +288,12 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
         model: resolvedModel,
         effort,
         actions,
+        postReview: {
+          enabled: postReviewEnabled,
+          providerId: postReviewProviderId,
+          model: postReviewModel,
+          effort: postReviewEffort,
+        },
         extraPrompt: extraPrompt.trim() || undefined,
       });
       setExtraPrompt("");
@@ -413,7 +452,8 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
                       </button>
                     </div>
                     <p className="bw-meta">
-                      收尾动作：{summarizeActions(watch.actions)} · 创建于{" "}
+                      收尾动作：{summarizeActions(watch.actions)}
+                      {watch.postReview?.enabled ? ` · ${summarizePostReview(watch.postReview)}` : ""} · 创建于{" "}
                       <time
                         dateTime={watch.createdAt}
                         title={formatMessageFullTime(watch.createdAt) || watch.createdAt}
@@ -515,6 +555,18 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
                                 打开审核会话
                                 {watch.reviewPhase && watch.reviewPhase !== "missing"
                                   ? `（${PHASE_LABEL[watch.reviewPhase]}）`
+                                  : ""}
+                              </button>
+                            )}
+                            {watch.postReviewSessionId && (
+                              <button
+                                type="button"
+                                className="btn"
+                                onClick={() => go(`/sessions/${watch.postReviewSessionId}`)}
+                              >
+                                打开集成评审
+                                {watch.postReviewPhase && watch.postReviewPhase !== "missing"
+                                  ? `（${PHASE_LABEL[watch.postReviewPhase]}）`
                                   : ""}
                               </button>
                             )}
@@ -759,6 +811,68 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
                   部署
                 </label>
               </div>
+            </div>
+
+            <div className="bw-actions-box">
+              <label className="bw-check bw-post-review-toggle">
+                <input
+                  type="checkbox"
+                  checked={postReviewEnabled}
+                  disabled={busyAnywhere}
+                  onChange={(event) => setPostReviewEnabled(event.target.checked)}
+                />
+                集成评审
+              </label>
+              <span className="bw-actions-label">
+                整合完成后，用指定模型只读评审集成分支相对 {actions.baseBranch || "main"} 的整体改动（默认不勾选）
+              </span>
+              {postReviewEnabled && (
+                <div className="bw-actions-row">
+                  <label className="bw-inline-select">
+                    评审接口
+                    <select
+                      aria-label="集成评审接口"
+                      value={postReviewProviderId}
+                      disabled={busyAnywhere || providers.length === 0}
+                      onChange={(event) => choosePostReviewProvider(event.target.value)}
+                    >
+                      {providers.length === 0 && <option value="">无可用配置</option>}
+                      {providers.map((item) => (
+                        <option key={item.id} value={item.id}>{item.name}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="bw-inline-select">
+                    评审模型
+                    <select
+                      aria-label="集成评审模型"
+                      value={postReviewModel}
+                      disabled={busyAnywhere || !currentPostReviewProvider || currentPostReviewProvider.models.length === 0}
+                      onChange={(event) => setPostReviewModel(event.target.value)}
+                    >
+                      {(!currentPostReviewProvider || currentPostReviewProvider.models.length === 0) && (
+                        <option value="">无可用模型</option>
+                      )}
+                      {(currentPostReviewProvider?.models ?? []).map((item) => (
+                        <option key={item} value={item}>{item}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="bw-inline-select">
+                    Effort
+                    <select
+                      aria-label="集成评审 Effort"
+                      value={postReviewEffort}
+                      disabled={busyAnywhere}
+                      onChange={(event) => setPostReviewEffort(event.target.value as Effort)}
+                    >
+                      {EFFORTS.map((item) => (
+                        <option key={item} value={item}>{effortOptionLabel(item)}</option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              )}
             </div>
 
             <div className="field">

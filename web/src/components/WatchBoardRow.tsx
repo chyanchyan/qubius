@@ -9,6 +9,7 @@ import {
 import {
   WATCH_STATUS_LABEL,
   summarizeActions,
+  summarizePostReview,
   watchCanEditSettings,
   watchReadyCount,
   watchTitle,
@@ -92,6 +93,7 @@ export const WatchBoardRow = memo(function WatchBoardRow({
             </span>
             <span className="convo-sub">
               就绪 {ready}/{total} · {summarizeActions(watch.actions)}
+              {watch.postReview?.enabled ? ` · ${summarizePostReview(watch.postReview)}` : ""}
             </span>
             {paused && watch.pauseReason && <span className="error">{watch.pauseReason}</span>}
             {failed && watch.lastError && <span className="error">{watch.lastError}</span>}
@@ -105,6 +107,7 @@ export const WatchBoardRow = memo(function WatchBoardRow({
           <div className="watch-detail-head">
             <span className="watch-detail-meta">
               审核模型：{watch.providerName} · {watch.model} · {effortLabel(watch.effort)}
+              {watch.postReview?.enabled ? ` · ${summarizePostReview(watch.postReview)}` : ""}
             </span>
             {onOpenPanel && (
               <button type="button" className="text-btn" onClick={onOpenPanel}>
@@ -171,6 +174,18 @@ export const WatchBoardRow = memo(function WatchBoardRow({
                   打开审核会话
                   {watch.reviewPhase && watch.reviewPhase !== "missing"
                     ? `（${PHASE_LABEL[watch.reviewPhase]}）`
+                    : ""}
+                </button>
+              )}
+              {watch.postReviewSessionId && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => go(`/sessions/${watch.postReviewSessionId}`)}
+                >
+                  打开集成评审
+                  {watch.postReviewPhase && watch.postReviewPhase !== "missing"
+                    ? `（${PHASE_LABEL[watch.postReviewPhase]}）`
                     : ""}
                 </button>
               )}

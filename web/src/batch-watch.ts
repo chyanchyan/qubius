@@ -1,4 +1,10 @@
-import type { BatchMergeMode, BatchWatch, BatchWatchActions, BatchWatchStatus } from "./api-batch-watch";
+import type {
+  BatchMergeMode,
+  BatchWatch,
+  BatchWatchActions,
+  BatchWatchPostReview,
+  BatchWatchStatus,
+} from "./api-batch-watch";
 import type { Session } from "./api";
 
 /** 与服务端 MAX_WATCH_SESSIONS 保持一致，表单侧提前拦住超限。 */
@@ -9,6 +15,7 @@ export const WATCH_STATUS_LABEL: Record<BatchWatchStatus, string> = {
   paused: "已暂停（待处理）",
   launching: "正在采集改动",
   reviewing: "审核整合中",
+  post_reviewing: "集成评审中",
   completed: "已完成",
   failed: "失败",
   cancelled: "已取消",
@@ -29,6 +36,15 @@ export function summarizeActions(actions: BatchWatchActions): string {
   if (actions.push) parts.push("推送");
   if (actions.deploy) parts.push("部署");
   return parts.length > 0 ? parts.join(" · ") : "仅审核修订（不提交）";
+}
+
+/** 集成评审配置摘要；未启用时返回空串。 */
+export function summarizePostReview(post: BatchWatchPostReview | undefined): string {
+  if (!post?.enabled) return "";
+  const model = post.model
+    ? `${post.providerName ? `${post.providerName} · ` : ""}${post.model}`
+    : "未选择模型";
+  return `集成评审：${model}`;
 }
 
 /** 联动校验并修正复选框状态，保证勾选顺序合法。 */
@@ -65,6 +81,7 @@ const ACTIVE_WATCH_STATUSES: ReadonlySet<BatchWatchStatus> = new Set([
   "paused",
   "launching",
   "reviewing",
+  "post_reviewing",
 ]);
 
 /** 已经包含在活跃监听任务里的会话 id；新建监听时排除，避免重复监听。 */
@@ -93,6 +110,7 @@ export function watchReviewSessionIds(
   const ids = new Set<string>();
   for (const watch of watches ?? []) {
     if (watch.reviewSessionId) ids.add(watch.reviewSessionId);
+    if (watch.postReviewSessionId) ids.add(watch.postReviewSessionId);
   }
   return ids;
 }
@@ -154,7 +172,8 @@ export function activeWatchCount(watches: readonly BatchWatch[]): number {
     item.status === "waiting"
     || item.status === "paused"
     || item.status === "launching"
-    || item.status === "reviewing",
+    || item.status === "reviewing"
+    || item.status === "post_reviewing",
   ).length;
 }
 
@@ -171,6 +190,7 @@ export function isWatchInBoard(watch: BatchWatch): boolean {
     || watch.status === "paused"
     || watch.status === "launching"
     || watch.status === "reviewing"
+    || watch.status === "post_reviewing"
     || (watch.status === "failed" && !watch.reviewSessionId);
 }
 

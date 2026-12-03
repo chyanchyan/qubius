@@ -41,11 +41,22 @@ export const WATCH_STATUSES = [
   "paused",
   "launching",
   "reviewing",
+  "post_reviewing",
   "completed",
   "failed",
   "cancelled",
 ] as const;
 export type BatchWatchStatus = (typeof WATCH_STATUSES)[number];
+
+/** 集成评审：整合审核会话完成后，用单独选择的模型评审集成分支相对主分支的整体改动。 */
+export interface BatchWatchPostReview {
+  enabled: boolean;
+  /** 集成评审使用的接口 / 模型 / effort；enabled 时必有值，disabled 时可能缺省。 */
+  providerId?: string;
+  providerName?: string;
+  model?: string;
+  effort?: Effort;
+}
 
 export interface BatchWatchActions {
   /** 是否把各会话未提交改动及整合修订统一提交。 */
@@ -95,6 +106,8 @@ export interface BatchWatchRecord {
   model: string;
   effort: Effort;
   actions: BatchWatchActions;
+  /** 集成评审设置；缺省或 enabled 为 false 表示整合完成后不再单独评审。 */
+  postReview?: BatchWatchPostReview;
   /** 用户追加的审核/整合说明。 */
   extraPrompt?: string;
   status: BatchWatchStatus;
@@ -104,6 +117,10 @@ export interface BatchWatchRecord {
   pausedSessionIds?: string[];
   /** 启动的整合审核会话 id。 */
   reviewSessionId?: string;
+  /** 集成评审会话 id（整合审核会话完成后自动启动）。 */
+  postReviewSessionId?: string;
+  /** 整合审核会话创建时的基线提交，用于评审集成分支相对主分支的整体改动。 */
+  integrationBaseCommit?: string;
   /** 启动或执行失败时的错误信息。 */
   lastError?: string;
   createdAt: string;
@@ -115,6 +132,7 @@ export interface BatchWatchRecord {
 export interface BatchWatchView extends BatchWatchRecord {
   targetViews: BatchWatchTargetView[];
   reviewPhase?: Phase | "missing";
+  postReviewPhase?: Phase | "missing";
 }
 
 export interface CreateBatchWatchInput {
@@ -125,6 +143,7 @@ export interface CreateBatchWatchInput {
   model: string;
   effort: Effort;
   actions: BatchWatchActions;
+  postReview?: BatchWatchPostReview;
   extraPrompt?: string;
 }
 
@@ -137,6 +156,8 @@ export interface UpdateBatchWatchInput {
   model?: string;
   effort?: Effort;
   actions?: BatchWatchActions;
+  /** 传 null 关闭并清空集成评审，不传表示保持当前值。 */
+  postReview?: BatchWatchPostReview | null;
   /** 传 null 或空串清空额外要求，不传表示保持当前值。 */
   extraPrompt?: string | null;
 }
@@ -219,6 +240,53 @@ export function normalizeBatchActions(raw: unknown): BatchWatchActions {
     deploy,
     ...(rawBase ? { baseBranch: rawBase } : {}),
   };
+}
+
+/**
+ * 校验并归一化集成评审设置。
+ *
+ * - 不传（undefined）表示没有这项设置，整合完成后直接结束；
+ * - 勾选时必须选好能调用工具的接口和该接口下的模型；
+ * - 未勾选时尽量保留用户选过的接口/模型，方便之后重新勾选；配置已失效则回落到传入的
+ *   整合审核接口/模型。
+ */
+export function normalizePostReview(
+  raw: unknown,
+  settings: StoredSettings,
+  fallback?: { providerId: string; providerName: string; model: string; effort: Effort },
+): BatchWatchPostReview | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new BatchWatchError(400, "postReview 必须是对象");
+  }
+  const record = raw as Record<string, unknown>;
+  const enabled = record.enabled === true;
+  const providerId = typeof record.providerId === "string" && record.providerId.trim()
+    ? record.providerId.trim()
+    : (fallback?.providerId ?? "");
+  const model = typeof record.model === "string" && record.model.trim()
+    ? record.model.trim()
+    : (fallback?.model ?? "");
+  const effort = record.effort === undefined ? (fallback?.effort ?? settings.effort) : record.effort;
+  if (!isEffort(effort)) {
+    throw new BatchWatchError(400, "集成评审的 effort 必须是 low、medium、high、xhigh 或 max");
+  }
+  const provider = providerId ? findProvider(settings, providerId) : undefined;
+  const usableProvider = provider && !isTextOnlyProviderKind(providerKind(provider)) ? provider : undefined;
+  if (enabled) {
+    if (!usableProvider) {
+      if (!provider) throw new BatchWatchError(400, "先选择一套集成评审的接口配置");
+      throw new BatchWatchError(400, "集成评审需要能调用工具的接口；agy 等纯文本接口不能作为评审模型");
+    }
+    if (!usableProvider.models.includes(model)) {
+      throw new BatchWatchError(400, "集成评审模型不在这套配置里");
+    }
+    return { enabled: true, providerId: usableProvider.id, providerName: usableProvider.name, model, effort };
+  }
+  if (usableProvider && usableProvider.models.includes(model)) {
+    return { enabled: false, providerId: usableProvider.id, providerName: usableProvider.name, model, effort };
+  }
+  return fallback ? { enabled: false, ...fallback } : { enabled: false };
 }
 
 /** 单条会话在监听状态下的阻塞原因；无阻塞返回 undefined。 */
@@ -379,8 +447,84 @@ export function buildIntegrationPrompt(input: {
   return parts.join("\n");
 }
 
+/**
+ * 构造集成评审会话的 prompt：整合审核会话完成后，用单独选择的模型评审
+ * 集成分支相对主分支的整体改动。评审只读，不改代码、不提交、不推送、不部署。
+ */
+export function buildPostReviewPrompt(input: {
+  projectName: string;
+  projectPath: string;
+  baseBranch: string;
+  baseCommit?: string;
+  integrationBranch?: string;
+  integrationCwd: string;
+  targets: readonly { title: string }[];
+}): string {
+  const baseRef = input.baseCommit?.trim() || input.baseBranch;
+  const branch = input.integrationBranch?.trim() || "";
+  const cwd = input.integrationCwd || input.projectPath;
+  const sourceList = input.targets.map((target, index) => `${index + 1}. ${target.title}`).join("\n");
+  return [
+    `请以独立评审者的身份，评审项目「${input.projectName}」本次监听整合后的整体改动。`,
+    "",
+    "## 背景",
+    `以下 ${input.targets.length} 个并行开发会话已完成，整合会话已把它们的改动合并到集成分支${branch ? ` \`${branch}\`` : ""}，并完成所选收尾动作。`,
+    sourceList,
+    "",
+    "## 评审范围（集成分支相对主分支的整体改动）",
+    `- 集成分支：${branch ? `\`${branch}\`` : "（未记录，使用整合会话工作目录的 HEAD）"}`,
+    `- 对比基线：\`${baseRef}\`${input.baseCommit ? "（集成分支创建时的提交，即本次整合相对主分支的起点）" : `（\`${input.baseBranch}\` 分支）`}`,
+    `- 集成分支工作目录：\`${cwd}\``,
+    "",
+    "在会话里执行下面的命令查看整体改动（文件多时按目录分批读取）：",
+    "```bash",
+    `git -C ${cwd} diff --stat ${baseRef}`,
+    `git -C ${cwd} diff ${baseRef}`,
+    `git -C ${cwd} status --short`,
+    "```",
+    "未跟踪的新文件不会出现在 diff 里，请根据 status 一并检查（必要时逐个读取）。",
+    `集成分支可能已经合入 \`${input.baseBranch}\`，此时直接和当前 \`${input.baseBranch}\` 比较可能为空；请以上面的基线提交为准。`,
+    "",
+    "## 评审要求",
+    "1. 检查整体改动的正确性、边界条件、错误处理与并发问题，以及多个来源会话之间的冲突、重复修改和接口不一致。",
+    "2. 检查关键路径是否有测试覆盖，构建和类型检查是否可能被破坏。",
+    "3. 关注凭据泄露、注入、越权、未校验的外部输入等安全隐患，以及明显的性能问题。",
+    "4. 这是只读评审：不要修改代码、不要提交、不要推送或部署。",
+    "",
+    "## 输出格式",
+    "- 第一行给出结论：「通过」或「有问题」。",
+    "- 有问题时按严重程度列出：`文件:行号`、问题说明、建议修复方式；没有阻塞问题时说明已检查的范围和残余风险。",
+  ].join("\n");
+}
+
 function watchesFile(dataDir: string): string {
   return path.join(dataDir, "batch-watches.json");
+}
+
+function readStoredPostReview(raw: unknown): BatchWatchPostReview | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const providerId = typeof r.providerId === "string" ? r.providerId : undefined;
+  const providerName = typeof r.providerName === "string" ? r.providerName : undefined;
+  const model = typeof r.model === "string" ? r.model : undefined;
+  const effort = isEffort(r.effort) ? r.effort : undefined;
+  if (r.enabled === true) {
+    if (!providerId || !model || !effort) return undefined;
+    return {
+      enabled: true,
+      providerId,
+      ...(providerName ? { providerName } : {}),
+      model,
+      effort,
+    };
+  }
+  return {
+    enabled: false,
+    ...(providerId ? { providerId } : {}),
+    ...(providerName ? { providerName } : {}),
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+  };
 }
 
 function readStoredWatch(raw: unknown): BatchWatchRecord | null {
@@ -420,6 +564,7 @@ function readStoredWatch(raw: unknown): BatchWatchRecord | null {
     });
   }
   if (targets.length === 0) return null;
+  const postReview = readStoredPostReview(r.postReview);
   return {
     id: r.id,
     projectId: r.projectId,
@@ -429,6 +574,7 @@ function readStoredWatch(raw: unknown): BatchWatchRecord | null {
     model: r.model,
     effort: r.effort,
     actions,
+    ...(postReview ? { postReview } : {}),
     ...(typeof r.extraPrompt === "string" && r.extraPrompt ? { extraPrompt: r.extraPrompt } : {}),
     status: r.status as BatchWatchStatus,
     ...(typeof r.pauseReason === "string" ? { pauseReason: r.pauseReason } : {}),
@@ -436,6 +582,8 @@ function readStoredWatch(raw: unknown): BatchWatchRecord | null {
       ? { pausedSessionIds: r.pausedSessionIds.filter((id): id is string => typeof id === "string") }
       : {}),
     ...(typeof r.reviewSessionId === "string" ? { reviewSessionId: r.reviewSessionId } : {}),
+    ...(typeof r.postReviewSessionId === "string" ? { postReviewSessionId: r.postReviewSessionId } : {}),
+    ...(typeof r.integrationBaseCommit === "string" ? { integrationBaseCommit: r.integrationBaseCommit } : {}),
     ...(typeof r.lastError === "string" ? { lastError: r.lastError } : {}),
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
@@ -638,6 +786,7 @@ export interface BatchWatchManagerDeps {
 export class BatchWatchManager {
   private unsubscribe?: () => void;
   private launching = new Set<string>();
+  private postLaunching = new Set<string>();
   private readonly collect: (
     store: Store,
     target: BatchWatchTarget,
@@ -655,7 +804,7 @@ export class BatchWatchManager {
     });
     // 启动后立即检查一次已有任务，避免服务重启期间目标会话已落定但无人唤醒。
     for (const watch of this.deps.watchStore.list()) {
-      if (watch.status === "waiting" || watch.status === "reviewing") {
+      if (watch.status === "waiting" || watch.status === "reviewing" || watch.status === "post_reviewing") {
         void this.evaluate(watch.id);
       } else if (watch.status === "paused") {
         // 暂停期间阻塞可能已经解除（例如用户在别处回答完提问），直接重新求值。
@@ -679,6 +828,8 @@ export class BatchWatchManager {
         this.recheckPaused(watch);
       } else if (watch.status === "reviewing" && watch.reviewSessionId === event.id) {
         this.syncReviewSession(watch, event);
+      } else if (watch.status === "post_reviewing" && watch.postReviewSessionId === event.id) {
+        this.syncPostReviewSession(watch, event);
       }
     }
   }
@@ -728,29 +879,64 @@ export class BatchWatchManager {
 
   private syncReviewSession(watch: BatchWatchRecord, event: SessionEvent): void {
     if (event.removed) {
-      this.deps.watchStore.update(watch.id, (current) => ({
-        ...current,
-        status: "failed",
-        lastError: "整合审核会话已被归档或删除",
-        finishedAt: new Date().toISOString(),
-      }));
+      this.failWatch(watch.id, "整合审核会话已被归档或删除");
       return;
     }
     if (event.phase === "completed") {
-      this.deps.watchStore.update(watch.id, (current) => ({
-        ...current,
-        status: "completed",
-        lastError: undefined,
-        finishedAt: new Date().toISOString(),
-      }));
+      this.completeIntegration(watch.id);
     } else if (event.phase === "failed" || event.phase === "stopped") {
-      this.deps.watchStore.update(watch.id, (current) => ({
-        ...current,
-        status: "failed",
-        lastError: event.lastError || (event.phase === "stopped" ? "整合审核会话已停止" : "整合审核会话执行失败"),
-        finishedAt: new Date().toISOString(),
-      }));
+      this.failWatch(
+        watch.id,
+        event.lastError || (event.phase === "stopped" ? "整合审核会话已停止" : "整合审核会话执行失败"),
+      );
     }
+  }
+
+  private syncPostReviewSession(watch: BatchWatchRecord, event: SessionEvent): void {
+    if (event.removed) {
+      this.failWatch(watch.id, "集成评审会话已被归档或删除");
+      return;
+    }
+    if (event.phase === "completed") {
+      this.markCompleted(watch.id);
+    } else if (event.phase === "failed" || event.phase === "stopped") {
+      this.failWatch(
+        watch.id,
+        event.lastError || (event.phase === "stopped" ? "集成评审会话已停止" : "集成评审会话执行失败"),
+      );
+    }
+  }
+
+  private markCompleted(watchId: string): void {
+    this.deps.watchStore.update(watchId, (current) => ({
+      ...current,
+      status: "completed",
+      lastError: undefined,
+      finishedAt: new Date().toISOString(),
+    }));
+  }
+
+  private failWatch(watchId: string, message: string): void {
+    this.deps.watchStore.update(watchId, (current) => ({
+      ...current,
+      status: "failed",
+      lastError: message,
+      finishedAt: new Date().toISOString(),
+    }));
+  }
+
+  /**
+   * 整合审核会话完成：勾选了集成评审时启动第二个只读评审会话，
+   * 否则直接结束任务。集成评审启动失败会把任务标为 failed。
+   */
+  private completeIntegration(watchId: string): void {
+    const watch = this.deps.watchStore.get(watchId);
+    if (!watch || watch.status !== "reviewing") return;
+    if (watch.postReview?.enabled) {
+      void this.launchPostReview(watchId);
+      return;
+    }
+    this.markCompleted(watchId);
   }
 
   /** 带实时会话视图的查询结果。 */
@@ -775,10 +961,16 @@ export class BatchWatchManager {
       const reviewSession = this.deps.store.get(record.reviewSessionId);
       reviewPhase = reviewSession ? reviewSession.phase : "missing";
     }
+    let postReviewPhase: Phase | "missing" | undefined;
+    if (record.postReviewSessionId) {
+      const postReviewSession = this.deps.store.get(record.postReviewSessionId);
+      postReviewPhase = postReviewSession ? postReviewSession.phase : "missing";
+    }
     return {
       ...record,
       targetViews,
       ...(reviewPhase ? { reviewPhase } : {}),
+      ...(postReviewPhase ? { postReviewPhase } : {}),
     };
   }
 
@@ -821,6 +1013,7 @@ export class BatchWatchManager {
       model: input.model,
       effort: input.effort,
       actions: input.actions,
+      ...(input.postReview ? { postReview: input.postReview } : {}),
       ...(extraPrompt ? { extraPrompt } : {}),
       status: "waiting",
     });
@@ -833,7 +1026,9 @@ export class BatchWatchManager {
   /**
    * 对指定任务重新求值。
    * - waiting：检查是否暂停或就绪；
-   * - reviewing：检查审核会话是否已经落定（用于服务重启恢复）。
+   * - reviewing：检查整合审核会话是否已经落定（用于服务重启恢复），落定后可能
+   *   继续启动集成评审；
+   * - post_reviewing：检查集成评审会话是否已经落定。
    */
   async evaluate(watchId: string): Promise<BatchWatchView | undefined> {
     const watch = this.deps.watchStore.get(watchId);
@@ -842,24 +1037,41 @@ export class BatchWatchManager {
     if (watch.status === "reviewing" && watch.reviewSessionId) {
       const reviewSession = this.deps.store.get(watch.reviewSessionId);
       if (!reviewSession) {
-        const updated = this.deps.watchStore.update(watch.id, (current) => ({
-          ...current,
-          status: "failed",
-          lastError: "整合审核会话已不存在",
-          finishedAt: new Date().toISOString(),
-        }));
-        return this.view(updated);
+        this.failWatch(watch.id, "整合审核会话已不存在");
+        return this.view(this.deps.watchStore.get(watch.id) ?? watch);
       }
       if (!isActivePhase(reviewSession.phase)) {
-        const updated = this.deps.watchStore.update(watch.id, (current) => ({
-          ...current,
-          status: reviewSession.phase === "completed" ? "completed" : "failed",
-          lastError: reviewSession.phase === "completed"
-            ? undefined
-            : reviewSession.lastError || (reviewSession.phase === "stopped" ? "整合审核会话已停止" : "整合审核会话执行失败"),
-          finishedAt: new Date().toISOString(),
-        }));
-        return this.view(updated);
+        if (reviewSession.phase === "completed") {
+          this.completeIntegration(watch.id);
+        } else {
+          this.failWatch(
+            watch.id,
+            reviewSession.lastError || (reviewSession.phase === "stopped" ? "整合审核会话已停止" : "整合审核会话执行失败"),
+          );
+        }
+        return this.view(this.deps.watchStore.get(watch.id) ?? watch);
+      }
+      return this.view(watch);
+    }
+
+    if (watch.status === "post_reviewing") {
+      const postReviewSession = watch.postReviewSessionId
+        ? this.deps.store.get(watch.postReviewSessionId)
+        : undefined;
+      if (!postReviewSession) {
+        this.failWatch(watch.id, "集成评审会话已不存在");
+        return this.view(this.deps.watchStore.get(watch.id) ?? watch);
+      }
+      if (!isActivePhase(postReviewSession.phase)) {
+        if (postReviewSession.phase === "completed") {
+          this.markCompleted(watch.id);
+        } else {
+          this.failWatch(
+            watch.id,
+            postReviewSession.lastError || (postReviewSession.phase === "stopped" ? "集成评审会话已停止" : "集成评审会话执行失败"),
+          );
+        }
+        return this.view(this.deps.watchStore.get(watch.id) ?? watch);
       }
       return this.view(watch);
     }
@@ -949,20 +1161,106 @@ export class BatchWatchManager {
         startedAt: new Date().toISOString(),
         lastError: undefined,
       }));
+
+      // 记下整合会话的起始提交：集成评审时即使集成分支已经合入主分支，
+      // 也能按这个基线还原「本次整合相对主分支的整体改动」。
+      const integrationSession = this.deps.store.get(created.id);
+      const integrationBaseCommit = integrationSession?.cwd
+        ? await gitOutput(integrationSession.cwd, ["rev-parse", "HEAD"])
+        : "";
+      if (integrationBaseCommit) {
+        this.deps.watchStore.update(watchId, (current) => ({
+          ...current,
+          integrationBaseCommit,
+        }));
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : "启动整合审核会话失败";
       try {
-        this.deps.watchStore.update(watchId, (current) => ({
-          ...current,
-          status: "failed",
-          lastError: message,
-          finishedAt: new Date().toISOString(),
-        }));
+        this.failWatch(watchId, message);
       } catch {
         // 任务可能已被删除，忽略。
       }
     } finally {
       this.launching.delete(watchId);
+    }
+  }
+
+  /**
+   * 整合审核会话完成后启动集成评审：用单独选择的接口/模型/effort 创建一个
+   * 只读评审会话，评审集成分支相对主分支的整体改动。
+   */
+  private async launchPostReview(watchId: string): Promise<void> {
+    if (this.postLaunching.has(watchId)) return;
+    this.postLaunching.add(watchId);
+    try {
+      const watch = this.deps.watchStore.get(watchId);
+      if (!watch || watch.status !== "reviewing" || watch.postReviewSessionId) return;
+      const postReview = watch.postReview;
+      if (!postReview?.enabled) {
+        this.markCompleted(watchId);
+        return;
+      }
+
+      const project = this.deps.config.projects.find((item) => item.id === watch.projectId);
+      if (!project) throw new Error("所属项目已从配置移除");
+      const integration = watch.reviewSessionId
+        ? this.deps.store.get(watch.reviewSessionId)
+        : undefined;
+      if (!integration) throw new Error("找不到整合审核会话，无法评审集成分支");
+
+      const baseBranch = watch.actions.baseBranch || "main";
+      // 未合入主分支时用当前 merge-base 作为基线；已合入时用整合会话起始提交，
+      // 避免直接和已被合入的 main 比较得到空 diff。
+      const head = await gitOutput(integration.cwd, ["rev-parse", "HEAD"]);
+      const mergeBase = await gitOutput(integration.cwd, ["merge-base", baseBranch, "HEAD"]);
+      const baseCommit = mergeBase && head && mergeBase !== head
+        ? mergeBase
+        : watch.integrationBaseCommit;
+
+      const prompt = buildPostReviewPrompt({
+        projectName: project.name,
+        projectPath: project.path,
+        baseBranch,
+        ...(baseCommit ? { baseCommit } : {}),
+        ...(integration.branch ? { integrationBranch: integration.branch } : {}),
+        integrationCwd: integration.cwd,
+        targets: watch.targets.filter((item) => !item.skipped).map((item) => ({ title: item.title })),
+      });
+
+      const activeTargets = watch.targets.filter((item) => !item.skipped);
+      const firstTitle = activeTargets[0]?.title ?? "整合";
+      const titleSummary = activeTargets.length === 1
+        ? firstTitle
+        : `${firstTitle} 等 ${activeTargets.length} 个会话`;
+      const created = await this.deps.createReviewSession({
+        project,
+        prompt,
+        providerId: postReview.providerId ?? watch.providerId,
+        model: postReview.model ?? watch.model,
+        effort: postReview.effort ?? watch.effort,
+        title: `[监听合并] 集成评审 · ${titleSummary}`,
+      });
+
+      this.deps.watchStore.update(watchId, (current) => {
+        // 启动期间用户可能已取消/删除任务；这时保持原状态，不覆盖。
+        if (current.status !== "reviewing") return current;
+        return {
+          ...current,
+          status: "post_reviewing",
+          postReviewSessionId: created.id,
+          lastError: undefined,
+        };
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "启动集成评审会话失败";
+      try {
+        this.failWatch(watchId, message);
+      } catch {
+        // 任务可能已被删除，忽略。
+      }
+    } finally {
+      this.postLaunching.delete(watchId);
     }
   }
 
@@ -980,6 +1278,29 @@ export class BatchWatchManager {
     if (!watch) throw new BatchWatchError(404, "找不到批量监听任务");
     if (watch.status !== "paused" && watch.status !== "failed") {
       throw new BatchWatchError(409, "只有暂停或失败的监听任务才能恢复");
+    }
+
+    // 整合审核已经完成、只是集成评审失败/没启动起来时，只重试集成评审，
+    // 避免把已经落地的整合（以及推送、部署）再跑一遍。
+    const integrationDone = watch.reviewSessionId
+      ? this.deps.store.get(watch.reviewSessionId)?.phase === "completed"
+      : false;
+    if (integrationDone && watch.postReview?.enabled) {
+      this.deps.watchStore.update(watchId, (current) => ({
+        ...current,
+        status: "reviewing",
+        postReviewSessionId: undefined,
+        pauseReason: undefined,
+        pausedSessionIds: undefined,
+        lastError: undefined,
+        finishedAt: undefined,
+      }));
+      const retried = this.deps.watchStore.get(watchId);
+      if (!retried) throw new BatchWatchError(404, "找不到批量监听任务");
+      await this.launchPostReview(watchId);
+      const latest = this.deps.watchStore.get(watchId);
+      if (!latest) throw new BatchWatchError(404, "找不到批量监听任务");
+      return this.view(latest);
     }
 
     const blockedSet = new Set(watch.pausedSessionIds ?? []);
@@ -1046,6 +1367,7 @@ export class BatchWatchManager {
       ...(input.model !== undefined ? { model: input.model } : {}),
       ...(input.effort !== undefined ? { effort: input.effort } : {}),
       ...(input.actions !== undefined ? { actions: input.actions } : {}),
+      ...(input.postReview !== undefined ? { postReview: input.postReview ?? undefined } : {}),
       extraPrompt,
       status: "waiting",
       pauseReason: undefined,
@@ -1172,6 +1494,12 @@ export async function handleBatchWatchRoutes(ctx: FeatureContext): Promise<Featu
           throw new BatchWatchError(400, "effort 必须是 low、medium、high、xhigh 或 max");
         }
         const actions = normalizeBatchActions(body.actions);
+        const postReview = normalizePostReview(body.postReview, ctx.settings.current, {
+          providerId: provider.id,
+          providerName: provider.name,
+          model,
+          effort,
+        });
         const extraPrompt = typeof body.extraPrompt === "string" ? body.extraPrompt : undefined;
         const watch = manager.create({
           projectId: project.id,
@@ -1181,6 +1509,7 @@ export async function handleBatchWatchRoutes(ctx: FeatureContext): Promise<Featu
           model,
           effort,
           actions,
+          ...(postReview ? { postReview } : {}),
           extraPrompt,
         });
         return { status: 201, body: { watch } };
@@ -1244,6 +1573,21 @@ export async function handleBatchWatchRoutes(ctx: FeatureContext): Promise<Featu
 
       if (body.actions !== undefined) {
         patch.actions = normalizeBatchActions(body.actions);
+      }
+
+      if (body.postReview !== undefined) {
+        if (body.postReview === null) {
+          patch.postReview = null;
+        } else {
+          // 未提供的接口/模型沿用当前值（或刚在同一个 PATCH 里改过的值）。
+          const fallback = {
+            providerId: patch.providerId ?? existing.providerId,
+            providerName: patch.providerName ?? existing.providerName,
+            model: patch.model ?? existing.model,
+            effort: patch.effort ?? existing.effort,
+          };
+          patch.postReview = normalizePostReview(body.postReview, ctx.settings.current, fallback) ?? null;
+        }
       }
 
       if (body.extraPrompt !== undefined) {

@@ -305,7 +305,7 @@ agent 用 Bash 的 `run_in_background` 启动下载、安装等耗时命令后�
 - `GET|POST /api/sessions/<id>/diff-comments`：读取或新建 diff 行级评论；`PATCH|DELETE /api/sessions/<id>/diff-comments/<commentId>` 修改/删除单条，`DELETE /api/sessions/<id>/diff-comments` 清空。评论存在 `<dataDir>/diff-comments/<对话 id>.json`。
 - `GET|POST /api/sessions/<id>/pull-request`：读取或创建当前分支的 GitHub PR / GitLab MR。依赖本机已登录的 `gh` / `glab`；创建前会校验会话分支并 `git push -u origin HEAD`（不 force），body `{ title, body, base? }`。
 - `GET|POST /api/projects/<id>/multi-model-groups`：读取或保存多模型对比分组；`DELETE /api/projects/<id>/multi-model-groups/<groupId>` 删除一组。分组存在 `<dataDir>/multi-model-groups.json`，每个项目最多 20 组。
-- `GET|POST /api/projects/<id>/batch-watches`：读取或创建批量会话监听整合任务（body `{ sessionIds, providerId, model, effort, actions: { commit, mergeMode, push, deploy, baseBranch? }, extraPrompt? }`）；`PATCH .../<wid>` 在尚未开始审核整合（等待中、已暂停或启动失败）时修改任意设置，body 支持 `sessionIds`、`providerId`、`model`、`effort`、`actions`、`extraPrompt`（传 `null` 清空），未提供的字段保持原值；`POST .../<wid>/resume`（`{ skipBlockers?, skipSessionId? }`）在暂停/失败后恢复；`POST .../<wid>/cancel` 取消监听；`DELETE .../<wid>` 删除记录。任务存在 `<dataDir>/batch-watches.json`。
+- `GET|POST /api/projects/<id>/batch-watches`：读取或创建批量会话监听整合任务（body `{ sessionIds, providerId, model, effort, actions: { commit, mergeMode, push, deploy, baseBranch? }, postReview?: { enabled, providerId, model, effort }, extraPrompt? }`）；`PATCH .../<wid>` 在尚未开始审核整合（等待中、已暂停或启动失败）时修改任意设置，body 支持 `sessionIds`、`providerId`、`model`、`effort`、`actions`、`postReview`（传 `null` 关闭并清空）、`extraPrompt`（传 `null` 清空），未提供的字段保持原值；`POST .../<wid>/resume`（`{ skipBlockers?, skipSessionId? }`）在暂停/失败后恢复；`POST .../<wid>/cancel` 取消监听；`DELETE .../<wid>` 删除记录。任务存在 `<dataDir>/batch-watches.json`。
 - `GET /api/sessions/<id>/tasks/<taskId>/output`：后台任务输出尾部，返回 `output` / `totalBytes` / `truncated`；会话没有活跃进程时 409。
 - `POST /api/sessions/<id>/tasks/background`：body `{ toolUseId }`，把正在前台运行的 Bash 转到后台，返回 `{ ok, backgrounded }`。
 - `POST /api/sessions/<id>/tasks/<taskId>/stop`：停止后台任务，返回 `{ ok }`。
@@ -377,7 +377,8 @@ agent 用 Bash 的 `run_in_background` 启动下载、安装等耗时命令后�
 - 等待阶段由服务端订阅会话事件脚本化执行，不启动轮询对话、不消耗模型 token；服务重启后仍会从 `<dataDir>/batch-watches.json` 恢复监听。
 - 任一被监听会话失败、已停止、进入「等待确认」或被删除时，任务暂停并标出具体原因。等待确认的会话在用户回答/确认后会自动继续监听，不需要手动恢复；失败、停止或已删除的会话在重试、重新运行等恢复推进后同样会自动继续。也可以手动点「重新检查并继续」，或选择「跳过异常会话继续」/单独跳过某个会话。
 - 所有未跳过的目标会话完成后，服务端自动采集各会话的工作区变更、提交记录与末轮说明，创建指定模型的整合审核会话统一审核修订并按所选收尾动作落地。
-- 脚本监听中、已暂停或启动失败的任务会作为一条会话条目出现在项目列表里；创建成功后整合面板自动收起，点开条目即可查看来源会话、处理暂停，并「编辑监听设置」增减被监听的会话、更换审核接口/模型/effort、调整提交与 Merge / Rebase / 推送 / 部署等收尾动作和额外说明；保存后条目自动收起，任务按新设置重新求值。审核会话已经创建后不能再改设置。进入审核整合后监听条目仍然保留，状态胶囊继续显示「审核整合中」，不在开始工作时消失；整合审核会话同时作为普通会话条目展示。
+- 「集成评审」默认不勾选。勾选后，整合审核会话完成（含 Merge / Rebase 合入主分支）会再启动一个只读评审会话，用单独选择的接口、模型和 effort 评审集成分支相对主分支的整体改动；评审会话只报告问题，不改代码、不提交、不推送、不部署。服务端会记录整合会话的起始提交，即使集成分支已经合入主分支，也能按该基线列出本次整合引入的全部改动。集成评审进行中任务状态为「集成评审中」，评审会话结束（通过或失败）后才把任务标记为完成或失败；编辑监听设置时也可以随时勾选、取消或更换集成评审的模型。
+- 脚本监听中、已暂停或启动失败的任务会作为一条会话条目出现在项目列表里；创建成功后整合面板自动收起，点开条目即可查看来源会话、处理暂停，并「编辑监听设置」增减被监听的会话、更换审核接口/模型/effort、调整提交与 Merge / Rebase / 推送 / 部署等收尾动作、勾选或更换集成评审模型，以及额外说明；保存后条目自动收起，任务按新设置重新求值。审核会话已经创建后不能再改设置。进入审核整合后监听条目仍然保留，状态胶囊继续显示「审核整合中」，不在开始工作时消失；整合审核会话同时作为普通会话条目展示。
 - 整合面板分为「新建监听」和「历史监听」两页：默认只露出创建表单，历史记录单独一页，每页 5 条、可上一页/下一页，手机上不用长距离滚动；点条目的「详情」才展开被监听的会话列表、暂停/失败原因以及恢复、编辑、取消、删除等操作。
 
 项目页的「应用diff」用于把别处生成的补丁直接落到一个新的开发会话里：

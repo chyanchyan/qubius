@@ -9,6 +9,7 @@ import {
   isWatchInBoard,
   paginateWatches,
   summarizeActions,
+  summarizePostReview,
   toggleWatchAction,
   watchCanEditSettings,
   watchExcludedSessionIds,
@@ -99,6 +100,11 @@ test("监听任务的列表标题、就绪进度与可编辑状态", () => {
   assert.equal(isWatchInBoard(reviewing), true);
   assert.equal(watchCanEditSettings(reviewing), false);
 
+  // 集成评审阶段同样保留条目，且不能再改设置。
+  const postReviewing = makeWatch({ status: "post_reviewing" });
+  assert.equal(isWatchInBoard(postReviewing), true);
+  assert.equal(watchCanEditSettings(postReviewing), false);
+
   // 暂停的任务仍在列表里，可以继续编辑。
   const paused = makeWatch({ status: "paused" });
   assert.equal(isWatchInBoard(paused), true);
@@ -141,6 +147,16 @@ test("summarizeActions 输出简洁可读的动作摘要", () => {
   );
 });
 
+test("summarizePostReview 只在启用时输出评审模型", () => {
+  assert.equal(summarizePostReview(undefined), "");
+  assert.equal(summarizePostReview({ enabled: false, providerName: "接口一", model: "model-a" }), "");
+  assert.equal(
+    summarizePostReview({ enabled: true, providerName: "评审接口", model: "model-post" }),
+    "集成评审：评审接口 · model-post",
+  );
+  assert.equal(summarizePostReview({ enabled: true }), "集成评审：未选择模型");
+});
+
 test("defaultWatchSessionIds 预选活跃会话和已完成但有改动的会话", () => {
   const dirtyBranch = "qubius/dirty";
   const ids = defaultWatchSessionIds([
@@ -179,9 +195,10 @@ test("defaultWatchSessionIds 预选活跃会话和已完成但有改动的会话
     { status: "paused" },
     { status: "completed" },
     { status: "reviewing" },
+    { status: "post_reviewing" },
     { status: "cancelled" },
   ] as unknown as BatchWatch[];
-  assert.equal(activeWatchCount(watches), 3);
+  assert.equal(activeWatchCount(watches), 4);
 });
 
 test("defaultWatchSessionIds 排除已在活跃监听任务里的会话", () => {
@@ -208,9 +225,13 @@ test("默认预选不选中之前监听任务创建的整合审核会话", () =>
   const watches = [
     makeWatch({ id: "w1", status: "completed", reviewSessionId: "review-1" }),
     makeWatch({ id: "w2", status: "cancelled", reviewSessionId: "review-2" }),
+    makeWatch({ id: "w3", status: "completed", postReviewSessionId: "post-review-1" }),
   ];
-  // 已完成/已取消任务的审核会话也要排除，活跃任务的目标会话同样保留在排除集里。
-  assert.deepEqual([...watchReviewSessionIds(watches)].sort(), ["review-1", "review-2"]);
+  // 已完成/已取消任务的审核会话也要排除，集成评审会话同样不参与下一轮预选。
+  assert.deepEqual(
+    [...watchReviewSessionIds(watches)].sort(),
+    ["post-review-1", "review-1", "review-2"],
+  );
   const excluded = watchExcludedSessionIds(watches);
   assert.equal(excluded.has("review-1"), true);
   assert.equal(excluded.has("review-2"), true);

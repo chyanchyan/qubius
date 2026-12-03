@@ -10,8 +10,10 @@ import {
   BatchWatchManager,
   BatchWatchStore,
   buildIntegrationPrompt,
+  buildPostReviewPrompt,
   evaluateWatchTargets,
   normalizeBatchActions,
+  normalizePostReview,
   type BatchWatchCreateSessionInput,
 } from "./batch-watch.js";
 import type { AppConfig } from "./config.js";
@@ -245,6 +247,234 @@ test("buildIntegrationPrompt 包含来源会话与所有所选收尾动作", () 
   assert.match(text, /推送/);
   assert.match(text, /部署/);
   assert.match(text, /跑完 web 和 server 测试/);
+});
+
+test("normalizePostReview 校验集成评审配置，默认不启用", () => {
+  const settings = {
+    effort: "high" as Effort,
+    providers: [
+      {
+        id: "prov1",
+        name: "接口一",
+        baseUrl: "http://127.0.0.1:9",
+        apiKey: "sk-test",
+        models: ["model-a", "model-review"],
+      },
+      {
+        id: "agy",
+        name: "纯文本",
+        kind: "agy" as const,
+        baseUrl: "",
+        apiKey: "",
+        models: ["text-model"],
+      },
+    ],
+    maxConcurrent: 4,
+  } satisfies StoredSettings;
+
+  assert.equal(normalizePostReview(undefined, settings), undefined);
+
+  const disabled = normalizePostReview(
+    { enabled: false, providerId: "prov1", model: "model-a", effort: "low" },
+    settings,
+  );
+  assert.deepEqual(disabled, {
+    enabled: false,
+    providerId: "prov1",
+    providerName: "接口一",
+    model: "model-a",
+    effort: "low",
+  });
+
+  const enabled = normalizePostReview(
+    { enabled: true, providerId: "prov1", model: "model-review", effort: "max" },
+    settings,
+    { providerId: "prov1", providerName: "接口一", model: "model-a", effort: "high" },
+  );
+  assert.deepEqual(enabled, {
+    enabled: true,
+    providerId: "prov1",
+    providerName: "接口一",
+    model: "model-review",
+    effort: "max",
+  });
+
+  // 未勾选时配置失效：回落到整合审核的接口/模型，不阻塞创建。
+  const fallback = normalizePostReview(
+    { enabled: false, providerId: "gone", model: "nope" },
+    settings,
+    { providerId: "prov1", providerName: "接口一", model: "model-review", effort: "high" },
+  );
+  assert.deepEqual(fallback, {
+    enabled: false,
+    providerId: "prov1",
+    providerName: "接口一",
+    model: "model-review",
+    effort: "high",
+  });
+
+  assert.throws(
+    () => normalizePostReview({ enabled: true, providerId: "agy", model: "text-model" }, settings),
+    /纯文本接口/,
+  );
+  assert.throws(
+    () => normalizePostReview({ enabled: true, providerId: "prov1", model: "missing-model" }, settings),
+    /模型不在这套配置里/,
+  );
+  assert.throws(
+    () => normalizePostReview({ enabled: true, providerId: "gone", model: "model-a" }, settings),
+    /先选择一套集成评审的接口配置/,
+  );
+});
+
+test("buildPostReviewPrompt 指明集成分支、基线与只读评审要求", () => {
+  const text = buildPostReviewPrompt({
+    projectName: "qubius",
+    projectPath: "/home/q/qubius",
+    baseBranch: "main",
+    baseCommit: "abc1234",
+    integrationBranch: "qubius/integration",
+    integrationCwd: "/tmp/wt/integration",
+    targets: [{ title: "功能 A" }, { title: "功能 B" }],
+  });
+  assert.match(text, /qubius\/integration/);
+  assert.match(text, /abc1234/);
+  assert.match(text, /git -C \/tmp\/wt\/integration diff abc1234/);
+  assert.match(text, /功能 A/);
+  assert.match(text, /功能 B/);
+  assert.match(text, /只读评审/);
+  assert.match(text, /不要修改代码/);
+});
+
+test("BatchWatchManager 集成评审：整合审核完成后用单独选择的模型评审集成分支", async () => {
+  const dir = tempDir();
+  const store = new Store(dir);
+  const watchStore = new BatchWatchStore(dir);
+  const config: AppConfig = {
+    host: "127.0.0.1",
+    port: 0,
+    dataDir: dir,
+    maxConcurrent: 4,
+    configDir: dir,
+    role: "primary",
+    projects: [{ id: "p1", name: "测试项目", path: dir, permission: "acceptEdits", isolated: false }],
+  };
+  const settings = {
+    current: {
+      effort: "high" as Effort,
+      providers: [
+        {
+          id: "prov1",
+          name: "整合接口",
+          baseUrl: "http://127.0.0.1:9",
+          apiKey: "sk-test",
+          models: ["model-review"],
+        },
+        {
+          id: "prov2",
+          name: "评审接口",
+          baseUrl: "http://127.0.0.1:8",
+          apiKey: "sk-test",
+          models: ["model-post"],
+        },
+      ],
+      maxConcurrent: 4,
+    } satisfies StoredSettings,
+  };
+  const runtime = new Runtime(store, {
+    maxConcurrent: 4,
+    fake: true,
+    credential: () => ({ apiKey: "sk-test", baseUrl: "http://127.0.0.1:9" }),
+    permission: () => "acceptEdits",
+    secrets: () => [],
+  });
+
+  const idA = "11111111-aaaa-1111-1111-111111111111";
+  createFakeSession(store, idA, "p1", "功能 A");
+
+  const launched: BatchWatchCreateSessionInput[] = [];
+  const integrationId = "99999999-9999-4999-8999-999999999999";
+  const postReviewId = "88888888-8888-4888-8888-888888888888";
+  const postReviewRetryId = "77777777-7777-4777-8777-777777777777";
+  let call = 0;
+  const manager = new BatchWatchManager({
+    config,
+    store,
+    runtime,
+    settings,
+    watchStore,
+    collectSnapshot: async (_s, target) => ({
+      sessionId: target.sessionId,
+      title: target.title,
+      branch: target.branch,
+      cwd: `/tmp/wt/${target.sessionId}`,
+      git: true,
+      phase: "completed",
+      statusShort: "",
+      diffStat: "",
+      commitsAhead: "abc1234 feat",
+      lastAssistantSummary: "",
+    }),
+    createReviewSession: async (input) => {
+      launched.push(input);
+      const id = call === 0 ? integrationId : call === 1 ? postReviewId : postReviewRetryId;
+      call += 1;
+      createFakeSession(store, id, "p1", input.title);
+      return { id };
+    },
+  });
+  manager.start();
+
+  try {
+    const watch = manager.create({
+      projectId: "p1",
+      sessionIds: [idA],
+      providerId: "prov1",
+      providerName: "整合接口",
+      model: "model-review",
+      effort: "high",
+      actions: { commit: true, mergeMode: "merge", push: false, deploy: false, baseBranch: "main" },
+      postReview: {
+        enabled: true,
+        providerId: "prov2",
+        providerName: "评审接口",
+        model: "model-post",
+        effort: "low",
+      },
+    });
+
+    finishSession(store, idA, "success");
+    await waitFor(() => launched.length === 1);
+    assert.equal(launched[0]!.model, "model-review");
+    assert.match(launched[0]!.title, /整合审核/);
+    assert.equal(watchStore.get(watch.id)?.status, "reviewing");
+
+    // 整合审核完成后自动启动集成评审，使用单独选择的接口/模型/effort。
+    finishSession(store, integrationId, "success");
+    await waitFor(() => launched.length === 2);
+    assert.equal(launched[1]!.providerId, "prov2");
+    assert.equal(launched[1]!.model, "model-post");
+    assert.equal(launched[1]!.effort, "low");
+    assert.match(launched[1]!.title, /^\[监听合并\] 集成评审/);
+    assert.match(launched[1]!.prompt, /整体改动/);
+    await waitFor(() => watchStore.get(watch.id)?.status === "post_reviewing");
+    assert.equal(watchStore.get(watch.id)?.postReviewSessionId, postReviewId);
+
+    // 集成评审失败后恢复：只重试评审，不重新跑已经落地的整合。
+    finishSession(store, postReviewId, "error_during_execution");
+    await waitFor(() => watchStore.get(watch.id)?.status === "failed");
+    const resumed = await manager.resume(watch.id);
+    assert.equal(launched.length, 3);
+    assert.match(launched[2]!.title, /集成评审/);
+    assert.equal(launched[2]!.model, "model-post");
+    assert.equal(resumed.status, "post_reviewing");
+
+    // 集成评审会话完成后才真正结束。
+    finishSession(store, postReviewRetryId, "success");
+    await waitFor(() => watchStore.get(watch.id)?.status === "completed");
+  } finally {
+    manager.stop();
+  }
 });
 
 test("BatchWatchManager 脚本监听会话：等待不触发模型，全部完成后自动创建指定模型审核会话", async () => {
@@ -689,6 +919,13 @@ test("update 修改监听会话、审核模型、收尾动作和额外说明", a
         deploy: false,
         baseBranch: "develop",
       },
+      postReview: {
+        enabled: true,
+        providerId: "prov1",
+        providerName: "接口一",
+        model: "model-review",
+        effort: "low",
+      },
       extraPrompt: "  合入后按项目规范递增版本号  ",
     });
     assert.equal(updated.status, "waiting");
@@ -703,6 +940,13 @@ test("update 修改监听会话、审核模型、收尾动作和额外说明", a
       baseBranch: "develop",
     });
     assert.equal(updated.extraPrompt, "合入后按项目规范递增版本号");
+    assert.deepEqual(updated.postReview, {
+      enabled: true,
+      providerId: "prov1",
+      providerName: "接口一",
+      model: "model-review",
+      effort: "low",
+    });
 
     // 只改指定字段：其余设置保持上一次的值；extraPrompt 传 null 清空。
     const cleared = await manager.update(watch.id, { extraPrompt: null });
@@ -830,10 +1074,18 @@ test("HTTP 路由支持创建、查询、取消和删除批量监听任务", asy
       model: "model-review",
       effort: "high",
       actions: { commit: true, mergeMode: "merge", push: false, deploy: false },
+      postReview: { enabled: true, providerId: "prov1", model: "model-review", effort: "low" },
     });
     assert.equal(created.status, 201);
-    const watch = created.json.watch as { id: string; status: string };
+    const watch = created.json.watch as {
+      id: string;
+      status: string;
+      postReview?: { enabled: boolean; model?: string; effort?: string };
+    };
     assert.equal(watch.status, "waiting");
+    assert.equal(watch.postReview?.enabled, true);
+    assert.equal(watch.postReview?.model, "model-review");
+    assert.equal(watch.postReview?.effort, "low");
 
     const listed = await req("GET", "/api/projects/p1/batch-watches");
     assert.equal(listed.status, 200);
@@ -873,6 +1125,20 @@ test("HTTP 路由支持创建、查询、取消和删除批量监听任务", asy
     assert.equal(reconfiguredWatch.actions.mergeMode, "rebase");
     assert.equal(reconfiguredWatch.actions.push, true);
     assert.equal(reconfiguredWatch.extraPrompt, "重点检查移动端");
+
+    // PATCH 可以关闭集成评审，也可以校验非法模型。
+    const postReviewOff = await req("PATCH", `/api/projects/p1/batch-watches/${watch.id}`, {
+      postReview: { enabled: false },
+    });
+    assert.equal(postReviewOff.status, 200);
+    assert.equal(
+      (postReviewOff.json.watch as { postReview?: { enabled: boolean } }).postReview?.enabled,
+      false,
+    );
+    const postReviewInvalid = await req("PATCH", `/api/projects/p1/batch-watches/${watch.id}`, {
+      postReview: { enabled: true, providerId: "prov1", model: "nope" },
+    });
+    assert.equal(postReviewInvalid.status, 400);
 
     // 互相矛盾的收尾动作、空 body 与非法 body 均返回 400。
     const invalidActions = await req("PATCH", `/api/projects/p1/batch-watches/${watch.id}`, {

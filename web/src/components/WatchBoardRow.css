@@ -15,7 +15,8 @@
 
 .watch-mark[data-status="waiting"],
 .watch-mark[data-status="launching"],
-.watch-mark[data-status="reviewing"] {
+.watch-mark[data-status="reviewing"],
+.watch-mark[data-status="post_reviewing"] {
   border-color: color-mix(in srgb, var(--blue) 70%, var(--line));
   background: color-mix(in srgb, var(--blue) 55%, transparent);
   animation: msg-status-pulse 1.4s ease-in-out infinite;
@@ -45,7 +46,8 @@
 
 .watch-badge[data-status="waiting"],
 .watch-badge[data-status="launching"],
-.watch-badge[data-status="reviewing"] {
+.watch-badge[data-status="reviewing"],
+.watch-badge[data-status="post_reviewing"] {
   border-color: color-mix(in srgb, var(--blue) 50%, var(--line));
   background: color-mix(in srgb, var(--blue) 14%, transparent);
   color: var(--blue);

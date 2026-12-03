@@ -105,6 +105,10 @@
   margin: 0;
 }
 
+.we-post-review-toggle {
+  font-weight: 600;
+}
+
 .we-inline-select select,
 .we-inline-input input {
   border: 1px solid var(--line);

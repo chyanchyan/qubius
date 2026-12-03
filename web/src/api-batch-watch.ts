@@ -7,6 +7,7 @@ export type BatchWatchStatus =
   | "paused"
   | "launching"
   | "reviewing"
+  | "post_reviewing"
   | "completed"
   | "failed"
   | "cancelled";
@@ -17,6 +18,15 @@ export interface BatchWatchActions {
   push: boolean;
   deploy: boolean;
   baseBranch?: string;
+}
+
+/** 集成评审：整合审核会话完成后，用单独选择的模型评审集成分支相对主分支的整体改动。 */
+export interface BatchWatchPostReview {
+  enabled: boolean;
+  providerId?: string;
+  providerName?: string;
+  model?: string;
+  effort?: Effort;
 }
 
 export interface BatchWatchTargetView {
@@ -40,12 +50,16 @@ export interface BatchWatch {
   model: string;
   effort: Effort;
   actions: BatchWatchActions;
+  postReview?: BatchWatchPostReview;
   extraPrompt?: string;
   status: BatchWatchStatus;
   pauseReason?: string;
   pausedSessionIds?: string[];
   reviewSessionId?: string;
   reviewPhase?: Phase | "missing";
+  postReviewSessionId?: string;
+  postReviewPhase?: Phase | "missing";
+  integrationBaseCommit?: string;
   lastError?: string;
   createdAt: string;
   updatedAt: string;
@@ -60,6 +74,7 @@ export interface CreateBatchWatchInput {
   model: string;
   effort: Effort;
   actions: BatchWatchActions;
+  postReview?: BatchWatchPostReview;
   extraPrompt?: string;
 }
 
@@ -70,6 +85,8 @@ export interface UpdateBatchWatchInput {
   model?: string;
   effort?: Effort;
   actions?: BatchWatchActions;
+  /** 传 null 关闭并清空集成评审。 */
+  postReview?: BatchWatchPostReview | null;
   extraPrompt?: string | null;
 }
 
