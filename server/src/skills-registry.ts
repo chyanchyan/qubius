@@ -716,6 +716,23 @@ function nextBackupPath(base: string, now: Date): string {
   return candidate;
 }
 
+/** 跨文件系统时 rename 会 EXDEV；退化为复制 + 删除，失败时清理半成品。 */
+function movePath(from: string, to: string): void {
+  try {
+    fs.renameSync(from, to);
+    return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
+  }
+  fs.cpSync(from, to, { recursive: true, force: false, errorOnExist: true });
+  try {
+    fs.rmSync(from, { recursive: true });
+  } catch (error) {
+    fs.rmSync(to, { recursive: true, force: true });
+    throw error;
+  }
+}
+
 /**
  * 把暂存目录原子地换到目标位置。已有目录先移到备份位置；
  * 第二次 rename 失败时把备份移回去，避免技能目录突然消失。
@@ -743,14 +760,14 @@ function commitStaged(
   let backup: string | undefined;
   if (existing) {
     backup = nextBackupPath(backupBase, now);
-    fs.renameSync(target, backup);
+    movePath(target, backup);
   }
   try {
     fs.renameSync(staged, target);
   } catch (error) {
     if (backup) {
       try {
-        fs.renameSync(backup, target);
+        movePath(backup, target);
       } catch {
         // 恢复失败时保留原始错误，备份目录还在磁盘上。
       }

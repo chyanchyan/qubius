@@ -355,7 +355,7 @@ function SkillItem({
               action={{ label: "仍要覆盖", onClick: () => void refreshFromSource(true), busy: updating }}
               onDismiss={() => setLocalConflict(false)}
             >
-              技能目录里有本地修改，继续更新会覆盖这些修改；覆盖前会备份到技能目录下的 .qubius-backups。
+              技能目录里有本地修改，继续更新会覆盖这些修改；覆盖前会把旧版本备份到数据目录的 skill-backups。
             </Notice>
           )}
           {removeConflict && (
