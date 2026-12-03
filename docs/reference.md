@@ -33,7 +33,7 @@
 
 页面「设置」里可保存多套接口，每套有名称、类型、地址、API key 和该地址上的多个模型名。开对话时选择一套接口、一个模型，再选 effort（`low` / `medium` / `high` / `xhigh` / `max`）。密钥写入 `dataDir/secrets.json`（权限尽量 `0600`），设置读取接口在通过鉴权的请求中返回已保存的密钥，供页面展示和切换。已保存的密钥默认以密文显示：保留前 4 位和后 4 位，中间用固定长度的圆点遮挡（如 `sk-a••••3f9d`）；密钥不足 8 位时整段遮挡，不显示首尾片段。输入框右侧的眼睛按钮始终可用，点一次显示完整明文，再点一次回到密文；切换只影响显示，不改动已保存的值。输入框留空保存表示沿用旧密钥；开始输入新密钥时按新值保存。
 
-接口类型有四种。**Anthropic 兼容**（默认）：地址作为 `ANTHROPIC_BASE_URL` 传给 Agent SDK。**Gemini**：只填 Gemini API key 和模型名；服务端在本机回环地址起一个适配服务，把 Anthropic Messages 请求翻译成 Gemini 原生 `generateContent`（含流式响应、工具调用、图片和 token 用量），再把结果翻译回 Anthropic 格式。Gemini 地址会自动补 `/v1beta`，一般保持默认的 `https://generativelanguage.googleapis.com`。修改接口类型或地址时，留空的密钥会沿用原来的值，不需要重新填写。agy 不使用地址和密钥，切到 agy 时这两项会被清空；cursor 不使用地址、API key 可选；从这两种切回其它类型需要重新填写地址和密钥。
+接口类型有五种。**Anthropic 兼容**（默认）：地址作为 `ANTHROPIC_BASE_URL` 传给 Agent SDK。**Gemini**：只填 Gemini API key 和模型名；服务端在本机回环地址起一个适配服务，把 Anthropic Messages 请求翻译成 Gemini 原生 `generateContent`（含流式响应、工具调用、图片和 token 用量），再把结果翻译回 Anthropic 格式。Gemini 地址会自动补 `/v1beta`，一般保持默认的 `https://generativelanguage.googleapis.com`。修改接口类型或地址时，留空的密钥会沿用原来的值，不需要重新填写。agy 不使用地址和密钥，切到 agy 时这两项会被清空；cursor 不使用地址、API key 可选；从这两种切回其它类型需要重新填写地址和密钥。
 
 **Antigravity（agy）**：走本机安装的 Antigravity CLI 无头模式（`agy --input-format stream-json --output-format stream-json --model <id>`），不需要填地址或 API key，只填模型 ID（以 `agy` 中可用的为准）。首次使用前在设置页的「Antigravity（agy）登录」里完成 Google 登录（也可以直接在终端运行一次 `agy`）；服务进程会按 `AGY_BIN` → `PATH` → `~/.local/bin/agy` 的顺序查找二进制。agy 接口只支持**纯文本只读**的调用：prl-role 的编排、子审核、集成审核三个角色、多模型讨论（discuss / dis-prl）的所有发言、普通对话主模型的规划，以及主模型本身。每次调用都在空临时目录里运行，并禁用 slash/skill 展开；审核拿到的 diff 里会额外附上未跟踪文件的内容（有大小上限）。agy 被严格限制为纯文本问答：除了继续传 plan 模式，还会用会话级 `--settings` 拒绝文件读写、命令、网络和 MCP 权限，并在临时工作区写入一个匹配所有工具的 `PreToolUse` hook，对任何工具调用直接返回 deny。因此即使 agy 在 `--disable-slash-commands` 下不再受 plan 模式约束，或者将来新增了权限命名空间之外的工具，也无法读写文件、执行命令或访问网络。执行角色、定时任务和多模型对比需要改文件或走 SDK，本版不接 agy；agy 也不能作为执行模型，但可以作为普通对话的主模型——此时必须再选一个执行模型来调用工具（见「执行模型」）。cursor 不受此限制，见下一节。注意：如果你使用的是面向个人消费者的 Antigravity 套餐，把 agy 包装进第三方应用（如 qubius）属于服务条款的灰色地带，请自行评估合规性后再使用。
 
@@ -45,6 +45,8 @@ cursor 有两条调用路径：
 - **只读文本（角色/规划）**：prl-role 的编排、子审核、集成审核、多模型讨论发言和（没有执行模型时的）主模型规划，仍然用 `--mode ask` 在空临时目录里调用，并通过隔离的 `CURSOR_CONFIG_DIR` 拒绝读、写、命令、网络和 MCP。登录凭据由 Cursor CLI 写到用户级位置（Linux 是 `$XDG_CONFIG_HOME/cursor/auth.json`，macOS 在钥匙串），不在 `CURSOR_CONFIG_DIR` 里，所以隔离配置目录不影响读取登录。
 
 执行路径的工具调用会以工具卡片写进对话记录，正文按流式增量显示；cursor 自己维护工具上下文，qubius 每条消息会把此前的对话正文一起带上，因此回滚/分叉后新一轮不会继承旧 cursor 会话的上下文。qubius 的确认面板、hooks 评审、文件检查点、会话记忆、prl/ser/plan 技能和 `consult_primary` 都依赖 Claude Agent SDK，对 cursor 自己的工具循环不生效；选了这些工作流时，cursor 只会看到提示词里的文字说明并按普通执行处理。登录时服务端用 `NO_OPEN_BROWSER=1 cursor-agent login` 拿到授权 URL，浏览器里完成后进程自己退出，设置页轮询结果，不需要复制授权码。另外，Cursor 的提示词通过命令行参数传入，超长内容会在 Windows 约 2 万字符、Unix 约 10 万字节处截断中间部分。
+
+**通用 CLI Agent（cli）**：走本机安装并已登录的任意 CLI，内置 Codex 预设。设置里填写可执行文件、参数模板、工作目录、环境变量和输出格式；参数模板支持 `{model}`、`{prompt}`、`{cwd}`，没有 `{prompt}` 时把提示词追加到参数末尾。Codex 预设默认执行 `codex exec --json --skip-git-repo-check --model <id> <prompt>`，并按项目权限补沙箱参数：`plan` / 只读调用用 `--sandbox read-only`，`auto` / `bypassPermissions` 跳过审批和沙箱，其它用 `--sandbox workspace-write`。CLI 不需要 API key；输出格式为 `jsonl` 时按 Codex 事件解析正文、思考、工具和 token，`text` 时把 stdout 原样作为回答。执行路径和 Cursor 一样在会话工作区里读写文件和执行命令，可作为普通对话的主模型或执行模型、定时任务和批量监听的审核模型；暂不接 prl-role 角色团队和多模型讨论。
 
 qubius 不维护自己的代理设置：服务端和 Agent SDK 子进程都原样继承服务进程的 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` 等环境变量。Node 22.21+ 下服务端内置 `fetch` 靠 `NODE_USE_ENV_PROXY` 开关生效，qubius 启动时如果没设置会自动补成 `1`（显式设为 `0` 可让服务端请求忽略代理环境变量）。出站路由完全由机器或部署环境决定，需要按目标域名分流时由本机/内网的代理路由统一处理；没有配置代理时直接连接。Gemini 适配层、「测试」和「查询余额」的服务端请求也遵循同一套环境变量。旧设置文件里的 `proxy` 字段和每套接口的 `systemProxy` 字段会被忽略，下次保存设置时清除。
 
@@ -86,18 +88,18 @@ git 项目每次新建对话会执行 `git worktree add`，目录固定为 `<dat
 
 ### 执行模型（普通对话）
 
-普通对话的「主模型」负责思考并给出执行计划；「执行模型」负责实际调用工具、修改文件和执行命令。会话的配置 chips 里可以先选执行接口，再从该接口的模型列表里选执行模型；在项目页新建对话时也可以直接选，首轮就生效。执行模型只接受能调用工具的接口：Anthropic 兼容、Gemini 和本机 cursor-agent 都可以，agy 等纯文本接口不能作为执行模型。
+普通对话的「主模型」负责思考并给出执行计划；「执行模型」负责实际调用工具、修改文件和执行命令。会话的配置 chips 里可以先选执行接口，再从该接口的模型列表里选执行模型；在项目页新建对话时也可以直接选，首轮就生效。执行模型只接受能调用工具的接口：Anthropic 兼容、Gemini、本机 cursor-agent 和通用 CLI 都可以，agy 等纯文本接口不能作为执行模型。
 
-主模型可以是纯文本问答接口（agy）。这时没有模型能直接调用工具，**必须选择执行模型**；界面会在执行接口旁提示，未选择时发送按钮不可用，服务端也会拒绝发送。cursor 既可以作为主模型自己执行（不要求再选执行模型），也可以被选为执行模型；主模型本身能调用工具且没有选择执行模型时，由主模型自己完成工具调用和文件修改。
+主模型可以是纯文本问答接口（agy）。这时没有模型能直接调用工具，**必须选择执行模型**；界面会在执行接口旁提示，未选择时发送按钮不可用，服务端也会拒绝发送。cursor 和通用 CLI 既可以作为主模型自己执行（不要求再选执行模型），也可以被选为执行模型；主模型本身能调用工具且没有选择执行模型时，由主模型自己完成工具调用和文件修改。
 
 每条用户消息的流程（`prl` / `ser` / `plan` 配置执行模型时走「主模型节点协作」，改为执行模型先探索、再通过 `consult_primary` 拆分或制定计划，见「prl / ser / plan 工作流的主模型节点协作」）：
 
-- 主模型先做一次纯文本规划。agy / cursor 接口走严格纯文本的 CLI 调用；其他接口走一次无工具的 SDK 调用（和讨论发言相同，`tools: []`、`maxTurns: 1`、不落盘）。主模型看不到工作区，规划时只能依据对话上下文。cursor 作为执行模型时同样会先规划，但 `prl` / `ser` / `plan` 的 `consult_primary` 协作都不适用（会退化为普通计划 + 执行）。
+- 主模型先做一次纯文本规划。agy / cursor / 通用 CLI 接口走严格纯文本的 CLI 调用；其他接口走一次无工具的 SDK 调用（和讨论发言相同，`tools: []`、`maxTurns: 1`、不落盘）。主模型看不到工作区，规划时只能依据对话上下文。cursor / 通用 CLI 作为执行模型时同样会先规划，但 `prl` / `ser` / `plan` 的 `consult_primary` 协作都不适用（会退化为普通计划 + 执行）。
 - 规划结果作为一条「主模型计划」写入对话记录，并标注主模型的接口/模型；随后执行模型收到隐藏的【主模型执行计划】和用户原文，按计划调用工具。
 - 规划失败不会阻断执行：记录里会写明失败原因，执行模型直接按用户请求处理。
 - 每条思考、回答和计划都会标注实际产出它的模型；执行模型输出的思考/回答标注执行模型，主模型计划标注主模型。
 
-切换执行模型在下一轮生效；执行模型接口被删除后自动失效，主模型不是纯文本时回退为主模型自己执行，主模型是纯文本时会提示必须重新选择执行模型。cursor 执行过的会话切换到 Claude Agent SDK 执行模型时会新建 SDK 上下文（历史正文仍会作为主模型规划材料），反过来切到 cursor 不受影响。定时任务和批量监听的审核模型需要能直接调用工具，因此仍不接受 agy 这类纯文本接口；cursor 可以。
+切换执行模型在下一轮生效；执行模型接口被删除后自动失效，主模型不是纯文本时回退为主模型自己执行，主模型是纯文本时会提示必须重新选择执行模型。cursor / 通用 CLI 执行过的会话切换到 Claude Agent SDK 执行模型时会新建 SDK 上下文（历史正文仍会作为主模型规划材料），反过来切到 cursor / 通用 CLI 不受影响。定时任务和批量监听的审核模型需要能直接调用工具，因此仍不接受 agy 这类纯文本接口；cursor 和通用 CLI 可以。
 
 ### 主模型评审（普通对话）
 
@@ -416,6 +418,7 @@ agent 用 Bash 的 `run_in_background` 启动下载、安装等耗时命令后�
 只列出磁盘上的技能，Claude Code 内置技能不在这个页面里。接口：`GET /api/skills`、`GET|PUT|PATCH /api/skills/<域>/<名字>`、`POST /api/skills`。
 
 「安装技能」支持 HTTPS Git 地址、`owner/repo` 简写（按 GitHub 展开）和本地目录，可指定子目录、分支/标签和目标目录名；只复制包含 SKILL.md 的目录，不执行仓库内容，并拒绝符号链接、路径穿越、非普通文件以及超过 200 个文件 / 8 MB 的技能。名称冲突时返回 409，可改名或覆盖；覆盖和更新前会把旧目录备份到 `<dataDir>/skill-backups/<域>/<技能名>/<时间戳>`，不写入技能目录。安装记录存在 `<dataDir>/skills-installed.json`，只有有记录且目录匹配的技能才能更新/卸载；本地改过的技能在更新时需要显式确认。接口：`GET /api/skills/registry`、`POST /api/skills/registry/install`、`POST /api/skills/registry/update`、`POST /api/skills/registry/uninstall`。
+
 ### MCP 服务器页
 
 「MCP」页（`/mcp`）合并展示 Claude Code 的三个 MCP 来源：
