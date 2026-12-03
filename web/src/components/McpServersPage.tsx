@@ -91,13 +91,6 @@ function McpServerItem({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, loaded]);
 
-  // 外部（列表刷新）改了这个条目时，未编辑的编辑器跟随更新。
-  useEffect(() => {
-    if (!loaded) return;
-    resetDraft(server);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [server.updatedAt]);
-
   async function toggle(): Promise<void> {
     if (busy) return;
     setBusy(true);
@@ -185,6 +178,18 @@ function McpServerItem({
     || envDirty
     || envRowsToRecord(rows).error !== undefined
   );
+
+  // 外部（列表刷新）改了这个条目时，未编辑的编辑器跟随更新；
+  // 已编辑时只同步乐观锁时间，避免保存同文件其它条目后把草稿重置掉。
+  useEffect(() => {
+    if (!loaded) return;
+    if (dirty) {
+      setBaseUpdatedAt(server.updatedAt);
+      return;
+    }
+    resetDraft(server);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [server.updatedAt]);
 
   return (
     <li>
