@@ -1,5 +1,5 @@
 #!/bin/bash
-# 内网入口：表单登录（默认 30 天 Cookie）+ Basic 认证 + 反向代理到只监听回环的服务器进程。
+# 内网入口：唯一密码表单登录（默认 30 天 Cookie）+ 反向代理到只监听回环的服务器进程。
 # 角色由 QUBIUS_SECONDARY 决定，监听端口和上游端口都取该角色的 QUBIUS_PORT。
 # 默认同一来源 IP 认证失败 5 次锁定 5 分钟，可用 LAN_PROXY_MAX_FAILURES / LAN_PROXY_LOCK_MS 调整。
 # 登录保留天数用 LAN_PROXY_SESSION_DAYS 调整，修改局域网密码后旧 Cookie 自动失效。

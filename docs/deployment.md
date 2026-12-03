@@ -39,7 +39,7 @@
 2. env 文件：`$QUBIUS_ENV`、`$QUBIUS_CONFIG_DIR/env`（默认 `<checkout>/.qubius/env`）、`<checkout>/deploy/env`，取第一个存在的；
 3. `deploy/lib.sh` 里的默认值。
 
-模板是 `deploy/env.example`。日常不需要手工维护它：首次运行用 `npm run quickstart` 选择 npm 源、配置目录、数据目录和端口，其余参数（访问域名、访问令牌、归档、终端、并发/超时、项目）在 `/deploy` 部署向导里填写，两者都会落到当前 checkout 的 `.qubius/`。整个 `.qubius/` 已 gitignore，不再使用 `~/.config/qubius`、`~/.local/share` 或 `%APPDATA%`。`QUBIUS_ENV` 和 `<checkout>/deploy/env` 仍然兼容旧布局；页面的「当前环境」会显示实际读写的 env 文件、数据目录、allowedHosts 和令牌来源。
+模板是 `deploy/env.example`。日常不需要手工维护它：首次运行用 `npm run quickstart` 选择 npm 源、配置目录、数据目录和端口，其余参数（访问域名、登录密码、归档、终端、并发/超时、项目）在 `/deploy` 部署向导里填写，两者都会落到当前 checkout 的 `.qubius/`。整个 `.qubius/` 已 gitignore，不再使用 `~/.config/qubius`、`~/.local/share` 或 `%APPDATA%`。`QUBIUS_ENV` 和 `<checkout>/deploy/env` 仍然兼容旧布局；页面的「当前环境」会显示实际读写的 env 文件、数据目录、allowedHosts 和登录入口状态。
 
 部署页 `/deploy` 使用同一优先级，读取并写回实际生效的 env 文件，并通过 `QUBIUS_ENV` 传给部署任务；`start-all.sh` 启动 server 时也导出该文件，所以页面、脚本和运行中的 server 看到同一份配置。`QUBIUS_ENV` 指向不存在的文件时页面拒绝部署。仓库级 `deploy/env` 的备份 `deploy/env.bak.*` 已被忽略。
 
@@ -59,7 +59,7 @@
 | `QUBIUS_MAX_CONCURRENT` / `QUBIUS_APPROVAL_TIMEOUT_MINUTES` | 并发上限和确认超时的首次启动默认值（分钟，0 表示不自动拒绝）；之后以页面「设置」为准 | `4` / `0` |
 | `QUBIUS_LIMIT_*` / `QUBIUS_HISTORY_PAGE` | 会话/请求上限的首次启动默认值；之后在页面「设置 → 高级限制」修改 | 见 `docs/reference.md#配置` |
 | `QUBIUS_LAN_HOST` | 内网入口绑定地址（也接受 `LAN_PROXY_HOST`，后者优先）；留空时自动选择私有/链路本地/CGNAT IPv4，不会选公网或回环地址 | 空 |
-| `LAN_PROXY_SESSION_DAYS` | 局域网登录 Cookie 保留天数（浏览器登录表单与 Basic 认证共用）；修改局域网密码后旧 Cookie 立即失效 | `30` |
+| `LAN_PROXY_SESSION_DAYS` | 外网/局域网登录 Cookie 保留天数；修改登录密码后旧 Cookie 立即失效 | `30` |
 | `LAN_PROXY_TLS_CERT` / `LAN_PROXY_TLS_KEY` | 局域网入口 HTTPS 的证书和私钥（PEM）路径；两个都设置时用 HTTPS 且 Cookie 带 `Secure`，都不设时用明文 HTTP。只设一个或文件不可读时启动失败 | 空 |
 | `QUBIUS_ARCHIVE_DIR` / `QUBIUS_ARCHIVE_RETENTION_DAYS` | 归档根目录和列表保留天数的首次启动默认值（到期后会话归档到冷存储并永久保留）；目录留空不归档，保留天数之后在页面「设置」修改 | 空 / `30` |
 | `QUBIUS_PROJECTS_FILE` | 额外项目白名单 YAML；内置会加入另一实例的 checkout。主页的「管理项目」添加或删除仓库时写这里，文件变化会热加载 | 空 |
@@ -70,7 +70,6 @@
 | `QUBIUS_START_PRIMARY` / `QUBIUS_START_SECONDARY` | `start-all.sh` 是否启动对应实例 | `1` |
 | `QUBIUS_START_LAN` | `start-all.sh` 是否启动/重启局域网入口；`0` 只做本机部署（不停止已在运行的代理） | `1` |
 | `QUBIUS_GITEA_URL` / `QUBIUS_GITEA_OWNER` / `QUBIUS_GITEA_TOKEN` | `create-repos.sh` 的 Gitea 地址、所属用户或组织、token | `http://gitea.example.com` / `example` / 空 |
-| `QUBIUS_AUTH` / `QUBIUS_AUTH_TOKEN` | 启用 API 访问令牌；令牌至少 16 个字符，留空且 `QUBIUS_AUTH=1` 时自动生成到 `dataDir/auth-token` | 空 |
 | `QUBIUS_TERMINAL` | 浏览器命令行页，`0` 关闭；`config.yaml` 里的 `terminal` 优先 | `1` |
 | `QUBIUS_ADMIN_API` | 允许非本机直连调用运维写接口（`/api/deploy*`、`/api/edge*`、`/api/secondary/*`）；`1/true/yes` 开启，仅应在代理已终止认证时使用。远程模式下部署页不能修改 Node 路径（只允许留空、沿用已保存值或当前服务进程的 node），部署响应也不会返回明文 API 令牌 | `0` |
 | `QUBIUS_UPSTREAM_ALLOW_PRIVATE` | 允许接口地址指向本机/内网（本地模型代理、one-api 等）；默认拒绝，回环/私网/链路本地和云元数据地址受控。链路本地与云元数据地址始终拒绝，即使开启该开关 | 空（拒绝） |
@@ -81,19 +80,19 @@
 
 安全约定：
 
-- API key、接口密码、Basic 认证密码、访问令牌、Gitea token 都**不要**写进仓库文件。模型密钥保存在 `dataDir/secrets.json`，在页面「设置」里填；访问令牌优先放 env 文件或环境变量。
+- API key、接口密码、登录密码、Gitea token 都**不要**写进仓库文件。模型密钥保存在 `dataDir/secrets.json`，在页面「设置」里填；登录密码保存在 `lan-proxy.credentials`，在部署页设置。
 - Host 校验默认只允许回环地址。通过局域网、反向代理或公网域名访问时，必须在 `allowedHosts` 里显式列出实际主机名；只开监听端口而不配置 Host 白名单会得到 403。
 - `acceptEdits` 不是沙箱：它只根据命令文本里的字面路径做启发式判断，`sh script.sh`、`npm run ...`、`make ...`、`curl -d @.env ...` 都会直接执行，下载的脚本和 Makefile 内容不会被检查。处理不可信仓库、网页或依赖时，把项目权限改成 `default`，并用专用系统用户 / 容器运行；不要在该用户下放 SSH key、云凭据和浏览器 cookie。
 - Markdown 里的外部图片默认显示为“点击加载”，不会在页面打开时自动请求；同源、`data:` 和 `blob:` 图片仍直接显示。
 - lan-proxy 的绑定地址按以下顺序确定：`LAN_PROXY_HOST`（或 `QUBIUS_LAN_HOST`）显式指定 > 自动选择私有/链路本地/CGNAT IPv4（`10/8`、`172.16/12`、`192.168/16`、`100.64/10`、`169.254/16`，优先级依次为 private > CGNAT > 链路本地）。回环、`0.0.0.0`、组播、保留段和公网地址都不会被自动选中；找不到可用地址时启动失败并提示显式设置。显式值必须是合法 IP 或主机名，公网地址会被接受但会打印告警。端口探活和子进程监听使用同一个解析结果，`LAN_PROXY_HOST` 与 `QUBIUS_LAN_HOST` 并存时以 `LAN_PROXY_HOST` 为准。部署页的一次性局域网地址和「重置局域网密码」返回的地址也使用同一套解析；进程环境里没有 `LAN_PROXY_HOST` 时会从部署 env 文件（`QUBIUS_ENV` > `<configDir>/env` > `<repo>/deploy/env`）读取，因此页面/重置/代理三方看到的是同一个地址。
-- lan-proxy 会把原始 `Host` 写入 `X-Forwarded-Host`、注入 `X-Qubius-Proxied: 1`，并把真实客户端地址写入 `X-Forwarded-For`，再改写成上游回环地址。服务端对 `Sec-Fetch-Site` 采用白名单：`same-origin` / `none` 直接放行；`same-site` 必须通过 `allowedHosts` 的 `Origin` 校验（写请求还必须带 `Origin`）；其它取值一律 403。缺少 `Sec-Fetch-Site` 时回退检查 `Origin`（没有则 `Referer`）：`Origin` 主机在 `allowedHosts` 里，或来源是回环且 `Origin` 主机等于 `X-Forwarded-Host` 时放行；`Origin` 为 `null` 或无法解析时拒绝。只有回环来源且**没有**任何 `X-Qubius-Proxied` / `X-Forwarded-*` / `Forwarded` / `X-Real-IP` 头才算本机直连；代理转发来的请求不会拿到 `/api/health` 详情，也没有运维写权限。
-- lan-proxy 默认用明文 HTTP 传输登录页、长期 Cookie 和 Basic 凭据，只适合可信局域网；同网段可嗅探密码。设置 `LAN_PROXY_TLS_CERT` / `LAN_PROXY_TLS_KEY`（两个都设）后改用 HTTPS，Cookie 自动带 `Secure`；证书/私钥不可读时启动失败，不会静默退回明文。默认同一 IP 认证失败 5 次锁定 5 分钟（`LAN_PROXY_MAX_FAILURES` / `LAN_PROXY_LOCK_MS` 可调），计数不依赖客户端可控的 `Sec-Fetch-Mode`，同一 IP 的同一份错误 Basic 在 10 秒内只计一次；跨不可信网络请启用 TLS 或 SSH/VPN 隧道。
+- lan-proxy 会把原始 `Host` 写入 `X-Forwarded-Host`、注入 `X-Qubius-Proxied: 1`，并把真实客户端地址写入 `X-Forwarded-For`，再改写成上游回环地址。服务端对 `Sec-Fetch-Site` 采用白名单：`same-origin` / `none` 直接放行；`same-site` 必须通过 `allowedHosts` 的 `Origin` 校验（写请求还必须带 `Origin`）；其它取值一律 403。缺少 `Sec-Fetch-Site` 时回退检查 `Origin`（没有则 `Referer`）：`Origin` 主机在 `allowedHosts` 里，或来源是回环且 `Origin` 主机等于 `X-Forwarded-Host` 时放行；`Origin` 为 `null` 或无法解析时拒绝。只有回环来源且**没有**任何 `X-Qubius-Proxied` / `X-Forwarded-*` / `Forwarded` / `X-Real-IP` 头才算本机直连；代理转发来的请求没有运维写权限。
+- lan-proxy 默认用明文 HTTP 传输登录页和长期 Cookie，只适合可信局域网；同网段可嗅探密码。设置 `LAN_PROXY_TLS_CERT` / `LAN_PROXY_TLS_KEY`（两个都设）后改用 HTTPS，Cookie 自动带 `Secure`；经外层 HTTPS 网关转发时也会按 `X-Forwarded-Proto: https` 加 `Secure`。证书/私钥不可读时启动失败，不会静默退回明文。默认同一 IP 密码错误 5 次锁定 5 分钟（`LAN_PROXY_MAX_FAILURES` / `LAN_PROXY_LOCK_MS` 可调），计数不依赖客户端可控的 `Sec-Fetch-Mode`；跨不可信网络请启用 TLS 或 SSH/VPN 隧道。
 - `QUBIUS_GITEA_TOKEN` 只放在本机 env 或调用时导出；`create-repos.sh` 只从环境读取，不打印。
 - 私有仓库的 git 凭据用 credential helper 或 SSH key，不要把 token 拼进仓库 URL。
 
 ## 安装与启停
 
-新机器克隆仓库后，可以先运行 `npm run quickstart`：它会让用户选择 npm 官方源或国内镜像（npmmirror、腾讯云、华为云）、配置目录（默认 `<checkout>/.qubius`）、数据目录（默认 `<checkout>/.qubius/data`）和监听端口，然后执行 `npm ci`、`npm run build`、`npm start`。启动后打开 `http://127.0.0.1:<端口>`（默认 8787）进入首次部署向导，其余参数（访问域名、访问令牌、归档、终端、并发/超时）都在向导里；服务只绑定 `127.0.0.1`。`npm run quickstart -- --registry 2 --config-dir <绝对路径> --data-dir <绝对路径> --port 8790 --dry-run` 可以非交互地预览将执行的步骤；配置目录只在启动前可选，运行中的服务不能切换。
+新机器克隆仓库后，可以先运行 `npm run quickstart`：它会让用户选择 npm 官方源或国内镜像（npmmirror、腾讯云、华为云）、配置目录（默认 `<checkout>/.qubius`）、数据目录（默认 `<checkout>/.qubius/data`）和监听端口，然后执行 `npm ci`、`npm run build`、`npm start`。启动后打开 `http://127.0.0.1:<端口>`（默认 8787）进入首次部署向导，其余参数（访问域名、登录密码、归档、终端、并发/超时）都在向导里；服务只绑定 `127.0.0.1`。`npm run quickstart -- --registry 2 --config-dir <绝对路径> --data-dir <绝对路径> --port 8790 --dry-run` 可以非交互地预览将执行的步骤；配置目录只在启动前可选，运行中的服务不能切换。
 
 安装和构建过程默认按 npm 的 `notice` 级别输出，只显示每个步骤的最终结果。排查依赖安装、node-pty 编译等问题时加 `--verbose`（等价于 `--loglevel=verbose` 并打开 `--foreground-scripts`），会输出 npm 的详细日志并实时显示依赖安装脚本的输出；需要最全的日志可以加 `--loglevel=silly`，只想看 quickstart 自己的提示则用 `--loglevel=silent`。
 
@@ -178,8 +177,8 @@ Windows/macOS 上，`make start`、`make restart`、`make deploy`、`make deploy
 - `make restart` 是显式重启：即使构建产物、HEAD、config/env 都没有变化，也会停旧进程并重新启动（Linux 会向 `start-all.sh --restart` 注入 `QUBIUS_DEPLOY_RESTART=1`），可用于恢复卡住进程或仅 shell env 变化后的状态；`make start` 则保持“无变化只做健康校验、不重启”。`start-all.sh --restart` 单独使用时同样受 `QUBIUS_DEPLOY_RESTART` 控制。
 - 自动检测 systemd user unit：`qubius.service` 等已启用或运行中时用 `systemctl --user restart`，否则交给 `start-all.sh --restart`（本机模式会传 `QUBIUS_START_LAN=0`）。依赖变化（`node_modules` 缺失或 `package-lock.json` 变化）时会先停 unit 再 `npm ci`。
 - 部署后检查 `/api/health`，存在构建 stamp 时校验 `head` 与 checkout 的 git HEAD；`deploy-lan` / `deploy-wan` 还会等待局域网端口监听。
-- `deploy-lan` / `deploy-wan` 在结尾会把自动生成的 `<dataDir>/auth-token` 打印一次；页面部署则一次性显示在 `/deploy` 上。
-- `deploy-wan` 需要 env 里已配置 `QUBIUS_EDGECTL_CONFIG`；计划里的差异和警告会先打印，确认后才应用。`QUBIUS_EDGE_YES=1`（或 `--yes`）跳过交互确认，`QUBIUS_EDGE_DOMAIN` 指定确认域名，`QUBIUS_EDGE_WAIT` 指定等待作业的秒数。启用访问令牌时从 `QUBIUS_AUTH_TOKEN` 或 `<dataDir>/auth-token` 读取。
+- `deploy-lan` / `deploy-wan` 在结尾会把自动生成的登录密码打印一次；页面部署则一次性显示在 `/deploy` 上。
+- `deploy-wan` 需要 env 里已配置 `QUBIUS_EDGECTL_CONFIG`；计划里的差异和警告会先打印，确认后才应用。`QUBIUS_EDGE_YES=1`（或 `--yes`）跳过交互确认，`QUBIUS_EDGE_DOMAIN` 指定确认域名，`QUBIUS_EDGE_WAIT` 指定等待作业的秒数。
 - 手工执行时参与和部署页相同的 ops lock；部署页任务或公网入口作业进行中时会等待/失败。
 
 ### 忙碌保护：不静默打断正在工作的会话
@@ -249,7 +248,7 @@ Windows 没有 bash/systemd/flock，部署页改走 Node 任务 `deploy/deploy-j
 3. 勾选「部署前从远端拉取最新代码」或走一键「更新并部署」时，从各 checkout 的远端快进拉取当前分支：默认 `origin`，一键更新优先 GitHub 远端，没有时使用部署页配置的 GitHub 仓库（与 Linux 的 `deploy/pull-latest.sh` 语义一致）。
 4. 与 Linux 一样用 staging 构建：需要安装依赖时先停旧进程并把 `node_modules` 备份为 `node_modules.prev`，再 `npm ci`；随后 server 用 `tsc --outDir dist.next`、web 先 `tsc --noEmit` 再 `vite build --outDir dist.next`，写 `server/dist.next/build.json`。不需要安装依赖时旧服务继续运行，live 完全不动。
 5. 停止前再检查一次会话；停掉旧的服务进程（当前服务根据 server 传入的 PID 和 `process.argv[1]` 判断，其它实例按 `<dataDir>/qubius.pid`）。Windows 上 `process.kill` 是硬杀，所以 server 启动时会在 `<dataDir>/shutdown-token` 写一个随机令牌；部署任务先请求 `POST /api/internal/shutdown` 让它 flush 会话并优雅退出，15 秒未退出才强制结束。等端口释放后把 `dist.next` 原子切换为 live（旧产物留作 `.prev`），再启动 `node server/dist/index.js`。
-6. 用 `/api/health` 校验端口、pid 和 `head`；失败时停止新进程、用 `.prev` 回滚、恢复 `node_modules.prev`，再启动旧版本。只有成功后才写部署 stamp。`QUBIUS_START_LAN=1` 且配置目录里有 `lan-proxy.credentials` 时顺带重启 `deploy/lan-proxy.mjs`。部署页勾选局域网入口会自动写入凭据，并在部署响应里一次性返回用户名/密码/访问令牌。
+6. 用 `/api/health` 校验端口、pid 和 `head`；失败时停止新进程、用 `.prev` 回滚、恢复 `node_modules.prev`，再启动旧版本。只有成功后才写部署 stamp。`QUBIUS_START_LAN=1` 且配置目录里有 `lan-proxy.credentials` 时顺带重启 `deploy/lan-proxy.mjs`。部署页勾选登录入口会自动写入凭据，并在部署响应里一次性返回自动生成的登录密码。
 7. 终端模式（页面部署）下，成功后任务不退出，而是等前台的服务进程结束；窗口里能看到服务日志，关闭窗口即停止服务。回滚时旧版本也在该窗口前台拉起，失败信息会留在窗口里。
 
 默认目录和 Linux 一致：配置、env、数据和日志都在当前 checkout 的 `.qubius/`（整个目录已 gitignore），不再使用 `%APPDATA%` / `%LOCALAPPDATA%`。`QUBIUS_CONFIG_DIR` 等 env 仍然优先。手工 `npm start` 时会自动读取 `.qubius/` 里的配置和 env，不需要额外设置 `QUBIUS_CONFIG`。
@@ -353,8 +352,8 @@ git -C "$QUBIUS_SECONDARY_DIR" push -u origin main
 
 1. 准备仓库：用 `./deploy/create-repos.sh --apply` 创建共用的 `qubius` 仓库；
 2. 新机器先 clone 其中一个（或复制一份 checkout）拿到脚本，再 `./deploy/clone-repos.sh --apply` 补齐（一个仓库时两个 checkout 都指向同一 URL）；
-3. 复制 `deploy/env.example` 为各 checkout 的 `.qubius/env`（或者直接跑 `npm run quickstart` + 部署向导），按新机器改路径、端口、域名、`QUBIUS_LAN_HOST`、归档目录、projects 文件和 Node 路径；token 只填本机 env；
-4. 准备凭据：git credential helper / SSH key、edgectl Basic 认证；局域网凭据可以在部署页勾选「启用局域网入口」自动生成（只显示一次），或运行 `make deploy-lan` 让 CLI 生成并打印一次，文件是 `QUBIUS_CONFIG_DIR/lan-proxy.credentials`（`user:password`，`0600`）；
+3. 复制 `deploy/env.example` 为各 checkout 的 `.qubius/env`（或者直接跑 `npm run quickstart` + 部署向导），按新机器改路径、端口、域名、`QUBIUS_LAN_HOST`、归档目录、projects 文件和 Node 路径；
+4. 准备凭据：git credential helper / SSH key；登录密码可以在部署页勾选「启用登录入口」自动生成（只显示一次），或运行 `make deploy-lan` 让 CLI 生成并打印一次，文件是 `QUBIUS_CONFIG_DIR/lan-proxy.credentials`（内部 `qubius:password`，登录页只要求密码，`0600`）；
 5. 两个 checkout 分别运行 `./deploy/install.sh`（副实例加 `QUBIUS_SECONDARY=1`）；
 6. 用 `"$QUBIUS_PRIMARY_DIR/deploy/start-all.sh" --restart` 或 systemd unit 启动；
 7. 在 edgectl 配置两个站点的 `domains`、`upstream`、`sse: true`，或通过部署页「公网入口」完成；
@@ -411,25 +410,25 @@ sudo logrotate -f /etc/logrotate.d/qubius
 
 ## edgectl 与健康检查
 
-edgectl 的两个 dev 站点指向同一个网关，公网保护用现有的 Basic 认证和 Cookie：
+edgectl 的两个 dev 站点指向同一个网关，公网入口只做 HTTPS 和反向代理，登录统一由 lan-proxy 的密码表单处理：
 
 ```yaml
 - name: qubius
   domains: [code.example.com]
   env: dev
   upstream: http://127.0.0.1:8787
-  auth: dev
+  auth: none
   sse: true
 
 - name: co-qubius
   domains: [code-bak.example.com]
   env: dev
   upstream: http://127.0.0.1:8788
-  auth: dev
+  auth: none
   sse: true
 ```
 
-`sse: true` 必须保留，否则对话状态流会被 Caddy 缓冲。dev 站点的 Cookie 由 Caddy 在每次通过 `basic_auth` 后重发（`Max-Age=86400`，相当于滑动续期），鉴权匹配只认完整的 cookie 键值对，避免别的 cookie 值里包含同一子串时被误放行；站点块统一下发 `Strict-Transport-Security`。CLI provider 会用 `edgectl render` 读取 CLI 自己会写入远端的托管块作为期望内容，并与内置硬化模板比对；旧版 edgectl 仍生成子串 Cookie / 无 HSTS 时会阻断应用并提示升级 edgectl 或改用 `QUBIUS_EDGE_PROVIDER=native`，不会静默按旧模板部署。两个站点共用同一套 Basic 密码；内网入口共用 `lan-proxy.credentials`，8787→8787、8788→8788。上面的 YAML 和端口、域名都是模板/legacy 示例，实际值以 env（`QUBIUS_PRIMARY_PORT` / `QUBIUS_SECONDARY_PORT`、`QUBIUS_PUBLIC_HOST*`）和 `QUBIUS_EDGECTL_CONFIG` 指向的注册表为准，也可在部署页「公网入口」查看和修改。
+`sse: true` 必须保留，否则对话状态流会被 Caddy 缓冲；站点块统一下发 `Strict-Transport-Security`。CLI provider 会用 `edgectl render` 读取 CLI 自己会写入远端的托管块作为期望内容，并与内置硬化模板比对，旧模板会阻断应用并提示升级 edgectl 或改用 `QUBIUS_EDGE_PROVIDER=native`。上游应指向 lan-proxy 监听的地址/端口（外网和局域网共用同一份登录密码），8787→8787、8788→8788。上面的 YAML 和端口、域名都是模板/legacy 示例，实际值以 env（`QUBIUS_PRIMARY_PORT` / `QUBIUS_SECONDARY_PORT`、`QUBIUS_PUBLIC_HOST*`）和 `QUBIUS_EDGECTL_CONFIG` 指向的注册表为准，也可在部署页「公网入口」查看和修改。
 
 本机确认：
 
@@ -438,7 +437,7 @@ curl -s http://127.0.0.1:8787/api/health
 curl -s http://127.0.0.1:8788/api/health
 ```
 
-`/api/health` 返回 `ok`、`role`、`pid`、`uptime`、`dataDirWritable`、`webDist`；存在 `server/dist/build.json` 时还带 `head`。`start-all.sh` 用 `head` 与当前 git HEAD 比对，PID 用 pidfile 与监听端口比对；`pid` / `webDist` 主要供排查。启用 API 访问令牌后，`/api/health` 仍然免令牌（部署脚本探活用），其它 `/api` 接口需要带令牌。公网应先返回 401，通过 edgectl 的开发账号后才能打开。
+`/api/health` 返回 `ok`、`role`、`pid`、`uptime`、`dataDirWritable`、`webDist`；存在 `server/dist/build.json` 时还带 `head`。`start-all.sh` 用 `head` 与当前 git HEAD 比对，PID 用 pidfile 与监听端口比对；`pid` / `webDist` 主要供排查。`/api/health` 始终可用于部署脚本探活；外网和局域网访问都先经过 lan-proxy 的密码登录页，公网域名未登录时应返回 401/登录页。
 
 ## legacy
 

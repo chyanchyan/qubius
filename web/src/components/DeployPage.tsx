@@ -3,14 +3,12 @@ import {
   INSTANCE_REFRESH_EVENT,
   PERMISSIONS,
   PERMISSION_LABEL,
-  writeApiToken,
   type RequestError,
 } from "../api";
 import {
   applyDeploy,
   deployBusyKind,
   deployResidualPids,
-  getConfigToken,
   getDeployState,
   getDeployStatus,
   getGithubVersion,
@@ -18,9 +16,8 @@ import {
   isDeployBusyError,
   isDeployResidualError,
   migrateLegacyConfig as migrateLegacyConfigApi,
-  resetAuthToken as resetAuthTokenApi,
-  resetLanPassword as resetLanPasswordApi,
   saveGithubRepo,
+  setLanPassword,
   setLegacyConfigIgnored as setLegacyConfigIgnoredApi,
   updateDeploy,
   type DeployForm,
@@ -40,7 +37,6 @@ import {
   type DeployPhase,
   type WizardMode,
 } from "../deploy-wizard";
-import { deployPollAuthAction } from "../deploy-poll";
 import { pathIsAbsolute } from "../deploy-path";
 import { Dialog, Notice, SecretInput, useDialogs } from "../ui";
 import { DeployWizard } from "./DeployWizard";
@@ -255,6 +251,15 @@ function validate(form: DeployForm): ValidationFailure | null {
     return invalid("列表保留天数必须在 1 到 3650 之间；到期后会话归档到冷存储并永久保留。", "general");
   }
 
+  if (form.lanEnabled && form.lanAuthPassword) {
+    if (form.lanAuthPassword.length < 8 || form.lanAuthPassword.length > 128) {
+      return invalid("局域网登录密码长度需为 8–128 个字符。", "general");
+    }
+    if (form.lanAuthPassword !== (form.lanAuthPasswordConfirm ?? "")) {
+      return invalid("两次输入的局域网登录密码不一致。", "general");
+    }
+  }
+
   const ids = new Set<string>();
   for (const project of form.projects) {
     const id = project.id.trim();
@@ -323,10 +328,6 @@ function CopyButton({ value, label = "" }: { value: string; label?: string }) {
 
 interface ResetSecret {
   title: string;
-  /** 本机重置时返回明文凭据；远程隐藏令牌时省略。 */
-  value?: string;
-  /** 远程隐藏令牌时展示令牌文件路径，方便用户到本机查看。 */
-  file?: string;
   urls?: string[];
   hint: string;
 }
@@ -354,19 +355,6 @@ function SecretDialog({ secret, onDismiss }: { secret: ResetSecret; onDismiss: (
             </div>
           ))}
         </dl>
-      )}
-      {secret.value && (
-        <div className="deploy-once-token">
-          <code className="mono">{secret.value}</code>
-          <CopyButton value={secret.value} label={secret.title} />
-        </div>
-      )}
-      {!secret.value && secret.file && (
-        <div className="deploy-once-token">
-          <span>令牌文件</span>
-          <code className="mono">{secret.file}</code>
-          <CopyButton value={secret.file} label="令牌文件路径" />
-        </div>
       )}
       <div className="dialog-actions">
         <button type="button" className="btn" onClick={onDismiss}>关闭</button>
@@ -495,71 +483,44 @@ function OneTimeCredentials({
   info: DeployOneTimeInfo;
   onDismiss: () => void;
 }) {
-  const token = info.authToken;
-  const hasVisibleSecret = Boolean(info.lan || token);
+  const lan = info.lan;
+  if (!lan) return null;
   return (
     <Dialog
       open
       wide
       showActions={false}
-      title={hasVisibleSecret ? "部署凭据（只显示这一次）" : "API 访问令牌已更新"}
-      description={hasVisibleSecret ? (
+      title="局域网登录凭据（只显示这一次）"
+      description={(
         <>
-          部署完成后生效。{token ? "密码和访问令牌" : "密码"}不会再次弹出；关闭后如需找回，请查看配置目录的
-          <span className="mono"> lan-proxy.credentials</span>，以及 env 文件或数据目录的
-          <span className="mono"> auth-token</span>。
-        </>
-      ) : (
-        <>
-          部署完成后新访问令牌将生效；为避免明文通过远程响应泄露，本页面不会显示令牌明文。
+          部署完成后生效。登录密码不会再次弹出；关闭后如需找回，请查看配置目录的
+          <span className="mono"> lan-proxy.credentials</span>。
         </>
       )}
       onConfirm={() => {}}
       onClose={onDismiss}
     >
-      {info.lan && (
-        <dl className="deploy-once-list">
-          {info.lan.urls.map((url) => (
-            <div key={url}>
-              <dt>访问地址</dt>
-              <dd>
-                <code className="mono">{url}</code>
-                <CopyButton value={url} label="访问地址" />
-              </dd>
-            </div>
-          ))}
-          <div>
-            <dt>用户名</dt>
+      <dl className="deploy-once-list">
+        {lan.urls.map((url) => (
+          <div key={url}>
+            <dt>访问地址</dt>
             <dd>
-              <code className="mono">{info.lan.user}</code>
-              <CopyButton value={info.lan.user} label="用户名" />
+              <code className="mono">{url}</code>
+              <CopyButton value={url} label="访问地址" />
             </dd>
           </div>
-          <div>
-            <dt>登录密码</dt>
-            <dd>
-              <code className="mono">{info.lan.password}</code>
-              <CopyButton value={info.lan.password} label="登录密码" />
-            </dd>
-          </div>
-        </dl>
-      )}
-      {token && (
-        <div className="deploy-once-token">
-          <span>API 访问令牌</span>
-          <code className="mono">{token}</code>
-          <CopyButton value={token} label="API 访问令牌" />
+        ))}
+        <div>
+          <dt>登录密码</dt>
+          <dd>
+            <code className="mono">{lan.password}</code>
+            <CopyButton value={lan.password} label="登录密码" />
+          </dd>
         </div>
-      )}
-      {!token && info.tokenHidden && (
-        <Notice tone="info">
-          远程访问不返回 API 访问令牌明文。服务重启后当前登录会失效，请在本机打开部署页，或查看
-          env 文件 / 数据目录的 <span className="mono">auth-token</span> 获取新令牌后重新登录。
-        </Notice>
-      )}
+      </dl>
       <div className="dialog-actions">
         <button type="button" className="btn" onClick={onDismiss}>
-          {hasVisibleSecret ? "我已保存，关闭" : "我知道了"}
+          我已保存，关闭
         </button>
       </div>
     </Dialog>
@@ -629,46 +590,21 @@ export function DeployPage() {
   /** 轮询连续失败次数，用于「当前端口将不再监听」时提前收尾。 */
   const pollFailures = useRef(0);
 
-  /** 重置密码/令牌后的一次性展示；不落盘，关闭即清除。 */
+  /** 设置密码后的一次性展示；不落盘，关闭即清除。 */
   const [resetSecret, setResetSecret] = useState<ResetSecret | null>(null);
-  /** 正在重置的类型，用来禁用对应按钮并显示进度。 */
-  const [resetting, setResetting] = useState<"lan" | "token" | null>(null);
+  /** 正在保存局域网密码，用来禁用按钮并显示进度。 */
+  const [savingLan, setSavingLan] = useState(false);
+  /** 局域网密码保存成功后的行内提示。 */
+  const [lanNotice, setLanNotice] = useState("");
 
   /** 部署响应里的一次性凭据；跨自动刷新保留，关闭后清除。 */
   const [oneTime, setOneTime] = useState<DeployOneTimeInfo | null>(() => readOneTimeInfo());
   /** 供轮询回调读取，避免一次性凭据还没保存完就自动刷新。 */
   const oneTimeRef = useRef<DeployOneTimeInfo | null>(oneTime);
-  /** 与弹窗展示解耦：用户提前关闭一次性凭据框后，部署重启阶段的自动切令牌或
-      远程隐藏令牌 401 收尾仍需记住本次部署的新令牌状态。 */
-  const pendingAuthTokenRef = useRef<string>(oneTime?.authToken ?? "");
-  const pendingTokenHiddenRef = useRef<boolean>(oneTime?.tokenHidden === true);
   function dismissOneTime() {
     clearOneTimeInfo();
     oneTimeRef.current = null;
     setOneTime(null);
-  }
-  /* 一次性令牌不能在收到响应时立刻写入：部署任务接受 ≠ 新实例已启动，
-     旧实例仍会拒绝新令牌，把安装/构建期间的状态轮询打成 401。等状态接口
-     真的返回 401（说明已换成新实例）再写令牌。 */
-  const switchingToken = useRef(false);
-
-  /** 部署页直接显示当前令牌；登录框之外不用再去数据目录翻 auth-token。 */
-  const [revealedToken, setRevealedToken] = useState("");
-  const [tokenError, setTokenError] = useState("");
-  async function onRevealToken() {
-    setTokenError("");
-    setRevealedToken("");
-    try {
-      const result = await getConfigToken();
-      if (result.token) {
-        setRevealedToken(result.token);
-        return;
-      }
-      // 远程访问（含局域网/公网入口）只返回来源，不返回明文令牌。
-      setTokenError("远程访问不显示令牌明文；请在本机打开部署页，或查看令牌文件。");
-    } catch (reason) {
-      setTokenError(readableError(reason, "读取访问令牌失败"));
-    }
   }
 
   function setPhaseSafe(next: Phase) {
@@ -744,15 +680,13 @@ export function DeployPage() {
         if (next.state === "success") {
           // 当前服务端口仍在新配置里才允许 reload；否则旧 origin 已无服务。
           const samePort = submittedPorts.current.includes(servicePort.current);
-          pendingAuthTokenRef.current = "";
-          pendingTokenHiddenRef.current = false;
           setPhaseSafe("success");
           stopPolling();
           setPortChanged(!samePort);
           // 这次部署可能刚启用/停用了局域网或公网入口：让顶栏重新读取标记，
           // 不依赖页面自动刷新（向导和一次性凭据场景本来就不会自动刷新）。
           window.dispatchEvent(new Event(INSTANCE_REFRESH_EVENT));
-          // 向导模式或还有一次性凭据未保存时不自动刷新：先让用户复制密码/令牌。
+          // 向导模式或还有一次性凭据未保存时不自动刷新：先让用户复制密码。
           const autoReload = samePort && !wizardRef.current && !oneTimeRef.current;
           setReloading(autoReload);
           if (autoReload) {
@@ -761,8 +695,6 @@ export function DeployPage() {
           return;
         }
         if (next.state === "failed") {
-          pendingAuthTokenRef.current = "";
-          pendingTokenHiddenRef.current = false;
           setPhaseSafe("failed");
           stopPolling();
           return;
@@ -773,43 +705,8 @@ export function DeployPage() {
       .catch((error: unknown) => {
         if (!mounted.current || controller.signal.aborted) return;
         pollFailures.current += 1;
-        const authAction = deployPollAuthAction({
-          status: (error as RequestError | undefined)?.status,
-          pendingToken: pendingAuthTokenRef.current,
-          storedToken: oneTimeRef.current?.authToken,
-          switching: switchingToken.current,
-          tokenHidden: pendingTokenHiddenRef.current || oneTimeRef.current?.tokenHidden === true,
-        });
-        if (authAction.kind === "switch-token") {
-          switchingToken.current = true;
-          void writeApiToken(authAction.token).then((ok) => {
-            switchingToken.current = false;
-            if (!mounted.current || controller.signal.aborted) return;
-            if (ok) {
-              pendingAuthTokenRef.current = "";
-              pollFailures.current = 0;
-              restartDeadline.current = 0;
-              schedulePoll(0);
-              return;
-            }
-            const at = Date.now();
-            if (restartDeadline.current === 0) restartDeadline.current = at + RESTART_WAIT_MS;
-            if (at >= restartDeadline.current) {
-              pendingAuthTokenRef.current = "";
-              setPhaseSafe("unknown");
-              stopPolling();
-              return;
-            }
-            setPhaseSafe("restarting");
-            schedulePoll();
-          });
-          return;
-        }
-        /* 远程部署不返回明文新令牌：新实例以新令牌重启后状态接口立即 401，
-           页面不可能靠自动登录恢复，不必继续空转 90 秒后报「部署状态未知」。 */
-        if (authAction.kind === "auth-required") {
-          pendingTokenHiddenRef.current = false;
-          setPhaseSafe("auth_required");
+        // 登录失效：api.ts 已经跳转 lan-proxy 登录页，停止轮询避免继续 401。
+        if ((error as RequestError | undefined)?.status === 401) {
           stopPolling();
           return;
         }
@@ -949,77 +846,35 @@ export function DeployPage() {
     setFormError("");
   }
 
-  /** 服务端重置局域网密码：立即写盘；响应后重启局域网入口，并在弹窗里说明。 */
-  async function resetLanPassword() {
-    if (resetting) return;
-    setResetting("lan");
-    setFormError("");
-    try {
-      const result = await resetLanPasswordApi(form?.lanAuthUser);
-      update({
-        lanEnabled: true,
-        lanAuthUser: result.lan.user,
-        lanAuthPassword: "",
-        lanAuthPasswordSet: true,
-      });
-      setResetSecret({
-        title: "新的局域网登录密码",
-        value: result.lan.password,
-        urls: result.lan.urls,
-        hint: `${result.lan.restartNote} 关闭后不再自动显示；密码保存在配置目录的 lan-proxy.credentials。`,
-      });
-    } catch (reason) {
-      setFormError(readableError(reason, "重置局域网密码失败"));
-    } finally {
-      setResetting(null);
+  /** 保存局域网登录密码：客户端先校验两次一致，成功后清空输入并提示。 */
+  async function onSaveLanPassword() {
+    if (!form || savingLan) return;
+    const password = form.lanAuthPassword;
+    const confirm = form.lanAuthPasswordConfirm ?? "";
+    setLanNotice("");
+    if (password.length < 8 || password.length > 128) {
+      setFormError("局域网登录密码长度需为 8–128 个字符。");
+      return;
     }
-  }
-
-  /** 服务端重置 API 令牌：立即生效（旧令牌 60 秒宽限），无需重启服务。 */
-  async function resetAuthToken() {
-    if (resetting) return;
-    const confirmed = await dialogs.confirm({
-      title: "重置 API 访问令牌",
-      message:
-        "立即生成新的 API 访问令牌？旧令牌在 60 秒宽限期后失效，当前实时连接和命令行会话会断开。"
-        + "远程访问时页面不会显示新令牌明文，需在本机部署页或令牌文件中查看。",
-      confirmLabel: "重置令牌",
-      danger: true,
-    });
-    if (!confirmed) return;
-    setResetting("token");
+    if (password !== confirm) {
+      setFormError("两次输入的局域网登录密码不一致。");
+      return;
+    }
+    setSavingLan(true);
     setFormError("");
     try {
-      const result = await resetAuthTokenApi();
-      // 远程访问只返回来源，不返回明文令牌；先更新表单再弹持久提示框，避免
-      // 被 update() 清空 formError，同时展示令牌文件路径方便本机查看。
-      if (!result.token) {
-        update({ authMode: "custom", authToken: "", authTokenSet: true });
-        setResetSecret({
-          title: "API 访问令牌已重置",
-          file: result.file,
-          hint: result.note || "令牌已重置；远程访问不显示明文令牌，请在本机打开部署页或查看令牌文件。",
-        });
-        return;
-      }
-      // 先更新浏览器令牌，避免重置后页面自己的请求收到 401；等待 Cookie 写入
-      // 完成（或失败）再继续，别让后续刷新/请求抢在登录请求之前。
-      const cookieWritten = await writeApiToken(result.token);
-      // 先 update（它会清空 formError），再补失败提示，避免错误被 update() 抹掉。
-      update({ authMode: "custom", authToken: "", authTokenSet: true });
-      if (!cookieWritten) {
-        setFormError("令牌已重置，但浏览器登录 Cookie 写入失败，请重新粘贴令牌。");
-      }
-      const hint = `${result.note} 关闭后不再自动显示；需要时可在「当前环境」查看当前令牌。`;
+      const result = await setLanPassword(password, confirm);
+      update({ lanAuthPassword: "", lanAuthPasswordConfirm: "", lanAuthPasswordSet: true });
+      setLanNotice("局域网登录密码已保存，新密码立即生效。");
       setResetSecret({
-        title: "新的 API 访问令牌",
-        value: result.token,
-        hint: cookieWritten ? hint : `${hint} 浏览器登录 Cookie 写入失败，请重新粘贴令牌。`,
+        title: "局域网登录密码已更新",
+        urls: result.lan.urls,
+        hint: result.lan.note || "新密码已保存；关闭后不再自动显示，忘记时可在配置目录的 lan-proxy.credentials 查看。",
       });
     } catch (reason) {
-      setFormError(readableError(reason, "重置访问令牌失败"));
+      setFormError(readableError(reason, "保存局域网密码失败"));
     } finally {
-      setResetting(null);
+      setSavingLan(false);
     }
   }
 
@@ -1111,8 +966,6 @@ export function DeployPage() {
     setPortChanged(false);
     setSubmittedForm(cloneForm(nextForm));
     submittedPorts.current = enabledPortsOf(nextForm);
-    pendingAuthTokenRef.current = "";
-    pendingTokenHiddenRef.current = false;
     pollFailures.current = 0;
     window.clearTimeout(reloadTimer.current);
     restartDeadline.current = 0;
@@ -1127,8 +980,6 @@ export function DeployPage() {
   function acceptDeploy(result: { jobId: string; oneTime?: DeployOneTimeInfo }): void {
     if (result.oneTime) {
       oneTimeRef.current = result.oneTime;
-      pendingAuthTokenRef.current = result.oneTime.authToken ?? "";
-      pendingTokenHiddenRef.current = result.oneTime.tokenHidden === true;
       storeOneTimeInfo(result.oneTime);
       setOneTime(result.oneTime);
     }
@@ -1193,7 +1044,6 @@ export function DeployPage() {
       phase === "running" ||
       phase === "restarting" ||
       phase === "relocated" ||
-      phase === "auth_required" ||
       reloading
     ) return;
 
@@ -1262,7 +1112,6 @@ export function DeployPage() {
       phase === "running" ||
       phase === "restarting" ||
       phase === "relocated" ||
-      phase === "auth_required" ||
       reloading
     ) return;
 
@@ -1319,7 +1168,6 @@ export function DeployPage() {
       phase === "running" ||
       phase === "restarting" ||
       phase === "relocated" ||
-      phase === "auth_required" ||
       reloading
     ) return;
 
@@ -1483,7 +1331,7 @@ export function DeployPage() {
     return (
       <section className="page">
         <h1 tabIndex={-1}>部署</h1>
-        {/* 开启访问令牌后刷新可能先拿到 401；凭据仍要能看见。 */}
+        {/* 登录失效时刷新可能先拿到 401；一次性凭据仍要能看见。 */}
         {oneTime && <OneTimeCredentials info={oneTime} onDismiss={dismissOneTime} />}
         <Notice
           tone="error"
@@ -1552,7 +1400,6 @@ export function DeployPage() {
       case "failed": return "部署失败";
       case "unknown": return "部署状态未知";
       case "relocated": return "部署已提交";
-      case "auth_required": return "需要重新登录";
       default: return job ? "上次部署结果" : "部署";
     }
   }
@@ -1628,25 +1475,7 @@ export function DeployPage() {
             部署已提交，服务将不再监听当前端口，请用以下地址访问：
           </p>
         )}
-        {phase === "auth_required" && (
-          <>
-            <p className="deploy-message">
-              服务已使用新的 API 访问令牌重启，当前登录已失效。请在本机打开部署页，或查看
-              env 文件 / 数据目录的 <span className="mono">auth-token</span> 获取新令牌后重新登录；
-              重新登录后可回到本页查看本次部署结果。
-            </p>
-            <div className="deploy-status-actions">
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => window.location.reload()}
-              >
-                刷新并重新登录
-              </button>
-            </div>
-          </>
-        )}
-        {(phase === "success" || phase === "unknown" || phase === "relocated" || phase === "auth_required" || historicalSuccess) &&
+        {(phase === "success" || phase === "unknown" || phase === "relocated" || historicalSuccess) &&
           links.length > 0 && (
           <ul className="deploy-links">
             {links.map((link) => (
@@ -1681,7 +1510,7 @@ export function DeployPage() {
           <button
             type="button"
             className="btn btn-primary"
-            disabled={busy || reloading || phase === "relocated" || phase === "auth_required"}
+            disabled={busy || reloading || phase === "relocated"}
             onClick={onUpdateDeploy}
           >
             {githubVersion?.status === "ahead" && githubVersion.version
@@ -1691,7 +1520,7 @@ export function DeployPage() {
           <button
             type="button"
             className="btn"
-            disabled={busy || reloading || phase === "relocated" || phase === "auth_required"}
+            disabled={busy || reloading || phase === "relocated"}
             onClick={() => openWizard("redeploy")}
           >
             重新部署…
@@ -1699,7 +1528,7 @@ export function DeployPage() {
           <button
             type="button"
             className="btn"
-            disabled={busy || reloading || phase === "relocated" || phase === "auth_required"}
+            disabled={busy || reloading || phase === "relocated"}
             onClick={() => onForceRestart()}
           >
             强制重启…
@@ -1913,20 +1742,6 @@ export function DeployPage() {
                 <dd className="mono">{deployState.current.allowedHosts.join("、")}</dd>
               </div>
               <div>
-                <dt>访问令牌</dt>
-                <dd>
-                  {deployState.current.authEnabled
-                    ? `已启用（${
-                      deployState.current.authTokenSource === "env"
-                        ? "env 文件"
-                        : deployState.current.authTokenSource === "config"
-                          ? "config.yaml"
-                          : "自动生成文件"
-                    }）`
-                    : "未启用"}
-                </dd>
-              </div>
-              <div>
                 <dt>归档</dt>
                 <dd className="mono">
                   {deployState.current.archive
@@ -1943,9 +1758,7 @@ export function DeployPage() {
                   <dt>局域网入口</dt>
                   <dd>
                     {deployState.current.lan.enabled
-                      ? `已启用（${deployState.current.lan.user}${
-                        deployState.current.lan.passwordSet ? "，密码已设置" : "，密码未设置"
-                      }）`
+                      ? `已启用（${deployState.current.lan.passwordSet ? "密码已设置" : "密码未设置"}）`
                       : "未启用"}
                   </dd>
                 </div>
@@ -1953,32 +1766,6 @@ export function DeployPage() {
             </>
           )}
         </dl>
-
-        {deployState.current?.authEnabled && (
-          <div className="deploy-token">
-            <button type="button" className="btn" onClick={onRevealToken}>
-              显示当前访问令牌
-            </button>
-            {revealedToken && (
-              <>
-                <code className="mono deploy-token-value" onClick={(event) => {
-                  const selection = window.getSelection();
-                  const range = document.createRange();
-                  range.selectNodeContents(event.currentTarget);
-                  selection?.removeAllRanges();
-                  selection?.addRange(range);
-                }}>
-                  {revealedToken}
-                </code>
-                <CopyButton value={revealedToken} label="当前访问令牌" />
-              </>
-            )}
-            {deployState.current.authTokenFile && (
-              <span className="muted">令牌文件：<span className="mono">{deployState.current.authTokenFile}</span></span>
-            )}
-            {tokenError && <span className="error" role="alert">{tokenError}</span>}
-          </div>
-        )}
 
         <div className="deploy-cards">
           <article className="deploy-card">
@@ -2266,30 +2053,6 @@ export function DeployPage() {
               hint="额外的 Host 白名单（逗号分隔），和公网域名一起合并；局域网经 lan-proxy 不需要填。"
               onChange={(value) => update({ allowedHostsExtra: value })}
             />
-            <div className="field deploy-span-2">
-              <span className="field-label">
-                访问令牌
-                <Hint text="关闭不校验令牌；自动生成会写入数据目录 auth-token；自定义可指定 16-512 个字符。重置会切换到自定义模式。" />
-              </span>
-              <span className="field-control">
-                <select
-                  value={form.authMode}
-                  onChange={(event) => update({ authMode: event.target.value as DeployForm["authMode"] })}
-                >
-                  <option value="off">关闭</option>
-                  <option value="auto">自动生成</option>
-                  <option value="custom">自定义</option>
-                </select>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={resetting !== null}
-                  onClick={resetAuthToken}
-                >
-                  {resetting === "token" ? "重置中…" : "重置令牌"}
-                </button>
-              </span>
-            </div>
             <NumberField
               label="并发上限"
               min={1}
@@ -2304,19 +2067,6 @@ export function DeployPage() {
               value={form.approvalTimeoutMinutes}
               onChange={(value) => update({ approvalTimeoutMinutes: value })}
             />
-            {/* 自定义令牌属于条件字段，放在并发/超时之后：即使出现也只占本行后两列，
-                不影响前两列已对齐的控件。 */}
-            {form.authMode === "custom" && (
-              <TextField
-                className="deploy-span-2"
-                type="password"
-                label="自定义访问令牌"
-                value={form.authToken}
-                placeholder={form.authTokenSet ? "已设置，留空保持不变" : "16 到 512 个字符"}
-                hint="至少 16 个字符；留空沿用已保存的值。需要新令牌时点上面的「重置令牌」。"
-                onChange={(value) => update({ authToken: value })}
-              />
-            )}
             <div className="deploy-checks deploy-span-2">
               <label className="field field-check">
                 <input
@@ -2334,39 +2084,60 @@ export function DeployPage() {
                   onChange={(event) => update({ lanEnabled: event.target.checked })}
                 />
                 启用局域网入口（登录页 + 30 天免密）
-                <Hint text="启用后启动 lan-proxy；浏览器首次访问显示登录页，登录后默认 30 天免密。部署成功会一次性显示访问地址、用户名、密码和 API 令牌。" />
+                <Hint text="启用后启动 lan-proxy；浏览器首次访问显示登录页，登录后默认 30 天免密。部署成功会一次性显示访问地址和登录密码。" />
               </label>
             </div>
             <TextField
-              label="局域网用户名"
-              value={form.lanAuthUser}
-              placeholder="qubius"
+              type="password"
+              label="局域网登录密码（新密码）"
+              value={form.lanAuthPassword}
+              placeholder={form.lanAuthPasswordSet ? "已设置，留空保持不变" : "8–128 位，留空自动生成"}
               disabled={!form.lanEnabled}
-              hint="局域网登录用户名；不能包含冒号和空白。"
-              onChange={(value) => update({ lanAuthUser: value })}
+              hint="8–128 个字符；留空表示部署时自动生成或沿用已保存密码。"
+              onChange={(value) => {
+                setLanNotice("");
+                update({
+                  lanAuthPassword: value,
+                  lanAuthPasswordConfirm: value === "" ? "" : form.lanAuthPasswordConfirm,
+                });
+              }}
             />
             <TextField
               type="password"
-              label="局域网登录密码"
-              value={form.lanAuthPassword}
-              placeholder={form.lanAuthPasswordSet ? "已设置，留空保持不变" : "留空自动生成"}
-              disabled={!form.lanEnabled}
-              hint="至少 8 位；留空自动生成或沿用。重置后保存并部署生效。"
-              action={(
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={!form.lanEnabled || resetting !== null}
-                  onClick={resetLanPassword}
-                >
-                  {resetting === "lan" ? "重置中…" : "重置密码"}
-                </button>
-              )}
-              onChange={(value) => update({ lanAuthPassword: value })}
+              label="确认新密码"
+              value={form.lanAuthPasswordConfirm ?? ""}
+              placeholder="再次输入新密码"
+              disabled={!form.lanEnabled || !form.lanAuthPassword}
+              hint="和上面的新密码保持一致；保存密码时校验。"
+              onChange={(value) => {
+                setLanNotice("");
+                update({ lanAuthPasswordConfirm: value });
+              }}
             />
+            <div className="deploy-actions deploy-span-2">
+              <button
+                type="button"
+                className="btn"
+                disabled={
+                  !form.lanEnabled
+                  || savingLan
+                  || !form.lanAuthPassword
+                  || form.lanAuthPassword !== (form.lanAuthPasswordConfirm ?? "")
+                }
+                onClick={onSaveLanPassword}
+              >
+                {savingLan ? "保存中…" : "保存密码"}
+              </button>
+              <p className="deploy-inline-hint">
+                只更新局域网登录密码，保存后立即生效，不需要重新部署。
+              </p>
+            </div>
+            {lanNotice && (
+              <p className="deploy-inline-hint deploy-span-2" role="status">{lanNotice}</p>
+            )}
             <p className="deploy-inline-hint deploy-span-2">
               启用后部署任务会写入配置目录的 <span className="mono">lan-proxy.credentials</span>（0600），
-              并在部署响应里一次性显示局域网访问地址、用户名、登录密码和 API 访问令牌。
+              并在部署响应里一次性显示局域网访问地址和登录密码。
               关闭本页后不再显示；忘记时可在配置目录查看凭据文件。
             </p>
             <details className="field deploy-span-2 deploy-advanced">
@@ -2432,8 +2203,6 @@ export function DeployPage() {
             默认目录是当前 checkout 内的 <span className="mono">.qubius/</span>（配置、env、数据和日志），
             已加入 <span className="mono">.gitignore</span>；需要换目录时先停止服务，再用
             <span className="mono"> npm run quickstart</span> 重新启动并选择。
-            访问令牌选「自动生成」时会写入数据目录的 <span className="mono">auth-token</span>，
-            部署页会显示实际生效的令牌。
           </p>
         </fieldset>
 
@@ -2540,7 +2309,7 @@ export function DeployPage() {
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={busy || reloading || phase === "relocated" || phase === "auth_required"}
+              disabled={busy || reloading || phase === "relocated"}
             >
               {phase === "submitting"
                 ? "正在提交…"
@@ -2548,9 +2317,7 @@ export function DeployPage() {
                   ? "部署进行中…"
                   : phase === "relocated"
                     ? "部署已提交"
-                    : phase === "auth_required"
-                      ? "需要重新登录"
-                      : form.pullLatest
+                    : form.pullLatest
                       ? "拉取最新代码并部署"
                       : "保存并部署"}
             </button>

@@ -83,22 +83,17 @@ test("项目路径支持 ~ 和 ~/，~user 被拒绝", () => {
   );
 });
 
-test("loadConfig 暴露令牌真实来源：config / env / default", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "remote-coder-token-source-"));
+test("遗留的 auth / authToken 配置不再生效，也不会报错", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "remote-coder-token-legacy-"));
   const file = path.join(dir, "config.yaml");
-  fs.writeFileSync(file, "listen: 127.0.0.1:8787\nauthToken: config-token-0123456789\n");
-  const fromConfig = loadConfig(file, {});
-  assert.equal(fromConfig.authToken, "config-token-0123456789");
-  assert.equal(fromConfig.authTokenSource, "config");
-
-  fs.writeFileSync(file, "listen: 127.0.0.1:8787\n");
-  const fromEnv = loadConfig(file, { QUBIUS_AUTH_TOKEN: "env-token-0123456789" });
-  assert.equal(fromEnv.authToken, "env-token-0123456789");
-  assert.equal(fromEnv.authTokenSource, "env");
-
-  const fromDefault = loadConfig(file, {});
-  assert.equal(fromDefault.authToken, undefined);
-  assert.equal(fromDefault.authTokenSource, "default");
+  fs.writeFileSync(
+    file,
+    "listen: 127.0.0.1:8787\nauth: true\nauthToken: config-token-0123456789\n",
+  );
+  const config = loadConfig(file, { QUBIUS_AUTH: "1", QUBIUS_AUTH_TOKEN: "env-token" });
+  // 类型上已没有这些字段；运行时也不应留下任何令牌状态。
+  assert.equal("auth" in config, false);
+  assert.equal("authToken" in config, false);
 });
 
 test("machineId：config.yaml 优先于 QUBIUS_MACHINE_ID，最后回落 hostname", () => {
@@ -669,53 +664,6 @@ test("approvalTimeoutMinutes 未写进 config.yaml 时读取部署 env", () => {
     () => loadConfig(file, { QUBIUS_APPROVAL_TIMEOUT_MINUTES: "1441" }),
     /QUBIUS_APPROVAL_TIMEOUT_MINUTES/,
   );
-});
-
-test("auth 和 authToken 可从 YAML 与环境变量读取", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "remote-coder-config-"));
-  const file = path.join(dir, "config.yaml");
-  const base = ["listen: 127.0.0.1:8787", ""];
-  fs.writeFileSync(file, [...base, "auth: true", "authToken: 0123456789abcdef", ""].join("\n"));
-  const fromYaml = loadConfig(file, {});
-  assert.equal(fromYaml.auth, true);
-  assert.equal(fromYaml.authToken, "0123456789abcdef");
-
-  fs.writeFileSync(file, base.join("\n"));
-  const fromEnv = loadConfig(file, {
-    QUBIUS_AUTH: "1",
-    QUBIUS_AUTH_TOKEN: "fedcba9876543210",
-  });
-  assert.equal(fromEnv.auth, true);
-  assert.equal(fromEnv.authToken, "fedcba9876543210");
-  // 部署向导关闭令牌时写 QUBIUS_AUTH=0，显式关闭。
-  assert.equal(loadConfig(file, { QUBIUS_AUTH: "0" }).auth, false);
-  assert.equal(loadConfig(file, {}).auth, undefined);
-
-  // YAML 已写 auth 时环境变量不覆盖；未写时环境变量生效。
-  fs.writeFileSync(file, [...base, "auth: false", ""].join("\n"));
-  const yamlFalse = loadConfig(file, { QUBIUS_AUTH: "1", QUBIUS_AUTH_TOKEN: "fedcba9876543210" });
-  assert.equal(yamlFalse.auth, false);
-  assert.equal(yamlFalse.authToken, "fedcba9876543210");
-
-  // 非法类型直接报错。
-  fs.writeFileSync(file, [...base, 'auth: "true"', ""].join("\n"));
-  assert.throws(() => loadConfig(file, {}), /auth 必须是 true 或 false/);
-  fs.writeFileSync(file, [...base, "authToken: 123", ""].join("\n"));
-  assert.throws(() => loadConfig(file, {}), /authToken 必须是非空字符串/);
-  fs.writeFileSync(file, [...base, 'authToken: ""', ""].join("\n"));
-  assert.throws(() => loadConfig(file, {}), /authToken 必须是非空字符串/);
-});
-
-test("冷启动 bootstrap 也读取 auth 环境变量", () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "remote-coder-bootstrap-"));
-  const config = bootstrapConfig(path.join(home, "config.yaml"), home, {
-    HOME: home,
-    QUBIUS_AUTH: "1",
-    QUBIUS_AUTH_TOKEN: "0123456789abcdef",
-  });
-  assert.equal(config.auth, true);
-  assert.equal(config.authToken, "0123456789abcdef");
-  assert.deepEqual(config.allowedHosts, [...DEFAULT_ALLOWED_HOSTS]);
 });
 
 test("冷启动 bootstrap 也读取 limits 环境变量", () => {

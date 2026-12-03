@@ -134,7 +134,7 @@ function OptionalSettings({
     <section className="wizard-optional" aria-labelledby="wizard-optional-title">
       <h3 id="wizard-optional-title">访问与运行</h3>
       <p className="wizard-hint">
-        不填也能正常部署；这里控制对外访问、访问令牌和运行上限，部署后仍可在完整表单里修改。
+        不填也能正常部署；这里控制对外访问、局域网登录密码和运行上限，部署后仍可在完整表单里修改。
       </p>
       <div className="wizard-fields">
         <Field
@@ -147,31 +147,6 @@ function OptionalSettings({
           hint="公网域名会自动加入 allowedHosts；这里补充其它域名或 IP。局域网经 lan-proxy 转发不需要填。"
           onChange={(value) => onUpdate({ allowedHostsExtra: value })}
         />
-        <label className="field">
-          访问令牌
-          <select
-            value={form.authMode}
-            disabled={disabled}
-            onChange={(event) => onUpdate({ authMode: event.target.value as DeployForm["authMode"] })}
-          >
-            <option value="off">关闭</option>
-            <option value="auto">自动生成（推荐）</option>
-            <option value="custom">自定义</option>
-          </select>
-        </label>
-        {form.authMode === "custom" && (
-          <label className="field">
-            自定义访问令牌
-            <SecretInput
-              revealLabel="访问令牌"
-              value={form.authToken}
-              placeholder={form.authTokenSet ? "已设置，留空保持不变" : "16 到 512 个字符"}
-              autoComplete="off"
-              disabled={disabled}
-              onChange={(event) => onUpdate({ authToken: event.target.value })}
-            />
-          </label>
-        )}
         <NumberField
           label="并发上限（首次启动默认值）"
           value={form.maxConcurrent}
@@ -208,15 +183,8 @@ function OptionalSettings({
         </label>
         {form.lanEnabled && (
           <>
-            <Field
-              label="局域网用户名"
-              value={form.lanAuthUser}
-              placeholder="qubius"
-              disabled={disabled}
-              onChange={(value) => onUpdate({ lanAuthUser: value })}
-            />
             <label className="field">
-              局域网登录密码
+              局域网登录密码（新密码）
               <SecretInput
                 revealLabel="局域网登录密码"
                 value={form.lanAuthPassword}
@@ -226,10 +194,22 @@ function OptionalSettings({
                 onChange={(event) => onUpdate({ lanAuthPassword: event.target.value })}
               />
             </label>
+            <label className="field">
+              确认密码
+              <SecretInput
+                revealLabel="确认局域网登录密码"
+                value={form.lanAuthPasswordConfirm ?? ""}
+                placeholder="再次输入新密码"
+                autoComplete="off"
+                disabled={disabled || !form.lanAuthPassword}
+                onChange={(event) => onUpdate({ lanAuthPasswordConfirm: event.target.value })}
+              />
+            </label>
           </>
         )}
         <p className="wizard-hint wizard-span-2">
-          启用后凭据写入配置目录的 lan-proxy.credentials；部署成功后会一次性显示访问地址、用户名、密码和 API 访问令牌。
+          启用后凭据写入配置目录的 lan-proxy.credentials；密码需 8–128 个字符，留空表示部署时自动生成，
+          部署成功后会一次性显示访问地址和登录密码。
         </p>
         <Field
           label="归档目录（留空不归档）"
@@ -371,7 +351,7 @@ export function DeployWizard({
   const index = Math.min(stepIndex, steps.length - 1);
   const step = steps[index] ?? "scenario";
   const busy = phase === "submitting" || phase === "running" || phase === "restarting";
-  const terminal = phase === "relocated" || phase === "auth_required";
+  const terminal = phase === "relocated";
 
   /* 刷新了正在运行的部署：直接展示进度。历史失败/成功任务不跳步，
      让用户从第一步重新确认配置。 */

@@ -32,8 +32,9 @@ export type EdgeRole = Role;
 /**
  * 部署页希望写进注册表的站点。
  *
- * edge 目前只管理 qubius / co-qubius 两个 dev 站点：dev 认证、开启 SSE。
- * 其它站点（prod、auth: none）只从注册表读取并渲染，不会被本类型表达。
+ * edge 只管理 qubius / co-qubius 两个 dev 站点：公网入口不再做 Caddy
+ * Basic 认证，登录统一由 lan-proxy 的密码表单校验，并开启 SSE。
+ * 其它站点只从注册表读取并渲染，不会被本类型表达。
  */
 export interface EdgeSite {
   /** 与 web/src/api-edge.ts 的 EdgeSite 对齐。 */
@@ -41,7 +42,7 @@ export interface EdgeSite {
   domains: string[];
   env: "dev";
   upstream: string;
-  auth: "dev";
+  auth: "none";
   sse: true;
 }
 

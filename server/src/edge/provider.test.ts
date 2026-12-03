@@ -177,7 +177,7 @@ test("已有 owned 条目不同 → requiresConfirmExisting", async () => {
     domains: ["qubius.example.com"],
     env: "dev",
     upstream: "http://127.0.0.1:9999",
-    auth: "dev",
+    auth: "none",
     sse: true,
   };
   const candidateText = upsertManagedSites(FIXTURE, [changed], { write: false }).text;

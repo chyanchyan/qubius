@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 局域网入口：表单登录（默认保留 30 天）+ Basic 认证 + 反向代理到只监听回环的 qubius / co-qubius。
+// 局域网入口：唯一密码表单登录（默认保留 30 天）+ 反向代理到只监听回环的 qubius / co-qubius。
 // 只转发请求，不读写 dataDir，因此与生产进程共用同一份配置和记录。
 //
 // 端口和凭据都由 deploy/lan-proxy.sh 通过环境变量传入，通常不需要直接运行本文件：
@@ -9,9 +9,10 @@
 //   LAN_PROXY_TLS_CERT / LAN_PROXY_TLS_KEY=<证书/私钥路径；两个都设置时启用 HTTPS>
 // 两个实例分别以 QUBIUS_SECONDARY=0/1 启动，默认值 8787 只作为直接运行时的兜底。
 //
-// 浏览器首次访问任意页面会看到登录表单；登录成功后写入 HttpOnly Cookie，默认 30 天内
-// 不用再登录。Cookie 的签名密钥由凭据派生，修改局域网密码后旧 Cookie 全部失效。
-// 命令行工具仍可直接用 Basic 认证（curl -u user:pass），成功后会顺手种上与表单登录相同的 Cookie。
+// 浏览器首次访问任意页面会看到只有密码一项的登录表单；登录成功后写入 HttpOnly Cookie，
+// 默认 30 天内不用再登录。Cookie 的签名密钥由凭据文件的整段内容派生，修改局域网密码后
+// 旧 Cookie 全部失效。凭据文件兼容两种格式：旧格式一行 `user:password`（密码取第一个
+// 冒号之后的全部内容），以及新格式「只有一行密码」。
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -38,30 +39,41 @@ const LOGIN_BODY_TIMEOUT_MS = 10_000;
 /** 登录后跳转地址的长度上限；过长的 next 只会撑大表单和 Location。 */
 const MAX_NEXT_LENGTH = 2_000;
 
+/**
+ * 读取凭据文件，返回整段原文和其中的密码。
+ * 兼容旧格式 `user:password`（密码取第一个冒号之后的全部内容）；
+ * 没有冒号时整行就是密码。
+ */
 function readCredential() {
   const raw = fs.readFileSync(credentialsFile, "utf8").trim();
-  if (!/^[^:]+:.+$/.test(raw)) {
-    throw new Error(`${credentialsFile} 应为 user:password`);
+  if (!raw) {
+    throw new Error(`${credentialsFile} 不能为空`);
   }
-  return raw;
+  const colon = raw.indexOf(":");
+  const password = colon >= 0 ? raw.slice(colon + 1) : raw;
+  if (!password) {
+    throw new Error(`${credentialsFile} 缺少密码（应为 user:password 或纯密码）`);
+  }
+  return { raw, password };
 }
 
-/** 签名密钥从凭据派生：不需要持久化额外文件，修改密码后旧 Cookie 自然全部失效。 */
-function deriveSessionKey(expected) {
+/** 签名密钥从凭据文件的整段内容派生：修改任意内容后旧 Cookie 自然全部失效。 */
+function deriveSessionKey(raw) {
   return crypto
     .createHash("sha256")
     .update("qubius-lan-session-v1\u0000")
-    .update(expected)
+    .update(raw)
     .digest();
 }
 
-function credentialState(raw) {
-  const expected = Buffer.from(raw);
-  return { raw, expected, sessionKey: deriveSessionKey(expected) };
+function credentialState(raw, password) {
+  const expected = Buffer.from(password);
+  return { raw, expected, sessionKey: deriveSessionKey(Buffer.from(raw)) };
 }
 
 // 启动时凭据缺失或格式不对仍然直接失败（由 lan-proxy.sh 的重试/退出码处理）。
-let credential = credentialState(readCredential());
+const initialCredential = readCredential();
+let credential = credentialState(initialCredential.raw, initialCredential.password);
 const host = lanAddress();
 const port = Number(process.env.LAN_PROXY_PORT || 8787);
 
@@ -118,21 +130,20 @@ const sessionDays = envPositiveInt("LAN_PROXY_SESSION_DAYS", 30);
 const sessionMaxAgeMs = sessionDays * 24 * 60 * 60 * 1000;
 
 /**
- * 主副实例共用同一份 lan-proxy.credentials，但改密接口只会重启调用方实例的
- * 局域网入口。这里在每个请求前重读凭据（文件只有几十字节），让另一个实例在
- * 下一次请求时就用上新密码，同时会话密钥随之变化，旧 Cookie 自动失效，
- * 不需要重启任何进程。读失败或格式不对（例如文件正在被替换）时保留旧凭据，
- * 避免把所有人挡在门外。
+ * 主副实例和外网/局域网入口共用同一份 lan-proxy.credentials。这里在每个
+ * 请求前重读凭据（文件只有几十字节），改密后所有实例下一次请求就用上新密码，
+ * 同时会话密钥随之变化，旧 Cookie 自动失效，不需要重启任何进程。读失败或
+ * 格式不对（例如文件正在被替换）时保留旧凭据，避免把所有人挡在门外。
  */
 function refreshCredential() {
-  let raw;
+  let parsed;
   try {
-    raw = readCredential();
+    parsed = readCredential();
   } catch {
     return;
   }
-  if (raw === credential.raw) return;
-  credential = credentialState(raw);
+  if (parsed.raw === credential.raw) return;
+  credential = credentialState(parsed.raw, parsed.password);
   // 与重启进程时的行为一致：改密后清空失败计数，避免刚改完密码就被旧失败锁住。
   limiter.reset();
   console.log(`${new Date().toISOString()} 局域网凭据已更新，旧登录 Cookie 失效`);
@@ -142,10 +153,17 @@ function signSessionExpiry(expiresAt) {
   return crypto.createHmac("sha256", credential.sessionKey).update(String(expiresAt)).digest("base64url");
 }
 
-function sessionCookie(expiresAt) {
+/** 浏览器侧是否走 HTTPS：本进程启用 TLS，或经 VPS/网关转发并声明了 https。 */
+function requestIsSecure(req) {
+  if (tlsOptions) return true;
+  const proto = headerValue(req.headers["x-forwarded-proto"]).split(",")[0].trim().toLowerCase();
+  return proto === "https";
+}
+
+function sessionCookie(expiresAt, req) {
   const value = `${expiresAt}.${signSessionExpiry(expiresAt)}`;
   const maxAge = Math.floor(sessionMaxAgeMs / 1000);
-  const secure = tlsOptions ? "; Secure" : "";
+  const secure = requestIsSecure(req) ? "; Secure" : "";
   return `${SESSION_COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure}`;
 }
 
@@ -179,17 +197,9 @@ function sessionExpiry(req) {
   return expiresAt;
 }
 
-function basicAuthorized(req) {
-  const header = req.headers.authorization;
-  if (typeof header !== "string" || !header.startsWith("Basic ")) return false;
-  const given = Buffer.from(header.slice(6).trim(), "base64");
-  return given.length === credential.expected.length
-    && crypto.timingSafeEqual(given, credential.expected);
-}
-
-/** 表单里的用户名/密码拼成与凭据文件相同的 `user:password` 做常量时间比较。 */
-function credentialsMatch(username, password) {
-  const given = Buffer.from(`${username}:${password}`);
+/** 表单密码与凭据文件里的密码做常量时间比较。 */
+function passwordMatches(password) {
+  const given = Buffer.from(String(password));
   return given.length === credential.expected.length
     && crypto.timingSafeEqual(given, credential.expected);
 }
@@ -264,53 +274,6 @@ function loginOriginAllowed(req) {
     return Boolean(host) && target.host === host;
   } catch {
     return false;
-  }
-}
-
-/** 是否携带 Basic 认证头（值本身不在这里比较）。Bearer 等其它方案交给上游，不计数。 */
-function isBasicAttempt(req) {
-  const header = req.headers.authorization;
-  return typeof header === "string" && /^Basic\s/i.test(header);
-}
-
-/**
- * Basic 认证失败去重：同一来源 IP + 同一 Authorization 原文在短时间内只计一次。
- *
- * 不能按 Sec-Fetch-Mode 过滤——那是客户端可控的头，攻击者加 `Sec-Fetch-Mode: cors`
- * 就能绕过限速无限试密码。改密后浏览器一次页面加载里会带同一份旧 Basic 的子资源，
- * 这里按原文去重，避免这一批请求把用户自己锁住；不同密码原文各自计数。
- * 用 sha256 做 key，避免把 Authorization（含密码）长期留在内存里。
- */
-const AUTH_FAIL_DEDUP_MS = 10_000;
-const AUTH_FAIL_DEDUP_MAX = 10_000;
-/** key -> 首次计入失败的时间；插入顺序即时间顺序，便于从头清理过期项。 */
-const authFailSeen = new Map();
-
-function pruneAuthFailSeen(now) {
-  for (const [key, at] of authFailSeen) {
-    if (now - at < AUTH_FAIL_DEDUP_MS) break;
-    authFailSeen.delete(key);
-  }
-}
-
-function recordBasicAuthFailure(ip, header) {
-  const now = Date.now();
-  pruneAuthFailSeen(now);
-  const digest = crypto.createHash("sha256").update(header).digest("hex");
-  const key = `${ip}\u0000${digest}`;
-  if (authFailSeen.has(key)) return; // 仍在去重窗口内：不重复计数。
-  authFailSeen.set(key, now);
-  while (authFailSeen.size > AUTH_FAIL_DEDUP_MAX) {
-    authFailSeen.delete(authFailSeen.keys().next().value);
-  }
-  limiter.fail(ip);
-}
-
-/** 认证成功或已有有效会话时清掉该 IP 的去重记录，让后续错误凭据重新计数。 */
-function clearBasicAuthFailures(ip) {
-  const prefix = `${ip}\u0000`;
-  for (const key of authFailSeen.keys()) {
-    if (key.startsWith(prefix)) authFailSeen.delete(key);
   }
 }
 
@@ -450,8 +413,7 @@ function loginPage({ next, error }) {
   ${message}
   <form method="post" action="${LOGIN_PATH}" autocomplete="on">
     <input type="hidden" name="next" value="${htmlEscape(next)}">
-    <label>用户名<input id="username" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="512" required autofocus></label>
-    <label>密码<input id="password" type="password" name="password" autocomplete="current-password" autocapitalize="none" maxlength="512" required></label>
+    <label>密码<input id="password" type="password" name="password" autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="512" required autofocus></label>
     <button type="submit">登录</button>
   </form>
   <p class="foot">登录状态保留 ${sessionDays} 天；修改登录密码后需要重新登录。</p>
@@ -534,44 +496,25 @@ function failLoginBody(req, res, next, error) {
 /** 浏览器导航（不是 XHR/资源请求）才给登录页，其它请求仍走 401 语义。 */
 function wantsLoginPage(req) {
   if (req.method !== "GET" && req.method !== "HEAD") return false;
-  // 带了 Authorization 说明浏览器可能缓存了旧凭据：交给 401 重新询问，
-  // 用户输入正确凭据后同样会种上长期 Cookie。
-  if (req.headers.authorization) return false;
   if (req.headers["sec-fetch-mode"] === "navigate") return true;
   return /text\/html/i.test(headerValue(req.headers.accept));
 }
 
-function redirectWithSession(res, next, expiresAt) {
+function redirectWithSession(res, req, next, expiresAt) {
   res.writeHead(303, {
     location: next,
     "cache-control": "no-store",
-    ...(expiresAt ? { "set-cookie": sessionCookie(expiresAt) } : {}),
+    ...(expiresAt ? { "set-cookie": sessionCookie(expiresAt, req) } : {}),
   });
   res.end();
 }
 
 function handleLoginPage(req, res, ip, url) {
   const next = safeNext(url.searchParams.get("next"));
-  const loggedIn = sessionExpiry(req) > 0 || basicAuthorized(req);
-  if (loggedIn) {
+  if (sessionExpiry(req) > 0) {
     limiter.succeed(ip);
-    clearBasicAuthFailures(ip);
-    redirectWithSession(res, next, Date.now() + sessionMaxAgeMs);
+    redirectWithSession(res, req, next, Date.now() + sessionMaxAgeMs);
     return;
-  }
-  // 带错误 Basic 的 GET/HEAD 登录页同样是爆破尝试，与其它路径共用去重计数；
-  // 不能因为这里直接返回登录页就把这条路径漏掉。
-  if (isBasicAttempt(req)) {
-    recordBasicAuthFailure(ip, req.headers.authorization);
-    const gate = limiter.check(ip);
-    if (!gate.allowed) {
-      servePage(
-        res,
-        429,
-        loginPage({ next, error: `尝试次数过多，请 ${gate.retryAfter ?? 1} 秒后再试。` }),
-      );
-      return;
-    }
   }
   servePage(res, 200, loginPage({ next }));
 }
@@ -593,10 +536,9 @@ async function handleLogin(req, res, ip, url) {
   }
 
   const next = safeNext(form.get("next") || fallbackNext);
-  const username = (form.get("username") ?? "").slice(0, 512);
   const password = (form.get("password") ?? "").slice(0, 512);
 
-  if (!credentialsMatch(username, password)) {
+  if (!passwordMatches(password)) {
     limiter.fail(ip);
     const gate = limiter.check(ip);
     if (!gate.allowed) {
@@ -607,13 +549,12 @@ async function handleLogin(req, res, ip, url) {
       );
       return;
     }
-    servePage(res, 401, loginPage({ next, error: "用户名或密码不正确。" }));
+    servePage(res, 401, loginPage({ next, error: "密码不正确。" }));
     return;
   }
 
   limiter.succeed(ip);
-  clearBasicAuthFailures(ip);
-  redirectWithSession(res, next, Date.now() + sessionMaxAgeMs);
+  redirectWithSession(res, req, next, Date.now() + sessionMaxAgeMs);
 }
 
 const handler = (req, res) => {
@@ -667,35 +608,21 @@ const handler = (req, res) => {
   }
 
   const expiry = sessionExpiry(req);
-  const viaBasic = expiry === 0 && basicAuthorized(req);
-  if (expiry === 0 && !viaBasic) {
-    // 只要请求带了 Basic 且验证失败就计数，不再看客户端可控的 Sec-Fetch-Mode；
-    // 同一 IP 上同一份错误凭据的短时间重复（改密后整页子资源）由去重表吸收。
-    // Bearer 等其它方案交给上游，不计数；已有有效会话的请求也不计数。
-    if (isBasicAttempt(req)) recordBasicAuthFailure(ip, req.headers.authorization);
+  if (expiry === 0) {
     if (wantsLoginPage(req)) {
       servePage(res, 200, loginPage({ next: safeNext(req.url || "/") }));
       return;
     }
-    const extra = {};
-    // 浏览器导航保留 challenge（例如缓存了旧 Basic 凭据时让浏览器重新询问）；
-    // 其它浏览器子请求不带 challenge，避免原生对话框盖住页面；命令行客户端
-    // 没有 Sec-Fetch-Mode，仍然靠 401 + challenge 走 Basic 认证。
-    const mode = req.headers["sec-fetch-mode"];
-    if (!(typeof mode === "string" && mode !== "navigate")) {
-      extra["www-authenticate"] = 'Basic realm="qubius", charset="UTF-8"';
-    }
-    deny(res, 401, "需要登录\n", extra);
+    // 未登录的非导航请求只返回普通 401，不再发 WWW-Authenticate challenge。
+    deny(res, 401, "需要登录\n");
     return;
   }
   limiter.succeed(ip);
-  clearBasicAuthFailures(ip);
 
-  // Cookie 快到期时顺手续期；刚用 Basic 登录成功的请求也种一个长期 Cookie，
-  // 这样浏览器输入一次密码后就不用反复弹窗。
+  // Cookie 快到期时顺手续期，避免持续使用时刚好在有效期边缘被登出。
   const now = Date.now();
-  const renew = expiry === 0 || expiry - now < SESSION_RENEW_AFTER_MS;
-  const setCookie = renew ? sessionCookie(now + sessionMaxAgeMs) : undefined;
+  const renew = expiry - now < SESSION_RENEW_AFTER_MS;
+  const setCookie = renew ? sessionCookie(now + sessionMaxAgeMs, req) : undefined;
 
   const upstream = http.request(
     {

@@ -79,7 +79,7 @@ function exitNotice(message: TerminalServerMessage & { type: "exit" }): string {
 function errorText(error: unknown): string {
   if (!(error instanceof Error)) return "连接中断";
   if (/Failed to fetch|Load failed|NetworkError|network error/i.test(error.message)) {
-    return "连接中断。若服务端启用了访问令牌，请先在「设置 → 访问令牌」填入令牌。";
+    return "连接中断。若登录已过期，页面会跳转到局域网登录页，重新登录后再打开命令行。";
   }
   return error.message || "连接中断";
 }

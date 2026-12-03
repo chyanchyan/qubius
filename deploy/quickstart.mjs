@@ -43,7 +43,7 @@ function help() {
 --loglevel 可以直接指定 npm 日志级别（${NPM_LOGLEVELS.join("、")}），
 不想看日志时用 --loglevel silent。
 默认目录都在当前代码目录内，并已加入 .gitignore；只有首次启动需要选择。
-其余配置（访问域名、访问令牌、归档、项目等）在启动后的 /deploy 页面完成。
+其余配置（访问域名、归档、项目等）在启动后的 /deploy 页面完成。
 已有配置时端口以配置里的 listen 为准；被占用时交互菜单可以选择
 停止占用进程（二次确认；Windows 上强制结束）或换一个空闲端口。`);
 }
@@ -400,7 +400,7 @@ async function main() {
   console.log(`\n[quickstart] npm 源：${registry}`);
   console.log(`[quickstart] 配置目录：${configDir}`);
   console.log(`[quickstart] 数据目录：${dataDir}`);
-  console.log("[quickstart] 其余配置（访问域名、访问令牌、归档、项目等）在启动后的 /deploy 页面完成");
+  console.log("[quickstart] 其余配置（访问域名、归档、项目等）在启动后的 /deploy 页面完成");
   if (npmLoglevel) {
     console.log(`[quickstart] 详细日志：npm --loglevel=${npmLoglevel}，并实时显示依赖安装脚本输出`);
   }

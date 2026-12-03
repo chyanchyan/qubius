@@ -8,7 +8,7 @@
 //   <dest>/manifest.json          每个文件的相对路径、大小和 sha256
 //   <dest>/manifest.sha256        manifest.json 的 sha256
 //
-// 备份目录里包含明文密钥（env、auth-token、lan-proxy.credentials、secrets 等），
+// 备份目录里包含明文密钥（env、lan-proxy.credentials、secrets 等），
 // 生成后请限制访问并妥善保管。
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -549,7 +549,7 @@ export async function runBackup(argv = process.argv.slice(2), env = process.env)
   console.log(`  worktrees：${parsed.values["with-worktrees"] ? "包含" : "排除"}`);
   console.log(`  输出目录：${dest}`);
   console.log(
-    `qubius-backup: 备份包含明文密钥（env、auth-token、lan-proxy.credentials、secrets 等），请妥善保管。`,
+    `qubius-backup: 备份包含明文密钥（env、lan-proxy.credentials、secrets 等），请妥善保管。`,
   );
 
   fs.mkdirSync(dest, { recursive: true, mode: 0o700 });

@@ -285,19 +285,13 @@ export function startAnalyticsPolling(hooks: AnalyticsPollingHooks): () => void 
 
 /**
  * 顶栏分析状态：挂载即拉一次，之后每 30 秒轮询；页面隐藏时跳过，
- * 回到可见或设置保存后立即刷新。未认证（enabled=false）时不轮询，
- * 避免后台请求反复触发 401 弹出令牌框。
+ * 回到可见或设置保存后立即刷新。
  */
-export function AnalyticsBadge({ onOpen, enabled = true }: {
-  onOpen: () => void;
-  /** 未认证时传 false，暂停轮询。 */
-  enabled?: boolean;
-}) {
+export function AnalyticsBadge({ onOpen }: { onOpen: () => void }) {
   const [status, setStatus] = useState<AnalyticsStatusView | null>(null);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
-    if (!enabled) return;
     return startAnalyticsPolling({
       isVisible: () => document.visibilityState !== "hidden",
       load: getAnalyticsStatus,
@@ -323,7 +317,7 @@ export function AnalyticsBadge({ onOpen, enabled = true }: {
         return () => window.clearInterval(timer);
       },
     });
-  }, [enabled]);
+  }, []);
 
   return (
     <AnalyticsBadgeView

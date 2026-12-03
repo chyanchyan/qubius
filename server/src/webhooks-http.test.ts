@@ -34,7 +34,6 @@ function scheduleInput(overrides: Partial<CreateScheduleInput> = {}): CreateSche
 }
 
 async function startHarness(options: {
-  authToken?: string;
   failFirst?: boolean;
 } = {}): Promise<Harness> {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "qubius-webhooks-http-"));
@@ -48,7 +47,6 @@ async function startHarness(options: {
     configDir: base,
     role: "primary",
     projects: [],
-    ...(options.authToken ? { authToken: options.authToken } : {}),
   };
   const settings = {
     current: {
@@ -314,23 +312,21 @@ test("运行失败返回 500，同一幂等键可以重试", async () => {
   }
 });
 
-test("启用访问令牌后 webhook 仍可用，普通 /api 仍要求令牌，Host 白名单仍生效", async () => {
-  const authToken = "0123456789abcdef0123456789abcdef";
-  const harness = await startHarness({ authToken });
+test("webhook 不需要登录，Host 白名单与跨站检查仍生效", async () => {
+  const harness = await startHarness();
   try {
     const { token } = createWebhookSchedule(harness);
 
-    // webhook 不需要页面访问令牌。
     const delivered = await call(harness, webhookPath(token), {
-      headers: { "idempotency-key": "no-page-token" },
+      headers: { "idempotency-key": "no-login" },
       body: "{}",
     });
     assert.equal(delivered.status, 200);
     assert.equal(delivered.data.accepted, true);
 
-    // 普通 /api 仍然 401。
+    // 服务端不再有应用层令牌：本机直连的普通 /api 可直接访问。
     const settings = await call(harness, "/api/settings", { method: "GET" });
-    assert.equal(settings.status, 401);
+    assert.equal(settings.status, 200);
 
     // Host 白名单对 webhook 同样生效。
     const evilHost = await call(harness, webhookPath(token), {

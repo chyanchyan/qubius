@@ -5,7 +5,6 @@ import { fileURLToPath } from "node:url";
 import { ArchiveStore } from "./archive.js";
 import { AnalyticsService } from "./analytics/service.js";
 import { writeFileAtomic } from "./atomic-file.js";
-import { AUTH_TOKEN_FILE, resolveAuthToken } from "./auth.js";
 import { BatchWatchManager, BatchWatchStore } from "./batch-watch.js";
 import {
   bootstrapConfig,
@@ -17,12 +16,11 @@ import {
 import { envCompat, envFlag } from "./env.js";
 import { deployConfigDir, parseEnvFile } from "./deploy.js";
 import { scanLegacyConfigs } from "./legacy-config.js";
-import { createAppServer, createSession, warnInsecureExposure } from "./http.js";
+import { createAppServer, createSession } from "./http.js";
 import { loadProjectPermissions, resolvePermission } from "./project-permissions.js";
 import { loadProjectSwarmLimits, resolveSwarmMaxUnits } from "./project-swarm.js";
 import { PushService, warnDefaultVapidSubject } from "./push.js";
 import { mergeProjectLists, readProjectsFile } from "./project-source.js";
-import type { AuthTokenState } from "./credential-reset.js";
 import { ArchiveSweeper } from "./retention.js";
 import { Runtime } from "./runtime.js";
 import { AgentStore, createAgentPromptContext } from "./agents.js";
@@ -117,23 +115,8 @@ if (defaultHosts) {
     + "公网/局域网访问请显式配置 allowedHosts",
   );
 }
-const authToken = resolveAuthToken(config);
-/** 令牌来源，供 /api/config 和启动日志说明「去哪里看令牌」。 */
-const authTokenSource: "config" | "env" | "file" | undefined = authToken
-  ? config.authTokenSource === "config"
-    ? "config"
-    : config.authTokenSource === "env"
-      ? "env"
-      // 没有显式令牌时 resolveAuthToken 是从 dataDir/auth-token 读取或生成的。
-      : "file"
-  : undefined;
-const authTokenFile = authTokenSource === "file" ? path.join(config.dataDir, AUTH_TOKEN_FILE) : undefined;
-/** 可变的令牌状态：部署页重置令牌后立即生效，不需要重启服务。 */
-const authTokenState: AuthTokenState = {
-  ...(authToken ? { current: authToken } : {}),
-  ...(authTokenSource ? { source: authTokenSource } : {}),
-  ...(authTokenFile ? { file: authTokenFile } : {}),
-};
+// 访问入口统一由 lan-proxy 的密码表单登录保护；服务端实例只监听回环地址，
+// 不再保留 API 访问令牌 / Basic 等第二套校验。
 // 启动时打印一份「实际生效的位置和值」，排查「配置改在哪 / 为什么没生效」时先看这里。
 const envFileForLog = path.join(config.configDir, "env");
 console.log(`[config] 配置文件：${configFile}`);
@@ -145,15 +128,7 @@ console.log(
   `[config] 数据目录：${config.dataDir}；监听：${config.host}:${config.port}；角色：${config.role}`,
 );
 console.log(`[config] allowedHosts：${effectiveHosts.join("、")}`);
-console.log(
-  `[config] 访问令牌：${authToken ? `已启用（来源：${authTokenSource}${authTokenFile ? `，文件：${authTokenFile}` : ""}）` : "未启用"}`
-    + `；归档：${config.archive ? config.archive.dir : "未启用"}`,
-);
-/**
- * 未启用令牌却允许非回环主机访问时，任何能连上该主机的人都能操作服务。
- * 不默认 fail-closed（会破坏现有部署），但必须高优先级提醒。
- */
-warnInsecureExposure(authToken, effectiveHosts);
+console.log(`[config] 登录：由局域网入口统一校验；归档：${config.archive ? config.archive.dir : "未启用"}`);
 // 旧版默认配置目录（%APPDATA%\qubius、~/.config/qubius 等）只提示，不自动迁移：
 // 迁移会删除旧目录里的配置文件，必须由用户在部署页确认。
 for (const legacy of scanLegacyConfigs({
@@ -533,12 +508,8 @@ const server = createAppServer({
   ...(projectContextStore ? { projectContexts: projectContextStore } : {}),
   setupRequired,
   configFile,
-  ...(authTokenSource ? { authTokenSource } : {}),
-  ...(authTokenFile ? { authTokenFile } : {}),
   skills: { store: skillStore, configDir: claudeConfigDir },
   sdkConfigDir: claudeConfigDir,
-  authToken,
-  authTokenState,
   shutdownToken,
   shutdown: (reason) => runShutdown(reason, 0),
   ...(terminalController ? { terminal: terminalController } : {}),

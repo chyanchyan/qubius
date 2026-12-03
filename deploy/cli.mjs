@@ -47,13 +47,13 @@ const HELP_TEXT = [
   "  start          启动启用的实例（Windows/macOS 前台运行，Ctrl+C 停止）",
   "  restart        重启启用的实例（Windows/macOS 前台运行）",
   "  stop           停止实例和局域网入口",
-  "  status         显示配置目录、健康状态和局域网凭据文件",
+  "  status         显示配置目录、健康状态和局域网密码文件",
   "  install        Linux：渲染配置/systemd/logrotate 并构建",
   "  pull           从 origin 快进当前 checkout",
   "",
   "部署：",
   "  deploy         本地部署：构建并重启，只保证 127.0.0.1（Windows/macOS 前台）",
-  "  deploy-lan     本地部署 + 局域网入口（缺凭据时生成并打印一次）",
+  "  deploy-lan     本地部署 + 局域网入口（缺密码文件时生成并打印一次）",
   "  deploy-wan     局域网部署 + 公网入口（交互确认）",
   "  QUBIUS_BACKGROUND=1   Windows/macOS 改回后台启动（Ctrl+C 不停止服务）",
   "",
@@ -503,7 +503,7 @@ async function status() {
   say(`配置目录：${configDir}`);
   say(`env 文件：${envFile}${fs.existsSync(envFile) ? "" : "（不存在）"}`);
   const credentials = lanCredentialsFile();
-  say(`局域网凭据：${credentials}${fs.existsSync(credentials) ? "" : "（未配置）"}`);
+  say(`局域网密码文件：${credentials}${fs.existsSync(credentials) ? "" : "（未配置）"}`);
   for (const entry of entries) {
     const target = effectiveSettings(entry);
     const info = await health(target.port);
@@ -517,19 +517,16 @@ async function status() {
 function ensureLanCredentials(print = true) {
   const file = lanCredentialsFile();
   if (fs.existsSync(file)) return;
-  const user = (envValue("QUBIUS_LAN_USER", "qubius") ?? "qubius").trim() || "qubius";
-  if (!/^[^\s:]{1,64}$/.test(user)) fail("QUBIUS_LAN_USER 只能包含非空白、非冒号字符（1-64）");
   const password = crypto.randomBytes(12).toString("base64url");
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(file, `${user}:${password}\n`, { mode: 0o600 });
+  fs.writeFileSync(file, `qubius:${password}\n`, { mode: 0o600 });
   try {
     fs.chmodSync(file, 0o600);
   } catch {
     // Windows 不支持 chmod。
   }
   if (print) {
-    say("已生成局域网登录凭据（只显示这一次）：");
-    say(`  用户名：${user}`);
+    say("已生成登录密码（外网/局域网共用，只显示这一次）：");
     say(`  密码：${password}`);
     say(`  文件：${file}`);
   }
@@ -572,14 +569,6 @@ function upsertEnv(values) {
     fs.chmodSync(envFile, 0o600);
   } catch {
     // Windows 不支持 chmod。
-  }
-}
-
-function printAuthTokens(entries) {
-  for (const entry of entries) {
-    const file = path.join(entry.dataDir, "auth-token");
-    if (!fs.existsSync(file)) continue;
-    say(`${entry.label} API 访问令牌（只显示这一次）：${fs.readFileSync(file, "utf8").trim()}`);
   }
 }
 
@@ -636,8 +625,6 @@ async function deployWithNode(mode) {
     QUBIUS_DEPLOY_STARTED_AT: new Date().toISOString(),
     QUBIUS_DEPLOY_REPO_ROOT: repoRoot,
     QUBIUS_DEPLOY_CONSOLE: consoleDeploy ? "1" : "0",
-    /* 终端模式下任务不会返回，令牌由任务在服务就绪后直接打到窗口（不写日志）。 */
-    ...(consoleDeploy && startLan ? { QUBIUS_DEPLOY_PRINT_TOKEN: "1" } : {}),
   };
   fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
   // 把这次部署的入口选择写回 env，之后的 make start/restart 沿用同一套目录和 LAN 开关。
@@ -652,7 +639,6 @@ async function deployWithNode(mode) {
     QUBIUS_START_PRIMARY: jobEnv.QUBIUS_START_PRIMARY,
     QUBIUS_START_SECONDARY: jobEnv.QUBIUS_START_SECONDARY,
     QUBIUS_START_LAN: jobEnv.QUBIUS_START_LAN,
-    ...(envValue("QUBIUS_LAN_USER") ? { QUBIUS_LAN_USER: envValue("QUBIUS_LAN_USER") } : {}),
   });
   try {
     await run(process.execPath, [path.join(scriptDir, "deploy-job.mjs")], { cwd: repoRoot, env: jobEnv });
@@ -669,7 +655,6 @@ async function deployWithNode(mode) {
   if (jobEnv.QUBIUS_START_SECONDARY === "1") {
     entries.push({ role: "secondary", label: "副实例 co-qubius", dataDir: jobEnv.QUBIUS_DATA_SECONDARY });
   }
-  if (startLan && !consoleDeploy) printAuthTokens(entries);
   if (mode === "wan") {
     await applyEdge(jobEnv, entries);
   }
@@ -684,9 +669,6 @@ async function applyEdge(jobEnv, entries) {
   if (!entry) fail("没有可用的实例，无法应用公网入口");
   const port = primary ? jobEnv.QUBIUS_PRIMARY_PORT : jobEnv.QUBIUS_SECONDARY_PORT;
   const args = ["--port", String(port)];
-  const tokenFile = path.join(entry.dataDir, "auth-token");
-  if (jobEnv.QUBIUS_AUTH_TOKEN) args.push("--token", jobEnv.QUBIUS_AUTH_TOKEN);
-  else if (fs.existsSync(tokenFile)) args.push("--token-file", tokenFile);
   if (jobEnv.QUBIUS_EDGE_DOMAIN) args.push("--domain", jobEnv.QUBIUS_EDGE_DOMAIN);
   if (jobEnv.QUBIUS_EDGE_WAIT) args.push("--wait", jobEnv.QUBIUS_EDGE_WAIT);
   if (envBool("QUBIUS_EDGE_YES", false)) args.push("--yes");

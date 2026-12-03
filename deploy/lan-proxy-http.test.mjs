@@ -62,13 +62,15 @@ vKHkjEiDyRwENAnZPG4NW/ZAYq0nsP3ti/heMa63jgSONaetcFiQAiJ1uJe7aNSN
 
 /*
  * lan-proxy 的认证/限速端到端回归：
- * 浏览器首次访问任意页面会看到登录表单，登录成功后写入 HttpOnly Cookie；
- * - 无 Authorization 的 401 不能累计失败，否则正常用户刷新几次就被锁；
- * - 带错误 Basic（无论 Sec-Fetch-Mode 是什么）或错误表单才计数；
- * - 同一 IP + 同一份错误 Basic 原文在短时窗口内只计一次；
+ * 浏览器首次访问任意页面会看到只有密码一项的登录表单，登录成功后写入 HttpOnly Cookie；
+ * - 无 Cookie 的 401 不累计失败，否则正常用户刷新几次就被锁；
+ * - 只有密码表单失败才计数；
+ * - Basic 头不再参与认证，也不返回 WWW-Authenticate challenge；
+ * - 兼容旧格式 user:password 和只有一行密码的新格式；
  * - 跨站请求 403 且不计数；
  * - iOS Safari 同源表单 POST 的 Origin: null 视为无来源，可以登录；
- * - 正确凭据清零；长期 Cookie 带签名，篡改或改密码后失效；
+ * - 正确密码清零；长期 Cookie 带签名，篡改或改密码后失效；
+ * - 经网关声明 x-forwarded-proto: https 时 Cookie 带 Secure；
  * - TLS 配置不完整或证书不可读时启动失败，不静默退回 HTTP。
  */
 
@@ -156,15 +158,21 @@ async function waitFor(predicate, timeoutMs = 5_000) {
 const basic = (value) => `Basic ${Buffer.from(value).toString("base64")}`;
 
 /** 表单登录；返回完整响应，便于检查 303 和 Set-Cookie。 */
-function login(port, username, password, { next = "/", origin, crossSite = false } = {}) {
-  const body = new URLSearchParams({ username, password, next }).toString();
+function login(
+  port,
+  password,
+  { next = "/", origin, crossSite = false, secure = false, forwardedProto } = {},
+) {
+  const body = new URLSearchParams({ password, next }).toString();
   return request(port, {
     method: "POST",
     path: "/__lan_login",
+    secure,
     headers: {
       "content-type": "application/x-www-form-urlencoded",
       "sec-fetch-site": crossSite ? "cross-site" : "same-origin",
       ...(origin ? { origin } : {}),
+      ...(forwardedProto ? { "x-forwarded-proto": forwardedProto } : {}),
     },
     body,
   });
@@ -285,52 +293,34 @@ async function withProxy(
   }
 }
 
-test("浏览器导航拿到登录表单，不再弹原生 Basic 对话框", async () => {
+test("浏览器导航拿到只有密码一项的登录表单", async () => {
   await withProxy(async ({ port }) => {
     const res = await request(port, {
       headers: { accept: "text/html,application/xhtml+xml", "sec-fetch-mode": "navigate" },
     });
     assert.equal(res.status, 200);
     assert.match(res.body, /<form method="post" action="\/__lan_login"/);
+    assert.match(res.body, /name="password"/);
+    assert.doesNotMatch(res.body, /name="username"/);
     assert.match(res.body, /登录状态保留 30 天/);
     assert.equal(res.headers["www-authenticate"], undefined);
   });
 });
 
-test("GET /__lan_login 携带错误 Basic 也累计失败并最终锁定", async () => {
+test("只输入密码即可登录，密码错误时提示密码不正确", async () => {
   await withProxy(async ({ port }) => {
-    // 登录页分支不能因为是 GET 就放过：错误 Basic 与其它路径共用同一套计数。
-    for (let index = 0; index < 2; index += 1) {
-      const res = await request(port, {
-        path: "/__lan_login",
-        headers: {
-          authorization: basic(`user:wrong-${index}`),
-          "sec-fetch-mode": "navigate",
-        },
-      });
-      assert.equal(res.status, 200);
-      assert.match(res.body, /<form method="post" action="\/__lan_login"/);
-    }
-    const overLimit = await request(port, {
-      path: "/__lan_login",
-      headers: { authorization: basic("user:wrong-final"), "sec-fetch-mode": "navigate" },
-    });
-    assert.equal(overLimit.status, 429);
-    assert.match(overLimit.body, /尝试次数过多/);
-
-    // 锁定后正确凭据也先被限速挡住。
-    const locked = await request(port, {
-      path: "/__lan_login",
-      headers: { authorization: basic("user:pass") },
-    });
-    assert.equal(locked.status, 429);
+    const wrong = await login(port, "wrong");
+    assert.equal(wrong.status, 401);
+    assert.match(wrong.body, /密码不正确/);
+    // 不传 username 也不影响登录。
+    assert.equal((await login(port, "pass")).status, 303);
   });
 });
 
 test("表单登录写入 30 天 Cookie，后续请求直接放行", async () => {
   await withProxy(async ({ port, seen }) => {
     const origin = `http://127.0.0.1:${port}`;
-    const res = await login(port, "user", "pass", { next: "/some?path=1", origin });
+    const res = await login(port, "pass", { next: "/some?path=1", origin });
     assert.equal(res.status, 303);
     assert.equal(res.headers.location, "/some?path=1");
     const cookie = cookiePair(res);
@@ -350,7 +340,7 @@ test("表单登录写入 30 天 Cookie，后续请求直接放行", async () => 
 
 test("登录保留天数可以通过 LAN_PROXY_SESSION_DAYS 调整", async () => {
   await withProxy(async ({ port }) => {
-    const res = await login(port, "user", "pass");
+    const res = await login(port, "pass");
     assert.equal(res.status, 303);
     assert.match(setCookieHeader(res), /Max-Age=604800/);
   }, { env: { LAN_PROXY_SESSION_DAYS: "7" } });
@@ -360,11 +350,11 @@ test("表单密码错误累计失败并最终锁定", async () => {
   await withProxy(async ({ port }) => {
     // maxFailures=3：前两次错误给 401，第三次错误当场触发锁定。
     for (let index = 0; index < 2; index += 1) {
-      const res = await login(port, "user", "wrong");
+      const res = await login(port, "wrong");
       assert.equal(res.status, 401);
-      assert.match(res.body, /用户名或密码不正确/);
+      assert.match(res.body, /密码不正确/);
     }
-    const overLimit = await login(port, "user", "wrong");
+    const overLimit = await login(port, "wrong");
     assert.equal(overLimit.status, 429);
     assert.match(overLimit.body, /尝试次数过多/);
   });
@@ -374,19 +364,19 @@ test("登录 POST 的 Origin 与 Host 不一致时 403 且不累计失败", asyn
   await withProxy(async ({ port }) => {
     // same-site 但不同端口：只靠 Sec-Fetch-Site 会放行，Origin 校验必须挡住。
     for (let index = 0; index < 3; index += 1) {
-      const res = await login(port, "user", "wrong", {
+      const res = await login(port, "wrong", {
         origin: `http://127.0.0.1:${port + 1}`,
       });
       assert.equal(res.status, 403);
     }
-    assert.equal((await login(port, "user", "pass")).status, 303);
+    assert.equal((await login(port, "pass")).status, 303);
   });
 });
 
 test("iOS Safari 同源表单提交（Origin: null、无 Sec-Fetch-*）可以登录", async () => {
   await withProxy(async ({ port }) => {
     // iOS Safari 的同源表单 POST 发 Origin: null，且完全不发 Sec-Fetch-*。
-    const body = new URLSearchParams({ username: "user", password: "pass", next: "/" }).toString();
+    const body = new URLSearchParams({ password: "pass", next: "/" }).toString();
     const res = await request(port, {
       method: "POST",
       path: "/__lan_login",
@@ -404,26 +394,26 @@ test("登录请求体超过上限返回 413，连接可继续使用", async () =
       method: "POST",
       path: "/__lan_login",
       headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: `username=user&password=${"x".repeat(5_000)}`,
+      body: `password=${"x".repeat(5_000)}`,
     });
     assert.equal(res.status, 413);
     assert.match(res.body, /请求体过大/);
-    assert.equal((await login(port, "user", "pass")).status, 303);
+    assert.equal((await login(port, "pass")).status, 303);
   });
 });
 
 test("跨站表单登录 403 且不累计失败", async () => {
   await withProxy(async ({ port }) => {
     for (let index = 0; index < 3; index += 1) {
-      assert.equal((await login(port, "user", "pass", { crossSite: true })).status, 403);
+      assert.equal((await login(port, "pass", { crossSite: true })).status, 403);
     }
-    assert.equal((await login(port, "user", "pass")).status, 303);
+    assert.equal((await login(port, "pass")).status, 303);
   });
 });
 
 test("被篡改或过期的会话 Cookie 视为未登录", async () => {
   await withProxy(async ({ port }) => {
-    const ok = await login(port, "user", "pass");
+    const ok = await login(port, "pass");
     const pair = cookiePair(ok);
     const [name, value] = pair.split("=");
     const [expiresAt, signature] = value.split(".");
@@ -441,7 +431,7 @@ test("被篡改或过期的会话 Cookie 视为未登录", async () => {
 
 test("修改局域网密码后旧 Cookie 失效", async () => {
   const first = await withProxy(async ({ port }) => {
-    const res = await login(port, "user", "pass");
+    const res = await login(port, "pass");
     assert.equal(res.status, 303);
     return cookiePair(res);
   });
@@ -449,161 +439,95 @@ test("修改局域网密码后旧 Cookie 失效", async () => {
     // 登录页仍可打开，但携带旧 Cookie 的请求会被当作未登录。
     const res = await request(port, { headers: { cookie: first } });
     assert.equal(res.status, 401);
-    assert.equal((await login(port, "user", "newpass")).status, 303);
-  }, { credentialsText: "user:newpass\n" });
+    assert.equal((await login(port, "newpass")).status, 303);
+  }, { credentialsText: "newpass\n" });
 });
 
 test("表单登录只跳转到站内路径", async () => {
   await withProxy(async ({ port }) => {
     for (const next of ["https://evil.example/", "//evil.example/", "javascript:alert(1)"]) {
-      const res = await login(port, "user", "pass", { next });
+      const res = await login(port, "pass", { next });
       assert.equal(res.status, 303);
       assert.equal(res.headers.location, "/");
     }
   });
 });
 
-test("导航带错误 Basic 凭据时给出 challenge，普通子请求不弹原生对话框", async () => {
+test("Basic 头不会被接受，也不再返回 WWW-Authenticate", async () => {
   await withProxy(async ({ port }) => {
+    // 导航请求即使带了 Basic 头也只得到密码表单，不会弹原生对话框。
     const navigation = await request(port, {
       headers: {
         accept: "text/html",
         "sec-fetch-mode": "navigate",
-        authorization: basic("user:wrong"),
+        authorization: basic("user:pass"),
       },
     });
-    assert.equal(navigation.status, 401);
-    assert.match(navigation.headers["www-authenticate"], /Basic realm="qubius"/);
+    assert.equal(navigation.status, 200);
+    assert.match(navigation.body, /name="password"/);
+    assert.equal(navigation.headers["www-authenticate"], undefined);
 
-    const subresource = await request(port, { headers: { "sec-fetch-mode": "cors" } });
+    // 非导航请求只返回普通 401「需要登录」，不再 challenge。
+    const subresource = await request(port, {
+      headers: { authorization: basic("user:pass"), "sec-fetch-mode": "cors" },
+    });
     assert.equal(subresource.status, 401);
+    assert.equal(subresource.body, "需要登录\n");
     assert.equal(subresource.headers["www-authenticate"], undefined);
   });
 });
 
-test("无 Authorization 的 401 不累计失败，不会锁住正常浏览器", async () => {
+test("支持只有一行密码的新格式凭据", async () => {
+  await withProxy(async ({ port }) => {
+    assert.equal((await login(port, "s3cret")).status, 303);
+    assert.equal((await login(port, "wrong")).status, 401);
+  }, { credentialsText: "s3cret\n" });
+});
+
+test("兼容旧格式 user:password：密码取第一个冒号之后的全部内容", async () => {
+  await withProxy(async ({ port }) => {
+    // 冒号后的 "pa:ss" 是完整密码，前缀 "user" 不参与认证。
+    assert.equal((await login(port, "pa:ss")).status, 303);
+    assert.equal((await login(port, "user")).status, 401);
+  }, { credentialsText: "user:pa:ss\n" });
+});
+
+test("经网关转发声明 x-forwarded-proto: https 时 Set-Cookie 带 Secure", async () => {
+  await withProxy(async ({ port }) => {
+    const res = await login(port, "pass", { forwardedProto: "https" });
+    assert.equal(res.status, 303);
+    assert.match(setCookieHeader(res), /; Secure/);
+  });
+});
+
+test("无 Cookie 的 401 不累计失败，不会锁住正常浏览器", async () => {
   await withProxy(async ({ port }) => {
     for (let index = 0; index < 6; index += 1) {
       assert.equal((await request(port)).status, 401);
     }
-    const ok = await request(port, { headers: { authorization: basic("user:pass") } });
-    assert.equal(ok.status, 200);
-    assert.equal(ok.body, "upstream");
-  });
-});
-
-test("Basic 认证仍然可用，并顺带种上长期 Cookie", async () => {
-  await withProxy(async ({ port }) => {
-    const res = await request(port, { headers: { authorization: basic("user:pass") } });
-    assert.equal(res.status, 200);
-    assert.match(setCookieHeader(res), /Max-Age=2592000/);
-  });
-});
-
-test("带 Sec-Fetch-Mode: cors 的错误 Basic 同样累计失败，不能被客户端头绕过", async () => {
-  await withProxy(async ({ port }) => {
-    // 攻击者加 Sec-Fetch-Mode: cors 不能绕过限速；不同密码原文各自计数。
-    for (let index = 0; index < 3; index += 1) {
-      const res = await request(port, {
-        headers: {
-          authorization: basic(`user:wrong-${index}`),
-          "sec-fetch-mode": "cors",
-        },
-      });
-      assert.equal(res.status, 401);
-    }
-    const locked = await request(port, { headers: { authorization: basic("user:pass") } });
-    assert.equal(locked.status, 429);
-    assert.ok(Number(locked.headers["retry-after"]) >= 1);
-  });
-});
-
-test("同一错误凭据在去重窗口内只计一次", async () => {
-  await withProxy(async ({ port }) => {
-    // 改密后浏览器一次页面加载里，CSS/JS/图片会各带同一份旧 Basic；只计一次。
-    for (let index = 0; index < 6; index += 1) {
-      const res = await request(port, {
-        headers: {
-          authorization: basic("user:stale"),
-          "sec-fetch-mode": "cors",
-        },
-      });
-      assert.equal(res.status, 401);
-    }
-    // 已有 1 次计数；再用两个不同密码应分别是第 2、3 次并触发锁定。
-    assert.equal(
-      (await request(port, { headers: { authorization: basic("user:other-1") } })).status,
-      401,
-    );
-    assert.equal(
-      (await request(port, { headers: { authorization: basic("user:other-2") } })).status,
-      401,
-    );
-    const locked = await request(port, { headers: { authorization: basic("user:pass") } });
-    assert.equal(locked.status, 429);
-  });
-});
-
-test("已有有效会话时错误 Basic 不计数，不影响正常用户", async () => {
-  await withProxy(async ({ port }) => {
-    const loginRes = await login(port, "user", "pass");
-    assert.equal(loginRes.status, 303);
-    const cookie = cookiePair(loginRes);
-
-    // 已登录的浏览器带着缓存里的旧 Basic 子资源，应直接放行，而不是累计失败。
-    for (let index = 0; index < 6; index += 1) {
-      const res = await request(port, {
-        headers: {
-          cookie,
-          authorization: basic(`user:stale-${index}`),
-          "sec-fetch-mode": "cors",
-        },
-      });
-      assert.equal(res.status, 200);
-      assert.equal(res.body, "upstream");
-    }
-    const ok = await request(port, { headers: { authorization: basic("user:pass") } });
-    assert.equal(ok.status, 200);
-  });
-});
-
-test("非 Basic 的 Authorization 不累计失败", async () => {
-  await withProxy(async ({ port }) => {
-    for (let index = 0; index < 6; index += 1) {
-      const res = await request(port, { headers: { authorization: "Bearer nope" } });
-      assert.equal(res.status, 401);
-    }
-    assert.equal((await request(port, { headers: { authorization: basic("user:pass") } })).status, 200);
+    const ok = await login(port, "pass");
+    assert.equal(ok.status, 303);
+    const authed = await request(port, { headers: { cookie: cookiePair(ok) } });
+    assert.equal(authed.status, 200);
+    assert.equal(authed.body, "upstream");
   });
 });
 
 test("代理会话 Cookie 与上游 Set-Cookie 合并", async () => {
+  // 会话只剩不到一天时请求会顺手续期，这样响应里同时有代理和上游的 Cookie。
   await withProxy(async ({ port }) => {
+    const loginRes = await login(port, "pass");
+    assert.equal(loginRes.status, 303);
     const res = await request(port, {
       path: "/with-upstream-cookie",
-      headers: { authorization: basic("user:pass") },
+      headers: { cookie: cookiePair(loginRes) },
     });
     assert.equal(res.status, 200);
     const cookies = res.headers["set-cookie"];
     assert.ok(Array.isArray(cookies));
     assert.ok(cookies.some((item) => item.startsWith("qubius_lan_session=")));
     assert.ok(cookies.some((item) => item.startsWith("app=1")));
-  });
-});
-
-test("带错误 Authorization 的请求累计失败并最终锁定", async () => {
-  await withProxy(async ({ port }) => {
-    // 用不同密码原文，避免命中同一凭据的短时去重。
-    for (let index = 0; index < 3; index += 1) {
-      assert.equal(
-        (await request(port, { headers: { authorization: basic(`user:wrong-${index}`) } })).status,
-        401,
-      );
-    }
-    const locked = await request(port, { headers: { authorization: basic("user:pass") } });
-    assert.equal(locked.status, 429);
-    assert.ok(Number(locked.headers["retry-after"]) >= 1);
-  });
+  }, { env: { LAN_PROXY_SESSION_DAYS: "1" } });
 });
 
 test("跨站请求 403 且不累计失败", async () => {
@@ -611,19 +535,23 @@ test("跨站请求 403 且不累计失败", async () => {
     for (let index = 0; index < 3; index += 1) {
       assert.equal((await request(port, { headers: { "sec-fetch-site": "cross-site" } })).status, 403);
     }
-    assert.equal((await request(port, { headers: { authorization: basic("user:pass") } })).status, 200);
+    const ok = await login(port, "pass");
+    assert.equal(ok.status, 303);
+    assert.equal((await request(port, { headers: { cookie: cookiePair(ok) } })).status, 200);
     for (let index = 0; index < 2; index += 1) {
-      assert.equal((await request(port, { headers: { authorization: basic("user:wrong") } })).status, 401);
+      assert.equal((await login(port, "wrong")).status, 401);
     }
-    assert.equal((await request(port, { headers: { authorization: basic("user:pass") } })).status, 200);
+    // 前面的 403 不计入失败，两次错误后正确密码仍能登录。
+    assert.equal((await login(port, "pass")).status, 303);
   });
 });
 
 test("转发时把原始 Host 写入 x-forwarded-host，并把 Host 改写为上游地址", async () => {
   await withProxy(async ({ port, upstreamPort, seen }) => {
+    const loginRes = await login(port, "pass");
     const res = await request(port, {
       headers: {
-        authorization: basic("user:pass"),
+        cookie: cookiePair(loginRes),
         host: "192.168.1.5:8787",
         // 客户端自带的 x-forwarded-host 必须被代理覆盖，不能伪造原始 Host。
         "x-forwarded-host": "evil.example",
@@ -636,14 +564,14 @@ test("转发时把原始 Host 写入 x-forwarded-host，并把 Host 改写为上
   });
 });
 
-test("正确凭据会清零之前的失败计数", async () => {
+test("正确密码会清零之前的失败计数", async () => {
   await withProxy(async ({ port }) => {
-    assert.equal((await request(port, { headers: { authorization: basic("user:wrong-a1") } })).status, 401);
-    assert.equal((await request(port, { headers: { authorization: basic("user:wrong-a2") } })).status, 401);
-    assert.equal((await request(port, { headers: { authorization: basic("user:pass") } })).status, 200);
-    assert.equal((await request(port, { headers: { authorization: basic("user:wrong-b1") } })).status, 401);
-    assert.equal((await request(port, { headers: { authorization: basic("user:wrong-b2") } })).status, 401);
-    assert.equal((await request(port, { headers: { authorization: basic("user:pass") } })).status, 200);
+    assert.equal((await login(port, "wrong-a1")).status, 401);
+    assert.equal((await login(port, "wrong-a2")).status, 401);
+    assert.equal((await login(port, "pass")).status, 303);
+    assert.equal((await login(port, "wrong-b1")).status, 401);
+    assert.equal((await login(port, "wrong-b2")).status, 401);
+    assert.equal((await login(port, "pass")).status, 303);
   });
 });
 
@@ -685,9 +613,10 @@ test("TLS 证书/私钥内容损坏时以配置错误退出（78，不重试）"
 
 test("转发时注入不可伪造的代理标记并清理客户端转发头", async () => {
   await withProxy(async ({ port, seen }) => {
+    const loginRes = await login(port, "pass");
     const res = await request(port, {
       headers: {
-        authorization: basic("user:pass"),
+        cookie: cookiePair(loginRes),
         "x-forwarded-for": "203.0.113.9",
         "x-real-ip": "203.0.113.10",
         "x-qubius-proxied": "0",
@@ -706,7 +635,8 @@ test("转发时注入不可伪造的代理标记并清理客户端转发头", as
 
 test("无 Host 的 HTTP/1.0 请求仍注入代理标记", async () => {
   await withProxy(async ({ port, upstreamPort, seen }) => {
-    const raw = await rawHttp10Request(port, [["Authorization", basic("user:pass")]]);
+    const loginRes = await login(port, "pass");
+    const raw = await rawHttp10Request(port, [["Cookie", cookiePair(loginRes)]]);
     assert.match(raw, /^HTTP\/1\.[01] 200/);
     const fwd = seen.at(-1);
     assert.equal(fwd["x-qubius-proxied"], "1");
@@ -719,28 +649,31 @@ test("无 Host 的 HTTP/1.0 请求仍注入代理标记", async () => {
 
 test("TLS 模式下转发 x-forwarded-proto=https 且 Cookie 带 Secure", async () => {
   await withProxy(async ({ port, seen }) => {
+    const loginRes = await login(port, "pass", { secure: true });
+    assert.equal(loginRes.status, 303);
+    assert.match(setCookieHeader(loginRes), /; Secure/);
     const res = await request(port, {
       secure: true,
-      headers: { authorization: basic("user:pass") },
+      headers: { cookie: cookiePair(loginRes) },
     });
     assert.equal(res.status, 200);
     assert.equal(seen.at(-1)["x-forwarded-proto"], "https");
-    assert.match(setCookieHeader(res), /; Secure/);
   }, { tls: true });
 });
 
 test("凭据文件更新后热加载：新密码立即生效，旧密码和旧 Cookie 失效", async () => {
   await withProxy(async ({ port, credentials }) => {
-    const first = await login(port, "user", "pass");
+    const first = await login(port, "pass");
     assert.equal(first.status, 303);
     const oldCookie = cookiePair(first);
 
     // 模拟另一个实例改密：共享的凭据文件被原子替换，本进程不重启。
-    fs.writeFileSync(credentials, "next:secret\n", { mode: 0o600 });
+    // 这里写成只有一行密码的新格式。
+    fs.writeFileSync(credentials, "nextpass\n", { mode: 0o600 });
 
-    const oldPassword = await login(port, "user", "pass");
+    const oldPassword = await login(port, "pass");
     assert.equal(oldPassword.status, 401);
-    assert.match(oldPassword.body, /用户名或密码不正确/);
+    assert.match(oldPassword.body, /密码不正确/);
 
     // 会话密钥随凭据变化，旧 Cookie 不能再访问上游。
     const oldSession = await request(port, {
@@ -749,7 +682,7 @@ test("凭据文件更新后热加载：新密码立即生效，旧密码和旧 C
     assert.equal(oldSession.status, 200);
     assert.match(oldSession.body, /<form method="post" action="\/__lan_login"/);
 
-    const fresh = await login(port, "next", "secret");
+    const fresh = await login(port, "nextpass");
     assert.equal(fresh.status, 303);
     const authed = await request(port, { headers: { cookie: cookiePair(fresh) } });
     assert.equal(authed.status, 200);
@@ -759,9 +692,9 @@ test("凭据文件更新后热加载：新密码立即生效，旧密码和旧 C
 
 test("凭据文件暂时不可读或格式不对时继续使用旧凭据", async () => {
   await withProxy(async ({ port, credentials }) => {
-    // 非原子写入可能被读到半截内容；解析失败时不能把所有人挡在门外。
-    fs.writeFileSync(credentials, "broken-without-colon\n", { mode: 0o600 });
-    const res = await login(port, "user", "pass");
+    // 非原子写入可能被读到空内容；解析失败时不能把所有人挡在门外。
+    fs.writeFileSync(credentials, "\n", { mode: 0o600 });
+    const res = await login(port, "pass");
     assert.equal(res.status, 303);
   });
 });
@@ -770,15 +703,15 @@ test("凭据轮换会清空失败计数，不会刚改密就被旧失败锁住",
   await withProxy(async ({ port, credentials }) => {
     // maxFailures=3：先攒两次失败，再改密。
     for (let index = 0; index < 2; index += 1) {
-      const res = await login(port, "user", "wrong");
+      const res = await login(port, "wrong");
       assert.equal(res.status, 401);
     }
-    fs.writeFileSync(credentials, "next:secret\n", { mode: 0o600 });
+    fs.writeFileSync(credentials, "nextpass\n", { mode: 0o600 });
     // 轮换请求本身会触发失败计数清零；新密码仍然可用。
-    const fresh = await login(port, "next", "secret");
+    const fresh = await login(port, "nextpass");
     assert.equal(fresh.status, 303);
     // 再错一次仍是 401 而不是立刻 429，说明旧失败没有叠加到新凭据上。
-    const wrong = await login(port, "next", "wrong");
+    const wrong = await login(port, "wrong");
     assert.equal(wrong.status, 401);
   });
 });

@@ -118,7 +118,6 @@ qubius_apply_defaults() {
 
   # 可选项：留空表示不启用。
   QUBIUS_LAN_HOST=${QUBIUS_LAN_HOST:-}
-  QUBIUS_LAN_USER=${QUBIUS_LAN_USER:-qubius}
   QUBIUS_ARCHIVE_DIR=${QUBIUS_ARCHIVE_DIR:-}
   QUBIUS_ARCHIVE_RETENTION_DAYS=${QUBIUS_ARCHIVE_RETENTION_DAYS:-30}
   QUBIUS_MAX_CONCURRENT=${QUBIUS_MAX_CONCURRENT:-4}
@@ -150,11 +149,11 @@ qubius_apply_defaults() {
     QUBIUS_DATA_PRIMARY QUBIUS_DATA_SECONDARY QUBIUS_PRIMARY_PORT QUBIUS_SECONDARY_PORT \
     QUBIUS_PRIMARY_REF QUBIUS_PUBLIC_HOST QUBIUS_PUBLIC_HOST_SECONDARY \
     QUBIUS_PRIMARY_REPO_URL QUBIUS_SECONDARY_REPO_URL QUBIUS_SECONDARY QUBIUS_REPO_DIR \
-    QUBIUS_LAN_HOST QUBIUS_LAN_USER QUBIUS_ARCHIVE_DIR QUBIUS_ARCHIVE_RETENTION_DAYS QUBIUS_MAX_CONCURRENT \
+    QUBIUS_LAN_HOST QUBIUS_ARCHIVE_DIR QUBIUS_ARCHIVE_RETENTION_DAYS QUBIUS_MAX_CONCURRENT \
     QUBIUS_APPROVAL_TIMEOUT_MINUTES \
     QUBIUS_PROJECTS_FILE QUBIUS_START_PRIMARY QUBIUS_START_SECONDARY QUBIUS_START_LAN QUBIUS_CLONE_PEER \
     QUBIUS_GITEA_URL QUBIUS_GITEA_OWNER QUBIUS_GITEA_TOKEN QUBIUS_NODE_BIN \
-    QUBIUS_GITHUB_REPO QUBIUS_AUTH QUBIUS_AUTH_TOKEN QUBIUS_VAPID_SUBJECT; do
+    QUBIUS_GITHUB_REPO QUBIUS_VAPID_SUBJECT; do
     export "$name"
   done
 }
@@ -612,7 +611,8 @@ qubius_require_cmd() {
 }
 
 # ── 局域网登录凭据 ──────────────────────────────────────────────────────────
-# 默认文件：$QUBIUS_CONFIG_DIR/lan-proxy.credentials，一行 user:password。
+# 默认文件：$QUBIUS_CONFIG_DIR/lan-proxy.credentials，一行密码；
+# 兼容旧格式 user:password（密码取第一个冒号之后的内容）。
 qubius_lan_credentials_file() {
   local configured=${LAN_PROXY_CREDENTIALS:-}
   if [[ -n $configured ]]; then
@@ -626,24 +626,20 @@ qubius_lan_credentials_file() {
   printf '%s/lan-proxy.credentials\n' "$QUBIUS_CONFIG_DIR"
 }
 
-# 缺失时生成一份并打印一次；已存在则不动（部署页会显示当前用户名和“密码已设置”）。
+# 缺失时生成一份并打印一次；已存在则不动（部署页只显示密码文件路径）。
 qubius_ensure_lan_credentials() {
-  local file user pass node
+  local file pass node
   file=$(qubius_lan_credentials_file)
   if [[ -f $file ]]; then
     return 0
   fi
-  user=${QUBIUS_LAN_USER:-qubius}
-  [[ $user =~ ^[^[:space:]:]{1,64}$ ]] \
-    || qubius_die "QUBIUS_LAN_USER 只能包含非空白、非冒号字符（1-64）"
   node=$(qubius_resolve_node)
   pass=$("$node" -e 'process.stdout.write(require("node:crypto").randomBytes(12).toString("base64url"))') \
     || qubius_die "无法生成局域网密码"
   mkdir -p "$(dirname "$file")"
-  (umask 077; printf '%s:%s\n' "$user" "$pass" >"$file")
+  (umask 077; printf 'qubius:%s\n' "$pass" >"$file")
   chmod 600 "$file" 2>/dev/null || true
-  qubius_info "已生成局域网登录凭据（只显示这一次）："
-  qubius_info "  用户名：$user"
+  qubius_info "已生成登录密码（外网/局域网共用，只显示这一次）："
   qubius_info "  密码：$pass"
   qubius_info "  文件：$file"
 }

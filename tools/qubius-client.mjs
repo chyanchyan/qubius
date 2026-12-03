@@ -1,6 +1,5 @@
 // qubius 的共享 HTTP 客户端：CLI 和 stdio MCP server 都用它访问本机 HTTP API。
 // 只用 Node 22 内置 fetch，不引入任何依赖。
-import fs from "node:fs";
 
 export const DEFAULT_BASE_URL = "http://127.0.0.1:8787";
 
@@ -34,45 +33,19 @@ function firstValue(...values) {
 }
 
 /**
- * 解析连接配置：URL 用 --url > QUBIUS_URL > 默认值；
- * 令牌用 --token > QUBIUS_TOKEN > QUBIUS_AUTH_TOKEN > QUBIUS_TOKEN_FILE > 无。
+ * 解析连接配置：URL 用 --url > QUBIUS_URL > 默认值。
+ *
+ * 应用层访问令牌已移除：CLI 默认直连本机 127.0.0.1，不需要认证；
+ * 远程使用请通过 lan-proxy 登录后带同源 Cookie，或走 SSH/VPN 隧道。
  */
 export function resolveConfig(overrides = {}, env = process.env) {
   const rawUrl = firstValue(overrides.url, env.QUBIUS_URL) || DEFAULT_BASE_URL;
   const baseUrl = rawUrl.replace(/\/+$/, "");
-
-  const flagToken = firstValue(overrides.token);
-  const envToken = firstValue(env.QUBIUS_TOKEN);
-  const authToken = firstValue(env.QUBIUS_AUTH_TOKEN);
-  const tokenFile = firstValue(env.QUBIUS_TOKEN_FILE);
-
-  let token = "";
-  let tokenSource;
-  if (flagToken) {
-    token = flagToken;
-    tokenSource = "flag";
-  } else if (envToken) {
-    token = envToken;
-    tokenSource = "QUBIUS_TOKEN";
-  } else if (authToken) {
-    token = authToken;
-    tokenSource = "QUBIUS_AUTH_TOKEN";
-  } else if (tokenFile) {
-    try {
-      token = fs.readFileSync(tokenFile, "utf8").trim();
-    } catch (error) {
-      throw new Error(
-        `无法读取令牌文件 ${tokenFile}：${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-    tokenSource = "QUBIUS_TOKEN_FILE";
-  }
-
-  return { baseUrl, token, tokenSource };
+  return { baseUrl };
 }
 
 /**
- * 创建客户端。options 同时接受 { url, token } 和 { config, env, fetch }，
+ * 创建客户端。options 同时接受 { url } 和 { config, env, fetch }，
  * 测试里可以注入自定义 fetch。
  */
 export function createClient(options = {}) {
@@ -87,7 +60,6 @@ export function createClient(options = {}) {
   async function request(method, path, requestOptions = {}) {
     const url = `${config.baseUrl}${path.startsWith("/") ? path : `/${path}`}`;
     const headers = { accept: "application/json" };
-    if (config.token) headers["x-qubius-token"] = config.token;
 
     const init = { method, headers };
     if (requestOptions.body !== undefined) {

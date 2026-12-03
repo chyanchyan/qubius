@@ -149,7 +149,7 @@ const SECRET_ENV_NAME =
 
 /**
  * 没有下划线分隔的常见凭据名：PGPASSWORD、MYSQL_PWD、..._authToken 等。
- * 故意不含 AUTH 后缀，避免误伤 QUBIUS_AUTH 这类布尔开关。
+ * 故意不含 AUTH 后缀，避免误伤布尔开关类变量。
  */
 const SECRET_ENV_SUFFIX =
   /(?:PASSWORD|PASSWD|PWD|APIKEY|ACCESSKEY|PRIVATEKEY|SECRETKEY|AUTHTOKEN|COOKIE)$/i;

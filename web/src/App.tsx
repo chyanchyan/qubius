@@ -127,11 +127,10 @@ import { isStaleChunkError } from "./chunk-error";
 import { setAttentionCount, setBaseTitle } from "./title";
 import { useDraftPersistence } from "./useDraftPersistence";
 import { useEventStream } from "./useEventStream";
-import { ConnectionBanner, Dialog, ErrorState, InlineLoading, Menu, Notice, PageLoading, SecretInput, useDialogs, type MenuItem } from "./ui";
+import { ConnectionBanner, ErrorState, InlineLoading, Menu, Notice, PageLoading, useDialogs, type MenuItem } from "./ui";
 import { onVisibleViewportChange, useVisibleViewport } from "./viewport";
 import {
   answerSession,
-  API_TOKEN_CHANGED_EVENT,
   clampMaxConcurrent,
   createSession,
   DEFAULT_MAX_CONCURRENT,
@@ -157,7 +156,6 @@ import {
   prependHistoryPage,
   PERMISSIONS,
   PHASE_LABEL,
-  readApiToken,
   recheckArchiveTargets,
   restoreArchivedSession,
   saveMaxConcurrent,
@@ -169,9 +167,7 @@ import {
   startArchiveSweep,
   startRoleRun,
   stopSession,
-  UNAUTHORIZED_EVENT,
   windowSessionSnapshot,
-  writeApiToken,
   type ArchiveStatus,
   type ArchivedSession,
   type DiscussionParticipant,
@@ -543,94 +539,6 @@ function AgentBadge({ running, limit, speed, onSaveLimit }: {
   );
 }
 
-/**
- * 服务端启用访问令牌时，任何请求收到 401 都会广播 qubius:unauthorized。
- * 保存后整页刷新，让 SSE 等已经失败的连接用新令牌重新建立。
- */
-function TokenPrompt({ onClose }: { onClose: () => void }) {
-  const [value, setValue] = useState(() => readApiToken());
-  const [checking, setChecking] = useState(false);
-  const [error, setError] = useState("");
-  /** 自动生成的令牌在数据目录的 auth-token；健康检查只返回路径，不返回令牌。 */
-  const [tokenFile, setTokenFile] = useState("");
-  /* 卸载后不再 setState；登录请求自身有 10 秒超时，不需要额外 abort。 */
-  const mountedRef = useRef(true);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-  useEffect(() => {
-    let cancelled = false;
-    fetch("/api/health")
-      .then((response) => response.json())
-      .then((data: { authTokenFile?: unknown }) => {
-        if (!cancelled && typeof data.authTokenFile === "string") setTokenFile(data.authTokenFile);
-      })
-      .catch(() => {
-        // 健康检查失败不影响手动输入令牌。
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-  async function onSubmit(event: FormEvent) {
-    event.preventDefault();
-    // 按钮在空值时已禁用；这里再挡一次隐式提交（例如回车）。
-    const token = value.trim();
-    if (!token || checking) return;
-    setChecking(true);
-    setError("");
-    try {
-      // 先等登录请求把 HttpOnly Cookie 写好；失败时不要刷新，避免 401 循环。
-      const ok = await writeApiToken(token);
-      if (!mountedRef.current) return;
-      if (ok) {
-        window.location.reload();
-        return;
-      }
-      setError("令牌不正确或服务无法连接，请检查后重试。");
-    } finally {
-      if (mountedRef.current) setChecking(false);
-    }
-  }
-  return (
-    <Dialog
-      open
-      title="需要访问令牌"
-      description="服务端启用了访问令牌（auth / QUBIUS_AUTH_TOKEN），请输入后继续。"
-      showActions={false}
-      initialFocus="input"
-      onConfirm={() => {}}
-      onClose={onClose}
-    >
-      <form onSubmit={onSubmit}>
-        {tokenFile && (
-          <p className="dialog-description mono">令牌文件：{tokenFile}</p>
-        )}
-        <label className="field dialog-field">
-          <span>访问令牌</span>
-          <SecretInput
-            revealLabel="访问令牌"
-            autoComplete="off"
-            value={value}
-            placeholder="粘贴访问令牌"
-            onChange={(event) => setValue(event.target.value)}
-          />
-        </label>
-        {error && <p className="error" role="alert">{error}</p>}
-        <div className="dialog-actions">
-          <button type="button" className="btn" onClick={onClose}>稍后</button>
-          <button type="submit" className="btn-primary" disabled={!value.trim() || checking}>
-            {checking ? "验证中…" : "保存并重试"}
-          </button>
-        </div>
-      </form>
-    </Dialog>
-  );
-}
-
 export function App() {
   useVisibleViewport();
   const [fontPercent, setFontPercent] = useFontPercent();
@@ -644,43 +552,12 @@ export function App() {
   const [path, setPath] = useState(window.location.pathname);
   /* 全局订阅一次，用于并发/输出速度等运行指标。 */
   const attention = useGlobalAttention();
-  /* 令牌不对时任何请求都会广播 401；布尔 state 天然去重，并发请求只弹一个框。 */
-  const [needsToken, setNeedsToken] = useState(false);
   /* 顶栏「待处理」badge 和标签页标题统一用收件箱未读数。收件箱页自己会加载并
-     广播未读数；未认证时停止后台轮询，避免反复触发 401 顶出令牌弹窗。 */
-  const inboxUnread = useInboxAttention(path !== "/inbox" && !needsToken);
+     广播未读数，其它页面后台轮询。 */
+  const inboxUnread = useInboxAttention(path !== "/inbox");
   useEffect(() => {
     setAttentionCount(inboxUnread);
   }, [inboxUnread]);
-  /* 用户主动关掉令牌弹窗后 60 秒内不再被后台轮询的 401 立刻顶出来；路由变化或
-     令牌被写入（例如部署页自动写入一次性令牌）时恢复。 */
-  const tokenDismissedAt = useRef(0);
-  const closeTokenPrompt = useCallback(() => {
-    tokenDismissedAt.current = Date.now();
-    setNeedsToken(false);
-  }, []);
-  useEffect(() => {
-    function onUnauthorized() {
-      if (Date.now() - tokenDismissedAt.current < 60_000) return;
-      setNeedsToken(true);
-    }
-    function onTokenChanged() {
-      /* 令牌刚写入后进入短抑制窗口：万一这个令牌仍触发 401（轮换/重启竞争），
-         不要立刻再弹出覆盖一次性凭据。 */
-      tokenDismissedAt.current = Date.now();
-      setNeedsToken(false);
-    }
-    window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
-    window.addEventListener(API_TOKEN_CHANGED_EVENT, onTokenChanged);
-    return () => {
-      window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
-      window.removeEventListener(API_TOKEN_CHANGED_EVENT, onTokenChanged);
-    };
-  }, []);
-  /* 路由切换后允许新的 401 重新弹出令牌框。 */
-  useEffect(() => {
-    tokenDismissedAt.current = 0;
-  }, [path]);
   /* 并发上限来自设置；顶栏的 agent 上限共用这个值。设置页保存后通过事件即时同步。 */
   const [sessionLimit, setSessionLimit] = useState(DEFAULT_MAX_CONCURRENT);
   useEffect(() => {
@@ -935,7 +812,6 @@ export function App() {
         {/* PostgreSQL 分析状态：未配置也常显，点击进入设置页的分析区块。
             先 pushState 再派发事件：已在设置页时靠事件切标签，未挂载时靠 ?tab。 */}
         <AnalyticsBadge
-          enabled={!needsToken}
           onOpen={() => {
             go("/settings?tab=other");
             window.dispatchEvent(new CustomEvent(SETTINGS_TAB_EVENT, { detail: { tab: "other" } }));
@@ -1046,7 +922,6 @@ export function App() {
           </>
         )}
       </main>
-      {needsToken && <TokenPrompt onClose={closeTokenPrompt} />}
     </div>
   );
 }

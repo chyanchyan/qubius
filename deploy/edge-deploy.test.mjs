@@ -58,7 +58,6 @@ function makeState(overrides = {}) {
     },
     calls: [],
     applyBody: null,
-    token: "",
     viewStatus: overrides.viewStatus,
   };
 }
@@ -71,7 +70,6 @@ function handlerFor(state) {
     };
     if (req.url === "/api/edge" && req.method === "GET") {
       state.calls.push("view");
-      state.token = req.headers["x-qubius-token"] ?? "";
       if (state.viewStatus) return send(state.viewStatus.status, state.viewStatus.body);
       return send(200, state.view);
     }
@@ -131,14 +129,13 @@ test("--help 和缺少参数返回用法", async () => {
   assert.match(missing.stderr, /缺少 --port/);
 });
 
-test("启用时生成计划、确认域名并应用成功，带访问令牌", async () => {
+test("启用时生成计划、确认域名并应用成功", async () => {
   const state = makeState();
   await withServer(state, async (port) => {
-    const result = await run(["--port", String(port), "--yes", "--token", "secret-token"]);
+    const result = await run(["--port", String(port), "--yes"]);
     assert.equal(result.code, 0, result.stderr);
     assert.match(result.stdout, /目标站点：qubius code\.test/);
     assert.match(result.stdout, /公网入口已应用/);
-    assert.equal(state.token, "secret-token");
     assert.deepEqual(state.calls, ["view", "plan", "apply", "status"]);
     assert.deepEqual(state.applyBody, { planHash: "hash-1", confirmDomain: "code.test" });
   });
@@ -180,14 +177,14 @@ test("公网入口未启用时直接失败", async () => {
   });
 });
 
-test("401 时提示访问令牌", async () => {
+test("服务端拒绝访问时透传错误信息", async () => {
   const state = makeState({
-    viewStatus: { status: 401, body: { error: "需要访问令牌" } },
+    viewStatus: { status: 401, body: { error: "需要本机回环访问" } },
   });
   await withServer(state, async (port) => {
     const result = await run(["--port", String(port), "--yes"]);
     assert.equal(result.code, 1);
-    assert.match(result.stderr, /需要访问令牌/);
+    assert.match(result.stderr, /需要本机回环访问/);
   });
 });
 

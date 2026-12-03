@@ -43,7 +43,7 @@ const qubiusSite = (overrides: Partial<EdgeSite> = {}): EdgeSite => ({
   domains: ["qubius.example.com"],
   env: "dev",
   upstream: "http://127.0.0.1:8789",
-  auth: "dev",
+  auth: "none",
   sse: true,
   ...overrides,
 });
@@ -233,7 +233,7 @@ test("upsert 只改受管条目并保留其它站点/deploy", () => {
       domains: ["new-co.example.com"],
       env: "dev",
       upstream: "http://127.0.0.1:9790",
-      auth: "dev",
+      auth: "none",
       sse: true,
     },
   ]);
@@ -257,7 +257,7 @@ test("upsert 幂等：候选与原文相同则跳过写盘", () => {
     domains: ["qubius.example.com"],
     env: "dev",
     upstream: "http://127.0.0.1:8789",
-    auth: "dev",
+    auth: "none",
     sse: true,
   };
   const result = upsertManagedSites(file, [site]);

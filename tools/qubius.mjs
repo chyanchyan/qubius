@@ -13,7 +13,6 @@ import {
 const BOOLEAN_FLAGS = new Set(["json", "wait", "interject", "help"]);
 const VALUE_FLAGS = new Set([
   "url",
-  "token",
   "project",
   "prompt",
   "provider",
@@ -40,7 +39,6 @@ const USAGE = `用法：qubius <命令> [参数]
 全局参数：
   --json             只输出 JSON
   --url <地址>       服务地址（默认 http://127.0.0.1:8787，或 QUBIUS_URL）
-  --token <令牌>     访问令牌（或 QUBIUS_TOKEN / QUBIUS_AUTH_TOKEN / QUBIUS_TOKEN_FILE）
 
 参数值写 \`-\` 时从 stdin 读取正文。`;
 

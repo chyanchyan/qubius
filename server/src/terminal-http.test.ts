@@ -79,7 +79,6 @@ interface Harness {
 }
 
 async function startHarness(options: {
-  authToken?: string;
   maxSessions?: number;
   highWaterBytes?: number;
 } = {}): Promise<Harness> {
@@ -141,7 +140,6 @@ async function startHarness(options: {
     permissions: { current: {} },
     repoRoot: base,
     terminal,
-    ...(options.authToken ? { authToken: options.authToken } : {}),
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as AddressInfo;
@@ -356,19 +354,12 @@ async function emitUntilPaused(pty: FakePty): Promise<void> {
   assert.equal(pty.pauses, 1);
 }
 
-test("启用令牌后创建和订阅都必须带令牌", async (t) => {
-  const harness = await startHarness({ authToken: "terminal-token-123456" });
+test("登录由入口代理负责，本机直连命令行不需要令牌", async (t) => {
+  const harness = await startHarness();
   t.after(() => harness.close());
 
-  const denied = await request(harness.port, "POST", "/api/terminal", { body: { cols: 80, rows: 24 } });
-  assert.equal(denied.status, 401);
-
-  const id = await createTerminal(harness.port, "terminal-token-123456");
-  await assert.rejects(
-    openStream(harness.port, id),
-    (error: { status?: number }) => error.status === 401,
-  );
-  const stream = await openStream(harness.port, id, "terminal-token-123456");
+  const id = await createTerminal(harness.port);
+  const stream = await openStream(harness.port, id);
   t.after(() => stream.close());
   const pty = harness.ptys[0];
   assert.ok(pty);
@@ -677,36 +668,3 @@ test("终端 input/resize/delete 的 204 响应也带安全头", async (t) => {
   assert.equal(remove.headers.get("x-content-type-options"), "nosniff");
 });
 
-test("重置令牌会关闭现有终端会话", async (t) => {
-  const token = "terminal-reset-token-123456";
-  const harness = await startHarness({ authToken: token });
-  t.after(() => harness.close());
-  const id = await createTerminal(harness.port, token);
-
-  const savedConfigDir = process.env.QUBIUS_CONFIG_DIR;
-  const savedEnvFile = process.env.QUBIUS_ENV;
-  // 重置会写 env；指到临时目录，避免碰真实配置。
-  process.env.QUBIUS_CONFIG_DIR = harness.configDir;
-  delete process.env.QUBIUS_ENV;
-  try {
-    const reset = await request(harness.port, "POST", "/api/deploy/auth-token/reset", {
-      token,
-      body: {},
-    });
-    assert.equal(reset.status, 200);
-    const newToken = String(reset.json.token);
-    assert.notEqual(newToken, token);
-
-    // 旧的 PTY 已被结束：用新令牌也找不到这条终端。
-    await assert.rejects(
-      openStream(harness.port, id, newToken),
-      (error: { status?: number }) => error.status === 404,
-    );
-    assert.ok((harness.ptys[0]?.kills ?? 0) > 0, "PTY 应该被 kill");
-  } finally {
-    if (savedConfigDir === undefined) delete process.env.QUBIUS_CONFIG_DIR;
-    else process.env.QUBIUS_CONFIG_DIR = savedConfigDir;
-    if (savedEnvFile === undefined) delete process.env.QUBIUS_ENV;
-    else process.env.QUBIUS_ENV = savedEnvFile;
-  }
-});

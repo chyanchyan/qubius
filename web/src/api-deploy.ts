@@ -33,11 +33,6 @@ export interface DeployForm {
   primaryRepoUrl: string;
   secondaryRepoUrl: string;
   primaryRef: string;
-  /** off 关闭、auto 自动生成、custom 自定义。 */
-  authMode: "off" | "auto" | "custom";
-  /** custom 模式的新令牌；已保存时 GET 返回空串，authTokenSet 为 true。 */
-  authToken: string;
-  authTokenSet?: boolean;
   terminal: boolean;
   maxConcurrent: number;
   approvalTimeoutMinutes: number;
@@ -49,11 +44,12 @@ export interface DeployForm {
     requestBodyBytes: number;
     historyPage: number;
   };
-  /** 局域网登录入口（登录表单 + 长期 Cookie，保留 Basic）。 */
+  /** 局域网登录入口（lan-proxy 表单登录 + 长期 Cookie）。 */
   lanEnabled: boolean;
-  lanAuthUser: string;
   /** 留空表示沿用已保存的密码；首次启用时自动生成。 */
   lanAuthPassword: string;
+  /** 仅提交时用于校验两次输入一致；GET 不返回。 */
+  lanAuthPasswordConfirm?: string;
   /** 服务端是否已有密码（GET 用）。 */
   lanAuthPasswordSet?: boolean;
   archiveDir: string;
@@ -97,12 +93,9 @@ export interface DeployJob {
 export interface DeployCurrentConfig {
   dataDir: string;
   allowedHosts: string[];
-  authEnabled: boolean;
-  authTokenSource?: "config" | "env" | "file";
-  authTokenFile?: string;
   terminal: boolean;
   /** 局域网入口当前状态；不含密码。 */
-  lan?: { enabled: boolean; user: string; passwordSet: boolean; file: string };
+  lan?: { enabled: boolean; passwordSet: boolean; file: string };
   archive?: { dir: string; retentionDays: number; instance: string };
   role: "primary" | "secondary";
 }
@@ -234,17 +227,12 @@ export function saveGithubRepo(
 
 /** 局域网入口一次性信息：只在部署响应里出现，后续 GET 不含密码。 */
 export interface DeployLanInfo {
-  user: string;
   password: string;
   urls: string[];
 }
 
 export interface DeployOneTimeInfo {
   lan?: DeployLanInfo;
-  /** 部署后生效的 API 访问令牌；未启用 auth 或远程隐藏时省略。 */
-  authToken?: string;
-  /** 远程部署启用或变更了访问令牌，但不通过远程响应返回明文。 */
-  tokenHidden?: boolean;
 }
 
 /** 提交部署表单；成功时服务端返回 202、后台任务 id，以及一次性凭据。 */
@@ -280,51 +268,25 @@ export function updateDeploy(
   );
 }
 
-/** 读取当前启用的 API 访问令牌；未启用时 404。远程访问只返回来源/文件路径。 */
-export function getConfigToken(signal?: AbortSignal): Promise<{
-  token?: string;
-  tokenHidden?: boolean;
-  source: "config" | "env" | "file";
-  file?: string;
-}> {
-  return request("/api/config/token", undefined, signal);
+export interface SetLanPasswordResult {
+  ok: true;
+  lan: {
+    urls: string[];
+    note: string;
+  };
 }
 
-export interface ResetLanResult {
-  user: string;
-  password: string;
-  urls: string[];
-  /** scheduled：响应发出后会自动重启局域网入口；none：当前未运行。 */
-  restart: "scheduled" | "none";
-  restartMethod: "systemd" | "process" | "none";
-  restartNote: string;
-}
-
-/** 立即生成新局域网密码并写盘；返回一次性密码和重启状态。 */
-export function resetLanPassword(
-  user?: string,
+/** 设置局域网登录密码：两次必须一致，成功后 lan-proxy 使用新密码。 */
+export function setLanPassword(
+  password: string,
+  confirm: string,
   signal?: AbortSignal,
-): Promise<{ ok: true; lan: ResetLanResult }> {
+): Promise<SetLanPasswordResult> {
   return request(
-    "/api/deploy/lan-credentials/reset",
-    { method: "POST", body: JSON.stringify(user ? { user } : {}) },
+    "/api/deploy/lan-credentials",
+    { method: "POST", body: JSON.stringify({ password, confirm }) },
     signal,
   );
-}
-
-export interface ResetAuthTokenResult {
-  /** 远程访问时不返回明文；此时用 tokenHidden 标记。 */
-  token?: string;
-  tokenHidden?: boolean;
-  source: "config" | "env" | "file";
-  file?: string;
-  restartNeeded: false;
-  note: string;
-}
-
-/** 立即生成新 API 令牌并切换到运行中的服务端；旧令牌短暂宽限。 */
-export function resetAuthToken(signal?: AbortSignal): Promise<{ ok: true } & ResetAuthTokenResult> {
-  return request("/api/deploy/auth-token/reset", { method: "POST", body: "{}" }, signal);
 }
 
 /** 409「数据目录变化且旧目录有会话」：前端弹二次确认后带 confirm 重试。 */

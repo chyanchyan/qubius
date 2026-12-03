@@ -62,39 +62,20 @@ function fakeClient(overrides = {}) {
   };
 }
 
-test("resolveConfig：URL 和令牌的优先级", () => {
+test("resolveConfig：URL 的优先级，遗留令牌环境变量不再生效", () => {
   const fromFlag = resolveConfig(
-    { url: "http://flag:1/", token: "flag-token" },
+    { url: "http://flag:1/" },
     { QUBIUS_URL: "http://env:2", QUBIUS_TOKEN: "env-token" },
   );
   assert.equal(fromFlag.baseUrl, "http://flag:1");
-  assert.equal(fromFlag.token, "flag-token");
+  assert.equal("token" in fromFlag, false);
 
   const fromEnv = resolveConfig({}, { QUBIUS_URL: "http://env:2/", QUBIUS_TOKEN: "env-token" });
   assert.equal(fromEnv.baseUrl, "http://env:2");
-  assert.equal(fromEnv.token, "env-token");
-
-  const auth = resolveConfig({}, { QUBIUS_AUTH_TOKEN: "auth-token" });
-  assert.equal(auth.token, "auth-token");
-
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qubius-token-"));
-  const tokenFile = path.join(dir, "auth-token");
-  fs.writeFileSync(tokenFile, "  file-token\n");
-  try {
-    const fromFile = resolveConfig({}, { QUBIUS_TOKEN_FILE: tokenFile });
-    assert.equal(fromFile.token, "file-token");
-    assert.equal(fromFile.tokenSource, "QUBIUS_TOKEN_FILE");
-
-    // 环境变量令牌优先于令牌文件。
-    const mixed = resolveConfig({}, { QUBIUS_TOKEN: "env-token", QUBIUS_TOKEN_FILE: tokenFile });
-    assert.equal(mixed.token, "env-token");
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+  assert.equal("token" in fromEnv, false);
 
   const none = resolveConfig({}, {});
   assert.equal(none.baseUrl, DEFAULT_BASE_URL);
-  assert.equal(none.token, "");
 });
 
 test("parseArgs：布尔开关、--flag=value 和 '-' 值", () => {
@@ -316,7 +297,7 @@ test("runCli 把 API 错误写到 stderr 并返回 1", async () => {
   assert.match(err.text(), /HTTP 404/);
 });
 
-test("createClient 携带令牌、映射错误并支持超时", async () => {
+test("createClient 映射错误并支持超时", async () => {
   const server = http.createServer((req, res) => {
     res.on("error", () => {});
     let body = "";
@@ -325,7 +306,6 @@ test("createClient 携带令牌、映射错误并支持超时", async () => {
     });
     req.on("end", () => {
       if (req.url === "/api/projects") {
-        assert.equal(req.headers["x-qubius-token"], "test-token");
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ projects: [{ id: "p1" }] }));
         return;
@@ -345,7 +325,7 @@ test("createClient 携带令牌、映射错误并支持超时", async () => {
 
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
-  const client = createClient({ url: `http://127.0.0.1:${port}`, token: "test-token" });
+  const client = createClient({ url: `http://127.0.0.1:${port}` });
 
   try {
     assert.deepEqual(await client.listProjects(), [{ id: "p1" }]);

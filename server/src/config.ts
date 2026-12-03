@@ -129,16 +129,6 @@ export interface AppConfig {
   archive?: ArchiveConfig;
   /** 校验请求的 Host 头；未配置时使用 DEFAULT_ALLOWED_HOSTS（只允许回环主机）。 */
   allowedHosts?: string[];
-  /** 启用 API 访问令牌；未配置时行为不变。 */
-  auth?: boolean;
-  /** 显式 API 访问令牌（至少 16 个字符）；不写且 auth=true 时自动生成到 dataDir/auth-token。 */
-  authToken?: string;
-  /**
-   * 令牌的真实来源：config.yaml 写了 authToken 时为 config，只有环境变量时是 env，
-   * 都没有（由 auth=true 自动生成到 auth-token 文件）时是 default。
-   * 不能只看 authToken 是否有值，否则 env 令牌会被误当成配置文件令牌。
-   */
-  authTokenSource?: "config" | "env" | "default";
   /** 浏览器命令行页；只有显式 false 才关闭（未写时开启）。 */
   terminal?: boolean;
   /** 会话/请求上限；未配置时使用 DEFAULT_LIMITS（旧测试夹具可以省略）。 */
@@ -193,15 +183,6 @@ export function loadConfig(file: string, env: NodeJS.ProcessEnv = process.env): 
   const secondary = normalizeSecondary(record.secondary, role, configDir);
   const archive = normalizeArchive(record.archive, configDir, role);
   const allowedHosts = normalizeAllowedHosts(record.allowedHosts, env);
-  const auth = normalizeAuth(record.auth, env);
-  const authToken = normalizeAuthToken(record.authToken, env);
-  // 配置文件里显式写了 authToken 时才以 config 为准；否则看环境变量。
-  // 默认值（自动生成到 auth-token 文件）由 index.ts 解析后归为 file。
-  const authTokenSource: "config" | "env" | "default" = record.authToken !== undefined
-    ? "config"
-    : bootstrapEnv(env, "QUBIUS_AUTH_TOKEN")?.trim()
-      ? "env"
-      : "default";
   const terminal = normalizeTerminal(record.terminal, env);
   const limits = normalizeLimits(record.limits, env);
   return {
@@ -220,9 +201,6 @@ export function loadConfig(file: string, env: NodeJS.ProcessEnv = process.env): 
     secondary,
     archive,
     allowedHosts,
-    auth,
-    authToken,
-    authTokenSource,
     terminal,
     limits,
   };
@@ -239,30 +217,6 @@ function normalizeTerminal(value: unknown, env: NodeJS.ProcessEnv): boolean {
   if (fromEnv === "0") return false;
   if (fromEnv === "1") return true;
   throw new Error("QUBIUS_TERMINAL 只能是 0 或 1");
-}
-
-function normalizeAuth(value: unknown, env: NodeJS.ProcessEnv): boolean | undefined {
-  if (value !== undefined) {
-    if (typeof value !== "boolean") throw new Error("auth 必须是 true 或 false");
-    return value;
-  }
-  // 与 envFlag 等价：QUBIUS_AUTH=1（或旧变量 REMOTE_CODER_AUTH=1）时启用；
-  // 显式 QUBIUS_AUTH=0 表示关闭（部署向导「关闭访问令牌」会写这个值）。
-  const fromEnv = bootstrapEnv(env, "QUBIUS_AUTH");
-  if (fromEnv === "1") return true;
-  if (fromEnv === "0") return false;
-  return undefined;
-}
-
-function normalizeAuthToken(value: unknown, env: NodeJS.ProcessEnv): string | undefined {
-  if (value !== undefined) {
-    if (typeof value !== "string" || !value.trim()) {
-      throw new Error("authToken 必须是非空字符串");
-    }
-    return value.trim();
-  }
-  const fromEnv = bootstrapEnv(env, "QUBIUS_AUTH_TOKEN");
-  return fromEnv?.trim() || undefined;
 }
 
 function normalizeLimits(value: unknown, env: NodeJS.ProcessEnv): LimitsConfig {
@@ -558,9 +512,6 @@ export function bootstrapConfig(
     secondary,
     archive: undefined,
     allowedHosts: normalizeAllowedHosts(undefined, env),
-    auth: bootstrapEnv(env, "QUBIUS_AUTH") === "1" ? true : undefined,
-    authToken: bootstrapEnv(env, "QUBIUS_AUTH_TOKEN")?.trim() || undefined,
-    authTokenSource: bootstrapEnv(env, "QUBIUS_AUTH_TOKEN")?.trim() ? "env" : "default",
     terminal: normalizeTerminal(undefined, env),
     limits: normalizeLimits(undefined, env),
   };

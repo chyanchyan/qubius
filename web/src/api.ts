@@ -983,100 +983,54 @@ export const SUBAGENT_LABEL: Record<Subagent["status"], string> = {
   stopped: "已停止",
 };
 
-/** 本地保存的 API 访问令牌（服务端启用 auth 时才需要）。 */
-export const API_TOKEN_KEY = "qubius.apiToken";
-/** 同令牌的 cookie 名；服务端用 HttpOnly 写入，前端读不到也不该读。 */
-export const API_TOKEN_COOKIE = "qubius_token";
-/** 任一请求收到 401 时在 window 上广播，App 据此弹出令牌输入框。 */
+/** 任一请求收到 401 时在 window 上广播，供非路由代码做统一提示。 */
 export const UNAUTHORIZED_EVENT = "qubius:unauthorized";
-/** 浏览器端保存了新令牌：已打开的令牌输入框据此关闭，避免和新令牌提示互相遮挡。 */
-export const API_TOKEN_CHANGED_EVENT = "qubius:api-token-changed";
 
-/*
- * 令牌只保存在模块内存里：页面刷新后靠服务端写入的 HttpOnly Cookie 认证，
- * EventSource 也会自动带 Cookie。这样 localStorage 里不再有可被 XSS 读走的令牌。
- */
-let memoryApiToken = "";
+/** lan-proxy 提供的表单登录页；API 返回 401 时跳到这里重新登录。 */
+export const LAN_LOGIN_PATH = "/__lan_login";
+/** 同一目标在短时间内只跳一次，避免并发 401 反复导航形成循环。 */
+const LAN_LOGIN_REDIRECT_COOLDOWN_MS = 15_000;
+let lastLanLoginRedirect = { target: "", at: 0 };
 
-/** 读取访问令牌：只读本页内存；刷新后为空，由 Cookie 承担认证。 */
-export function readApiToken(): string {
-  return memoryApiToken;
+/** 用当前页面路径和查询串生成登录跳转地址，登录成功后回到原位置。 */
+export function lanLoginRedirectUrl(location: { pathname?: string; search?: string }): string {
+  const next = `${location.pathname ?? ""}${location.search ?? ""}` || "/";
+  return `${LAN_LOGIN_PATH}?${new URLSearchParams({ next }).toString()}`;
 }
 
-/** 登录/登出请求的超时；避免离线或坏网络时 TokenPrompt 一直转圈。 */
-const AUTH_COOKIE_TIMEOUT_MS = 10_000;
-
-/**
- * 写入令牌失败的两种性质：
- * - rejected：服务端明确拒绝令牌（4xx，排除超时/限速），重试同一个令牌不会成功；
- * - unreachable：网络错误、超时、429 或 5xx，令牌本身可能仍然有效。
- * 旧令牌迁移据此决定是否删除 localStorage 里的残留。
- */
-export type AuthCookieFailure = "rejected" | "unreachable";
-
-/**
- * 保存或清除访问令牌：只更新内存，并异步让服务端写入/清除 HttpOnly Cookie。
- * 空字符串表示登出（POST /api/auth/logout）。
- * 返回是否成功（HTTP 2xx）；网络失败/超时返回 false，不抛出。
- * 失败时会清空内存令牌：否则错误的 X-Qubius-Token 头会遮住仍然有效的 Cookie。
- * 同步调用方可以忽略返回值，需要刷新页面时则应 await。
- * onFailure 可选地给出失败性质，供迁移逻辑区分「令牌失效」和「暂时连不上」。
- */
-export async function writeApiToken(
-  token: string,
-  onFailure?: (kind: AuthCookieFailure) => void,
-): Promise<boolean> {
-  const value = token.trim();
-  memoryApiToken = value;
-  if (typeof fetch !== "function") {
-    memoryApiToken = "";
-    onFailure?.("unreachable");
+/** 401 后是否还要跳转：已在登录页、同一页面刚跳过、或没有 window 时返回 false。 */
+export function shouldRedirectToLanLogin(location: { pathname?: string; search?: string } | undefined): boolean {
+  if (!location || typeof location.pathname !== "string") return false;
+  if (location.pathname === LAN_LOGIN_PATH) return false;
+  const target = lanLoginRedirectUrl(location);
+  const now = Date.now();
+  if (target === lastLanLoginRedirect.target && now - lastLanLoginRedirect.at < LAN_LOGIN_REDIRECT_COOLDOWN_MS) {
     return false;
   }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), AUTH_COOKIE_TIMEOUT_MS);
+  lastLanLoginRedirect = { target, at: now };
+  return true;
+}
+
+/**
+ * API 返回 401 时跳到 lan-proxy 登录页。服务端应用层已经没有访问令牌，
+ * 需要重新走局域网登录；同一页面短时间内的重复 401 只跳一次。
+ */
+export function redirectToLanLogin(): void {
+  if (typeof window === "undefined") return;
+  const location = window.location;
+  if (!shouldRedirectToLanLogin(location)) return;
+  const target = lanLoginRedirectUrl(location);
   try {
-    const response = await fetch(value ? "/api/auth/login" : "/api/auth/logout", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(value ? { token: value } : {}),
-      // 同源请求默认会带上/接收 Cookie；显式写出来避免被调用方 init 覆盖。
-      credentials: "same-origin",
-      signal: controller.signal,
-    });
-    if (!response.ok) {
-      memoryApiToken = "";
-      // 4xx 表示令牌被明确拒绝；408/429 与 5xx 只是暂时失败，不能据此删掉
-      // 本地残留（Cookie 还没种上，删了就再也找不回来）。
-      const rejected = response.status >= 400
-        && response.status < 500
-        && response.status !== 408
-        && response.status !== 429;
-      onFailure?.(rejected ? "rejected" : "unreachable");
-      return false;
-    }
-    if (value && typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
-      /* 新令牌已经可用：让仍开着的「需要访问令牌」弹窗自行关闭，避免遮住
-         部署完成页的一次性凭据或让用户重复输入。 */
-      window.dispatchEvent(new Event(API_TOKEN_CHANGED_EVENT));
-    }
-    return true;
+    if (typeof location.assign === "function") location.assign(target);
+    else location.href = target;
   } catch {
-    // 超时、断网或请求被中止：令牌可能仍然有效，交给调用方决定是否提示/保留。
-    memoryApiToken = "";
-    onFailure?.("unreachable");
-    return false;
-  } finally {
-    clearTimeout(timer);
+    // jsdom 等环境未实现导航时会抛错；请求仍按原逻辑失败，交给调用方处理。
   }
 }
 
-/**
- * 兼容旧导出：Cookie 改由服务端在登录时写入，这里不再需要前端种 Cookie。
- * 保留空实现，避免旧代码引用时报错。
- */
-export function ensureApiTokenCookie(): void {
-  // no-op
+/** 重置跳转防抖状态；测试里连续验证 401 跳转时使用。 */
+export function resetLanLoginRedirectGuard(): void {
+  lastLanLoginRedirect = { target: "", at: 0 };
 }
 
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -1217,12 +1171,13 @@ export async function request<T>(
   try {
     const headers = new Headers(init?.headers);
     if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
-    const token = readApiToken();
-    if (token) headers.set("X-Qubius-Token", token);
     const response = await fetch(url, { ...init, headers, signal: timed.signal });
-    // 服务端启用令牌而本地没有/填错时广播一次；App 只保留一个输入框。
-    if (response.status === 401 && typeof window !== "undefined") {
-      window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+    // 局域网登录失效：跳到 lan-proxy 登录页重新登录（同一页面短时间内只跳一次）。
+    if (response.status === 401) {
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+      }
+      redirectToLanLogin();
     }
     const text = await response.text();
     let data = {} as T & { error?: string };

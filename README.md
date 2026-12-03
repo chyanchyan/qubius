@@ -49,7 +49,7 @@ Claude Agent SDK ──► 每个对话一个 git worktree（或独立目录）
 - **它不是沙箱。** 默认的项目权限 `acceptEdits` 会自动放行工作区内的编辑和大多数 Bash 命令。是否放行靠的是命令文本的启发式判断：`npm run ...`、`make ...`、`sh script.sh`、`curl -d @.env ...` 这类命令会直接执行，agent 也可以先改 `package.json` 或 `Makefile` 再执行。只要仓库内容、网页或依赖里藏着提示词注入，就可能在当前用户权限下执行任意代码或外传数据。启发式判断有边界：`find -exec sh -c`、`awk 'BEGIN{system()}'`、`tsx`/`npx`、`make -f`/`make -C`、`git -C <other> commit` 等更复杂的写法仍可能被放行；husky、git-lfs 等 hook 也可能让 commit/push 每次都触发确认。
 - **处理不可信内容时：** 把项目权限改成 `default`（每条命令都要确认），并用专用的系统用户或容器运行 qubius。不要在这个用户下放 SSH key、云凭据或浏览器 cookie。
 - **不要把端口直接暴露到公网。** qubius 只监听回环地址，Host 白名单默认也只允许本机访问。远程访问请通过 SSH 隧道，或者带 HTTPS 和认证的反向代理（见 [远程访问](#远程访问)）。
-- **多用户机器或通过代理访问时，开启访问令牌**（`QUBIUS_AUTH=1`，见下文）。它能挡住其他本地用户和配置失误导致的暴露。
+- **外网和局域网入口统一用一份登录密码**（见下文「登录入口」）。登录由 `deploy/lan-proxy.mjs` 的表单校验，没有 Basic 认证或 API 访问令牌等第二套方式。
 - **用不到浏览器命令行就关掉它**（`terminal: false` 或 `QUBIUS_TERMINAL=0`）。
 - **API key 不要写进仓库文件。** 在页面「设置」里填写，它会保存在 `dataDir/secrets.json`（权限 `0600`）。设置读取接口只对已认证请求返回密钥；页面默认只显示前 4 位和后 4 位，输入框右侧的眼睛按钮始终可用，点击可查看完整明文。
 - **worktree 准备内容来自仓库和你自己的配置。** `.worktreeinclude` 由仓库控制，可能把主检出里被 gitignore 的 `.env` 等文件复制进 agent 的工作区；`worktree.setup` 会在新 worktree 里执行命令。只对可信仓库使用这些配置。
@@ -169,9 +169,9 @@ Windows 上没有 bash/systemd 时，`/deploy` 页面由 `deploy/deploy-job.mjs`
 
 Windows 和 Linux/macOS 的默认目录一致：配置、env、数据和日志都在当前 checkout 的 `.qubius/` 里（`config.yaml`、`env`、`data/`），整个目录已 gitignore；可以用 env 里的 `QUBIUS_CONFIG_DIR`、`QUBIUS_DATA_PRIMARY` 等覆盖。页面部署成功后服务在前台终端窗口里运行；窗口关掉后要重新启动，直接 `npm start` 即可，它会自动读取 `.qubius/` 里生成的配置和 env；副实例要加 `QUBIUS_SECONDARY=1`。
 
-需要局域网入口时，在部署页勾选「启用局域网入口」，填用户名、密码留空即可自动生成；部署成功后会一次性显示访问地址、用户名、登录密码和 API 访问令牌（关闭后不再显示）。凭据写在配置目录的 `lan-proxy.credentials`（`user:password`，`0600`），部署任务会顺带启动 `deploy/lan-proxy.mjs`。浏览器首次访问会看到登录表单，登录成功后默认 30 天内免密，可用 `LAN_PROXY_SESSION_DAYS` 调整；修改局域网密码后旧登录会立即失效。命令行仍然可以直接用 `curl -u user:pass` 走 Basic 认证。命令行部署用 `make deploy-lan`：缺少凭据时自动生成并在终端打印一次。
+需要外网/局域网登录入口时，在部署页勾选「启用登录入口」；密码留空会在部署时自动生成，部署成功后一次性显示登录密码（关闭后不再显示）。凭据写在配置目录的 `lan-proxy.credentials`（内部固定用户名为 `qubius`，登录页只要求密码，`0600`），部署任务会顺带启动 `deploy/lan-proxy.mjs`。外网和局域网访问的是同一个登录页、同一份密码；登录成功后默认 30 天内免密，可用 `LAN_PROXY_SESSION_DAYS` 调整；修改密码后旧登录会立即失效，不需要重启代理。命令行部署用 `make deploy-lan`：缺少凭据时自动生成并在终端打印一次。
 
-部署页每个字段旁都有问号提示，悬停或聚焦可查看详细说明。局域网密码和访问令牌都支持在页面上重置：密码立即写盘，运行中的局域网入口会在响应后自动重启；令牌立即生效，旧令牌保留 60 秒宽限，不需要重启服务。重置结果会一次性弹出并显示重启/生效说明，提供复制图标。
+部署页每个字段旁都有问号提示，悬停或聚焦可查看详细说明。登录密码可以在部署页修改，需要输入两次且一致；保存后主副实例下一次请求就使用新密码，旧登录全部失效。
 
 Windows 上也可以用上面的 make 目标（`make start/stop/restart/status/deploy/deploy-lan`）：Makefile 只调用 Node，`start/stop` 由 `deploy/cli.mjs` 通过 pidfile 管理进程，部署走 `deploy/deploy-job.mjs`。`start` / `restart` / `deploy` / `deploy-lan` 默认在当前终端前台运行服务，关闭窗口或 Ctrl+C 即停止；要后台运行设置 `QUBIUS_BACKGROUND=1`。`npm start` 仍然可用。
 
@@ -179,7 +179,7 @@ Windows 部署**不做**这些事：安装 systemd/logrotate/crontab、公网入
 
 ## 配置
 
-配置只有两个入口：首次运行的 `npm run quickstart`（选择 npm 源、配置目录、数据目录和端口），以及启动后的 `/deploy` 部署向导（访问域名、访问令牌、归档、终端、并发/超时等全部参数）。两者默认都写入当前 checkout 的 `.qubius/`，这个目录已 gitignore；不需要手工同时维护 `config.yaml` 和 env 两份。
+配置只有两个入口：首次运行的 `npm run quickstart`（选择 npm 源、配置目录、数据目录和端口），以及启动后的 `/deploy` 部署向导（访问域名、登录密码、归档、终端、并发/超时等全部参数）。两者默认都写入当前 checkout 的 `.qubius/`，这个目录已 gitignore；不需要手工同时维护 `config.yaml` 和 env 两份。
 
 `config.yaml` 的常用字段如下，完整说明见 [参考手册](docs/reference.md#配置)：
 
@@ -201,19 +201,14 @@ projects:
 - **`projects`** 是白名单，页面不能提交白名单以外的路径。运行中也可以在主页的「管理项目」里添加或删除跟踪的 git 仓库，或者填仓库名称和母目录直接新建一个 git 仓库，都不需要重启。另外始终有一个内置的「普通对话」项目，目录在 `<dataDir>/chat`。
 - **`permission`** 决定 agent 的操作要不要确认：`default` 表示改动和命令都要确认；`acceptEdits`（默认值）表示工作区内自动放行；`plan` 只做规划；`auto` 由模型判断，拿不准时再确认；`bypassPermissions` 全部放行，不建议使用。页面上也可以修改。
 - **`allowedHosts`** 不配置时只允许 `127.0.0.1`、`localhost` 和 `[::1]`，用来防御 DNS rebinding 攻击。通过反向代理或局域网访问时，要把实际的主机名加进来；部署页的「公网域名」由模板写进 `config.yaml`，「额外允许的访问域名」写进 env 的 `QUBIUS_ALLOWED_HOSTS`，启动时合并，重新部署不会丢。部署页「当前环境」里能看到实际生效的完整列表。
-- **`limits`**、访问令牌、归档、终端开关、并发上限和确认超时都出现在部署页的完整表单里，由向导写入 env；其中并发上限、确认超时、会话/请求上限（「高级限制」折叠区）和归档保留天数只作为首次启动默认值，之后在页面「设置」里修改，保存后立即生效、不需要重新部署。
+- **`limits`**、归档、终端开关、并发上限和确认超时都出现在部署页的完整表单里，由向导写入 env；其中并发上限、确认超时、会话/请求上限（「高级限制」折叠区）和归档保留天数只作为首次启动默认值，之后在页面「设置」里修改，保存后立即生效、不需要重新部署。
 - 非 git 目录可以设置 `isolated: true`，这样每个对话会在 `<path>/<对话 id>` 子目录里运行。
 
-### 访问令牌
+### 登录入口
 
-在部署向导里把「访问令牌」设为「自动生成」（或 env 里 `QUBIUS_AUTH=1`）后，首次启动会生成令牌，保存在 `dataDir/auth-token`，默认就是 `.qubius/data/auth-token`：
+外网域名和局域网地址都经过 `deploy/lan-proxy.mjs`：未登录时显示同一个密码登录页，登录成功后写入 HttpOnly Cookie。密码只有一份，保存在配置目录的 `lan-proxy.credentials`，可以在部署页修改（需要输入两次确认）。服务端实例只监听 `127.0.0.1`，不再有 API 访问令牌、Bearer 或 Basic 认证。
 
-```bash
-cat .qubius/data/auth-token
-curl -H "X-Qubius-Token: $(cat .qubius/data/auth-token)" http://127.0.0.1:8787/api/settings
-```
-
-浏览器第一次收到 401 时会弹出输入框，并直接显示令牌文件路径；登录后到 `/deploy` 的「当前环境」点「显示当前访问令牌」即可复制。你也可以用 `QUBIUS_AUTH_TOKEN` 直接指定一个令牌（至少 16 个字符）。`/api/health` 不需要令牌。
+本机命令行直连回环地址，不需要登录；远程使用命令行请通过 SSH 隧道，或在浏览器登录后复用同源 Cookie。
 
 ### 模型接口
 
@@ -236,13 +231,10 @@ qubius 自己不提供 HTTPS 和登录，远程访问时由下面任一方式提
 ssh -N -L 8787:127.0.0.1:8787 me@devbox
 ```
 
-**反向代理。** 以 Caddy 为例，它会自动申请 HTTPS 证书，再用 Basic 认证保护整个站点：
+**反向代理。** 以 Caddy 为例，它只负责 HTTPS 和转发；登录由后端的 lan-proxy 统一处理，反向代理不要再套 Basic 认证：
 
 ```caddyfile
 code.example.com {
-	basic_auth {
-		me <caddy hash-password 生成的哈希>
-	}
 	reverse_proxy 127.0.0.1:8787 {
 		flush_interval -1
 	}
@@ -253,7 +245,7 @@ code.example.com {
 
 - 在部署页把「公网域名」填成 `code.example.com`（或写进 env 的 `QUBIUS_PUBLIC_HOST`），否则 `/api` 请求会返回 403。
 - 关闭响应缓冲（上面的 `flush_interval -1`），否则页面的实时状态流会卡住。
-- 建议同时开启访问令牌。
+- 反向代理应指向 lan-proxy 监听的地址/端口，由它提供登录页；不要绕过它直接连服务端。
 
 手机推送和语音输入都要求页面通过 HTTPS 打开。
 
@@ -272,7 +264,7 @@ code.example.com {
 - **Diff 评论**：展开「Diff」面板后，在改动行上点评论按钮留意见；可以标记解决或删除。点「发送给 agent」会把所有未解决评论拼成一条带文件和行号的 prompt。
 - **PR / MR**：在 Git 面板创建 PR/MR 会先推送当前分支（普通 push，不 force），再调用本机 `gh` / `glab`。开启「监视」后页面可见时每 30 秒刷新一次，检查失败时可以把摘要发给 agent。
 - **多模型对比**：输入区下方点「多模型」，选 2–4 个接口/模型组合；git 项目每个组合各建一个独立 worktree，非 git/isolated 项目各建一个独立目录。创建完成后可以在对比面板里看状态、成本和改动，记录保存在服务端，跨设备可见。
-- **CLI / MCP**：`node tools/qubius.mjs session create --project <id> --prompt "..."` 可从脚本建对话；`QUBIUS_URL` 和 `QUBIUS_TOKEN` 指定服务和令牌。MCP 用 `node tools/qubius-mcp.mjs` 直接启动（不要用 `npm run` 启动，npm 的输出会污染 stdio）。
+- **CLI / MCP**：`node tools/qubius.mjs session create --project <id> --prompt "..."` 可从脚本建对话；`QUBIUS_URL` 指定服务地址（默认本机回环，不需要令牌）。MCP 用 `node tools/qubius-mcp.mjs` 直接启动（不要用 `npm run` 启动，npm 的输出会污染 stdio）。
 - **定时任务**：在项目页设置 prompt、模型和间隔（5 分钟到 7 天），每次到点会新建一个普通对话来执行。
 - **命令行**：从顶栏进入，每个浏览器连接对应一个独立的 shell，最多同时 4 个。不需要时在 `config.yaml` 里写 `terminal: false`（或设置 `QUBIUS_TERMINAL=0`），入口和接口都会关闭。
 - **推送通知**：在「设置 → 推送通知」里开启。iPhone 需要 iOS 16.4 或更高版本，并且要先「添加到主屏幕」，再从主屏幕图标打开。

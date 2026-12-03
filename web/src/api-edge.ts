@@ -12,7 +12,7 @@ export interface EdgeSite {
   domains: string[];
   env: "dev";
   upstream: string;
-  auth: "dev";
+  auth: "none";
   sse: true;
 }
 

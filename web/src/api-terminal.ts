@@ -1,4 +1,4 @@
-import { readApiToken, UNAUTHORIZED_EVENT } from "./api";
+import { redirectToLanLogin } from "./api";
 import {
   terminalCreateBody,
   terminalInputBody,
@@ -7,8 +7,7 @@ import {
 
 /**
  * 开发机命令行接口：普通 HTTP，不用 WebSocket。
- * 公网入口套了 Caddy Basic 认证，而 Safari 的 WebSocket 握手不带 Basic 凭据；
- * 普通 fetch/SSE 会正常带上认证，iPhone 上也能用。
+ * 局域网入口由 lan-proxy 统一登录，同源请求会自动带上登录 Cookie。
  */
 
 export interface TerminalInfo {
@@ -17,17 +16,8 @@ export interface TerminalInfo {
   cwd: string;
 }
 
-function authHeaders(): Record<string, string> {
-  const token = readApiToken();
-  return token ? { "X-Qubius-Token": token } : {};
-}
-
-function notifyUnauthorized(): void {
-  if (typeof window !== "undefined") window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
-}
-
 async function failure(response: Response): Promise<Error> {
-  if (response.status === 401) notifyUnauthorized();
+  if (response.status === 401) redirectToLanLogin();
   let message = "";
   try {
     const data: unknown = await response.json();
@@ -43,7 +33,7 @@ async function failure(response: Response): Promise<Error> {
 async function postJson(url: string, body: string, method = "POST"): Promise<void> {
   const response = await fetch(url, {
     method,
-    headers: { "Content-Type": "application/json", ...authHeaders() },
+    headers: { "Content-Type": "application/json" },
     body,
   });
   if (!response.ok) throw await failure(response);
@@ -56,7 +46,7 @@ export async function createTerminal(
 ): Promise<TerminalInfo> {
   const response = await fetch("/api/terminal", {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...authHeaders() },
+    headers: { "Content-Type": "application/json" },
     body: terminalCreateBody(cols, rows, options.project),
     signal: options.signal,
   });
@@ -68,7 +58,6 @@ export async function createTerminal(
 export async function openTerminalStream(id: string, signal: AbortSignal): Promise<Response> {
   const response = await fetch(`/api/terminal/${encodeURIComponent(id)}/stream`, {
     method: "GET",
-    headers: authHeaders(),
     cache: "no-store",
     signal,
   });
@@ -88,7 +77,7 @@ export async function closeTerminal(id: string): Promise<void> {
   const response = await fetch(`/api/terminal/${encodeURIComponent(id)}`, {
     method: "DELETE",
     // DELETE 也要带 JSON content-type：服务端对所有非 GET 请求统一校验。
-    headers: { "Content-Type": "application/json", ...authHeaders() },
+    headers: { "Content-Type": "application/json" },
     body: "{}",
   });
   // 会话可能已经被服务端回收（例如创建后迟迟没订阅）；404 不算错误。

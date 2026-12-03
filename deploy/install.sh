@@ -611,7 +611,7 @@ logrotate（未自动安装）：
 - name: $QUBIUS_INSTANCE
   domains: [$QUBIUS_PUBLIC_HOST_ACTIVE]
   upstream: http://127.0.0.1:$QUBIUS_PORT
-  auth: dev
+  auth: none
   sse: true
 
 也可以打开部署页的「公网入口」由页面生成并应用（依赖 QUBIUS_EDGECTL_CONFIG 或 EDGECTL_CONFIG、需可用 edgectl（或 Phase C native））。

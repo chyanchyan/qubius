@@ -21,13 +21,8 @@ listen: 127.0.0.1:8787
 # QUBIUS_ALLOWED_HOSTS，启动时和这里的列表合并，重新部署不会丢。
 # allowedHosts: [127.0.0.1, localhost, "[::1]", code.example.com]
 
-# 可选 API 访问令牌。配置后所有 /api 请求（/api/health 除外）都要带
-# X-Qubius-Token 头、Authorization: Bearer 或 qubius_token cookie。
-# 优先用环境变量 QUBIUS_AUTH_TOKEN，避免把密钥写进仓库文件。
-# QUBIUS_AUTH=1 时如果没有显式令牌，会在 dataDir/auth-token 生成一个。
-# auth: false 显式关闭认证（即使环境里还留着令牌）。
-# auth: true
-# authToken: "16 到 512 个字符"
+# 外网和局域网登录统一由 lan-proxy 的密码表单校验（同一份密码），
+# 服务端实例只监听回环地址，没有 API 访问令牌或 Basic 认证。
 
 # 浏览器「命令行」页会打开运行服务那个用户的完整 shell。不需要时关掉：
 # 顶栏不再显示入口，/api/terminal 返回 404。也可以用环境变量 QUBIUS_TERMINAL=0。

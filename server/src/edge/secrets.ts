@@ -108,8 +108,29 @@ export function readRawSecrets(options: LoadSecretsOptions): RawSecrets {
   };
 }
 
+/**
+ * 没有任何 dev 认证站点时返回空密钥。
+ *
+ * 公网入口现在统一使用 `auth: none`，登录交给 lan-proxy 的密码表单；
+ * 不能再因为环境里没有 EDGECTL_DEV_* 之类的旧密钥而阻断入口计划/应用。
+ * 指纹固定，保证 plan 与 apply 比较一致。
+ */
+export function emptyEdgeSecrets(): EdgeSecrets {
+  return {
+    passwordHash: "",
+    cookieSecret: "",
+    secretsSha: canonicalSha256({ missing: "edge-secrets" }),
+    passwordHashSource: "envfile",
+    cookieSecretSource: "envfile",
+  };
+}
+
 /** 组装并校验密钥。缺失/格式错误抛中文 EdgeError。 */
 export function loadEdgeSecrets(options: LoadSecretsOptions): EdgeSecrets {
+  // 没有 auth: dev 站点时根本不需要 Basic 认证密钥。
+  if (!options.registry.sites.some((site) => site.auth === "dev")) {
+    return emptyEdgeSecrets();
+  }
   const raw = readRawSecrets(options);
   const missing: string[] = [];
   if (!raw.passwordHash) missing.push(raw.passwordHashEnv);

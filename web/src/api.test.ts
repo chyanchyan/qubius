@@ -5,16 +5,17 @@ import {
   clampMaxConcurrent,
   DEFAULT_MAX_CONCURRENT,
   getTaskOutput,
+  LAN_LOGIN_PATH,
+  lanLoginRedirectUrl,
   needsFullHistory,
   parseMaxConcurrentInput,
   parseSessionEvent,
-  readApiToken,
   recheckArchiveTargets,
   request,
+  resetLanLoginRedirectGuard,
   saveMaxConcurrent,
   stopBackgroundTask,
   UNAUTHORIZED_EVENT,
-  writeApiToken,
   type Session,
 } from "./api";
 
@@ -27,8 +28,7 @@ const originalFetch = globalThis.fetch;
 
 test.afterEach(() => {
   globalThis.fetch = originalFetch;
-  // 测试环境没有 window/localStorage，writeApiToken 会退回模块内存，这里同样用它清理。
-  writeApiToken("");
+  resetLanLoginRedirectGuard();
 });
 
 function respond(body: BodyInit | null, init: ResponseInit): typeof fetch {
@@ -225,25 +225,7 @@ test("stopBackgroundTask 以 POST 调用停止接口并编码 taskId", async () 
   assert.deepEqual(data, { ok: true });
 });
 
-test("writeApiToken 更新内存令牌，并 POST /api/auth/login 让服务端写 HttpOnly Cookie", async () => {
-  const calls: Array<{ url: string; init?: RequestInit }> = [];
-  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    calls.push({ url: String(input), init });
-    return new Response(JSON.stringify({ ok: true }), {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    });
-  }) as typeof fetch;
-
-  assert.equal(await writeApiToken("  secret-token  "), true);
-
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0]?.url, "/api/auth/login");
-  assert.equal(calls[0]?.init?.method, "POST");
-  assert.equal(calls[0]?.init?.credentials, "same-origin");
-  assert.deepEqual(JSON.parse(String(calls[0]?.init?.body)), { token: "secret-token" });
-
-  // 内存令牌仍然供请求头使用；刷新后由 Cookie 认证。
+test("request 不再注入 X-Qubius-Token 请求头", async () => {
   let headers: Headers | undefined;
   globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
     headers = new Headers(init?.headers);
@@ -255,60 +237,8 @@ test("writeApiToken 更新内存令牌，并 POST /api/auth/login 让服务端�
 
   await request("/api/x");
 
-  assert.equal(headers?.get("X-Qubius-Token"), "secret-token");
-});
-
-test("writeApiToken 在登录失败或网络不可用时静默完成", async () => {
-  globalThis.fetch = (async () => {
-    throw new TypeError("Failed to fetch");
-  }) as typeof fetch;
-
-  await assert.doesNotReject(writeApiToken("token-value"));
-  assert.equal(await writeApiToken("token-value"), false);
-  // 失败后清空内存，避免错误令牌的 X-Qubius-Token 头遮住有效 Cookie。
-  assert.equal(readApiToken(), "");
-
-  // 超时/中断路径同样清空内存。
-  globalThis.fetch = (async () => {
-    throw new DOMException("Aborted", "AbortError");
-  }) as typeof fetch;
-  assert.equal(await writeApiToken("another-token"), false);
-  assert.equal(readApiToken(), "");
-
-  // 空令牌调用登出接口，并清空内存；服务端据此下发过期 Cookie。
-  let logoutUrl = "";
-  let logoutBody = "";
-  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    logoutUrl = String(input);
-    logoutBody = String(init?.body ?? "");
-    return new Response(JSON.stringify({ ok: true }), {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    });
-  }) as typeof fetch;
-  assert.equal(await writeApiToken("  "), true);
-  assert.equal(logoutUrl, "/api/auth/logout");
-  assert.deepEqual(JSON.parse(logoutBody), {});
-  assert.equal(readApiToken(), "");
-});
-
-test("Cookie-only 场景：内存为空（刷新后）仍可调用登出", async () => {
-  // 先确保内存为空，模拟页面刷新后只剩 HttpOnly Cookie 的状态。
-  globalThis.fetch = (async () => new Response(null, { status: 200 })) as typeof fetch;
-  assert.equal(await writeApiToken(""), true);
-  assert.equal(readApiToken(), "");
-
-  let url = "";
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
-    url = String(input);
-    return new Response(JSON.stringify({ ok: true }), {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    });
-  }) as typeof fetch;
-  // 登出不需要内存令牌；清除按钮因此可以始终可用。
-  assert.equal(await writeApiToken(""), true);
-  assert.equal(url, "/api/auth/logout");
+  assert.equal(headers?.get("X-Qubius-Token"), null);
+  assert.equal(headers?.get("Content-Type"), "application/json");
 });
 
 test("401 在抛出前保留 status，错误文案来自响应体", async () => {
@@ -353,66 +283,63 @@ test("401 在 reject 前派发 qubius:unauthorized", async () => {
   }
 });
 
-test("writeApiToken 区分令牌被明确拒绝与暂时不可用", async () => {
-  const failWith = (status: number): void => {
-    globalThis.fetch = (async () => new Response(JSON.stringify({ error: "x" }), {
-      status,
-      headers: { "content-type": "application/json" },
-    })) as typeof fetch;
-  };
-  const kinds: string[] = [];
-
-  // 401/403 是令牌被拒绝，迁移逻辑可以删除本地残留。
-  failWith(401);
-  assert.equal(await writeApiToken("bad", (kind) => kinds.push(kind)), false);
-  failWith(403);
-  assert.equal(await writeApiToken("bad", (kind) => kinds.push(kind)), false);
-
-  // 408/429/5xx 只是暂时失败，令牌可能仍然有效，必须保留。
-  for (const status of [408, 429, 500, 503]) {
-    failWith(status);
-    assert.equal(await writeApiToken("maybe", (kind) => kinds.push(kind)), false);
-  }
-
-  assert.deepEqual(kinds, ["rejected", "rejected", "unreachable", "unreachable", "unreachable", "unreachable"]);
-});
-
-test("writeApiToken 不再写 localStorage 或 document.cookie", async () => {
-  const globalRecord = globalThis as unknown as { window?: unknown; document?: unknown; localStorage?: unknown };
+test("401 跳转 /__lan_login?next=<当前路径>，且同一页面短时间内只跳一次", async () => {
+  const globalRecord = globalThis as unknown as { window?: unknown };
   const previousWindow = globalRecord.window;
-  const previousDocument = globalRecord.document;
-  const previousLocalStorage = globalRecord.localStorage;
-  const written: string[] = [];
-  const stored: string[] = [];
-  globalRecord.document = {
-    get cookie() {
-      return "";
+  const visits: string[] = [];
+  globalRecord.window = {
+    location: {
+      pathname: "/deploy",
+      search: "?tab=1",
+      assign(url: string) {
+        visits.push(url);
+      },
     },
-    set cookie(value: string) {
-      written.push(value);
+    dispatchEvent() {
+      return true;
     },
   };
-  globalRecord.localStorage = {
-    getItem: () => null,
-    setItem: (_key: string, value: string) => stored.push(value),
-    removeItem: () => undefined,
-  };
-  globalRecord.window = { location: { protocol: "https:" } };
-  globalThis.fetch = (async () => new Response(JSON.stringify({ ok: true }), {
-    status: 200,
+  globalThis.fetch = respond(JSON.stringify({ error: "需要登录" }), {
+    status: 401,
     headers: { "content-type": "application/json" },
-  })) as typeof fetch;
+  });
   try {
-    await writeApiToken("tok en");
-    assert.deepEqual(written, []);
-    assert.deepEqual(stored, []);
+    await assert.rejects(request("/api/x"));
+    await assert.rejects(request("/api/y"));
+    assert.deepEqual(visits, [lanLoginRedirectUrl({ pathname: "/deploy", search: "?tab=1" })]);
+    assert.equal(visits[0], `${LAN_LOGIN_PATH}?next=%2Fdeploy%3Ftab%3D1`);
   } finally {
     if (previousWindow === undefined) delete globalRecord.window;
     else globalRecord.window = previousWindow;
-    if (previousDocument === undefined) delete globalRecord.document;
-    else globalRecord.document = previousDocument;
-    if (previousLocalStorage === undefined) delete globalRecord.localStorage;
-    else globalRecord.localStorage = previousLocalStorage;
+  }
+});
+
+test("登录页自身收到 401 不再跳转，避免循环", async () => {
+  const globalRecord = globalThis as unknown as { window?: unknown };
+  const previousWindow = globalRecord.window;
+  let assigned = "";
+  globalRecord.window = {
+    location: {
+      pathname: LAN_LOGIN_PATH,
+      search: "",
+      assign(url: string) {
+        assigned = url;
+      },
+    },
+    dispatchEvent() {
+      return true;
+    },
+  };
+  globalThis.fetch = respond(JSON.stringify({ error: "需要登录" }), {
+    status: 401,
+    headers: { "content-type": "application/json" },
+  });
+  try {
+    await assert.rejects(request("/api/x"));
+    assert.equal(assigned, "");
+  } finally {
+    if (previousWindow === undefined) delete globalRecord.window;
+    else globalRecord.window = previousWindow;
   }
 });
 

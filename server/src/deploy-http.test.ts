@@ -26,9 +26,6 @@ interface Harness {
 
 async function startHarness(options: {
   setupRequired?: boolean;
-  authToken?: string;
-  authTokenSource?: "config" | "env" | "file";
-  authTokenFile?: string;
 } = {}): Promise<Harness> {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "qubius-deploy-http-"));
   const dataDir = path.join(base, "data");
@@ -84,9 +81,6 @@ async function startHarness(options: {
     permissions: { current: {} },
     repoRoot: base,
     setupRequired: options.setupRequired,
-    ...(options.authToken ? { authToken: options.authToken } : {}),
-    ...(options.authTokenSource ? { authTokenSource: options.authTokenSource } : {}),
-    ...(options.authTokenFile ? { authTokenFile: options.authTokenFile } : {}),
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address() as AddressInfo;
@@ -651,69 +645,33 @@ test("env 未引用默认 projects.yaml 时 GET 不读、apply 不覆盖手工�
   }
 });
 
-test("健康检查提示令牌文件，/api/config/token 需要令牌且返回当前令牌", async () => {
-  const token = "0123456789abcdef";
-  const tokenFile = "/tmp/qubius-auth-token";
-  const harness = await startHarness({
-    authToken: token,
-    authTokenSource: "file",
-    authTokenFile: tokenFile,
-  });
+test("健康检查不再暴露令牌字段，旧的令牌接口已移除", async () => {
+  const harness = await startHarness();
   try {
-    const health = await call<{ authRequired: boolean; authTokenFile?: string }>(harness, "GET", "/api/health");
+    const health = await call<Record<string, unknown>>(harness, "GET", "/api/health");
     assert.equal(health.status, 200);
-    assert.equal(health.data.authRequired, true);
-    assert.equal(health.data.authTokenFile, tokenFile);
+    assert.equal("authRequired" in health.data, false);
+    assert.equal("authTokenFile" in health.data, false);
 
     // 部署页展示当前生效的数据目录和域名白名单，不用再翻 config.yaml。
-    const state = await fetch(`${harness.url}/api/deploy`, {
-      headers: { "x-qubius-token": token },
-    });
+    const state = await call<DeployState>(harness, "GET", "/api/deploy");
     assert.equal(state.status, 200);
-    const deploy = await state.json() as DeployState;
-    assert.equal(deploy.current?.dataDir, harness.dataDir);
-    assert.ok(deploy.current?.allowedHosts.includes("127.0.0.1"));
+    assert.equal(state.data.current?.dataDir, harness.dataDir);
+    assert.ok(state.data.current?.allowedHosts.includes("127.0.0.1"));
 
-    // 没有令牌时被通用鉴权拦住。
-    const denied = await call(harness, "GET", "/api/config/token");
-    assert.equal(denied.status, 401);
-
-    const revealed = await fetch(`${harness.url}/api/config/token`, {
-      headers: { "x-qubius-token": token },
-    });
-    assert.equal(revealed.status, 200);
-    const data = await revealed.json() as { token: string; source: string; file?: string };
-    assert.equal(data.token, token);
-    assert.equal(data.source, "file");
-    assert.equal(data.file, tokenFile);
-
-    // 经 lan-proxy/edge 转发（非本机直连）时不返回明文令牌：Cookie 是 HttpOnly，
-    // 但页面同源脚本仍能 fetch 这个接口，XSS 不能借此读出长期令牌。
-    const remote = await fetch(`${harness.url}/api/config/token`, {
-      headers: {
-        "x-qubius-token": token,
-        "x-qubius-proxied": "1",
-        "x-forwarded-for": "203.0.113.9",
-      },
-    });
-    assert.equal(remote.status, 200);
-    const hidden = await remote.json() as Record<string, unknown>;
-    assert.equal(hidden.token, undefined);
-    assert.equal(hidden.tokenHidden, true);
-    assert.equal(hidden.source, "file");
-    assert.equal(hidden.file, tokenFile);
+    const removed = await call<Record<string, unknown>>(harness, "GET", "/api/config/token");
+    assert.equal(removed.status, 404);
   } finally {
     await harness.close();
   }
 });
 
-test("部署响应一次性返回局域网凭据和令牌，GET 只保留已设置状态", async () => {
+test("部署响应一次性返回登录密码，GET 只保留已设置状态", async () => {
   const harness = await startHarness();
   try {
     makeFakeJob(harness.base);
     const repo = makeRepo(harness.base, "primary");
     const state = await call<DeployState>(harness, "GET", "/api/deploy");
-    const token = "0123456789abcdef";
     const form: DeployForm = {
       ...state.data.form,
       primaryDir: repo,
@@ -723,34 +681,30 @@ test("部署响应一次性返回局域网凭据和令牌，GET 只保留已设�
       startSecondary: false,
       lanEnabled: true,
       lanHost: "192.168.1.10",
-      lanAuthUser: "lanuser",
       lanAuthPassword: "secret-pass-123",
-      authMode: "custom",
-      authToken: token,
+      lanAuthPasswordConfirm: "secret-pass-123",
     };
     const applied = await call<{
       ok: boolean;
       jobId: string;
-      oneTime?: { lan?: { user: string; password: string; urls: string[] }; authToken?: string };
+      oneTime?: { lan?: { password: string; urls: string[] } };
     }>(harness, "POST", "/api/deploy/apply", form);
     assert.equal(applied.status, 202);
     assert.deepEqual(applied.data.oneTime?.lan, {
-      user: "lanuser",
       password: "secret-pass-123",
       urls: ["http://192.168.1.10:19181"],
     });
-    assert.equal(applied.data.oneTime?.authToken, token);
 
     const credentials = path.join(harness.configDir, "lan-proxy.credentials");
-    assert.equal(fs.readFileSync(credentials, "utf8"), "lanuser:secret-pass-123\n");
+    assert.equal(fs.readFileSync(credentials, "utf8"), "qubius:secret-pass-123\n");
 
     // 后续 GET 不再包含密码，只告诉页面“已设置”。
     const next = await call<DeployState>(harness, "GET", "/api/deploy");
     assert.equal(next.data.form.lanEnabled, true);
-    assert.equal(next.data.form.lanAuthUser, "lanuser");
     assert.equal(next.data.form.lanAuthPassword, "");
     assert.equal(next.data.form.lanAuthPasswordSet, true);
     assert.equal(next.data.current?.lan?.passwordSet, true);
+    assert.equal("user" in (next.data.current?.lan ?? {}), false);
 
     await waitFor(
       () => call<{ job: { state: string } | null }>(harness, "GET", "/api/deploy/status"),
@@ -761,33 +715,42 @@ test("部署响应一次性返回局域网凭据和令牌，GET 只保留已设�
   }
 });
 
-test("POST /api/deploy/lan-credentials/reset 立即写凭据并在响应里返回一次", async () => {
+test("POST /api/deploy/lan-credentials 设置密码要求二次输入一致", async () => {
   const harness = await startHarness();
   try {
-    const response = await fetch(`${harness.url}/api/deploy/lan-credentials/reset`, {
+    const post = (body: unknown) => fetch(`${harness.url}/api/deploy/lan-credentials`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ user: "lanuser" }),
+      body: JSON.stringify(body),
     });
+
+    // 两次不一致 / 太短 / 缺确认都拒绝，且不写盘。
+    for (const body of [
+      { password: "long-enough-pass", confirm: "different-pass" },
+      { password: "short", confirm: "short" },
+      { password: "long-enough-pass" },
+    ]) {
+      const response = await post(body);
+      assert.equal(response.status, 400);
+      assert.equal(fs.existsSync(path.join(harness.configDir, "lan-proxy.credentials")), false);
+    }
+
+    const response = await post({ password: "long-enough-pass", confirm: "long-enough-pass" });
     assert.equal(response.status, 200);
-    const data = await response.json() as {
-      ok: boolean;
-      lan: { user: string; password: string; urls: string[]; restart: string; restartNote: string };
-    };
+    const data = await response.json() as { ok: boolean; lan: { urls: string[]; note: string } };
     assert.equal(data.ok, true);
-    assert.equal(data.lan.user, "lanuser");
-    assert.ok(data.lan.password.length >= 12);
-    assert.equal(data.lan.restart, "none");
-    assert.match(data.lan.restartNote, /未运行/);
+    assert.match(data.lan.note, /外网和局域网/);
+    assert.equal("password" in data.lan, false);
 
     const credentials = path.join(harness.configDir, "lan-proxy.credentials");
-    assert.match(fs.readFileSync(credentials, "utf8"), /^lanuser:/);
-    assert.ok(fs.readFileSync(credentials, "utf8").includes(data.lan.password));
+    assert.equal(fs.readFileSync(credentials, "utf8"), "qubius:long-enough-pass\n");
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(credentials).mode & 0o777, 0o600);
+    }
 
     // 后续 GET 只返回“已设置”，不包含密码。
     const state = await call<DeployState>(harness, "GET", "/api/deploy");
     assert.equal(state.data.form.lanEnabled, true);
-    assert.equal(state.data.form.lanAuthUser, "lanuser");
     assert.equal(state.data.form.lanAuthPassword, "");
     assert.equal(state.data.form.lanAuthPasswordSet, true);
   } finally {
@@ -795,55 +758,13 @@ test("POST /api/deploy/lan-credentials/reset 立即写凭据并在响应里返�
   }
 });
 
-test("POST /api/deploy/auth-token/reset 立即切换令牌，旧令牌短暂宽限", async () => {
-  const oldToken = "old-token-0123456789";
-  const harness = await startHarness({ authToken: oldToken });
-  try {
-    const reset = await fetch(`${harness.url}/api/deploy/auth-token/reset`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-qubius-token": oldToken },
-      body: "{}",
-    });
-    assert.equal(reset.status, 200);
-    const data = await reset.json() as { ok: boolean; token: string; note: string; restartNeeded: boolean };
-    assert.equal(data.ok, true);
-    assert.equal(data.token.length, 64);
-    assert.equal(data.restartNeeded, false);
-    assert.match(data.note, /无需重启/);
-
-    const withNew = await fetch(`${harness.url}/api/health`, {
-      headers: { "x-qubius-token": data.token },
-    });
-    assert.equal(withNew.status, 200);
-    // 宽限期只放行普通只读接口；部署/设置/令牌等敏感接口必须用新令牌。
-    const withOld = await fetch(`${harness.url}/api/projects`, {
-      headers: { "x-qubius-token": oldToken },
-    });
-    assert.equal(withOld.status, 200, "60 秒宽限期内旧令牌仍可用于非敏感只读接口");
-    const withOldDeploy = await fetch(`${harness.url}/api/deploy`, {
-      headers: { "x-qubius-token": oldToken },
-    });
-    assert.equal(withOldDeploy.status, 401, "部署接口不接受旧令牌");
-    const without = await fetch(`${harness.url}/api/deploy`);
-    assert.equal(without.status, 401);
-
-    const envFile = path.join(harness.configDir, "env");
-    const envText = fs.readFileSync(envFile, "utf8");
-    assert.match(envText, /^QUBIUS_AUTH=1$/m);
-    assert.match(envText, new RegExp(`^QUBIUS_AUTH_TOKEN=${data.token}$`, "m"));
-  } finally {
-    await harness.close();
-  }
-});
-
-test("远程部署接口不返回明文令牌，并拒绝修改 Node 路径", async () => {
+test("远程部署接口拒绝修改 Node 路径", async () => {
   const harness = await startHarness();
   process.env.QUBIUS_ADMIN_API = "1";
   try {
     makeFakeJob(harness.base);
     const repo = makeRepo(harness.base, "primary");
     const state = await call<DeployState>(harness, "GET", "/api/deploy");
-    const token = "0123456789abcdef";
     const form: DeployForm = {
       ...state.data.form,
       primaryDir: repo,
@@ -851,8 +772,6 @@ test("远程部署接口不返回明文令牌，并拒绝修改 Node 路径", as
       publicHost: "code.example.com",
       startPrimary: true,
       startSecondary: false,
-      authMode: "custom",
-      authToken: token,
     };
     const headers = {
       "content-type": "application/json",
@@ -876,9 +795,6 @@ test("远程部署接口不返回明文令牌，并拒绝修改 Node 路径", as
       body: JSON.stringify(form),
     });
     assert.equal(applied.status, 202);
-    const appliedData = await applied.json() as { oneTime?: Record<string, unknown> };
-    assert.equal(appliedData.oneTime?.authToken, undefined);
-    assert.equal(appliedData.oneTime?.tokenHidden, true);
 
     // 等假部署任务写完状态再关 harness，避免它还在写临时目录时被清理。
     await waitFor(
@@ -888,69 +804,6 @@ test("远程部署接口不返回明文令牌，并拒绝修改 Node 路径", as
   } finally {
     delete process.env.QUBIUS_ADMIN_API;
     await harness.close();
-  }
-});
-
-test("远程重置令牌同样不返回明文", async () => {
-  const oldToken = "old-token-0123456789";
-  const harness = await startHarness({ authToken: oldToken });
-  process.env.QUBIUS_ADMIN_API = "1";
-  try {
-    const reset = await fetch(`${harness.url}/api/deploy/auth-token/reset`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-qubius-token": oldToken,
-        "x-qubius-proxied": "1",
-        "x-forwarded-host": "lan.example",
-        "x-forwarded-for": "203.0.113.9",
-      },
-      body: "{}",
-    });
-    assert.equal(reset.status, 200);
-    const data = await reset.json() as { token?: string; tokenHidden?: boolean; note: string };
-    assert.equal(data.token, undefined);
-    assert.equal(data.tokenHidden, true);
-    assert.match(data.note, /远程访问/);
-    // 来源不是令牌文件时，提示用户去部署 env 文件里找，而不是指向不存在的令牌文件。
-    assert.match(data.note, /QUBIUS_AUTH_TOKEN/);
-  } finally {
-    delete process.env.QUBIUS_ADMIN_API;
-    await harness.close();
-  }
-});
-
-test("远程重置令牌：来源是令牌文件时提示查看令牌文件", async () => {
-  const oldToken = "old-token-0123456789";
-  const tokenFile = path.join(os.tmpdir(), `qubius-token-${process.pid}-${Date.now()}`);
-  fs.writeFileSync(tokenFile, oldToken, { mode: 0o600 });
-  const harness = await startHarness({
-    authToken: oldToken,
-    authTokenSource: "file",
-    authTokenFile: tokenFile,
-  });
-  process.env.QUBIUS_ADMIN_API = "1";
-  try {
-    const reset = await fetch(`${harness.url}/api/deploy/auth-token/reset`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-qubius-token": oldToken,
-        "x-qubius-proxied": "1",
-        "x-forwarded-host": "lan.example",
-        "x-forwarded-for": "203.0.113.9",
-      },
-      body: "{}",
-    });
-    assert.equal(reset.status, 200);
-    const data = await reset.json() as { token?: string; tokenHidden?: boolean; note: string };
-    assert.equal(data.token, undefined);
-    assert.equal(data.tokenHidden, true);
-    assert.match(data.note, /令牌文件/);
-  } finally {
-    delete process.env.QUBIUS_ADMIN_API;
-    await harness.close();
-    fs.rmSync(tokenFile, { force: true });
   }
 });
 
@@ -1051,52 +904,28 @@ test("旧配置迁移：冲突默认拒绝，确认覆盖后备份并替换", as
   }
 });
 
-test("/api/health 未认证且非本机直连时只返回 ok/authRequired", async () => {
-  const token = "0123456789abcdef0123456789abcdef";
-  const tokenFile = path.join(os.tmpdir(), "qubius-health-token-test");
-  const harness = await startHarness({ authToken: token, authTokenFile: tokenFile });
+test("/api/health 始终返回完整字段，不再有令牌相关字段", async () => {
+  const harness = await startHarness();
   try {
-    // 经 lan-proxy/edge 转发（有 x-forwarded-host）且没带令牌：收敛为最小字段。
-    const limited = await (await fetch(`${harness.url}/api/health`, {
-      headers: { "x-forwarded-host": "lan.example" },
-    })).json() as Record<string, unknown>;
-    assert.deepEqual(limited, { ok: true, authRequired: true });
+    // 经 lan-proxy/edge 转发也返回同一份健康信息；登录由入口代理负责。
+    const headerCases: Array<Record<string, string>> = [
+      { "x-forwarded-host": "lan.example" },
+      { forwarded: "for=203.0.113.9" },
+      { "x-qubius-proxied": "1", "x-forwarded-for": "203.0.113.9" },
+      { "x-real-ip": "203.0.113.9" },
+      { "x-forwarded-proto": "https" },
+    ];
+    for (const headers of headerCases) {
+      const health = await (await fetch(`${harness.url}/api/health`, { headers }))
+        .json() as Record<string, unknown>;
+      assert.equal(health.ok, true);
+      assert.equal(typeof health.activeSessions, "number");
+      assert.ok(health.memory);
+      assert.equal("authRequired" in health, false);
+      assert.equal("authTokenFile" in health, false);
+    }
 
-    // Forwarded 头同样视为经过代理。
-    const forwarded = await (await fetch(`${harness.url}/api/health`, {
-      headers: { forwarded: "for=203.0.113.9" },
-    })).json() as Record<string, unknown>;
-    assert.deepEqual(forwarded, { ok: true, authRequired: true });
-
-    // 只有代理标记、没有 x-forwarded-host（HTTP/1.0 场景）也必须 fail-closed。
-    const proxied = await (await fetch(`${harness.url}/api/health`, {
-      headers: { "x-qubius-proxied": "1", "x-forwarded-for": "203.0.113.9" },
-    })).json() as Record<string, unknown>;
-    assert.deepEqual(proxied, { ok: true, authRequired: true });
-
-    // 只有 x-real-ip 也要视为代理。
-    const realIp = await (await fetch(`${harness.url}/api/health`, {
-      headers: { "x-real-ip": "203.0.113.9" },
-    })).json() as Record<string, unknown>;
-    assert.deepEqual(realIp, { ok: true, authRequired: true });
-
-    // 只有 x-forwarded-proto 也算代理，不能因为“没带 forwarded-host”就放行。
-    const protoOnly = await (await fetch(`${harness.url}/api/health`, {
-      headers: { "x-forwarded-proto": "https" },
-    })).json() as Record<string, unknown>;
-    assert.deepEqual(protoOnly, { ok: true, authRequired: true });
-
-    // 携带有效当前令牌时即使经代理也返回完整字段。
-    const authed = await (await fetch(`${harness.url}/api/health`, {
-      headers: { "x-forwarded-host": "lan.example", "x-qubius-token": token },
-    })).json() as Record<string, unknown>;
-    assert.equal(authed.authTokenFile, tokenFile);
-    assert.equal(typeof authed.activeSessions, "number");
-    assert.ok(authed.memory);
-
-    // 本机直连（部署脚本探活）不需要令牌也保留完整字段。
     const local = await (await fetch(`${harness.url}/api/health`)).json() as Record<string, unknown>;
-    assert.equal(local.authTokenFile, tokenFile);
     assert.equal(typeof local.dataDirWritable, "boolean");
   } finally {
     await harness.close();

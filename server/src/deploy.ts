@@ -5,7 +5,6 @@ import { isIP } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
-import { resolveAuthToken } from "./auth.js";
 import {
   DEFAULT_ALLOWED_HOSTS,
   DEFAULT_LIMITS,
@@ -67,12 +66,6 @@ export interface DeployForm {
   primaryRepoUrl: string;
   secondaryRepoUrl: string;
   primaryRef: string;
-  /** 访问令牌：off 关闭、auto 自动生成、custom 使用下面的令牌。 */
-  authMode: "off" | "auto" | "custom";
-  /** custom 模式的令牌。GET 不返回已保存的值（只用 authTokenSet 表示已设置）。 */
-  authToken: string;
-  /** 服务端是否已保存令牌；GET 用，提交时忽略。 */
-  authTokenSet?: boolean;
   /** 浏览器命令行页开关。 */
   terminal: boolean;
   /** 同时进行的对话上限（初始默认值，页面设置优先）。 */
@@ -81,13 +74,13 @@ export interface DeployForm {
   approvalTimeoutMinutes: number;
   /** 会话/请求上限；默认值见 DEFAULT_LIMITS。 */
   limits: LimitsConfig;
-  /** 是否启用局域网 Basic 认证入口（write QUBIUS_START_LAN）。 */
+  /** 是否启用外网/局域网登录入口（写 QUBIUS_START_LAN）。 */
   lanEnabled: boolean;
-  /** 局域网 Basic 用户名；默认 qubius。 */
-  lanAuthUser: string;
   /** 新密码；留空表示沿用已保存的密码，首次启用时自动生成。GET 不返回已保存的值。 */
   lanAuthPassword: string;
-  /** 服务端是否已有局域网密码（GET 用，提交时忽略）。 */
+  /** 提交时的二次确认密码；只用于校验，GET 不返回。 */
+  lanAuthPasswordConfirm?: string;
+  /** 服务端是否已有登录密码（GET 用，提交时忽略）。 */
   lanAuthPasswordSet?: boolean;
   archiveDir: string;
   archiveRetentionDays: number;
@@ -136,9 +129,8 @@ export interface DeployBusy {
   remainingPids?: number[];
 }
 
-/** 局域网入口一次性信息：只在本次部署响应里返回，后续 GET 不再包含密码。 */
+/** 登录入口一次性信息：只在本次部署响应里返回，后续 GET 不再包含密码。 */
 export interface DeployLanInfo {
-  user: string;
   password: string;
   /** 形如 http://192.168.1.10:8787，按启用的实例生成。 */
   urls: string[];
@@ -146,8 +138,6 @@ export interface DeployLanInfo {
 
 export interface DeployOneTimeInfo {
   lan?: DeployLanInfo;
-  /** 本次部署后生效的 API 访问令牌；未启用 auth 时省略。 */
-  authToken?: string;
 }
 
 export type ApplyDeployResult = { jobId: string; oneTime?: DeployOneTimeInfo } | DeployBusy;
@@ -156,12 +146,9 @@ export type ApplyDeployResult = { jobId: string; oneTime?: DeployOneTimeInfo } |
 export interface DeployCurrentConfig {
   dataDir: string;
   allowedHosts: string[];
-  authEnabled: boolean;
-  authTokenSource?: "config" | "env" | "file";
-  authTokenFile?: string;
   terminal: boolean;
-  /** 局域网入口当前状态；不含密码。 */
-  lan?: { enabled: boolean; user: string; passwordSet: boolean; file: string };
+  /** 登录入口当前状态；不含密码。 */
+  lan?: { enabled: boolean; passwordSet: boolean; file: string };
   archive?: { dir: string; retentionDays: number; instance: string };
   role: Role;
 }
@@ -212,8 +199,6 @@ const MANAGED_KEYS = [
   "QUBIUS_PUBLIC_HOST",
   "QUBIUS_PUBLIC_HOST_SECONDARY",
   "QUBIUS_ALLOWED_HOSTS",
-  "QUBIUS_AUTH",
-  "QUBIUS_AUTH_TOKEN",
   "QUBIUS_TERMINAL",
   "QUBIUS_MAX_CONCURRENT",
   "QUBIUS_APPROVAL_TIMEOUT_MINUTES",
@@ -224,7 +209,6 @@ const MANAGED_KEYS = [
   "QUBIUS_HISTORY_PAGE",
   "QUBIUS_START_LAN",
   "QUBIUS_LAN_HOST",
-  "QUBIUS_LAN_USER",
   "QUBIUS_CONFIG_DIR",
   "QUBIUS_PRIMARY_DIR",
   "QUBIUS_SECONDARY_DIR",
@@ -610,20 +594,7 @@ export function deriveDeployForm(
   const windowsLocalHost = platform === "win32" && (nonEmpty(env.APPDATA) || nonEmpty(env.USERPROFILE))
     ? "localhost"
     : "";
-  // 令牌只回传「是否已设置」，不回传明文。QUBIUS_AUTH=0 表示显式关闭；
-  // 已有令牌且没有显式关闭时按自定义模式展示。
-  const authTokenStored = nonEmpty(stored.QUBIUS_AUTH_TOKEN) ?? "";
-  const authFlag = pick("QUBIUS_AUTH", "").trim().toLowerCase();
-  const authExplicitOff = ["0", "false", "no", "off"].includes(authFlag);
-  const authExplicitOn = ["1", "true", "yes", "on"].includes(authFlag);
-  const authMode: DeployForm["authMode"] = authExplicitOff
-    ? "off"
-    : authTokenStored
-      ? "custom"
-      : authExplicitOn
-        ? "auto"
-        : "off";
-  // 局域网入口：有凭据文件或 env 显式打开时默认启用；密码只回传“已设置”。
+  // 登录入口：有凭据文件或 env 显式打开时默认启用；密码只回传“已设置”。
   const lanFile = lanCredentialsFile(configDir, env);
   const lanStored = readLanCredentials(lanFile);
   // 只看 env 文件，不看进程环境：deploy/lib.sh 会把 QUBIUS_START_LAN 默认成 1，
@@ -649,9 +620,6 @@ export function deriveDeployForm(
     primaryRepoUrl,
     secondaryRepoUrl: pick("QUBIUS_SECONDARY_REPO_URL", primaryRepoUrl),
     primaryRef: pick("QUBIUS_PRIMARY_REF", "main"),
-    authMode,
-    authToken: "",
-    authTokenSet: Boolean(authTokenStored),
     terminal: parseBool(pick("QUBIUS_TERMINAL", "1"), true),
     maxConcurrent: parseIntOr(pick("QUBIUS_MAX_CONCURRENT", "4"), 4),
     approvalTimeoutMinutes: parseIntOr(pick("QUBIUS_APPROVAL_TIMEOUT_MINUTES", "0"), 0),
@@ -678,7 +646,6 @@ export function deriveDeployForm(
       ),
     },
     lanEnabled,
-    lanAuthUser: lanStored?.user ?? (nonEmpty(env.QUBIUS_LAN_USER) ?? "qubius"),
     lanAuthPassword: "",
     lanAuthPasswordSet: Boolean(lanStored?.password),
     archiveDir: archiveDirRaw ? resolveDir(configDir, archiveDirRaw) : "",
@@ -811,14 +778,6 @@ export function validateDeployForm(
   platform: NodeJS.Platform = process.platform,
 ): DeployForm {
   const record = asRecord(input);
-  const authMode = record.authMode === undefined ? "off" : record.authMode;
-  if (authMode !== "off" && authMode !== "auto" && authMode !== "custom") {
-    fail("访问令牌模式必须是 off、auto 或 custom");
-  }
-  const authToken = record.authToken === undefined ? "" : requireString(record, "authToken", "访问令牌");
-  if (authToken && (authToken.length < 16 || authToken.length > 512)) {
-    fail("访问令牌必须是 16 到 512 个字符");
-  }
   const allowedHostsExtra = record.allowedHostsExtra === undefined
     ? ""
     : requireString(record, "allowedHostsExtra", "额外允许的域名");
@@ -831,18 +790,22 @@ export function validateDeployForm(
   }
   const lanEnabled = record.lanEnabled === undefined
     ? false
-    : requireBool(record, "lanEnabled", "局域网入口开关");
-  const lanAuthUser = record.lanAuthUser === undefined
-    ? "qubius"
-    : requireString(record, "lanAuthUser", "局域网用户名");
-  if (!/^[^\s:]{1,64}$/.test(lanAuthUser)) {
-    fail("局域网用户名必须是 1 到 64 个字符，且不能包含冒号或空白");
-  }
+    : requireBool(record, "lanEnabled", "登录入口开关");
   const lanAuthPassword = record.lanAuthPassword === undefined
     ? ""
-    : requireString(record, "lanAuthPassword", "局域网密码");
-  if (lanAuthPassword && (lanAuthPassword.length < 8 || lanAuthPassword.length > 128)) {
-    fail("局域网密码必须是 8 到 128 个字符");
+    : requireString(record, "lanAuthPassword", "登录密码");
+  if (lanAuthPassword) {
+    if (lanAuthPassword.length < 8 || lanAuthPassword.length > 128) {
+      fail("登录密码必须是 8 到 128 个字符");
+    }
+    if (lanAuthPassword !== lanAuthPassword.trim() || /[\u0000-\u001f\u007f]/.test(lanAuthPassword)) {
+      fail("登录密码不能包含控制字符或首尾空白");
+    }
+    // 密码设置必须二次填写；只有留空（沿用/自动生成）时不要求确认。
+    const confirm = record.lanAuthPasswordConfirm === undefined
+      ? ""
+      : requireString(record, "lanAuthPasswordConfirm", "确认密码");
+    if (confirm !== lanAuthPassword) fail("两次输入的密码不一致");
   }
   const form: DeployForm = {
     startPrimary: requireBool(record, "startPrimary", "startPrimary"),
@@ -865,9 +828,6 @@ export function validateDeployForm(
     secondaryRepoUrl: requireString(record, "secondaryRepoUrl", "副实例仓库地址"),
     primaryRef: requireString(record, "primaryRef", "主实例分支"),
     // 新字段都有默认值，旧版页面/测试不提交也能继续工作。
-    authMode,
-    authToken,
-    authTokenSet: record.authTokenSet === true,
     terminal: record.terminal === undefined ? true : requireBool(record, "terminal", "命令行页开关"),
     maxConcurrent: record.maxConcurrent === undefined ? 4 : requireInt(record, "maxConcurrent", "并发上限"),
     approvalTimeoutMinutes: record.approvalTimeoutMinutes === undefined
@@ -875,8 +835,10 @@ export function validateDeployForm(
       : requireInt(record, "approvalTimeoutMinutes", "确认超时"),
     limits: validateLimits(record.limits),
     lanEnabled,
-    lanAuthUser,
     lanAuthPassword,
+    ...(record.lanAuthPasswordConfirm === undefined
+      ? {}
+      : { lanAuthPasswordConfirm: String(record.lanAuthPasswordConfirm) }),
     lanAuthPasswordSet: record.lanAuthPasswordSet === true,
     archiveDir: requireString(record, "archiveDir", "归档目录"),
     archiveRetentionDays: requireInt(record, "archiveRetentionDays", "列表保留天数"),
@@ -1053,8 +1015,6 @@ export function deployEnvValues(form: DeployForm, projectsFile: string): Record<
     QUBIUS_PUBLIC_HOST: form.publicHost,
     QUBIUS_PUBLIC_HOST_SECONDARY: form.publicHostSecondary,
     QUBIUS_ALLOWED_HOSTS: form.allowedHostsExtra ?? "",
-    QUBIUS_AUTH: form.authMode === "off" ? "0" : "1",
-    QUBIUS_AUTH_TOKEN: form.authMode === "custom" ? form.authToken : "",
     QUBIUS_TERMINAL: form.terminal === false ? "0" : "1",
     QUBIUS_MAX_CONCURRENT: String(form.maxConcurrent ?? 4),
     QUBIUS_APPROVAL_TIMEOUT_MINUTES: String(form.approvalTimeoutMinutes ?? 0),
@@ -1064,7 +1024,6 @@ export function deployEnvValues(form: DeployForm, projectsFile: string): Record<
     QUBIUS_LIMIT_REQUEST_BODY: String(form.limits?.requestBodyBytes ?? DEFAULT_LIMITS.requestBodyBytes),
     QUBIUS_HISTORY_PAGE: String(form.limits?.historyPage ?? DEFAULT_LIMITS.historyPage),
     QUBIUS_START_LAN: form.lanEnabled ? "1" : "0",
-    QUBIUS_LAN_USER: form.lanAuthUser,
     QUBIUS_LAN_HOST: form.lanHost,
     QUBIUS_CONFIG_DIR: form.configDir,
     QUBIUS_PRIMARY_DIR: form.primaryDir,
@@ -1988,22 +1947,10 @@ function prepareLanInfo(
   if (!form.lanEnabled) return undefined;
   const file = lanCredentialsFile(configDir, env);
   const existing = readLanCredentials(file);
-  const user = form.lanAuthUser.trim() || existing?.user || "qubius";
+  // 用户名固定为 qubius（登录页只要求密码）；文件仍沿用 user:password 格式。
   const password = form.lanAuthPassword || existing?.password || generateLanPassword();
-  writeLanCredentials(file, user, password);
-  return { user, password, urls: lanUrls(form, env) };
-}
-
-/** 部署后生效的 API 令牌：custom 用表单值，auto 读/生成目标数据目录的 auth-token。 */
-function deployedAuthToken(form: DeployForm, role: Role): string | undefined {
-  if (form.authMode === "off") return undefined;
-  if (form.authMode === "custom") return form.authToken || undefined;
-  const dataDir = role === "secondary" ? form.dataSecondary : form.dataPrimary;
-  try {
-    return resolveAuthToken({ auth: true, dataDir }, {});
-  } catch {
-    return undefined;
-  }
+  writeLanCredentials(file, "qubius", password);
+  return { password, urls: lanUrls(form, env) };
 }
 
 export interface ApplyDeployOptions {
@@ -2184,24 +2131,10 @@ export function applyDeploy(options: ApplyDeployOptions): ApplyDeployResult {
     const stored = fs.existsSync(envFile)
       ? parseEnvFile(fs.readFileSync(envFile, "utf8"), env)
       : {};
-    // 自定义令牌允许页面留空表示“沿用已保存的值”；不存在时才要求输入。
-    if (form.authMode === "custom" && !form.authToken) {
-      const existingToken = nonEmpty(stored.QUBIUS_AUTH_TOKEN) ?? nonEmpty(env.QUBIUS_AUTH_TOKEN);
-      if (!existingToken || existingToken.length < 16 || existingToken.length > 512) {
-        throw new DeployValidationError("自定义访问令牌必须是 16 到 512 个字符");
-      }
-      form.authToken = existingToken;
-    }
-    // 局域网凭据和部署后生效的令牌只在本次响应里返回一次；GET /api/deploy 不含密码。
+    // 自动生成的登录密码只在本次响应里返回一次；GET /api/deploy 不含密码。
     // env 文件里的 LAN_PROXY_HOST 可能没有导出到进程 env，这里显式合并后再算访问地址。
     const lanInfo = prepareLanInfo(form, configDir, deployLanEnv(env, configDir, options.repoRoot));
-    const authToken = deployedAuthToken(form, options.role ?? "primary");
-    const oneTime: DeployOneTimeInfo | undefined = lanInfo || authToken
-      ? {
-        ...(lanInfo ? { lan: lanInfo } : {}),
-        ...(authToken ? { authToken } : {}),
-      }
-      : undefined;
+    const oneTime: DeployOneTimeInfo | undefined = lanInfo ? { lan: lanInfo } : undefined;
     // 与 GET 一致：只有 env 显式配置了 QUBIUS_PROJECTS_FILE 才读该文件；
     // 未配置时不碰默认路径下的手工文件。
     const configuredProjects = nonEmpty(stored.QUBIUS_PROJECTS_FILE);
@@ -2376,9 +2309,6 @@ export interface ReadDeployStateOptions {
   config?: AppConfig;
   /** 服务实际加载的配置文件；--config 指定时用它而不是按 configDir 推导。 */
   configFile?: string;
-  authEnabled?: boolean;
-  authTokenSource?: "config" | "env" | "file";
-  authTokenFile?: string;
 }
 
 export async function readDeployState(options: ReadDeployStateOptions): Promise<DeployState> {
@@ -2405,13 +2335,9 @@ export async function readDeployState(options: ReadDeployStateOptions): Promise<
       allowedHosts: options.config.allowedHosts?.length
         ? [...options.config.allowedHosts]
         : [...DEFAULT_ALLOWED_HOSTS],
-      authEnabled: options.authEnabled === true,
-      ...(options.authTokenSource ? { authTokenSource: options.authTokenSource } : {}),
-      ...(options.authTokenFile ? { authTokenFile: options.authTokenFile } : {}),
       terminal: options.config.terminal !== false,
       lan: {
         enabled: form.lanEnabled,
-        user: form.lanAuthUser,
         passwordSet: form.lanAuthPasswordSet === true,
         file: lanCredentialsFile(configDir, options.env ?? process.env),
       },

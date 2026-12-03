@@ -6,7 +6,7 @@
 //   node deploy/edge-deploy.mjs --port 8787 --yes
 //
 // 只访问 127.0.0.1；不读取 edgectl 配置、不直接调用 edgectl，所有远端操作都在服务端作业里完成。
-import fs from "node:fs";
+// 边缘 API 只从本机回环访问，不再需要访问令牌。
 import readline from "node:readline/promises";
 
 const PLAN_TIMEOUT_MS = 120_000;
@@ -19,8 +19,6 @@ function usage() {
 
   --port <n>        运行中实例的端口（只访问 127.0.0.1）
   --domain <域名>   确认的公网域名；默认取计划里第一个 desired 域名
-  --token <令牌>    API 访问令牌（QUBIUS_AUTH=1 时需要）
-  --token-file <p>  从文件读取令牌（通常是 <dataDir>/auth-token）
   --yes             不再交互确认
   --wait <秒>       等待作业结束的最长时间，默认 ${DEFAULT_WAIT_SECONDS}
   -h, --help        显示本帮助`;
@@ -45,8 +43,6 @@ function parseArgs(argv) {
   const args = {
     port: null,
     domain: "",
-    token: "",
-    tokenFile: "",
     yes: false,
     wait: DEFAULT_WAIT_SECONDS,
   };
@@ -58,12 +54,6 @@ function parseArgs(argv) {
         break;
       case "--domain":
         args.domain = (argv[++i] ?? "").trim();
-        break;
-      case "--token":
-        args.token = (argv[++i] ?? "").trim();
-        break;
-      case "--token-file":
-        args.tokenFile = argv[++i] ?? "";
         break;
       case "--yes":
       case "-y":
@@ -85,16 +75,6 @@ function parseArgs(argv) {
   return args;
 }
 
-function readToken(args) {
-  if (args.token) return args.token;
-  if (!args.tokenFile) return "";
-  try {
-    return fs.readFileSync(args.tokenFile, "utf8").trim();
-  } catch (error) {
-    fail(`读取令牌文件失败：${args.tokenFile}（${error.code ?? error.message}）`);
-  }
-}
-
 class ApiError extends Error {
   constructor(status, message, code) {
     super(message);
@@ -105,11 +85,10 @@ class ApiError extends Error {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function makeClient(port, token) {
+function makeClient(port) {
   const base = `http://127.0.0.1:${port}`;
   return async function call(pathname, { method = "GET", body, timeoutMs = STATUS_TIMEOUT_MS } = {}) {
     const headers = {};
-    if (token) headers["x-qubius-token"] = token;
     if (body !== undefined) headers["content-type"] = "application/json";
     let response;
     try {
@@ -230,32 +209,16 @@ async function main() {
     throw error;
   }
 
-  const call = makeClient(args.port, readToken(args));
+  const call = makeClient(args.port);
 
-  let view;
-  try {
-    view = await call("/api/edge", { timeoutMs: APPLY_TIMEOUT_MS });
-  } catch (error) {
-    if (error instanceof ApiError && error.status === 401) {
-      fail("需要访问令牌：设置 QUBIUS_AUTH_TOKEN，或用 --token-file 指向 <dataDir>/auth-token");
-    }
-    throw error;
-  }
+  const view = await call("/api/edge", { timeoutMs: APPLY_TIMEOUT_MS });
   if (view.appBusy === "deploy") fail("部署任务正在进行，请等部署结束后重试");
   if (view.appBusy === "edge") fail("已有公网入口任务在运行，请等它结束后重试（或到部署页回收）");
   if (!view.enabled) {
     fail(`公网入口未启用：${view.hint ?? "请在 env 里配置 QUBIUS_EDGECTL_CONFIG"}`);
   }
 
-  let plan;
-  try {
-    plan = await call("/api/edge/plan", { method: "POST", body: {}, timeoutMs: PLAN_TIMEOUT_MS });
-  } catch (error) {
-    if (error instanceof ApiError && error.status === 401) {
-      fail("需要访问令牌：设置 QUBIUS_AUTH_TOKEN，或用 --token-file 指向 <dataDir>/auth-token");
-    }
-    throw error;
-  }
+  const plan = await call("/api/edge/plan", { method: "POST", body: {}, timeoutMs: PLAN_TIMEOUT_MS });
   printPlan(plan);
 
   if (plan.requiresForceReclaim) {

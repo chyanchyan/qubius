@@ -155,8 +155,7 @@ fieldset.deploy-section { padding: calc(8px * var(--control-scale)) calc(12px * 
 .deploy-status[data-state="failed"] { border-color: var(--red); }
 .deploy-status[data-state="restarting"],
 .deploy-status[data-state="unknown"],
-.deploy-status[data-state="relocated"],
-.deploy-status[data-state="auth_required"] { border-color: var(--warn); }
+.deploy-status[data-state="relocated"] { border-color: var(--warn); }
 
 .deploy-status p { margin: calc(6px * var(--control-scale)) 0 0; }
 .deploy-status .deploy-message { overflow-wrap: anywhere; }
@@ -321,25 +320,6 @@ fieldset.deploy-section { padding: calc(8px * var(--control-scale)) calc(12px * 
   min-width: 0;
 }
 
-/* 当前访问令牌：点击即可选中整段，方便复制。 */
-.deploy-token {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: calc(8px * var(--control-scale));
-  margin-top: calc(8px * var(--control-scale));
-}
-
-.deploy-token-value {
-  padding: calc(4px * var(--control-scale)) calc(8px * var(--control-scale));
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  background: var(--bg-subtle, var(--bg));
-  word-break: break-all;
-  cursor: text;
-  user-select: all;
-}
-
 @media (max-width: 640px) {
   .deploy-project { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .deploy-project-remove { grid-column: 2; justify-self: end; }
@@ -372,14 +352,6 @@ fieldset.deploy-section { padding: calc(8px * var(--control-scale)) calc(12px * 
   gap: calc(8px * var(--control-scale));
   margin: 0;
   min-width: 0;
-}
-
-.deploy-once-token {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: calc(8px * var(--control-scale));
-  margin-top: calc(8px * var(--control-scale));
 }
 
 .deploy-once code {

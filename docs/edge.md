@@ -57,7 +57,7 @@ provider 选择和失败语义：
 
 ### 注册表（site registry）
 
-注册表描述 qubius 认识并管理的 site：id（`qubius` / `co-qubius`）、期望的公网域名、期望的 upstream、`env: dev`、`auth: dev`、`sse: true`。
+注册表描述 qubius 认识并管理的 site：id（`qubius` / `co-qubius`）、期望的公网域名、期望的 upstream、`env: dev`、`auth: none`、`sse: true`。公网入口只做 HTTPS 和反向代理，登录统一由 lan-proxy 的密码表单处理，不再使用 Caddy Basic 认证。
 
 - upstream 不写死：它从服务端解析到的 `QUBIUS_PRIMARY_PORT` / `QUBIUS_SECONDARY_PORT`（`<deployConfigDir>/env` 优先，进程 env 兜底）派生为 `http://127.0.0.1:<port>`（scheme 也可以按 edgectl 惯例省略，这里统一写全）。
 - `deploy/env.example` 中的 8787 / 8788 只是默认值，不代表任何具体部署；plan 和 apply 以实际 env 为准。
@@ -116,7 +116,7 @@ provider 选择和失败语义：
 - 配置路径、provider、edgectl 二进制路径都只来自服务端 env 解析（`<deployConfigDir>/env` 优先，进程 env 兜底），客户端无法指定。
 - 不执行 `apply-local`；页面只显示用户需要手工执行的命令（本地网关仍需手动/提权）。
 - SSH 调用必须使用 `BatchMode`，避免卡在交互式密码或主机指纹提示。
-- 错误信息、diff、日志都做脱敏：不显示 Basic 认证密码、token、私钥或完整凭据。
+- 错误信息、diff、日志都做脱敏：不显示登录密码、token、私钥或完整凭据。
 - 注册表层面非 owned 站点只读；但 apply 会整块重渲染，plan/diff 必须覆盖整个托管块，并在非 owned 站点变化时给出 blocking warning，不能假装只影响 owned site。
 - CLI 的远端写入顺序是：备份远端文件 → 写入候选内容 → `caddy validate` → 失败时恢复备份 → reload。写入前的前置 `validate --strict` 是对候选配置的校验，不是替换后的验证。
 - reload 重试为 validate live + reload，最多 1 次。

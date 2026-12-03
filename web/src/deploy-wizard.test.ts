@@ -35,9 +35,6 @@ function form(overrides: Partial<DeployForm> = {}): DeployForm {
     primaryRepoUrl: "http://gitea.example.com/example/qubius.git",
     secondaryRepoUrl: "http://gitea.example.com/example/qubius.git",
     primaryRef: "main",
-    authMode: "off",
-    authToken: "",
-    authTokenSet: false,
     terminal: true,
     maxConcurrent: 4,
     approvalTimeoutMinutes: 10,
@@ -49,7 +46,6 @@ function form(overrides: Partial<DeployForm> = {}): DeployForm {
       historyPage: 200,
     },
     lanEnabled: false,
-    lanAuthUser: "qubius",
     lanAuthPassword: "",
     lanAuthPasswordSet: false,
     archiveDir: "",
@@ -263,6 +259,62 @@ test("实例步骤同时校验归档参数和仓库地址", () => {
       "local",
     ),
     null,
+  );
+});
+
+test("局域网密码需要 8–128 位且两次输入一致", () => {
+  assert.equal(
+    validateWizardStep(
+      "instance",
+      form({ lanEnabled: true, lanAuthPassword: "12345678", lanAuthPasswordConfirm: "12345678" }),
+      "primary",
+      "local",
+    ),
+    null,
+  );
+  // 留空表示部署时自动生成，不要求确认。
+  assert.equal(validateWizardStep("instance", form({ lanEnabled: true }), "primary", "local"), null);
+  assert.match(
+    validateWizardStep(
+      "instance",
+      form({ lanEnabled: true, lanAuthPassword: "12345678", lanAuthPasswordConfirm: "12345679" }),
+      "primary",
+      "local",
+    ) ?? "",
+    /不一致/,
+  );
+  assert.match(
+    validateWizardStep(
+      "instance",
+      form({ lanEnabled: true, lanAuthPassword: "short", lanAuthPasswordConfirm: "short" }),
+      "primary",
+      "local",
+    ) ?? "",
+    /8–128/,
+  );
+  assert.match(
+    validateWizardStep(
+      "instance",
+      form({ lanEnabled: true, lanAuthPassword: "a".repeat(129), lanAuthPasswordConfirm: "a".repeat(129) }),
+      "primary",
+      "local",
+    ) ?? "",
+    /8–128/,
+  );
+});
+
+test("摘要不再展示访问令牌，局域网只显示启用状态", () => {
+  const groups = wizardSummaryGroups(
+    form({ lanEnabled: true, lanAuthPasswordSet: true }),
+    "primary",
+    "local",
+  );
+  const deploy = groups.find((group) => group.title === "部署");
+  assert.ok(deploy);
+  assert.equal(deploy.rows.some((row) => row.label === "访问令牌"), false);
+  assert.equal(
+    deploy.rows.find((row) => row.label === "局域网入口")?.value,
+    "已启用（沿用已保存密码）",
   );
 });
 

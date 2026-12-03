@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { isIP } from "node:net";
@@ -11,7 +11,6 @@ import { readPostgresUrl } from "./analytics/sanitize.js";
 import type { AnalyticsServiceLike, PostgresTestResult } from "./analytics/types.js";
 import { applyUnifiedDiff, MAX_APPLY_DIFF_CHARS } from "./apply-diff.js";
 import { ArchiveError, type ArchiveStore } from "./archive.js";
-import { tokenFromRequest, tokenMatches } from "./auth.js";
 import type { BatchWatchManager } from "./batch-watch.js";
 import { queryProviderBalance, supportsBalance } from "./balance.js";
 import { readBuildInfo, resolveBuildInfo } from "./build-info.js";
@@ -42,12 +41,7 @@ import {
   migrateLegacyConfig,
   setLegacyConfigIgnored,
 } from "./legacy-config.js";
-import {
-  resetAuthToken,
-  resetLanPassword,
-  restartLanProxy,
-  type AuthTokenState,
-} from "./credential-reset.js";
+import { setLanPassword, validateLanPassword } from "./credential-reset.js";
 import type { EdgeActionDeps } from "./edge/actions.js";
 import { handleEdgeRequest } from "./edge/http.js";
 import { envFlag } from "./env.js";
@@ -69,11 +63,7 @@ import {
   saveImages,
   type IncomingImage,
 } from "./images.js";
-import {
-  createAuthThrottle,
-  isLoopbackAddress,
-  type AuthThrottle,
-} from "./auth-throttle.js";
+import { createAuthThrottle, isLoopbackAddress } from "./auth-throttle.js";
 import { isInside, isPermission, type PermissionLevel } from "./permissions.js";
 import { resolvePermission, saveProjectPermissions } from "./project-permissions.js";
 import {
@@ -231,23 +221,13 @@ export class HttpError extends Error {
 }
 
 /** 部署提交的统一响应：202 表示任务已启动，409 区分 busy 与残留进程。 */
-function sendDeployResult(
-  res: ServerResponse,
-  result: ApplyDeployResult,
-  /** 远程运维请求不返回明文 API 令牌（XSS 可绕过 HttpOnly 直接读同源响应）。 */
-  hideAuthToken = false,
-): void {
+function sendDeployResult(res: ServerResponse, result: ApplyDeployResult): void {
   if ("jobId" in result) {
-    const oneTime = result.oneTime
-      ? hideAuthToken && result.oneTime.authToken
-        ? { ...result.oneTime, authToken: undefined, tokenHidden: true }
-        : result.oneTime
-      : undefined;
     sendJson(res, 202, {
       ok: true,
       jobId: result.jobId,
-      // 局域网密码和 API 令牌只在这次响应里出现一次。
-      ...(oneTime ? { oneTime } : {}),
+      // 首次启用局域网入口时自动生成的登录密码只在这条响应里出现一次。
+      ...(result.oneTime ? { oneTime: result.oneTime } : {}),
     });
     return;
   }
@@ -304,6 +284,14 @@ function throwSkillError(error: unknown): never {
 function headerValue(value: string | string[] | undefined): string {
   if (Array.isArray(value)) return value[0] ?? "";
   return value ?? "";
+}
+
+/** 常量时间比较内部令牌（部署停机等本机接口使用）。 */
+function secretMatches(expected: string, provided: string): boolean {
+  if (!expected || !provided) return false;
+  const left = Buffer.from(expected, "utf8");
+  const right = Buffer.from(provided, "utf8");
+  return left.length === right.length && timingSafeEqual(left, right);
 }
 
 function splitHost(value: string): { host: string; hostname: string; hasPort: boolean } {
@@ -396,13 +384,6 @@ function originAllowed(req: IncomingMessage, allowedHosts: readonly string[] | u
   });
 }
 
-/** 请求是否经 HTTPS（直连 TLS 或代理声明 x-forwarded-proto=https）。 */
-function requestUsesHttps(req: IncomingMessage): boolean {
-  const forwardedProto = headerValue(req.headers["x-forwarded-proto"])
-    .split(",")[0]?.trim().toLowerCase();
-  return (req.socket as { encrypted?: boolean }).encrypted === true || forwardedProto === "https";
-}
-
 /** 除 x-forwarded-* 之外，代理还可能注入的转发头。 */
 const PROXY_HEADER_NAMES = ["forwarded", "x-real-ip", "x-qubius-proxied"] as const;
 
@@ -441,38 +422,6 @@ export function isLoopbackHostEntry(entry: string): boolean {
   }
   if (host.startsWith("::ffff:")) host = host.slice("::ffff:".length);
   return host === "127.0.0.1" || host === "::1" || host === "localhost" || host.endsWith(".localhost");
-}
-
-/**
- * 未启用令牌时，allowedHosts 中可被本机以外访问的主机列表。
- * 非空就说明任何人都能操作服务，index.ts 启动时据此告警。
- */
-export function exposedHostsWithoutAuth(
-  authToken: string | undefined,
-  hosts: readonly string[],
-): string[] {
-  if (authToken) return [];
-  return hosts.filter((host) => !isLoopbackHostEntry(host));
-}
-
-/**
- * 未启用令牌却允许非回环主机访问时输出高优先级告警。
- * 返回被暴露的主机列表，便于启动日志和测试断言。
- */
-export function warnInsecureExposure(
-  authToken: string | undefined,
-  hosts: readonly string[],
-  warn: (message: string) => void = (message) => console.warn(message),
-): string[] {
-  const exposed = exposedHostsWithoutAuth(authToken, hosts);
-  if (exposed.length > 0) {
-    warn(
-      "[security] 未启用访问令牌，但 allowedHosts 含非回环主机："
-        + `${exposed.join("、")}。任何能访问这些主机的人都能直接操作服务；`
-        + "请设置 QUBIUS_AUTH=1（或 QUBIUS_AUTH_TOKEN）启用令牌，或移除公网/局域网 allowedHosts。",
-    );
-  }
-  return exposed;
 }
 
 /** 取 X-Forwarded-For 第一个地址；只接受合法 IP，非法值返回 undefined。 */
@@ -612,49 +561,6 @@ function requireAdminForBypass(req: IncomingMessage, permission: unknown): void 
 }
 
 /**
- * 令牌重置后的 60 秒宽限期只放行不敏感的只读请求。
- * 旧令牌不能用来读取当前令牌明文、设置（含 API key 明文）、部署和终端，
- * 否则轮换在泄漏场景下形同虚设；任何写请求也一律要求当前令牌。
- */
-function tokenGraceAllowed(method: string, pathname: string): boolean {
-  const upper = method.toUpperCase();
-  if (upper !== "GET" && upper !== "HEAD") return false;
-  // /api/instance 会带 secondary.logTail 原文，可能含部署输出/仓库地址。
-  // /api/events、/api/edge、/api/sessions、/api/archive、/api/skills、/api/push、
-  // /api/schedules 会暴露会话内容、归档、技能/推送配置或建立长连接；轮换令牌后
-  // 旧令牌不能在宽限期内继续读取或建立这些流，否则泄漏场景下的轮换形同虚设。
-  const sensitivePrefixes = [
-    "/api/config/token",
-    "/api/settings",
-    // 分析库状态含目标库信息和写入错误摘要，轮换后旧令牌也不该继续读取。
-    "/api/analytics",
-    "/api/deploy",
-    "/api/terminal",
-    "/api/instance",
-    "/api/events",
-    "/api/edge",
-    "/api/sessions",
-    "/api/archive",
-    "/api/skills",
-    "/api/push",
-    "/api/schedules",
-    // 收件箱（会话摘要/待确认请求）、agent 档案（系统提示）、webhook 配置
-    // 都属于轮换后旧令牌不该继续读取的内容。
-    "/api/inbox",
-    "/api/agents",
-    "/api/hooks",
-  ];
-  if (sensitivePrefixes.some(
-    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
-  )) {
-    return false;
-  }
-  // 项目作用域下的会话与定时任务同样敏感；用正则精确匹配项目 id，避免把
-  // 其它 /api/projects 子路径一刀切。
-  return !/^\/api\/projects\/[a-z0-9][a-z0-9-]{0,62}\/(sessions|schedules|context)(?:\/|$)/.test(pathname);
-}
-
-/**
  * 项目路径只允许展开 `~` 和 `~/`；`~user` 无法可靠解析，继续按字面量走会
  * 在配置目录下建出 `~user` 目录甚至 git init，这里直接拒绝。
  */
@@ -665,15 +571,15 @@ function expandProjectPath(value: string, label: string): string {
   return expandHomePath(value);
 }
 
+/**
+ * 请求边界校验：跨站 / Origin / Host / JSON。
+ * 登录认证由 lan-proxy 在更外层完成，这里不再处理访问令牌。
+ */
 function validateApiRequest(
   req: IncomingMessage,
   method: string,
   allowedHosts: readonly string[] | undefined,
-  tokenState: AuthTokenState,
   pathname: string,
-  throttle?: AuthThrottle,
-  /** 登录接口自己校验 body 里的令牌，跳过这里的令牌检查但仍走来源/Host/JSON 校验。 */
-  skipToken = false,
 ): void {
   const fetchSite = headerValue(req.headers["sec-fetch-site"]).trim().toLowerCase();
   if (fetchSite === "cross-site") {
@@ -702,9 +608,9 @@ function validateApiRequest(
   if (!hostAllowed(allowedHosts, headerValue(req.headers.host))) {
     throw new HttpError(403, "Host 不被允许");
   }
-  // /api/hooks/ 用 URL 里的高熵 token 鉴权，外部服务拿不到页面访问令牌。
+  // /api/hooks/ 用 URL 里的高熵 token 鉴权，外部服务不经过浏览器登录。
   const isWebhookPath = pathname === "/api/hooks" || pathname.startsWith("/api/hooks/");
-  // 写请求统一要求 JSON（登录/登出也一样），在跳过令牌检查前先完成。
+  // 写请求统一要求 JSON。
   // webhook 例外：空 body 允许且不带 JSON 头也应成功；错误方法要由路由返回
   // 405，不能被 415 抢先。非空 body 仍由适配层强制 JSON 解析。
   if (!isWebhookPath && method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
@@ -712,43 +618,6 @@ function validateApiRequest(
     if (!contentType.startsWith("application/json")) {
       throw new HttpError(415, "请求必须使用 application/json");
     }
-  }
-  // 登录/登出自己校验 body 里的令牌：必须跳过前置限速，否则一旦被锁就再也
-  // 无法用正确令牌登录来解锁。
-  if (skipToken) return;
-  // 锁定期间直接 429，连令牌比较都不做；回环来源在限速器内部被豁免。
-  // webhook 用 URL 里的高熵 token 鉴权、不校验访问令牌，也不受这层限速影响。
-  const throttleKey = authThrottleKey(req);
-  const gate = isWebhookPath ? undefined : throttle?.check(throttleKey);
-  if (gate && !gate.allowed) {
-    throw new HttpError(429, "认证失败次数过多，请稍后重试", {
-      "Retry-After": String(gate.retryAfter),
-    });
-  }
-  // /api/health 供部署脚本探活，不要求令牌；其余 API 在启用令牌后必须匹配。
-  // 刚重置令牌时旧令牌有 60 秒宽限，避免在途请求/页面自动刷新立刻 401。
-  //
-  // /api/hooks/ 用 URL 里的高熵 token 鉴权，外部服务拿不到页面访问令牌，所以豁免
-  // 访问令牌校验；Host 白名单和跨站检查仍然保留，避免任意网页借用浏览器跨站投递。
-  // 豁免只在这个前缀下，不影响其它 /api 路径。
-  const provided = tokenFromRequest(req);
-  const current = tokenState.current;
-  const previous = tokenState.previousUntil && Date.now() < tokenState.previousUntil
-    ? tokenState.previous
-    : undefined;
-  const grace = previous !== undefined && tokenGraceAllowed(method, pathname) ? previous : undefined;
-  if (current && pathname !== "/api/health" && !isWebhookPath) {
-    if (!tokenMatches(current, provided) && !(grace && tokenMatches(grace, provided))) {
-      // 只有“带了令牌但不对”才计入失败；未带令牌的首屏请求/SSE 重连不能打满限速，
-      // 否则正常用户会把自己锁在门外。
-      if (provided) throttle?.fail(throttleKey);
-      throw new HttpError(401, "需要访问令牌");
-    }
-    // 令牌正确时清掉该 IP 的历史失败。
-    throttle?.succeed(throttleKey);
-  } else if (!current) {
-    // 认证关闭时没有失败可言，顺手清掉旧记录。
-    throttle?.succeed(throttleKey);
   }
 }
 
@@ -860,15 +729,8 @@ export function createAppServer(options: {
   skills?: { store: SkillSettings; configDir?: string };
   /** 读取子任务 transcript 的 Claude 配置目录；测试时指向临时目录。 */
   sdkConfigDir?: string;
-  /** 启用 API 访问令牌后，除 /api/health 外的 API 请求必须携带。 */
-  authToken?: string;
-  /** 可变的令牌状态；重置令牌后立即切换，旧值保留 60 秒宽限。 */
-  authTokenState?: AuthTokenState;
   /** 当前配置文件的绝对路径；/api/deploy 用它展示「配置在哪」（支持 --config 自定义路径）。 */
   configFile?: string;
-  /** 令牌来源；file 时附带 tokenFile，供登录框和部署页提示去哪里找。 */
-  authTokenSource?: "config" | "env" | "file";
-  authTokenFile?: string;
   /** 开发机命令行；未注入时 /api/terminal 返回 503。 */
   terminal?: TerminalController;
   /**
@@ -881,55 +743,15 @@ export function createAppServer(options: {
 }) {
   const { config, store, runtime, webDist, repoRoot } = options;
   /**
-   * 令牌来源：index.ts 解析出的（含自动生成）优先；直接构造 AppConfig 的入口
-   * 回退到 config.authToken。auth: false 显式关闭时不再使用配置里的令牌。
-   * 重置接口会原地修改 tokenState，所以这里用可变对象而不是字符串。
-   */
-  const tokenState: AuthTokenState = options.authTokenState ?? {
-    current: options.authToken ?? (config.auth === false ? undefined : config.authToken),
-    ...(options.authTokenSource ? { source: options.authTokenSource } : {}),
-    ...(options.authTokenFile ? { file: options.authTokenFile } : {}),
-  };
-  /**
-   * 失败令牌限速：按 remoteAddress 计，5 分钟 20 次后锁 5 分钟。
-   * 只对非回环来源生效（见 auth-throttle.ts 的说明）。
-   */
-  const authThrottle = createAuthThrottle();
-  /**
-   * webhook 路径用 URL 里的高熵 token 鉴权，不走访问令牌和上面的 authThrottle；
-   * 无效 token 的尝试单独按 IP 限速（1 分钟 10 次后锁 1 分钟）。分开计数，
-   * 避免外部服务拿随机 token 探测时把正常登录/API 的失败限速一起打满。
-   * 回环来源和 authThrottle 一样豁免（见 auth-throttle.ts）。
+   * webhook 路径用 URL 里的高熵 token 鉴权，不经过浏览器登录；
+   * 无效 token 的尝试按 IP 限速（1 分钟 10 次后锁 1 分钟）。
+   * 回环来源豁免（见 auth-throttle.ts）。
    */
   const webhookTokenThrottle = createAuthThrottle({
     maxFailures: 10,
     windowMs: 60_000,
     lockMs: 60_000,
   });
-  /**
-   * 已建立的 /api/events SSE 响应。令牌轮换后要主动断开这些长连接，
-   * 否则用旧令牌建立的流会一直推送新会话内容。
-   */
-  const activeEventStreams = new Set<ServerResponse>();
-  const trackEventStream = (res: ServerResponse): void => {
-    activeEventStreams.add(res);
-    const forget = (): void => {
-      activeEventStreams.delete(res);
-    };
-    res.once("close", forget);
-    res.once("error", forget);
-  };
-  /** 重置令牌成功后主动 destroy 所有 SSE，并结束终端会话。 */
-  const endEventStreams = (): void => {
-    for (const stream of activeEventStreams) {
-      try {
-        stream.destroy();
-      } catch {
-        // 已经断开的流忽略。
-      }
-    }
-    activeEventStreams.clear();
-  };
   /** 技能开关落在 dataDir；测试也可以注入独立的 store/configDir。 */
   const skillStore = options.skills?.store ?? new SkillSettings(config.dataDir);
   const skillConfigDir = options.skills?.configDir;
@@ -1000,7 +822,7 @@ export function createAppServer(options: {
     const url = new URL(req.url || "/", "http://127.0.0.1");
     const method = req.method || "GET";
     // 部署任务在 Windows 上需要让旧进程优雅收尾（Windows 的 SIGTERM 是硬杀）。
-    // 这条路由先于通用的 Host/访问令牌校验：令牌来自 dataDir 里的随机文件，
+    // 这条路由先于通用的 Host 校验：令牌来自 dataDir 里的随机文件，
     // 且只接受本机回环连接。
     if (url.pathname === "/api/internal/shutdown" && method === "POST") {
       const expected = options.shutdownToken;
@@ -1008,7 +830,7 @@ export function createAppServer(options: {
       if (!expected || !options.shutdown) throw new HttpError(404, "未启用");
       // 只认真正的本机直连；经代理转发（哪怕来源是回环）不能触发停机。
       if (!isDirectLocalRequest(req)) throw new HttpError(403, "只允许本机连接");
-      if (!tokenMatches(expected, provided)) throw new HttpError(403, "令牌不正确");
+      if (!secretMatches(expected, provided)) throw new HttpError(403, "令牌不正确");
       sendJson(res, 202, { ok: true });
       // 先让响应发出去，再开始收尾；收尾会关掉监听套接字并最终退出进程。
       setImmediate(() => options.shutdown?.("deploy-shutdown"));
@@ -1018,24 +840,16 @@ export function createAppServer(options: {
       // 直接构造 AppConfig 的测试夹具没写 allowedHosts 时也使用默认回环白名单；
       // 显式空数组同样回退到默认白名单（而不是关闭校验）。
       const allowedHosts = config.allowedHosts?.length ? config.allowedHosts : DEFAULT_ALLOWED_HOSTS;
-      // 登录接口自己校验 body 里的令牌；其它接口在启用令牌后必须匹配。
-      // 登录/登出接口自己处理 Cookie，跳过访问令牌检查但仍走来源/Host/JSON 校验。
-      const publicAuthPath = url.pathname === "/api/auth/login"
-        || url.pathname === "/api/auth/logout";
-      validateApiRequest(
-        req,
-        method,
-        allowedHosts,
-        tokenState,
-        url.pathname,
-        authThrottle,
-        publicAuthPath,
-      );
+      validateApiRequest(req, method, allowedHosts, url.pathname);
       // 部署/Edge 的写操作是运维接口：鉴权后、进入路由前再检查管理边界。
+      // 修改登录密码例外：它本身就是登录凭据的轮换，外网/局域网入口后面
+      // 已经通过 lan-proxy 的密码校验，登录用户应能在当前入口直接改密。
+      const passwordRotation = url.pathname === "/api/deploy/lan-credentials";
       if (
         method !== "GET"
         && method !== "HEAD"
         && isAdminApiPath(url.pathname)
+        && !passwordRotation
         && !adminApiAllowed(req, process.env)
       ) {
         throw new HttpError(
@@ -1072,16 +886,7 @@ export function createAppServer(options: {
       return;
     }
     if (url.pathname === "/api/health" && method === "GET") {
-      // 部署脚本探活不需要令牌，也不该看到内部细节：只有本机直连或携带有效
-      // 当前令牌时才返回完整字段，其余（例如经 lan-proxy 的局域网访问）只给
-      // ok/authRequired，避免泄露路径、内存和会话数。
-      const current = tokenState.current;
-      const detailed = isDirectLocalRequest(req)
-        || (current !== undefined && tokenMatches(current, tokenFromRequest(req)));
-      if (!detailed) {
-        sendJson(res, 200, { ok: true, authRequired: Boolean(current) });
-        return;
-      }
+      // 部署脚本探活用；外网/局域网访问先经过 lan-proxy 的登录校验。
       sendJson(res, 200, {
         ok: true,
         role: config.role,
@@ -1094,45 +899,7 @@ export function createAppServer(options: {
         memory: memoryMb(),
         // 排队/运行/等待确认的会话数；部署脚本据此避免静默打断正在工作的 agent。
         activeSessions: store.activeCount(),
-        // 登录框还没拿到令牌时用它提示「令牌文件在哪」；只暴露路径，不暴露令牌。
-        authRequired: Boolean(current),
-        ...(tokenState.file ? { authTokenFile: tokenState.file } : {}),
       });
-      return;
-    }
-    if (url.pathname === "/api/auth/login" && method === "POST") {
-      // 用 body 里的令牌换取 HttpOnly Cookie；页面刷新后 EventSource 也能认证。
-      // 令牌不匹配计入失败限速（非回环来源），避免登录接口成为暴力破解入口。
-      const remoteAddress = authThrottleKey(req);
-      // 锁定期间先返回 429，绝不能继续执行令牌比较：否则攻击者无视限速，
-      // 仍可逐次猜测（配置允许的短令牌只有 16 个字符时尤其危险）。
-      const gate = authThrottle.check(remoteAddress);
-      if (!gate.allowed) {
-        throw new HttpError(429, "认证失败次数过多，请稍后重试", {
-          "Retry-After": String(gate.retryAfter),
-        });
-      }
-      const body = asRecord(await readJson(req));
-      const provided = typeof body.token === "string" ? body.token.trim() : "";
-      const current = tokenState.current;
-      if (!current || !tokenMatches(current, provided)) {
-        // 只统计“提交了非空令牌但不对”；空 body 不计数，避免误锁正常页面。
-        if (provided) authThrottle.fail(remoteAddress);
-        throw new HttpError(401, "令牌不正确");
-      }
-      authThrottle.succeed(remoteAddress);
-      const secure = requestUsesHttps(req);
-      const cookie = `qubius_token=${encodeURIComponent(current)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800${secure ? "; Secure" : ""}`;
-      // 响应里不回显令牌，只写 Cookie。
-      sendJson(res, 200, { ok: true }, { "Set-Cookie": cookie });
-      return;
-    }
-    if (url.pathname === "/api/auth/logout" && method === "POST") {
-      // 无条件下发过期 Cookie，让 HttpOnly 令牌真正失效；不要求访问令牌，
-      // 但请求仍经过 Host/来源/Content-Type/body 大小校验。body 只用于限额校验。
-      await readJson(req);
-      const cookie = `qubius_token=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${requestUsesHttps(req) ? "; Secure" : ""}`;
-      sendJson(res, 200, { ok: true }, { "Set-Cookie": cookie });
       return;
     }
     if (url.pathname === "/api/instance" && method === "GET") {
@@ -1179,9 +946,6 @@ export function createAppServer(options: {
         setupRequired: options.setupRequired,
         config,
         ...(options.configFile ? { configFile: options.configFile } : {}),
-        authEnabled: Boolean(tokenState.current),
-        ...(tokenState.source ? { authTokenSource: tokenState.source } : {}),
-        ...(tokenState.file ? { authTokenFile: tokenState.file } : {}),
       }));
       return;
     }
@@ -1189,86 +953,29 @@ export function createAppServer(options: {
       sendJson(res, 200, { job: readDeployJob(deployConfigDir(process.env, process.platform, repoRoot)) });
       return;
     }
-    if (url.pathname === "/api/config/token" && method === "GET") {
-      // 只有启用令牌时才有值；启用后本路由已经通过令牌校验，调用方本来就知道它。
-      // 用途：Windows/首次登录时在部署页直接复制，不用去数据目录翻 auth-token 文件。
-      if (!tokenState.current) throw new HttpError(404, "未启用访问令牌");
-      const source = tokenState.source ?? (config.authToken ? "config" : "file");
-      const detail = {
-        source,
-        ...(tokenState.file ? { file: tokenState.file } : {}),
-      };
-      // 远程访问（包括经 lan-proxy/edge 转发）不返回明文令牌。浏览器里的令牌
-      // 已经放在 HttpOnly Cookie 中，但页面上的任意同源脚本仍可以 fetch 这个
-      // 接口；一旦出现 XSS，就能绕过 HttpOnly 直接读走长期令牌。只让真正的
-      // 本机直连拿到值，远程页面只显示来源和令牌文件路径。
-      if (!isDirectLocalRequest(req)) {
-        sendJson(res, 200, { ...detail, tokenHidden: true });
-        return;
-      }
-      sendJson(res, 200, { token: tokenState.current, ...detail });
-      return;
-    }
-    if (url.pathname === "/api/deploy/lan-credentials/reset" && method === "POST") {
+    if (url.pathname === "/api/deploy/lan-credentials" && method === "POST") {
       const configDir = deployConfigDir(process.env, process.platform, repoRoot);
       if (deployBusy(configDir)) throw new HttpError(409, "已有部署任务在运行");
-      const body = await readJson(req);
-      const requested = body && typeof body === "object" && !Array.isArray(body)
-        ? (body as { user?: unknown }).user
-        : undefined;
-      const user = typeof requested === "string" ? requested : undefined;
-      const { result, credentialsFile, needsRestart } = resetLanPassword({
+      const body = asRecord(await readJson(req));
+      const password = typeof body.password === "string" ? body.password : "";
+      const confirm = typeof body.confirm === "string" ? body.confirm : "";
+      try {
+        validateLanPassword(password);
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : "登录密码不合法");
+      }
+      // 两次输入必须一致；空密码已在长度校验里拒绝。
+      if (password !== confirm) throw new HttpError(400, "两次输入的密码不一致");
+      const { result } = setLanPassword({
         config,
         configDir,
         repoRoot,
         env: process.env,
-        user,
+        password,
       });
-      // 先响应再重启：如果页面是通过局域网入口访问的，重启会断开当前连接。
+      // lan-proxy 每个请求前重读凭据文件，主副实例都会立即用上新密码，
+      // 不需要重启代理；旧登录 Cookie 随会话密钥变化自动失效。
       sendJson(res, 200, { ok: true, lan: result });
-      if (needsRestart) {
-        setTimeout(() => {
-          void restartLanProxy(config, repoRoot, process.env, credentialsFile).catch((error) => {
-            console.warn("[lan] 重启局域网入口失败", error);
-          });
-        }, 500);
-      }
-      return;
-    }
-    if (url.pathname === "/api/deploy/auth-token/reset" && method === "POST") {
-      const configDir = deployConfigDir(process.env, process.platform, repoRoot);
-      if (deployBusy(configDir)) throw new HttpError(409, "已有部署任务在运行");
-      try {
-        const result = resetAuthToken({
-          config,
-          configDir,
-          repoRoot,
-          env: process.env,
-          state: tokenState,
-          // --config 自定义路径时 configDir 推导出的文件名是错的，必须用真实配置文件。
-          ...(options.configFile ? { configFile: options.configFile } : {}),
-        });
-        // 远程访问不返回明文令牌：XSS 可以调用重置接口拿到新令牌并长期使用。
-        // 令牌已经生效并写盘，远程用户需要在本机部署页或令牌文件里查看。
-        sendJson(res, 200, isDirectLocalRequest(req)
-          ? { ok: true, ...result }
-          : {
-            ok: true,
-            source: result.source,
-            ...(result.file ? { file: result.file } : {}),
-            restartNeeded: result.restartNeeded,
-            tokenHidden: true,
-            note: result.file
-              ? "令牌已重置。远程访问不显示明文令牌，请在本机打开部署页或查看令牌文件。"
-              : "令牌已重置。远程访问不显示明文令牌，请在本机打开部署页，或查看部署 env 文件中的 QUBIUS_AUTH_TOKEN。",
-          });
-        // 令牌轮换后断开用旧令牌建立的 SSE 和终端会话；先发响应，避免把重置
-        // 接口自己的连接一起收掉。旧令牌在宽限期内不能再建这些流（见 tokenGraceAllowed）。
-        endEventStreams();
-        ctx.terminal?.closeAll();
-      } catch (error) {
-        throw new HttpError(400, error instanceof Error ? error.message : "重置令牌失败");
-      }
       return;
     }
     if (url.pathname === "/api/deploy/legacy-migrate" && method === "POST") {
@@ -1337,7 +1044,7 @@ export function createAppServer(options: {
         if (error instanceof DeployValidationError) throw new HttpError(400, error.message);
         throw error;
       }
-      sendDeployResult(res, result, !isDirectLocalRequest(req));
+      sendDeployResult(res, result);
       return;
     }
     if (url.pathname === "/api/deploy/update" && method === "POST") {
@@ -1368,7 +1075,7 @@ export function createAppServer(options: {
         if (error instanceof DeployValidationError) throw new HttpError(400, error.message);
         throw error;
       }
-      sendDeployResult(res, result, !isDirectLocalRequest(req));
+      sendDeployResult(res, result);
       return;
     }
     if (url.pathname === "/api/deploy/github-repo" && method === "POST") {
@@ -2057,10 +1764,6 @@ export function createAppServer(options: {
       const rawSession = url.searchParams.get("session");
       const session = rawSession === null ? null : rawSession.toLowerCase();
       if (session !== null && !ID_RE.test(session)) throw new HttpError(400, "对话 id 无效");
-      // 先登记这条 SSE 再等待 repairForkPoints：令牌轮换可能正好发生在等待
-      // 期间，若登记放在 await 之后，重置扫描不到它，旧令牌的长连接会继续
-      // 推送新内容。登记后若被重置销毁，await 返回时会按已断开处理。
-      trackEventStream(res);
       // 打开会话时先补一次回滚截断点：被停止/抢占的轮次没有 user 回显，
       // 消息会一直不可回滚；首帧必须带上修好的状态，气泡才能点。
       if (session !== null) {
@@ -2982,6 +2685,9 @@ export function createAppServer(options: {
       sendJson(res, feature.status, feature.body);
       return;
     }
+    // 未识别的 API 必须返回 JSON 404，不能落到静态回退把 index.html 当成
+    // 成功响应（例如已经移除的 /api/config/token）。
+    if (isApiPath(url.pathname)) throw new HttpError(404, "没有这个接口");
     if (method === "GET") {
       await serveStatic(req, res, webDist, url.pathname);
       return;

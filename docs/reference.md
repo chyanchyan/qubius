@@ -8,7 +8,7 @@
 
 - `listen` 只能是 `127.0.0.1` 或 `localhost`。
 - `allowedHosts` 未配置时默认只允许 `127.0.0.1`、`localhost`、`[::1]`，防止 DNS rebinding；显式空数组会启动失败。只校验 `/api` 请求（静态资源不受限）。通过局域网、反向代理或公网域名访问时必须显式列出实际主机名，并保留 `127.0.0.1`（部署脚本的健康检查用）。部署页的「公网域名」由模板直接写进 `config.yaml`；「额外允许的访问域名」写进 env 的 `QUBIUS_ALLOWED_HOSTS`，启动时和这里的列表合并（配置文件里的显式列表保留，env 只追加），所以重新部署不会把额外域名冲掉。lan-proxy 会把 Host 改写成 `127.0.0.1:<port>`，edgectl 转发原域名。升级后如果公网入口突然 403，先在部署页「当前环境」看实际生效的列表。
-- API 访问令牌可选：配置文件写 `auth: true`（或环境变量 `QUBIUS_AUTH=1`）后，未显式配置令牌时会在 `dataDir/auth-token` 生成一个；也可以直接设 `authToken` / `QUBIUS_AUTH_TOKEN`（16 到 512 个字符）。显式 `auth: false` 会关闭认证，即使环境里还留着令牌。所有 `/api` 请求要带 `X-Qubius-Token: <token>`、`Authorization: Bearer <token>` 或 `qubius_token` cookie，`/api/health` 豁免。令牌主要用于同机多用户或 Host 配置失误时的兜底；同一个系统用户下的进程本来就能读 `dataDir`。
+- 登录统一由 `deploy/lan-proxy.mjs` 的密码表单负责：外网域名和局域网地址都是同一个登录页、同一份密码。服务端实例只监听回环地址，没有 API 访问令牌、Bearer 或 Basic 认证；旧配置里的 `auth` / `authToken` / `QUBIUS_AUTH*` 会被忽略。
 - `terminal`：浏览器「命令行」页的开关，默认开启。写 `terminal: false`（或环境变量 `QUBIUS_TERMINAL=0`）后不创建 PTY，顶栏不显示入口，`/api/terminal` 返回 404；配置文件里的值优先于环境变量。
 - `dataDir` 放会话、worktree、普通对话目录和密钥。默认是 `<configDir>/data`，即 `<checkout>/.qubius/data`（副实例在它自己的 checkout 里）；quickstart 和部署向导会把实际路径写进 env，重新部署不会再切到别的目录。部署时如果新数据目录与当前 `config.yaml` 不同、旧目录里还有会话，服务端会返回 409 要求显式确认，避免“重新部署后会话全没了”。
 - `projects` 是白名单，可省略，页面不能提交别的路径。每个项目可写 `permission`：`default`（改动和命令需确认）、`acceptEdits`（工作区内自动通过，默认）、`plan`（只规划）、`auto`（模型判断不了时再确认）、`bypassPermissions`（全部允许）。**`acceptEdits` 只是降低误操作的启发式规则，不是沙箱**：工作区内的 `npm` / `make` / `curl` / `git -c ...` 等命令会直接执行，agent 也能先改 `package.json`、`Makefile` 再执行；对不可信仓库请改成 `default`，或用专用系统用户 / 容器运行。页面改过的级别存在 `dataDir/project-permissions.json`，优先于配置文件。非 git 目录可写 `isolated: true`，每个对话使用 `<path>/<对话 id>` 独立子目录，不建 worktree，可并行。
@@ -18,31 +18,16 @@
 - `maxConcurrent`：同时进行的对话数，默认 4，超出排队。这里只作为设置文件的初始默认值；之后在页面「设置」里改「并发上限」，保存后立即生效，不需要重启或重新部署。
 - `limits`：`transcriptBytes`（单会话序列化总字节，默认 8388608）、`transcriptMessages`（消息条数，5000）、`messageText`（单条正文，200000）、`requestBodyBytes`（JSON 请求体，28000000）、`historyPage`（详情首帧/历史翻页条数，200）。可用 `QUBIUS_LIMIT_TRANSCRIPT_BYTES`、`QUBIUS_LIMIT_TRANSCRIPT_MESSAGES`、`QUBIUS_LIMIT_MESSAGE_TEXT`、`QUBIUS_LIMIT_REQUEST_BODY`、`QUBIUS_HISTORY_PAGE` 覆盖；超出范围或非正整数时启动报错。这里只作为设置文件的初始默认值；之后在页面「设置 → 高级限制」修改，保存后立即生效，不需要重新部署。
 - `approvalTimeoutMinutes`：等待确认（提问/授权）的超时，默认 0（一直等待，不自动拒绝，界面上也不显示倒计时），范围 0–1440，大于 0 时超时自动拒绝。部署向导会写进 `QUBIUS_APPROVAL_TIMEOUT_MINUTES`，配置文件没写时也生效。这里只作为初始默认值；之后在页面「设置」修改，保存后对新的确认立即生效。
-- 局域网入口：部署页的「启用局域网入口」写 `QUBIUS_START_LAN` / `QUBIUS_LAN_USER`，凭据写到 `<configDir>/lan-proxy.credentials`（一行 `user:password`，`0600`）。密码只在部署响应的 `oneTime.lan` 里返回一次；`GET /api/deploy` 只返回用户名和 `lanAuthPasswordSet`。命令行 `make deploy-lan` 缺凭据时会自动生成并在终端打印一次。
+- 登录入口：部署页的「启用登录入口」写 `QUBIUS_START_LAN`，凭据写到 `<configDir>/lan-proxy.credentials`（内部固定用户名 `qubius`，登录页只要求密码，`0600`）。自动生成的密码只在部署响应的 `oneTime.lan` 里返回一次；`GET /api/deploy` 只返回 `lanAuthPasswordSet`。命令行 `make deploy-lan` 缺凭据时会自动生成并在终端打印一次。
 - `role`：`primary`（默认）或 `secondary`。副实例需要 `secondary.primaryRepo`；`secondary.primaryRef` 默认 `main`。
 - `machineId`：会话分析写入 PostgreSQL `qubius_events.machine` 的机器标识，默认取 `os.hostname()`，可用环境变量 `QUBIUS_MACHINE_ID` 覆盖；优先级是 `config.yaml` > 环境变量 > hostname。显式配置必须是 1–128 个字符且不含控制字符。它只影响分析入库，与 `role`（primary/secondary）是两个正交维度；启动时固定，设置页只读展示，修改后需重启。已有事件表会在下次写入前自动补 `machine` 列，历史行是空串（来源未知）。
 - `archive`：`dir` 是归档根目录，`retentionDays` 是会话列表的保留天数（作用于本机 SSD 副本），默认 30，到期后会话归档到这里（冷存储）并永久保留；`archive.instance` 默认主实例 `main`、副实例 `bak`。不配置则不归档、不自动删除旧会话。`retentionDays` 只作为初始默认值，之后可在页面「设置」修改；归档目录本身仍由部署配置决定。归档目录不存在时首次整理会自动创建，创建工作目录或写入探针失败才判为不可写，此时保留本机 SSD 上的会话并报告失败。
 
-### 访问令牌（可选）
+### 登录入口
 
-适合多用户主机，或作为 Host 白名单配置失误时的兜底。注意同一个系统用户下的进程本来就能读 `dataDir`，令牌不能防住它；它防的是其他本地用户、浏览器里的 DNS rebinding 和误暴露的代理入口。
+外网域名和局域网地址都先经过 `deploy/lan-proxy.mjs`：未登录时显示同一个密码表单，成功后写入 HttpOnly Cookie（默认 30 天，`LAN_PROXY_SESSION_DAYS` 可调）。密码只有一份，保存在 `<configDir>/lan-proxy.credentials`（内部固定用户名 `qubius`，`0600`）；登录页不要求用户名。修改密码后凭据文件的签名密钥随之变化，所有旧 Cookie 立即失效；lan-proxy 每个请求前重读文件，主副实例都不需要重启。
 
-在 `$QUBIUS_CONFIG_DIR/env` 里启用（推荐，`0600`，不进仓库）：
-
-```bash
-QUBIUS_AUTH=1
-# 或者显式指定；至少 16 个字符
-# QUBIUS_AUTH_TOKEN=<openssl rand -hex 32 的输出>
-```
-
-只写 `QUBIUS_AUTH=1` 时，首次启动会在 `dataDir/auth-token`（默认 `.qubius/data/auth-token`）生成令牌：
-
-```bash
-cat .qubius/data/auth-token
-curl -H "X-Qubius-Token: $(cat .qubius/data/auth-token)" http://127.0.0.1:8787/api/settings
-```
-
-浏览器页面遇到 401 会弹出「需要访问令牌」输入框，并显示令牌文件路径；保存后由服务端写入 HttpOnly Cookie（不再写 `localStorage`），页面脚本读不到令牌。登录后到 `/deploy` 的「当前环境」点「显示当前访问令牌」，或在「设置 → 访问令牌」里修改/清除。`GET /api/config/token` 只在令牌启用时可调用（调用方本身已通过令牌校验）：仅本机直连（回环且没有任何转发头）返回明文令牌、来源和文件路径；局域网/公网/代理访问只返回 `{ source, file?, tokenHidden: true }`，不返回明文。`/api/health` 始终免令牌，只返回 `authRequired` 和 `authTokenFile`（路径，不含令牌）。lan-proxy 会剥离 `Authorization`，所以浏览器请求用 `X-Qubius-Token` 或 cookie，不用 Bearer。
+部署页可以设置或修改密码，必须输入两次且一致（8–128 个字符）。服务端实例只监听回环地址，不再提供 API 访问令牌、Bearer、Basic 或其它第二套校验；本机命令行直连回环地址即可使用。
 
 ### 模型接口与设置
 
@@ -327,14 +312,13 @@ agent 用 Bash 的 `run_in_background` 启动下载、安装等耗时命令后�
 - `GET /api/sessions/<id>/subagents/<taskId>`：子任务的 sidechain transcript，返回 `entries`（提示、正文、思考、工具调用与结果）和 `truncated`；记录不存在时 404。
 - `POST /api/projects`：body `{ id, name, path, permission? }`，加入本机的 git 仓库（`path` 为相对路径时按配置目录解析）；目录不存在时自动创建并初始化 git 仓库，立即生效并写入额外项目文件，不需要重启。
 - `POST /api/projects/new`：body `{ name, parent, permission? }`，在母目录 `parent` 下新建 `<parent>/<name>` 目录，`git init -b main` 并提交空初始提交后加入项目列表；母目录不存在、目标目录已存在或项目 id 冲突时返回 4xx。
-- `GET /api/deploy`：部署表单、实际配置文件/env 路径，以及 `current`（当前生效的 `dataDir`、`allowedHosts`、令牌来源/文件、归档、终端开关、局域网入口状态）。`legacyConfigs` 列出检测到的旧版默认配置目录（Windows `%APPDATA%` 下的 `qubius`/`qoder`/`remote-coder`，Linux/macOS `~/.config` 下的同名目录），`legacyConfigsIgnored` 是用户选择忽略的路径。表单里的 `lanAuthPassword` 永远为空，只用 `lanAuthPasswordSet` 表示已设置。`POST /api/deploy/apply` 成功时返回 `{jobId, oneTime}`：`oneTime.lan` 含局域网用户名、密码和访问地址，`oneTime.authToken` 是部署后生效的令牌，只在这次响应里出现一次。远程访问（含 `QUBIUS_ADMIN_API=1`）时不返回 `oneTime.authToken`，改用 `tokenHidden: true` 标记，避免同源脚本借部署响应拿到长期令牌。
+- `GET /api/deploy`：部署表单、实际配置文件/env 路径，以及 `current`（当前生效的 `dataDir`、`allowedHosts`、归档、终端开关、登录入口状态）。`legacyConfigs` 列出检测到的旧版默认配置目录（Windows `%APPDATA%` 下的 `qubius`/`qoder`/`remote-coder`，Linux/macOS `~/.config` 下的同名目录），`legacyConfigsIgnored` 是用户选择忽略的路径。表单里的 `lanAuthPassword` 永远为空，只用 `lanAuthPasswordSet` 表示已设置。`POST /api/deploy/apply` 成功时返回 `{jobId, oneTime}`：`oneTime.lan` 含自动生成的登录密码和访问地址，只在这次响应里出现一次。
 - `POST /api/deploy/legacy-migrate`：body `{ path, confirm: true }`，把旧配置目录里的 `config.yaml`、`config-secondary.yaml`、`env`、`projects.yaml`、`lan-proxy.credentials`、`secondary.sh`、`run.sh` 复制到当前配置目录，逐文件校验后删除旧文件；`config.yaml`/`projects.yaml` 里的相对路径改写为绝对路径，env 里的 `QUBIUS_CONFIG_DIR`/`QUBIUS_ENV` 指向新目录，早期的 `QODER_*`/`REMOTE_CODER_*` 变量名统一成 `QUBIUS_*`。目标目录已有内容不同的同名文件时返回 409；目录必须来自扫描结果，任意路径返回 404。
 - `POST /api/deploy/legacy-ignore`：body `{ path, ignored? }`，忽略（`ignored` 不为 false）或重新显示某个旧配置目录的迁移提示，记录在 `<configDir>/.legacy-config-ignored.json`。
 - `POST /api/deploy/update`：不需要 body。按当前已保存的 env/配置重新部署，只在本次任务强制构建前拉取最新代码（依次尝试 github 远端、配置的 GitHub 仓库、`origin`），不会把强制开关写回 env。成功返回 `{jobId, oneTime?}`，busy/residual 与 `apply` 相同的结构化 409；还没有部署配置时返回 400。
 - `POST /api/deploy/github-repo`：body `{ repo }`，把 GitHub 镜像地址（`owner/repo` 或完整 GitHub URL，空串表示自动识别）写入实际生效的 env 文件，只改这一个键，不重启服务；保存后版本对照立即使用新值。返回 `{ ok, repo }`（归一化后的 `owner/repo` 或空串）；格式不正确返回 400，部署任务运行中返回 409。
-- `POST /api/deploy/lan-credentials/reset`：body `{ user? }`，立即生成新密码并写 `<configDir>/lan-proxy.credentials`；如果当前实例的局域网入口在运行，响应发出后会自动重启它（systemd unit 或 pidfile 进程）。返回 `{ ok, lan: { user, password, urls, restart: "scheduled"|"none", restartMethod, restartNote } }`，`restartNote` 会说明是否已重启、是否需要重新登录。
-- `POST /api/deploy/auth-token/reset`：立即生成 64 位十六进制令牌并切换到运行中的服务端；旧令牌保留 60 秒宽限，避免在途请求 401。新令牌持久化到 env（`QUBIUS_AUTH=1`、`QUBIUS_AUTH_TOKEN`），当前来源是 auth-token 文件或 config.yaml 时同步更新；本机直连返回 `{ ok, token, source, file?, restartNeeded: false, note }`，`note` 明确写“无需重启”。远程访问同样执行重置，但只返回 `{ ok, source, file?, restartNeeded, tokenHidden: true, note }`，不返回明文令牌。
-- `GET /api/config/token`：当前访问令牌，未启用时 404；启用时调用方本身已通过令牌校验。`GET /api/health` 额外返回 `authRequired` 和 `authTokenFile`（只含路径）。
+- `POST /api/deploy/lan-credentials`：body `{ password, confirm }`，设置外网/局域网共用的登录密码；两次必须一致，长度 8–128。立即写 `<configDir>/lan-proxy.credentials`，lan-proxy 下次请求即生效，旧 Cookie 全部失效，不需要重启。返回 `{ ok, lan: { urls, note } }`，不回显密码。
+- `GET /api/health`：返回 `ok`、`role`、版本、`pid`、`uptime`、`dataDirWritable`、`webDist`、内存和活跃会话数；不再有令牌相关字段。
 - `POST /api/settings/test`：测试接口配置；`POST /api/settings/balance`：查询一套已保存配置的剩余余额（目前支持 DeepSeek；Gemini 等没有余额接口时返回 `supported: false` 和说明）；`GET /api/usage`：用量与成本。
 
 会话变更防抖写入 `dataDir`；单条正文最多 200k 字符，每会话保留最多 5000 条、序列化后 8MB，超限先丢最旧的非用户消息。SIGTERM 时把未落盘的会话 flush 到磁盘（有界重试）。
@@ -409,9 +393,9 @@ agent 用 Bash 的 `run_in_background` 启动下载、安装等耗时命令后�
 - 顶栏「命令行」进入。新连接默认在运行服务的用户主目录启动 `$SHELL`（不可用时退回 `/bin/bash`）；在项目的会话列表页点「命令行」时，shell 改在该项目配置的仓库路径（`projects[].path`）下启动，页面 meta 会显示实际目录。是真实 PTY：`vim`、`top`、`Ctrl-C`、彩色输出和窗口尺寸自适应都正常。
 - 顶栏的「复制」「粘贴」按钮用于触屏等不方便用快捷键的设备。复制优先取选中内容；没有选中（例如触屏上不方便选中终端文本）时复制当前可见屏幕，不含滚动区。粘贴把剪贴板内容原样写入终端并遵守 bracketed paste，不会自动回车；局域网 HTTP 或权限被拒等读不到剪贴板的场景会弹出输入框，手动粘贴后点「发送」。
 - 每个浏览器连接对应一个独立 PTY；离开页面、刷新或点「重连」会结束旧 shell 并新开一个（不保留上次的目录和历史）。同时最多 4 个命令行，超出的连接提示后关闭。
-- 传输用普通 HTTP：`GET /api/terminal/<id>/stream` 是 SSE 输出，输入和尺寸用 POST。没走 WebSocket，是因为公网入口套了 HTTP Basic 认证，而 Safari 在 WebSocket 握手时不带缓存的 Basic 凭据；改成普通请求后 iPhone 上也能用，lan-proxy 也不需要额外转发 Upgrade。
-- 鉴权与 `/api` 完全一致：Host 白名单、跨站拦截、访问令牌（cookie `qubius_token` 或 `X-Qubius-Token`）都照常校验，创建、输入和输出流都要通过；失败时页面提示连接中断。
-- **命令行就是运行服务那个系统用户的完整 shell**，能读 `dataDir` 里的 API key 和整台机器。只通过可信入口（Caddy Basic 认证、SSH 隧道，或启用了访问令牌的局域网）暴露；不要把未加认证的端口直接放到公网。不需要时用 `terminal: false` 或 `QUBIUS_TERMINAL=0` 关闭。
+- 传输用普通 HTTP：`GET /api/terminal/<id>/stream` 是 SSE 输出，输入和尺寸用 POST。没走 WebSocket，是为了让手机浏览器和入口代理都能稳定工作，lan-proxy 也不需要额外转发 Upgrade。
+- 鉴权与 `/api` 完全一致：Host 白名单、跨站拦截都照常校验，登录由 lan-proxy 的同源 Cookie 负责；失败时页面提示连接中断。
+- **命令行就是运行服务那个系统用户的完整 shell**，能读 `dataDir` 里的 API key 和整台机器。只通过可信入口（带登录密码的 lan-proxy、SSH 隧道）暴露；不要把未加认证的端口直接放到公网。不需要时用 `terminal: false` 或 `QUBIUS_TERMINAL=0` 关闭。
 - shell 继承服务进程的环境变量，但会按名字脱敏凭据：只处理 `QUBIUS_`、`REMOTE_CODER_`、`EDGECTL_` 前缀的变量（不区分大小写），前缀之后的名字只要包含 `TOKEN`、`SECRET`、`PASSWORD`、`PASSWD`、`API_KEY`、`CREDENTIALS`、`COOKIE` 任一片段就剔除，避免一条 `env` 就把凭据显示在屏幕上；其它前缀或无前缀的变量（如 `GITEA_TOKEN`、`ANTHROPIC_API_KEY`）照常保留。脱敏只避免 `env` 输出被误显示，不改变命令行能直接读 `<configDir>/env`、`dataDir` 里令牌和密钥这一事实。
 - 输出带背压：浏览器读得慢（手机网络差、标签页被节流）时，服务端发送缓冲超过 1 MB 就暂停读取 PTY，排空后再继续，`yes` 或 `cat` 大文件不会撑爆服务端内存。
 - `node-pty` 没编译成功时只有这个页面不可用，会显示「终端不可用」，其它功能不受影响。
@@ -465,7 +449,7 @@ git 项目的每个对话是独立分支（新会话 `qubius/<对话 id>`，旧�
 
 ### CLI 与 MCP
 
-- CLI：`node tools/qubius.mjs`。支持 `project list`、`session list/show/create/send/wait/stop`、`schedule list/run`；`--json` 输出 JSON，`--prompt -` 或文本参数 `-` 从 stdin 读。服务地址和令牌用 `QUBIUS_URL` / `QUBIUS_TOKEN`（也支持 `QUBIUS_AUTH_TOKEN`、`QUBIUS_TOKEN_FILE`）。
+- CLI：`node tools/qubius.mjs`。支持 `project list`、`session list/show/create/send/wait/stop`、`schedule list/run`；`--json` 输出 JSON，`--prompt -` 或文本参数 `-` 从 stdin 读。服务地址用 `QUBIUS_URL`（默认本机回环，不需要令牌）。
 - `session wait` 每 2 秒轮询一次，默认 600 秒超时；`completed` 退出 0，`needs_input` 退出 2，超时退出 3，失败/停止/其它错误退出 1。
 - MCP：`node tools/qubius-mcp.mjs` 是 stdio MCP server，提供 `qubius_project_list`、`qubius_session_list/create/send/wait/show` 工具。请直接用 `node` 启动；通过 `npm run qubius:mcp` 启动时，npm 的条幅会写到 stdout，可能污染 MCP 协议流。
 

@@ -97,8 +97,6 @@ function validForm(base: string): DeployForm {
     primaryRepoUrl: "http://example.com/example/qubius.git",
     secondaryRepoUrl: "http://example.com/example/co-qubius.git",
     primaryRef: "main",
-    authMode: "off",
-    authToken: "",
     terminal: true,
     maxConcurrent: 4,
     approvalTimeoutMinutes: 10,
@@ -110,7 +108,6 @@ function validForm(base: string): DeployForm {
       historyPage: 200,
     },
     lanEnabled: false,
-    lanAuthUser: "qubius",
     lanAuthPassword: "",
     lanAuthPasswordSet: false,
     archiveDir: "",
@@ -149,7 +146,6 @@ test("默认目录收敛到 checkout 内的 .qubius，端口和仓库地址符�
   assert.equal(form.secondaryDir, path.join(home, "co-qubius"));
   assert.equal(form.dataPrimary, path.join(repoRoot, ".qubius", "data"));
   assert.equal(form.dataSecondary, path.join(home, "co-qubius", ".qubius", "data"));
-  assert.equal(form.authMode, "off");
   assert.equal(form.terminal, true);
   assert.equal(form.maxConcurrent, 4);
   assert.equal(form.approvalTimeoutMinutes, 0);
@@ -590,20 +586,19 @@ test("env 合并保留未知变量和注释，只替换受管的 QUBIUS_* 键", 
   assert.equal((merged.match(/QUBIUS_MAX_CONCURRENT=/g) ?? []).length, 1);
 });
 
-test("访问令牌、额外域名、终端和超时写入 env 并由表单校验", () => {
+test("额外域名、终端和超时写入 env 并由表单校验", () => {
   const base = tmp();
   const form = {
     ...validForm(base),
     allowedHostsExtra: "qa.example.com, [2001:db8::1]",
-    authMode: "auto" as const,
     terminal: false,
     maxConcurrent: 6,
     approvalTimeoutMinutes: 0,
   };
   const values = deployEnvValues(form, "");
   assert.equal(values.QUBIUS_ALLOWED_HOSTS, "qa.example.com, [2001:db8::1]");
-  assert.equal(values.QUBIUS_AUTH, "1");
-  assert.equal(values.QUBIUS_AUTH_TOKEN, "");
+  assert.equal("QUBIUS_AUTH" in values, false);
+  assert.equal("QUBIUS_AUTH_TOKEN" in values, false);
   assert.equal(values.QUBIUS_TERMINAL, "0");
   assert.equal(values.QUBIUS_MAX_CONCURRENT, "6");
   assert.equal(values.QUBIUS_APPROVAL_TIMEOUT_MINUTES, "0");
@@ -613,26 +608,13 @@ test("访问令牌、额外域名、终端和超时写入 env 并由表单校验
   assert.equal(values.QUBIUS_LIMIT_REQUEST_BODY, "28000000");
   assert.equal(values.QUBIUS_HISTORY_PAGE, "200");
   assert.equal(values.QUBIUS_START_LAN, "0");
-  assert.equal(values.QUBIUS_LAN_USER, "qubius");
-
-  const custom = deployEnvValues(
-    { ...form, authMode: "custom", authToken: "0123456789abcdef" },
-    "",
-  );
-  assert.equal(custom.QUBIUS_AUTH, "1");
-  assert.equal(custom.QUBIUS_AUTH_TOKEN, "0123456789abcdef");
+  assert.equal("QUBIUS_LAN_USER" in values, false);
 
   const parsed = validateDeployForm(form);
   assert.equal(parsed.allowedHostsExtra, "qa.example.com, [2001:db8::1]");
-  assert.equal(parsed.authMode, "auto");
   assert.equal(parsed.terminal, false);
   assert.equal(parsed.maxConcurrent, 6);
   assert.equal(parsed.approvalTimeoutMinutes, 0);
-  assert.throws(() => validateDeployForm({ ...form, authMode: "bad" }), /访问令牌模式/);
-  assert.throws(
-    () => validateDeployForm({ ...form, authMode: "custom", authToken: "short" }),
-    /16 到 512/,
-  );
   assert.throws(
     () => validateDeployForm({ ...form, allowedHostsExtra: "bad host!" }),
     /不是合法域名或 IP/,
@@ -651,37 +633,49 @@ test("访问令牌、额外域名、终端和超时写入 env 并由表单校验
     /历史分页条数/,
   );
   assert.throws(
-    () => validateDeployForm({ ...form, lanAuthUser: "bad user" }),
-    /局域网用户名/,
+    () => validateDeployForm({ ...form, lanAuthPassword: "short", lanAuthPasswordConfirm: "short" }),
+    /8 到 128/,
+  );
+  // 密码必须二次填写且一致。
+  assert.throws(
+    () => validateDeployForm({ ...form, lanAuthPassword: "long-enough-pass" }),
+    /两次输入的密码不一致/,
   );
   assert.throws(
-    () => validateDeployForm({ ...form, lanAuthPassword: "short" }),
-    /局域网密码/,
+    () => validateDeployForm({
+      ...form,
+      lanAuthPassword: "long-enough-pass",
+      lanAuthPasswordConfirm: "different-pass",
+    }),
+    /两次输入的密码不一致/,
+  );
+  assert.equal(
+    validateDeployForm({
+      ...form,
+      lanAuthPassword: "long-enough-pass",
+      lanAuthPasswordConfirm: "long-enough-pass",
+    }).lanAuthPassword,
+    "long-enough-pass",
   );
   // 旧页面不提交这些字段时仍能部署。
   const legacy: Record<string, unknown> = { ...validForm(base) };
   for (const key of [
     "allowedHostsExtra",
-    "authMode",
-    "authToken",
     "terminal",
     "maxConcurrent",
     "approvalTimeoutMinutes",
     "limits",
     "lanEnabled",
-    "lanAuthUser",
     "lanAuthPassword",
   ]) {
     delete legacy[key];
   }
   const accepted = validateDeployForm(legacy);
   assert.equal(accepted.allowedHostsExtra, "");
-  assert.equal(accepted.authMode, "off");
   assert.equal(accepted.terminal, true);
   assert.equal(accepted.maxConcurrent, 4);
   assert.equal(accepted.approvalTimeoutMinutes, 0);
   assert.equal(accepted.lanEnabled, false);
-  assert.equal(accepted.lanAuthUser, "qubius");
   assert.equal(accepted.lanAuthPassword, "");
   assert.deepEqual(accepted.limits, {
     transcriptBytes: 8 * 1024 * 1024,
@@ -1631,22 +1625,19 @@ test("applyDeploy 写入 QUBIUS_ENV 指定的文件", () => {
   assert.equal(fs.existsSync(path.join(configDir, "env")), false);
 });
 
-test("applyDeploy 一次性返回局域网凭据和访问令牌，后续只保留已设置状态", () => {
+test("applyDeploy 一次性返回登录密码，后续只保留已设置状态", () => {
   const base = tmp();
   const configDir = path.join(base, "config");
   fs.mkdirSync(configDir, { recursive: true });
   makeRepo(base);
-  const token = "0123456789abcdef";
   const result = applyDeploy({
     body: {
       ...validForm(base),
       configDir,
       lanEnabled: true,
       lanHost: "192.168.1.10",
-      lanAuthUser: "lanuser",
       lanAuthPassword: "secret-pass-123",
-      authMode: "custom" as const,
-      authToken: token,
+      lanAuthPasswordConfirm: "secret-pass-123",
     },
     repoRoot: base,
     env: { HOME: base, QUBIUS_CONFIG_DIR: configDir },
@@ -1654,26 +1645,24 @@ test("applyDeploy 一次性返回局域网凭据和访问令牌，后续只保�
   });
   assert.ok("jobId" in result, `期望启动部署任务，实际：${JSON.stringify(result)}`);
   assert.deepEqual(result.oneTime?.lan, {
-    user: "lanuser",
     password: "secret-pass-123",
     urls: ["http://192.168.1.10:8787"],
   });
-  assert.equal(result.oneTime?.authToken, token);
 
   const credentials = path.join(configDir, "lan-proxy.credentials");
-  assert.equal(fs.readFileSync(credentials, "utf8"), "lanuser:secret-pass-123\n");
+  // 用户名固定 qubius；登录页只要求密码。
+  assert.equal(fs.readFileSync(credentials, "utf8"), "qubius:secret-pass-123\n");
   if (process.platform !== "win32") {
     assert.equal(fs.statSync(credentials).mode & 0o777, 0o600);
   }
 
-  // GET 侧只回传用户名和“密码已设置”，不再包含明文密码。
+  // GET 侧只回传“密码已设置”，不再包含明文密码。
   const derived = deriveDeployForm({
     HOME: base,
     QUBIUS_CONFIG_DIR: configDir,
     QUBIUS_START_LAN: "1",
   });
   assert.equal(derived.form.lanEnabled, true);
-  assert.equal(derived.form.lanAuthUser, "lanuser");
   assert.equal(derived.form.lanAuthPassword, "");
   assert.equal(derived.form.lanAuthPasswordSet, true);
 });
@@ -1692,8 +1681,8 @@ test("applyDeploy 的局域网访问地址优先采用 env 文件里的 LAN_PROX
       configDir,
       lanEnabled: true,
       lanHost: "192.168.1.10",
-      lanAuthUser: "lanuser",
       lanAuthPassword: "secret-pass-123",
+      lanAuthPasswordConfirm: "secret-pass-123",
     },
     repoRoot: base,
     env: { HOME: base, QUBIUS_CONFIG_DIR: configDir, QUBIUS_LAN_HOST: "192.168.1.10" },

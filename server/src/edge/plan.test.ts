@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 
 import type { CommandRunner } from "./cli.js";
-import { sha256Hex } from "./canonical.js";
+import { canonicalSha256, sha256Hex } from "./canonical.js";
 import { resolveEdgeEnv } from "./envfile.js";
 import {
   buildPlan,
@@ -74,8 +74,16 @@ function makeFixture(withSecrets = true): Fixture {
   };
   const paths = resolveEdgeEnv(env);
   const registry = readRegistry(registryPath);
+  // 注册表里的站点是 auth:none，真实部署不再需要 dev 密钥；这里显式注入
+  // 一组密钥只用于验证计划文件的脱敏与指纹行为。
   const secrets = withSecrets
-    ? loadEdgeSecrets({ registry, env })
+    ? {
+      passwordHash: HASH,
+      cookieSecret: COOKIE,
+      secretsSha: canonicalSha256([HASH, COOKIE]),
+      passwordHashSource: "envfile",
+      cookieSecretSource: "envfile",
+    } as EdgeSecrets
     : ({} as EdgeSecrets);
   return {
     dir,
@@ -212,7 +220,12 @@ test("configDir/env 缺失时 plan 读取 repo/deploy/env，与 view 快照一�
 
 test("计划文件 0600 原子写且不含明文 secrets", async () => {
   const fixture = makeFixture();
-  const plan = await buildFixturePlan(fixture, { persist: true });
+  // 明文的 dev 密钥出现在远端内容里（模拟旧的 Basic 认证站点），
+  // 计划落盘前必须脱敏。
+  const plan = await buildFixturePlan(fixture, {
+    persist: true,
+    remoteContent: `# ${HASH}\n# ${COOKIE}\n${fixture.remote}`,
+  });
   const file = edgePlanFile(fixture.dir);
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   const text = fs.readFileSync(file, "utf8");
@@ -367,7 +380,7 @@ test("远端不可用：计划不可应用且错误脱敏", async () => {
   assert.equal(plan.remoteRawSha, null);
 });
 
-test("缺少 secrets 降级：不可应用，但 warnings 给出原因", async () => {
+test("没有 dev 认证站点时不需要 secrets，计划可应用", async () => {
   const fixture = makeFixture(false);
   const plan = await buildPlan(
     { role: "primary" },
@@ -381,11 +394,10 @@ test("缺少 secrets 降级：不可应用，但 warnings 给出原因", async (
       remoteContent: "",
     },
   );
-  assert.equal(plan.appliable, false);
-  assert.ok(plan.blocking.includes("secrets-missing"));
+  assert.equal(plan.appliable, true);
+  assert.ok(!plan.blocking.includes("secrets-missing"));
   assert.equal(plan.errors.length, 0);
-  assert.ok(plan.warnings.some((value) => value.includes("缺少 dev 认证密钥")));
-  assert.ok(plan.warnings.some((value) => value.includes("阻断：secrets-missing")));
+  assert.ok(!plan.warnings.some((value) => value.includes("缺少 dev 认证密钥")));
 });
 
 test("非 owned 变化只要求 confirmExisting，不置 appliable=false", async () => {

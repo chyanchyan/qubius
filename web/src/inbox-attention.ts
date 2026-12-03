@@ -32,8 +32,7 @@ const REFRESH_INTERVAL_MS = 30_000;
  * 会话 phase 在客户端另算一套，避免同一个徽标在列表和收件箱里对不上。
  * 读取失败时保留上一次的值，不让辅助性的 badge 因为一次网络抖动闪成 0。
  *
- * enabled=false 时不主动轮询：收件箱页会自己加载快照并广播未读数；未认证时
- * 也据此停掉后台轮询，避免反复触发 401 把令牌弹窗重新顶出来。
+ * enabled=false 时不主动轮询：收件箱页会自己加载快照并广播未读数，避免重复请求。
  */
 export function useInboxAttention(enabled = true): number {
   const [unread, setUnread] = useState(0);

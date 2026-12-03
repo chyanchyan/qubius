@@ -10,9 +10,10 @@ import { EdgeError, type EdgeDesired, type EdgeRole, type EdgeSite } from "./typ
  *   primary   -> qubius
  *   secondary -> co-qubius
  *
- * 输出固定为 dev 认证 + SSE（与部署页 dev 入口一致）：
+ * 输出固定为 auth:none + SSE：公网入口只做反向代理，登录统一交给
+ * lan-proxy 的密码表单（外网和局域网同一份密码）：
  *   { name, domains:[publicHost], env:"dev", upstream:"http://127.0.0.1:<port>",
- *     auth:"dev", sse:true }
+ *     auth:"none", sse:true }
  *
  * 停用角色不产生 desired，但注册表里的旧条目保留（由上层给出 warning，
  * 避免悄悄删除用户手工维护的站点）。域名非法时记 warning 并跳过该角色。
@@ -60,7 +61,7 @@ export function desiredSites(form: DeployForm, _role: EdgeRole = "primary"): Edg
       domains: [domain],
       env: "dev",
       upstream: `http://127.0.0.1:${port}`,
-      auth: "dev",
+      auth: "none",
       sse: true,
     });
   };

@@ -12,8 +12,7 @@ export type DeployPhase =
   | "success"
   | "failed"
   | "unknown"
-  | "relocated"
-  | "auth_required";
+  | "relocated";
 
 export type WizardRole = "primary" | "secondary";
 export type WizardScenario = "local" | "remote" | "dual";
@@ -328,6 +327,15 @@ export function validateWizardStep(
     if (form.startPrimary && !/^https?:\/\//.test(form.primaryRepoUrl.trim())) {
       return "qubius 仓库地址必须是 http(s):// 开头。";
     }
+    if (form.lanEnabled && form.lanAuthPassword) {
+      const password = form.lanAuthPassword;
+      if (password.length < 8 || password.length > 128) {
+        return "局域网登录密码长度需为 8–128 个字符。";
+      }
+      if (password !== (form.lanAuthPasswordConfirm ?? "")) {
+        return "两次输入的局域网登录密码不一致。";
+      }
+    }
     return null;
   }
   if (step === "peer") {
@@ -384,20 +392,16 @@ export function wizardSummaryGroups(
       { label: "使用方式", value: SCENARIO_LABEL[scenario] },
       { label: "配置目录", value: form.configDir || "—", mono: true },
       { label: "额外域名", value: form.allowedHostsExtra.trim() || "—", mono: true },
-      {
-        label: "访问令牌",
-        value: form.authMode === "off"
-          ? "关闭"
-          : form.authMode === "auto"
-            ? "自动生成"
-            : form.authTokenSet
-              ? "自定义（已设置，留空保持）"
-              : "自定义",
-      },
       { label: "命令行页", value: form.terminal ? "开启" : "关闭" },
       {
         label: "局域网入口",
-        value: form.lanEnabled ? `已启用（${form.lanAuthUser || "qubius"}）` : "未启用",
+        value: form.lanEnabled
+          ? form.lanAuthPassword
+            ? "已启用（使用新密码）"
+            : form.lanAuthPasswordSet
+              ? "已启用（沿用已保存密码）"
+              : "已启用（部署时自动生成密码）"
+          : "未启用",
       },
       {
         label: "并发 / 确认超时",

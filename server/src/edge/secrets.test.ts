@@ -6,7 +6,12 @@ import test from "node:test";
 
 import { canonicalSha256 } from "./canonical.js";
 import { parseRegistryText } from "./registry.js";
-import { isValidBcryptHash, isValidCookieSecret, loadEdgeSecrets, readRawSecrets } from "./secrets.js";
+import {
+  isValidBcryptHash,
+  isValidCookieSecret,
+  loadEdgeSecrets,
+  readRawSecrets,
+} from "./secrets.js";
 import { EdgeError } from "./types.js";
 
 const HASH = "$2a$14$FakeSaltValue123456789FakeHashValue1234567890ABCDEFGH";
@@ -26,7 +31,13 @@ function registryAt(dir: string) {
       "    dev:",
       "      password_hash_env: TEST_EDGE_HASH",
       "      cookie_secret_env: TEST_EDGE_COOKIE",
-      "sites: []",
+      "sites:",
+      "  - name: dev",
+      "    domains: [dev.example.com]",
+      "    env: dev",
+      "    upstream: http://127.0.0.1:9000",
+      "    auth: dev",
+      "    sse: true",
       "",
     ].join("\n"),
     source,
@@ -36,6 +47,33 @@ function registryAt(dir: string) {
 function tempDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "edge-secrets-"));
 }
+
+test("没有 auth: dev 站点时不需要密钥，返回固定空指纹", () => {
+  const dir = tempDir();
+  const source = path.join(dir, "edgectl.yaml");
+  const registry = parseRegistryText(
+    [
+      "version: 1",
+      "edge:",
+      "  vps:",
+      "    ssh: ubuntu@example.test",
+      "    caddyfile: /opt/example/Caddyfile",
+      "sites:",
+      "  - name: qubius",
+      "    domains: [qubius.example.com]",
+      "    env: dev",
+      "    upstream: http://127.0.0.1:8789",
+      "    auth: none",
+      "    sse: true",
+      "",
+    ].join("\n"),
+    source,
+  );
+  const secrets = loadEdgeSecrets({ registry, env: {} });
+  assert.equal(secrets.passwordHash, "");
+  assert.equal(secrets.cookieSecret, "");
+  assert.equal(secrets.secretsSha, canonicalSha256({ missing: "edge-secrets" }));
+});
 
 test("从 .env 读取密钥并计算 secretsSha", () => {
   const dir = tempDir();

@@ -473,7 +473,7 @@ test("lanAddress：显式公网地址允许但告警，私有地址不告警", (
   );
   assert.equal(warnings.length, 1);
   assert.match(warnings[0], /公网地址/);
-  assert.match(warnings[0], /Basic/);
+  assert.match(warnings[0], /明文/);
 
   const quietWarnings = [];
   assert.equal(

@@ -2,7 +2,7 @@ import { isSecretEnv } from "./terminal.js";
 
 /**
  * 子进程环境变量收敛：服务进程通常带着部署时导出的令牌、密码和密钥
- * （QUBIUS_AUTH_TOKEN、ANTHROPIC_API_KEY、GITEA_TOKEN、DATABASE_URL 等）。
+ * （ANTHROPIC_API_KEY、GITEA_TOKEN、DATABASE_URL、SECRET 等）。
  * 这些变量不应该原样传给 git / gh / glab / agy / cursor-agent / 登录进程
  * 以及 worktree setup 命令，否则一次 `env`、错误输出或子进程转储就可能把
  * 凭据带进日志或浏览器。这里复用终端模块的凭据判定，保证口径一致。

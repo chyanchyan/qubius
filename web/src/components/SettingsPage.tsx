@@ -20,14 +20,12 @@ import {
   LIMIT_RANGES,
   MAX_CONCURRENT_MAX,
   MAX_CONCURRENT_MIN,
-  readApiToken,
   saveSettings,
   SETTINGS_SAVED_EVENT,
   SETTINGS_TAB_EVENT,
   startAgyLogin,
   startCursorLogin,
   testAnalyticsPostgres,
-  writeApiToken,
   type AgyLoginResult,
   type Effort,
   type Limits,
@@ -46,7 +44,7 @@ import {
 } from "../api-usage";
 import { effortOptionLabel } from "../format";
 import { localId } from "../local-id";
-import { Notice, SecretInput, useDialogs } from "../ui";
+import { Notice, useDialogs } from "../ui";
 import { PushSettings } from "./PushSettings";
 import "./SettingsPage.css";
 
@@ -455,15 +453,6 @@ export function SettingsPage() {
   );
   /** 内置「普通对话」是否可检索全局未归档会话；默认关闭。 */
   const [sessionMemory, setSessionMemory] = useState(false);
-  /* 访问令牌只保存在本机浏览器，独立于上面的服务端设置表单。 */
-  const [apiToken, setApiToken] = useState(() => readApiToken());
-  /** 令牌提示要区分成功/失败/部分成功，不能一律渲染成绿色成功条。 */
-  const [tokenMessage, setTokenMessage] = useState<
-    { tone: "success" | "error" | "warn"; text: string } | null
-  >(null);
-  /** 令牌保存/清除在途时禁用按钮，防止慢网络下连点重复提交。 */
-  const [savingToken, setSavingToken] = useState(false);
-  const [clearingToken, setClearingToken] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   /** 初次读取设置的状态；加载成功前禁止保存，避免用默认值覆盖已保存配置。 */
@@ -1125,46 +1114,6 @@ export function SettingsPage() {
       }
     } finally {
       if (mounted.current) setAnalyticsTesting(false);
-    }
-  }
-
-  /* 通过 /api/auth/login|logout 换取/清除 HttpOnly Cookie，不参与 PUT /api/settings。 */
-  async function onSaveToken() {
-    if (savingToken || clearingToken) return;
-    setSavingToken(true);
-    try {
-      const saved = await writeApiToken(apiToken);
-      if (!saved) {
-        setTokenMessage({
-          tone: "error",
-          text: "令牌校验失败或服务不可达，未保存；请确认令牌后重试。",
-        });
-        return;
-      }
-      setApiToken(apiToken.trim());
-      setTokenMessage({
-        tone: "success",
-        text: "已保存，请刷新页面让实时连接使用新令牌。",
-      });
-    } finally {
-      setSavingToken(false);
-    }
-  }
-
-  async function onClearToken() {
-    if (savingToken || clearingToken) return;
-    setClearingToken(true);
-    try {
-      const cleared = await writeApiToken("");
-      setApiToken("");
-      setTokenMessage(cleared
-        ? { tone: "success", text: "已清除访问令牌，请刷新页面。" }
-        : {
-          tone: "warn",
-          text: "本地令牌已清空，但退出登录请求失败；刷新后可能仍凭浏览器 Cookie 保持登录。",
-        });
-    } finally {
-      setClearingToken(false);
     }
   }
 
@@ -1966,49 +1915,6 @@ export function SettingsPage() {
             onDismiss={() => setAnalyticsTestResult(null)}
           >
             {formatAnalyticsTestResult(analyticsTestResult)}
-          </Notice>
-        )}
-      </article>
-      <article className="provider" aria-label="访问令牌">
-        <strong>访问令牌</strong>
-        <p className="muted">
-          仅在服务端启用 auth / QUBIUS_AUTH_TOKEN 时需要。令牌只保存在本机浏览器，不写入服务端设置。
-        </p>
-        <label className="field">
-          访问令牌
-          <SecretInput
-            revealLabel="访问令牌"
-            autoComplete="off"
-            value={apiToken}
-            placeholder="粘贴访问令牌"
-            onChange={(event) => {
-              setApiToken(event.target.value);
-              setTokenMessage(null);
-            }}
-          />
-        </label>
-        <div className="actions">
-          <button
-            type="button"
-            className="btn-primary"
-            disabled={!apiToken.trim() || savingToken || clearingToken}
-            onClick={onSaveToken}
-          >
-            {savingToken ? "保存中…" : "保存令牌"}
-          </button>
-          {/* 登出本身不需要令牌：刷新后内存为空但 HttpOnly Cookie 仍有效，按钮必须始终可用。 */}
-          <button
-            type="button"
-            className="btn"
-            disabled={savingToken || clearingToken}
-            onClick={onClearToken}
-          >
-            {clearingToken ? "清除中…" : "清除令牌"}
-          </button>
-        </div>
-        {tokenMessage && (
-          <Notice tone={tokenMessage.tone} onDismiss={() => setTokenMessage(null)}>
-            {tokenMessage.text}
           </Notice>
         )}
       </article>
