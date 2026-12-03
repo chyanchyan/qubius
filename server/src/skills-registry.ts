@@ -27,12 +27,12 @@ import {
  * - 下载先落在临时目录，校验通过后才复制进技能目录；复制时拒绝符号链接、
  *   非普通文件，并限制文件数和总大小。
  * - 只有本模块写入过安装记录的目录才允许更新/卸载，避免误删用户手写技能。
- * - 覆盖前把旧目录备份到 `<技能目录>/.qubius-backups/<技能名>/<时间戳>`；
- *   备份目录以 `.` 开头，技能扫描会跳过它。
+ * - 覆盖前把旧目录备份到 `<dataDir>/skill-backups/<域>/<技能名>/<时间戳>`；
+ *   不写技能目录，避免不可信项目里的符号链接把备份引到域根之外。
  */
 
 const RECORD_FILE = "skills-installed.json";
-const BACKUP_DIR = ".qubius-backups";
+const BACKUP_DIR = "skill-backups";
 const DEFAULT_DOMAIN = "user";
 const MAX_FILES = 200;
 const MAX_BYTES = 8 * 1024 * 1024;
@@ -698,10 +698,15 @@ function stagedPath(root: string): string {
   return path.join(root, `.qubius-install-${process.pid}-${randomUUID()}`);
 }
 
-function nextBackupPath(root: string, dir: string, now: Date): string {
+/** dataDir 是可信目录；域 id 里的冒号等字符在路径里换成下划线。 */
+function skillBackupBase(dataDir: string, domainId: string, dir: string): string {
+  const domainSegment = domainId.replace(/[^A-Za-z0-9._-]/g, "_");
+  return path.join(dataDir, BACKUP_DIR, domainSegment, dir);
+}
+
+function nextBackupPath(base: string, now: Date): string {
   const stamp = now.toISOString().replace(/[:.]/g, "-");
-  const base = path.join(root, BACKUP_DIR, dir);
-  fs.mkdirSync(base, { recursive: true, mode: 0o755 });
+  fs.mkdirSync(base, { recursive: true, mode: 0o700 });
   let candidate = path.join(base, stamp);
   let index = 1;
   while (fs.existsSync(candidate)) {
@@ -720,6 +725,7 @@ function commitStaged(
   dir: string,
   staged: string,
   now: Date,
+  backupBase: string,
 ): { backup?: string } {
   const target = path.join(root, dir);
   let existing: fs.Stats | null = null;
@@ -736,7 +742,7 @@ function commitStaged(
   }
   let backup: string | undefined;
   if (existing) {
-    backup = nextBackupPath(root, dir, now);
+    backup = nextBackupPath(backupBase, now);
     fs.renameSync(target, backup);
   }
   try {
@@ -985,7 +991,13 @@ export async function installSkill(
         limits,
         renamed ? (content) => rewriteSkillName(content, dir) : undefined,
       );
-      const { backup } = commitStaged(root, dir, staged, options.now?.() ?? new Date());
+      const { backup } = commitStaged(
+        root,
+        dir,
+        staged,
+        options.now?.() ?? new Date(),
+        skillBackupBase(options.dataDir, domain.id, dir),
+      );
       staged = undefined;
 
       const timestamp = nowIso(options);
@@ -1115,7 +1127,13 @@ export async function updateInstalledSkill(
         };
       }
 
-      const { backup } = commitStaged(root, dir, staged, options.now?.() ?? new Date());
+      const { backup } = commitStaged(
+        root,
+        dir,
+        staged,
+        options.now?.() ?? new Date(),
+        skillBackupBase(options.dataDir, domain.id, dir),
+      );
       staged = undefined;
       const next: SkillInstallRecord = {
         ...record,

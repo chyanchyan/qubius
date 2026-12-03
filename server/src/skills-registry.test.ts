@@ -184,8 +184,27 @@ test("名称冲突时返回 409，可改名或覆盖安装", async () => {
   const overwritten = await installSkill(f.options, { ...request, name: "demo-alt", overwrite: true });
   assert.equal(overwritten.skill.id, "user/demo-alt");
   assert.ok(overwritten.backup);
-  assert.ok(overwritten.backup!.includes(path.join(".qubius-backups", "demo-alt")));
+  assert.ok(overwritten.backup!.startsWith(path.join(f.dataDir, "skill-backups", "user", "demo-alt")));
   assert.ok(fs.existsSync(path.join(overwritten.backup!, "SKILL.md")));
+});
+
+test("备份写在 dataDir，不跟随技能根下的 .qubius-backups 符号链接", async () => {
+  if (process.platform === "win32") return;
+  const f = fixture();
+  const repo = makeRepo();
+  writeFile(repo, "skills/demo/SKILL.md", skillMarkdown("demo", "第一版"));
+  commitAll(repo);
+  const request = { source: repo, sourceType: "git" as const, subdir: "skills/demo" };
+  await installSkill(f.options, request);
+
+  const outside = path.join(f.base, "outside");
+  fs.mkdirSync(outside, { recursive: true });
+  fs.symlinkSync(outside, path.join(f.configDir, "skills", ".qubius-backups"));
+
+  const overwritten = await installSkill(f.options, { ...request, overwrite: true });
+  assert.ok(overwritten.backup);
+  assert.ok(overwritten.backup!.startsWith(path.join(f.dataDir, "skill-backups")));
+  assert.deepEqual(fs.readdirSync(outside), []);
 });
 
 test("更新会拉取上游、返回变化摘要并备份旧版本", async () => {
