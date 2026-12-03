@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Provider, RoleBinding, RoleTeam } from "./api";
+import { isRoleTeamProviderKind } from "./api";
 import {
   ROLE_FIELDS,
   defaultRoleTeam,
@@ -262,6 +263,13 @@ test("roleUnitStatusText：各阶段文案", () => {
     "待关注",
   );
   assert.equal(roleUnitStatusText({ index: 1, title: "单元", phase: "stopped", round: 1 }), "已停止");
+});
+
+test("isRoleTeamProviderKind：agy 可参与只读角色，通用 CLI 暂不接", () => {
+  assert.equal(isRoleTeamProviderKind("agy"), true);
+  assert.equal(isRoleTeamProviderKind("cursor"), true);
+  assert.equal(isRoleTeamProviderKind("anthropic"), true);
+  assert.equal(isRoleTeamProviderKind("cli"), false);
 });
 
 test("defaultRoleTeam：通用 CLI agent 暂不接角色团队，回退时整体跳过", () => {

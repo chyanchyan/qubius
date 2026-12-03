@@ -761,7 +761,7 @@ export function isAgentCliProviderKind(kind: ProviderKind | undefined): boolean 
 
 /** 可以参与 prl-role 角色团队的接口：纯文本 agy 只读角色可以，通用 CLI 暂不接。 */
 export function isRoleTeamProviderKind(kind: ProviderKind | undefined): boolean {
-  return !isTextOnlyProviderKind(kind) && kind !== "cli";
+  return kind !== "cli";
 }
 
 export type CliOutputFormat = "jsonl" | "text";

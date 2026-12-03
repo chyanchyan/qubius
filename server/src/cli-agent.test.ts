@@ -104,6 +104,17 @@ test("buildCliArgv：Codex 预设替换占位符并按授权补沙箱参数", ()
   assert.equal(textOnly[textOnly.indexOf("--sandbox") + 1], "read-only");
 });
 
+test("buildCliArgv：提示词里的 $ 模式不会被当成替换语法", () => {
+  const prompt = "fix $& bug and $'quote' and $`tick` and $$";
+  const argv = buildCliArgv({
+    command: "my-cli",
+    args: ["{prompt}"],
+    outputFormat: "text",
+    preset: "generic",
+  }, { model: "m", prompt, cwd: "/tmp/w" });
+  assert.equal(argv.at(-1), prompt);
+});
+
 test("buildCliArgv：没有 {prompt} 时追加提示词，并保留用户自己的沙箱参数", () => {
   const argv = buildCliArgv(codexConfig({
     args: ["exec", "--json", "--model", "{model}"],
@@ -205,6 +216,33 @@ test("runCliAgentTurn：纯文本输出按行流式回调", async () => {
   assert.deepEqual(events, [
     { kind: "text", text: "hello\n" },
     { kind: "text", text: "world\n" },
+  ]);
+});
+
+test("runCliAgentTurn：text 模式保留空行", async () => {
+  const events: CliAgentEvent[] = [];
+  const textRunner: CliRunner = async (value) => {
+    for (const line of ["para1", "", "para2"]) value.onLine?.(line);
+    return { stdout: "", stderr: "", exitCode: 0, timedOut: false, aborted: false };
+  };
+  const turn = await runCliAgentTurn({
+    findCommand: () => "/usr/bin/my-cli",
+    env: {},
+    runner: textRunner,
+  }, turnInput({
+    config: {
+      command: "my-cli",
+      args: ["{prompt}"],
+      outputFormat: "text",
+      preset: "generic",
+    },
+    onEvent: (event) => events.push(event),
+  }));
+  assert.equal(turn.text, "para1\n\npara2");
+  assert.deepEqual(events, [
+    { kind: "text", text: "para1\n" },
+    { kind: "text", text: "\n" },
+    { kind: "text", text: "para2\n" },
   ]);
 });
 

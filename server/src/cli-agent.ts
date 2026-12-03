@@ -173,7 +173,7 @@ function lineSplitter(onLine: (line: string) => void): {
       while (index >= 0) {
         const line = buffer.slice(0, index).replace(/\r$/, "");
         buffer = buffer.slice(index + 1);
-        if (line.trim()) onLine(line);
+        onLine(line);
         index = buffer.indexOf("\n");
       }
     },
@@ -322,10 +322,10 @@ export function buildCliArgv(
     let next = arg;
     if (next.includes("{prompt}")) {
       promptIndex = index;
-      next = next.replaceAll("{prompt}", prompt);
+      next = next.replaceAll("{prompt}", () => prompt);
     }
-    next = next.replaceAll("{model}", options.model);
-    next = next.replaceAll("{cwd}", options.cwd);
+    next = next.replaceAll("{model}", () => options.model);
+    next = next.replaceAll("{cwd}", () => options.cwd);
     return next;
   });
   if (promptIndex < 0) {

@@ -5443,6 +5443,8 @@ export class Runtime {
               providerKindOf: this.deps.providerKindOf,
               credential: this.deps.credential,
               apiKey: this.deps.providerApiKey?.(planner.providerId),
+              cliConfig: this.deps.providerCli,
+              cli: this.deps.cliAgent,
             })({ systemPrompt: input.systemPrompt, prompt: input.prompt, signal: input.signal });
           },
           (output) => output.usage,
