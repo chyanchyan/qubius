@@ -1127,6 +1127,10 @@ export interface RequestError extends Error {
   currentDataDir?: string;
   targetDataDir?: string;
   sessions?: number;
+  /** 技能安装冲突时的建议目录名和候选子目录。 */
+  suggestedName?: string;
+  existingDir?: string;
+  candidates?: string[];
 }
 
 function requestError(message: string, response?: Response, data?: unknown): RequestError {
@@ -1141,8 +1145,16 @@ function requestError(message: string, response?: Response, data?: unknown): Req
       currentDataDir?: unknown;
       targetDataDir?: unknown;
       sessions?: unknown;
+      suggestedName?: unknown;
+      existingDir?: unknown;
+      candidates?: unknown;
     };
     if (typeof record.code === "string" && record.code) error.code = record.code;
+    if (typeof record.suggestedName === "string") error.suggestedName = record.suggestedName;
+    if (typeof record.existingDir === "string") error.existingDir = record.existingDir;
+    if (Array.isArray(record.candidates)) {
+      error.candidates = record.candidates.filter((item): item is string => typeof item === "string");
+    }
     if (typeof record.kind === "string" && record.kind) error.kind = record.kind;
     if (typeof record.jobId === "string" && record.jobId) error.jobId = record.jobId;
     if (typeof record.currentDataDir === "string") error.currentDataDir = record.currentDataDir;

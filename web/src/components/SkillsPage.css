@@ -6,6 +6,19 @@
   font-size: var(--fs-12);
 }
 
+.skills-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: calc(8px * var(--control-scale));
+  margin-bottom: calc(12px * var(--control-scale));
+}
+
+.skills-toolbar .skills-summary {
+  flex: 1;
+  margin: 0;
+}
+
 .skill-domain {
   display: flex;
   flex-direction: column;
@@ -189,12 +202,36 @@
   gap: calc(8px * var(--control-scale));
 }
 
-.skill-new-fields .field input {
+.skill-new-fields .field input,
+.skill-new-fields .field select {
   width: 100%;
   border: 1px solid var(--line);
   border-radius: 6px;
   background: var(--input);
   padding: calc(6px * var(--control-scale)) calc(8px * var(--control-scale));
+}
+
+.skill-install > .field input {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--input);
+  padding: calc(6px * var(--control-scale)) calc(8px * var(--control-scale));
+}
+
+.skill-install-conflict {
+  display: flex;
+  flex-direction: column;
+  gap: calc(8px * var(--control-scale));
+}
+
+.skill-install-meta {
+  flex-direction: column;
+  gap: calc(2px * var(--control-scale));
+}
+
+.skill-install-actions {
+  align-items: center;
 }
 
 @media (max-width: 640px) {

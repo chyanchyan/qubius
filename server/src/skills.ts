@@ -62,7 +62,7 @@ export interface SkillDetail {
 }
 
 /** 域名和技能目录都不允许穿越；技能目录允许常见的 `.`、`_`、`-`。 */
-const SKILL_DIR_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+export const SKILL_DIR_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const SKILL_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const MAX_SKILL_BYTES = 256 * 1024;
 const MAX_DESCRIPTION_CHARS = 1024;
@@ -70,12 +70,17 @@ const PLUGIN_SCAN_DEPTH = 6;
 const PLUGIN_SCAN_LIMIT = 2000;
 
 export class SkillError extends Error {
-  constructor(readonly status: number, message: string) {
+  constructor(
+    readonly status: number,
+    message: string,
+    /** 结构化冲突信息；HTTP 层原样放进响应体，页面按 code 分流。 */
+    readonly details?: Record<string, unknown>,
+  ) {
     super(message);
   }
 }
 
-interface SkillOptions {
+export interface SkillOptions {
   config: Pick<AppConfig, "projects">;
   /** Claude 配置目录；默认取 CLAUDE_CONFIG_DIR 或 ~/.claude。 */
   configDir?: string;
@@ -160,6 +165,30 @@ function projectSkillsSafe(domain: SkillDomain, config: Pick<AppConfig, "project
 
 export function findSkillDomain(domains: SkillDomain[], id: string): SkillDomain | undefined {
   return domains.find((domain) => domain.id === id);
+}
+
+/**
+ * 解析一个可写来源域，供安装/更新/卸载等会落盘的操作使用。
+ *
+ * 检查与 `createSkill` 一致：域必须存在、可写，项目域的真实路径仍在项目根内，
+ * 且项目目录本身可用。用户域即使目录还不存在也允许（调用方负责 mkdir）。
+ */
+export function writableSkillDomain(
+  options: SkillOptions,
+  domainId: string,
+): { domain: SkillDomain; root: string } {
+  const configDir = options.configDir ?? defaultSdkConfigDir();
+  const domains = skillDomains(options.config, configDir);
+  const domain = findSkillDomain(domains, domainId);
+  if (!domain) throw new SkillError(404, "没有这个技能来源域");
+  if (!domain.writable) throw new SkillError(403, "插件技能是只读的，不能安装到这里");
+  if (!projectSkillsSafe(domain, options.config)) {
+    throw new SkillError(403, "项目技能目录不在项目目录内，拒绝写入");
+  }
+  if (domain.kind === "project" && !isDirectory(domainRoot(domain))) {
+    throw new SkillError(409, "项目目录不可用，不能在这里安装技能");
+  }
+  return { domain, root: domain.path };
 }
 
 /** 读取单个技能的 SKILL.md；技能不存在时抛 404。 */

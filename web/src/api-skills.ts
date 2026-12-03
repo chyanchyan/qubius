@@ -1,4 +1,4 @@
-import { request } from "./api";
+import { request, type RequestError } from "./api";
 
 export type SkillDomainKind = "user" | "project" | "plugin";
 
@@ -134,4 +134,163 @@ export function setSkillEnabled(
     method: "PATCH",
     body: JSON.stringify({ enabled }),
   }, signal);
+}
+
+/* -------------------------------------------------------------------------- */
+/* 技能仓库安装 / 更新 / 卸载                                                  */
+/* -------------------------------------------------------------------------- */
+
+export interface GitSkillSource {
+  type: "git";
+  url: string;
+  ref?: string;
+  subdir?: string;
+}
+
+export interface LocalSkillSource {
+  type: "local";
+  path: string;
+  subdir?: string;
+}
+
+export type SkillInstallSource = GitSkillSource | LocalSkillSource;
+
+export interface SkillChangeSummary {
+  added: string[];
+  modified: string[];
+  removed: string[];
+  unchanged: number;
+  bytesBefore: number;
+  bytesAfter: number;
+  commitBefore?: string;
+  commitAfter?: string;
+}
+
+export interface SkillInstallRecord {
+  id: string;
+  domain: string;
+  dir: string;
+  name: string;
+  source: SkillInstallSource;
+  commit?: string;
+  installedAt: string;
+  updatedAt: string;
+  digest: string;
+  fileCount: number;
+  bytes: number;
+  lastChanges?: SkillChangeSummary;
+}
+
+export interface InstallSkillRequest {
+  /** HTTPS Git 地址、owner/repo 或本地目录绝对路径。 */
+  source: string;
+  sourceType?: "git" | "local";
+  domain?: string;
+  name?: string;
+  subdir?: string;
+  ref?: string;
+  overwrite?: boolean;
+}
+
+export interface InstallSkillResult {
+  skill: SkillSummary;
+  record: SkillInstallRecord;
+  renamed: boolean;
+  backup?: string;
+}
+
+export interface UpdateSkillResult {
+  skill: SkillSummary;
+  record: SkillInstallRecord;
+  changed: boolean;
+  changes: SkillChangeSummary;
+  backup?: string;
+}
+
+export interface UninstallSkillResult {
+  removed: boolean;
+  record: SkillInstallRecord;
+}
+
+/**
+ * 拉取仓库可能比普通接口慢很多；默认 15 秒会让仍在校验的安装被前端判超时。
+ * 服务端 clone 最长 120 秒，这里留一点余量。
+ */
+const REGISTRY_TIMEOUT_MS = 180_000;
+
+export function getSkillInstalls(signal?: AbortSignal): Promise<{ installs: SkillInstallRecord[] }> {
+  return request("/api/skills/registry", undefined, signal);
+}
+
+export function installSkill(
+  input: InstallSkillRequest,
+  signal?: AbortSignal,
+): Promise<InstallSkillResult> {
+  return request("/api/skills/registry/install", {
+    method: "POST",
+    body: JSON.stringify(input),
+  }, signal, REGISTRY_TIMEOUT_MS);
+}
+
+export function updateInstalledSkill(
+  domain: string,
+  dir: string,
+  options: { force?: boolean } = {},
+  signal?: AbortSignal,
+): Promise<UpdateSkillResult> {
+  return request("/api/skills/registry/update", {
+    method: "POST",
+    body: JSON.stringify({
+      domain,
+      dir,
+      ...(options.force ? { force: true } : {}),
+    }),
+  }, signal, REGISTRY_TIMEOUT_MS);
+}
+
+export function uninstallInstalledSkill(
+  domain: string,
+  dir: string,
+  options: { force?: boolean } = {},
+  signal?: AbortSignal,
+): Promise<UninstallSkillResult> {
+  return request("/api/skills/registry/uninstall", {
+    method: "POST",
+    body: JSON.stringify({
+      domain,
+      dir,
+      ...(options.force ? { force: true } : {}),
+    }),
+  }, signal);
+}
+
+/** 服务端结构化错误码；旧服务端没有 code 时返回 undefined。 */
+export function skillErrorCode(reason: unknown): string | undefined {
+  if (!reason || typeof reason !== "object") return undefined;
+  const code = (reason as RequestError).code;
+  return typeof code === "string" ? code : undefined;
+}
+
+export function skillConflictSuggestion(reason: unknown): {
+  suggestedName?: string;
+  candidates?: string[];
+} {
+  if (!reason || typeof reason !== "object") return {};
+  const error = reason as RequestError;
+  return {
+    ...(typeof error.suggestedName === "string" ? { suggestedName: error.suggestedName } : {}),
+    ...(Array.isArray(error.candidates) ? { candidates: error.candidates } : {}),
+  };
+}
+
+/** 把更新摘要压成一句可读文案。 */
+export function describeSkillChanges(changes: SkillChangeSummary): string {
+  const parts: string[] = [];
+  if (changes.added.length) parts.push(`新增 ${changes.added.length} 个文件`);
+  if (changes.modified.length) parts.push(`修改 ${changes.modified.length} 个`);
+  if (changes.removed.length) parts.push(`删除 ${changes.removed.length} 个`);
+  if (parts.length === 0) return "内容没有变化";
+  const names = [...changes.added, ...changes.modified, ...changes.removed];
+  const preview = names.slice(0, 6).join("、");
+  return `${parts.join("，")}${names.length > 6 ? "…" : ""}（${preview}${names.length > 6 ? "…" : ""}）`;
 }

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -75,7 +76,7 @@ async function startHarness(): Promise<Harness> {
     settings,
     permissions: { current: {} },
     repoRoot: base,
-    skills: { store: new SkillSettings(dataDir), configDir },
+    skills: { store: new SkillSettings(dataDir), configDir, allowLocalGitSources: true },
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address() as AddressInfo;
@@ -268,6 +269,136 @@ test("符号链接技能不会通过 HTTP 读出或写入外部文件", async ()
     assert.equal(put.status, 400);
     // 外部文件没有被改写。
     assert.equal(fs.readFileSync(secret, "utf8"), "TOP-SECRET\n");
+  } finally {
+    await harness.close();
+  }
+});
+
+function git(cwd: string, ...args: string[]): void {
+  execFileSync("git", args, {
+    cwd,
+    stdio: "ignore",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    },
+  });
+}
+
+test("HTTP 安装、更新、卸载 Git 仓库技能", async () => {
+  const harness = await startHarness();
+  try {
+    const repo = path.join(harness.base, "skill-repo");
+    const skillDir = path.join(repo, "skills", "remote-skill");
+    fs.mkdirSync(skillDir, { recursive: true });
+    const skillFile = path.join(skillDir, "SKILL.md");
+    fs.writeFileSync(skillFile, "---\nname: remote-skill\ndescription: 远程技能\n---\n");
+    fs.writeFileSync(path.join(skillDir, "notes.md"), "v1\n");
+    git(repo, "init", "-q");
+    git(repo, "config", "user.email", "test@example.com");
+    git(repo, "config", "user.name", "Test");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-q", "-m", "v1");
+
+    const installBody = {
+      source: repo,
+      sourceType: "git",
+      subdir: "skills/remote-skill",
+    };
+    const installed = await call<{
+      skill: { id: string; description: string };
+      record: { commit?: string; installedAt: string };
+      renamed: boolean;
+    }>(harness, "POST", "/api/skills/registry/install", installBody);
+    assert.equal(installed.status, 201);
+    assert.equal(installed.data.skill.id, "user/remote-skill");
+    assert.equal(installed.data.skill.description, "远程技能");
+    assert.ok(installed.data.record.commit);
+    assert.equal(installed.data.renamed, false);
+
+    const registry = await call<{ installs: Array<{ id: string; commit?: string }> }>(
+      harness,
+      "GET",
+      "/api/skills/registry",
+    );
+    assert.equal(registry.status, 200);
+    assert.deepEqual(registry.data.installs.map((item) => item.id), ["user/remote-skill"]);
+
+    // 重名返回 409 和建议目录名。
+    const conflict = await call<{ code?: string; suggestedName?: string }>(
+      harness,
+      "POST",
+      "/api/skills/registry/install",
+      installBody,
+    );
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.data.code, "skill-exists");
+    assert.equal(conflict.data.suggestedName, "remote-skill-2");
+
+    // 上游更新后重新拉取。
+    fs.writeFileSync(skillFile, "---\nname: remote-skill\ndescription: 远程技能二版\n---\n");
+    fs.writeFileSync(path.join(skillDir, "notes.md"), "v2\n");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-q", "-m", "v2");
+    const updated = await call<{
+      changed: boolean;
+      changes: { modified: string[] };
+      skill: { description: string };
+      backup?: string;
+    }>(harness, "POST", "/api/skills/registry/update", { domain: "user", dir: "remote-skill" });
+    assert.equal(updated.status, 200);
+    assert.equal(updated.data.changed, true);
+    assert.deepEqual([...updated.data.changes.modified].sort(), ["SKILL.md", "notes.md"]);
+    assert.equal(updated.data.skill.description, "远程技能二版");
+    assert.ok(updated.data.backup);
+
+    // 本地修改时普通更新被拒绝，force 才能覆盖。
+    fs.appendFileSync(
+      path.join(harness.configDir, "skills", "remote-skill", "SKILL.md"),
+      "\n本地补充\n",
+    );
+    fs.writeFileSync(skillFile, "---\nname: remote-skill\ndescription: 远程技能三版\n---\n");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-q", "-m", "v3");
+    const blocked = await call<{ code?: string }>(
+      harness,
+      "POST",
+      "/api/skills/registry/update",
+      { domain: "user", dir: "remote-skill" },
+    );
+    assert.equal(blocked.status, 409);
+    assert.equal(blocked.data.code, "local-modified");
+    const forced = await call<{ changed: boolean }>(
+      harness,
+      "POST",
+      "/api/skills/registry/update",
+      { domain: "user", dir: "remote-skill", force: true },
+    );
+    assert.equal(forced.status, 200);
+    assert.equal(forced.data.changed, true);
+
+    const removed = await call<{ removed: boolean }>(
+      harness,
+      "POST",
+      "/api/skills/registry/uninstall",
+      { domain: "user", dir: "remote-skill" },
+    );
+    assert.equal(removed.status, 200);
+    assert.equal(removed.data.removed, true);
+    const list = await call<SkillsBody>(harness, "GET", "/api/skills");
+    assert.equal(list.data.skills.some((skill) => skill.id === "user/remote-skill"), false);
+
+    const again = await call<{ code?: string }>(
+      harness,
+      "POST",
+      "/api/skills/registry/uninstall",
+      { domain: "user", dir: "remote-skill" },
+    );
+    assert.equal(again.status, 404);
+    assert.equal(again.data.code, "not-installed");
   } finally {
     await harness.close();
   }

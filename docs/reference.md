@@ -413,6 +413,8 @@ agent 用 Bash 的 `run_in_background` 启动下载、安装等耗时命令后�
 
 只列出磁盘上的技能，Claude Code 内置技能不在这个页面里。接口：`GET /api/skills`、`GET|PUT|PATCH /api/skills/<域>/<名字>`、`POST /api/skills`。
 
+「安装技能」支持 HTTPS Git 地址、`owner/repo` 简写（按 GitHub 展开）和本地目录，可指定子目录、分支/标签和目标目录名；只复制包含 SKILL.md 的目录，不执行仓库内容，并拒绝符号链接、路径穿越、非普通文件以及超过 200 个文件 / 8 MB 的技能。名称冲突时返回 409，可改名或覆盖；覆盖和更新前会把旧目录备份到技能目录下的 `.qubius-backups/<技能名>/<时间戳>`。安装记录存在 `<dataDir>/skills-installed.json`，只有有记录且目录匹配的技能才能更新/卸载；本地改过的技能在更新时需要显式确认。接口：`GET /api/skills/registry`、`POST /api/skills/registry/install`、`POST /api/skills/registry/update`、`POST /api/skills/registry/uninstall`。
+
 ### Git、用量、推送
 
 git 项目的每个对话是独立分支（新会话 `qubius/<对话 id>`，旧会话 `qoder/<对话 id>` 或 `remote-coder/<对话 id>`）。详情页「Git」可查看分支、是否干净和改动文件，填信息后提交，或「提交并推送」（`git push -u origin HEAD`），也可只推送已有提交。只允许在会话自己的分支操作，且要等本轮结束；agent 在跑时返回 409。没有 `origin` 只能提交；推送失败的输出会抹掉 URL 里的用户名密码。

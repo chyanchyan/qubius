@@ -123,6 +123,14 @@ import {
   skillKey,
   writeSkill,
 } from "./skills.js";
+import {
+  installSkill,
+  listInstalledSkills,
+  uninstallInstalledSkill,
+  updateInstalledSkill,
+  type InstallSkillRequest,
+  type SkillRegistryOptions,
+} from "./skills-registry.js";
 import { isSessionBusy, tryLockSession, unlockSession } from "./session-lock.js";
 import {
   applySettingsPatch,
@@ -215,6 +223,8 @@ export class HttpError extends Error {
     message: string,
     /** 额外响应头；目前用于限速的 Retry-After 和登录 Set-Cookie。 */
     readonly headers?: Record<string, string>,
+    /** 结构化错误字段；和 error 一起放进响应体（例如技能冲突的 code）。 */
+    readonly details?: Record<string, unknown>,
   ) {
     super(message);
   }
@@ -276,8 +286,24 @@ function requireBoolean(value: unknown, field: string, label: string): boolean {
   return item;
 }
 
+function optionalString(value: unknown, field: string, label: string): string | undefined {
+  const item = bodyRecord(value)[field];
+  if (item === undefined || item === null) return undefined;
+  if (typeof item !== "string") throw new HttpError(400, `${label} 必须是字符串`);
+  return item;
+}
+
+function optionalBoolean(value: unknown, field: string, label: string): boolean | undefined {
+  const item = bodyRecord(value)[field];
+  if (item === undefined || item === null) return undefined;
+  if (typeof item !== "boolean") throw new HttpError(400, `${label} 必须是布尔值`);
+  return item;
+}
+
 function throwSkillError(error: unknown): never {
-  if (error instanceof SkillError) throw new HttpError(error.status, error.message);
+  if (error instanceof SkillError) {
+    throw new HttpError(error.status, error.message, undefined, error.details);
+  }
   throw error;
 }
 
@@ -726,7 +752,12 @@ export function createAppServer(options: {
   /** 公网入口依赖注入（测试）；生产使用默认实现。 */
   edge?: Partial<EdgeActionDeps>;
   /** 技能管理；configDir 用于测试时指向临时 Claude 配置目录。 */
-  skills?: { store: SkillSettings; configDir?: string };
+  skills?: {
+    store: SkillSettings;
+    configDir?: string;
+    /** 仅测试：允许从本地 git 仓库路径安装，避免访问真实网络。 */
+    allowLocalGitSources?: boolean;
+  };
   /** 读取子任务 transcript 的 Claude 配置目录；测试时指向临时目录。 */
   sdkConfigDir?: string;
   /** 当前配置文件的绝对路径；/api/deploy 用它展示「配置在哪」（支持 --config 自定义路径）。 */
@@ -759,6 +790,12 @@ export function createAppServer(options: {
     config,
     ...(skillConfigDir ? { configDir: skillConfigDir } : {}),
     disabled: skillStore.snapshot(),
+  });
+  /** 技能安装记录放在 dataDir；allowLocalGitSources 只由测试注入。 */
+  const skillRegistryOptions = (): SkillRegistryOptions => ({
+    dataDir: config.dataDir,
+    skills: skillsOptions(),
+    ...(options.skills?.allowLocalGitSources ? { allowLocalGitSources: true } : {}),
   });
   /**
    * 运行期上限以设置文件为准（首次启动时继承 config.yaml）；测试夹具没有这些字段时
@@ -809,10 +846,14 @@ export function createAppServer(options: {
       const status = error instanceof HttpError ? error.status : 500;
       const message = error instanceof Error ? error.message : "服务器错误";
       const headers = error instanceof HttpError ? error.headers : undefined;
+      const details = error instanceof HttpError ? error.details : undefined;
       sendJson(
         res,
         status,
-        { error: redact(message, options.settings.current.providers.map((provider) => provider.apiKey)) },
+        {
+          error: redact(message, options.settings.current.providers.map((provider) => provider.apiKey)),
+          ...(details ?? {}),
+        },
         headers,
       );
     }
@@ -1380,6 +1421,81 @@ export function createAppServer(options: {
     }
     if (url.pathname === "/api/skills" && method === "GET") {
       sendJson(res, 200, listSkills(skillsOptions()));
+      return;
+    }
+    if (url.pathname === "/api/skills/registry" && method === "GET") {
+      sendJson(res, 200, { installs: listInstalledSkills(skillRegistryOptions()) });
+      return;
+    }
+    if (url.pathname === "/api/skills/registry/install" && method === "POST") {
+      const body = await readJson(req);
+      const source = requireString(body, "source", "Git 地址或本地目录");
+      const sourceType = optionalString(body, "sourceType", "sourceType");
+      if (sourceType !== undefined && sourceType !== "git" && sourceType !== "local") {
+        throw new HttpError(400, "sourceType 只能是 git 或 local");
+      }
+      const domain = optionalString(body, "domain", "来源域");
+      const name = optionalString(body, "name", "技能名");
+      const subdir = optionalString(body, "subdir", "子目录");
+      const ref = optionalString(body, "ref", "分支或标签");
+      const overwrite = optionalBoolean(body, "overwrite", "overwrite");
+      const request: InstallSkillRequest = {
+        source,
+        ...(sourceType ? { sourceType } : {}),
+        ...(domain ? { domain } : {}),
+        ...(name ? { name } : {}),
+        ...(subdir ? { subdir } : {}),
+        ...(ref ? { ref } : {}),
+        ...(overwrite !== undefined ? { overwrite } : {}),
+      };
+      try {
+        const result = await installSkill(skillRegistryOptions(), request);
+        skillStore.touch();
+        sendJson(res, 201, {
+          skill: result.skill,
+          record: result.record,
+          renamed: result.renamed,
+          ...(result.backup ? { backup: result.backup } : {}),
+        });
+      } catch (error) {
+        throwSkillError(error);
+      }
+      return;
+    }
+    if (url.pathname === "/api/skills/registry/update" && method === "POST") {
+      const body = await readJson(req);
+      const domain = requireString(body, "domain", "来源域");
+      const dir = requireString(body, "dir", "技能名");
+      const force = optionalBoolean(body, "force", "force");
+      try {
+        const result = await updateInstalledSkill(skillRegistryOptions(), {
+          domain,
+          dir,
+          ...(force !== undefined ? { force } : {}),
+        });
+        skillStore.touch();
+        sendJson(res, 200, result);
+      } catch (error) {
+        throwSkillError(error);
+      }
+      return;
+    }
+    if (url.pathname === "/api/skills/registry/uninstall" && method === "POST") {
+      const body = await readJson(req);
+      const domain = requireString(body, "domain", "来源域");
+      const dir = requireString(body, "dir", "技能名");
+      const force = optionalBoolean(body, "force", "force");
+      try {
+        const result = uninstallInstalledSkill(skillRegistryOptions(), {
+          domain,
+          dir,
+          ...(force !== undefined ? { force } : {}),
+        });
+        skillStore.touch();
+        sendJson(res, 200, result);
+      } catch (error) {
+        throwSkillError(error);
+      }
       return;
     }
     if (url.pathname === "/api/skills" && method === "POST") {
