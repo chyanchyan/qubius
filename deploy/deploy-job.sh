@@ -94,6 +94,14 @@ start_all_at() {
   ( cd "$1" && ./deploy/start-all.sh --restart 7>&- )
 }
 
+# systemd 接管时交给 deploy.sh：它负责 staging 构建、忙碌保护、systemctl
+# stop/restart、健康校验和失败回滚，与 make deploy 走同一条路径。
+# 调用方持有 ops lock，子脚本凭 QUBIUS_OPS_TOKEN 跳过重复 claim。
+deploy_via_systemd() {
+  local dir=$1 mode=$2
+  ( cd "$dir" && ./deploy/deploy.sh "$mode" 7>&- )
+}
+
 # ── 无变化跳过 / 忙碌保护 ───────────────────────────────────────────────────
 # 复用 deploy/lib.sh 的决策 helper。页面部署不一定是终端（detached），
 # 遇忙默认失败；QUBIUS_DEPLOY_FORCE=1 / QUBIUS_DEPLOY_WAIT=<秒> 可从 env 透传。
@@ -121,6 +129,13 @@ role_config() {
 }
 role_label() {
   if [[ ${1:-} == secondary ]]; then printf '%s' "副实例"; else printf '%s' "主实例"; fi
+}
+role_proxy_service() {
+  if [[ ${1:-} == secondary ]]; then printf '%s' "co-qubius-proxy.service"; else printf '%s' "qubius-proxy.service"; fi
+}
+unit_loaded() {
+  command -v systemctl >/dev/null 2>&1 || return 1
+  systemctl --user show -p LoadState --value "$1" 2>/dev/null 7>&- | grep -qx loaded
 }
 
 # 读取该角色 stamp 里上次实际使用的端口（没有/非法时输出空串）。
@@ -260,7 +275,9 @@ write_status running prepare "准备部署"
 
 # ── systemd 接管检测：与 start-all.sh 的 any_unit_enabled 一致 ────────────────
 # 只检查本次启用的角色；is-enabled/is-active/wants 链接任一成立都说明
-# systemd 在管理它，此时不擅自停进程。
+# systemd 在管理它。此时不能手工 kill 进程，也不能交给 start-all.sh，
+# 改由 deploy.sh 统一构建并用 systemctl --user stop/restart 应用。
+SYSTEMD_MANAGED=0
 UNIT_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 unit_enabled() {
   local unit=$1 link
@@ -285,9 +302,8 @@ if [[ $START_SECONDARY == 1 ]]; then
 fi
 for unit in ${UNITS[@]+"${UNITS[@]}"}; do
   if unit_enabled "$unit"; then
-    say "检测到 systemd 已接管（$unit），不停止任何进程"
-    write_status failed systemd "检测到 systemd 已接管，请在终端用 systemctl --user restart 应用新配置"
-    exit 1
+    say "检测到 systemd 已接管（$unit），将交给 deploy.sh 构建并用 systemctl --user restart 重启"
+    SYSTEMD_MANAGED=1
   fi
 done
 
@@ -367,7 +383,9 @@ done
 # ── 停止当前 server：start-all 会重新拉起新版本 ──────────────────────────────
 # 只停真正的 qubius server；如果它属于本次未启用的角色，也不停（否则会关掉
 # 一个不会再被拉起的实例）。无法确认身份时宁可不杀。
-if [[ -n $PARENT_PID ]] && kill -0 "$PARENT_PID" 2>/dev/null; then
+# systemd 接管时不能手工 kill：unit 会按自己的策略拉起旧进程，和部署竞争；
+# 进程由 deploy.sh 的 systemctl stop/restart 管理。
+if (( ! SYSTEMD_MANAGED )) && [[ -n $PARENT_PID ]] && kill -0 "$PARENT_PID" 2>/dev/null; then
   CMDLINE=$(tr '\0' ' ' <"/proc/$PARENT_PID/cmdline" 2>/dev/null 7>&- || true)
   PARENT_CWD=$(readlink "/proc/$PARENT_PID/cwd" 2>/dev/null 7>&- || true)
   # environ 里没有 QUBIUS_SECONDARY 时按主实例处理（旧版本/手工启动）。
@@ -437,18 +455,49 @@ if [[ $START_PRIMARY == 1 ]]; then
 else
   START_DIR=$SECONDARY_DIR
 fi
-say "重启服务：$START_DIR/deploy/start-all.sh --restart"
-write_status running start "正在重启服务"
-run_redacted start_all_at "$START_DIR"
-START_RC=$?
-if (( START_RC != 0 )); then
-  if (( START_RC == 3 )); then
-    # start-all 的忙碌保护：识别退出码 3，保持 failed/busy 语义而不是吞成 1。
-    say "有进行中的会话，重启已中止（start-all 退出码 3）"
-    write_status failed busy "有进行中的会话，已中止重启（可设 QUBIUS_DEPLOY_FORCE=1 强制重启，或 QUBIUS_DEPLOY_WAIT=<秒> 等待空闲）"
-    exit 3
+if (( SYSTEMD_MANAGED )); then
+  # systemd 接管：交给 deploy.sh（staging 构建、systemctl stop/restart、
+  # 健康校验与失败回滚）。局域网入口 unit 已加载时连带重启，否则只部署实例。
+  [[ -x $START_DIR/deploy/deploy.sh ]] \
+    || fail start "缺少可执行的 $START_DIR/deploy/deploy.sh（systemd 部署需要）"
+  DEPLOY_MODE=local
+  PROXIES_READY=1
+  if [[ ${QUBIUS_START_LAN:-1} == 1 ]]; then
+    for pre_role in ${ENABLED_ROLES[@]+"${ENABLED_ROLES[@]}"}; do
+      unit_loaded "$(role_proxy_service "$pre_role")" || PROXIES_READY=0
+    done
+    (( PROXIES_READY )) && DEPLOY_MODE=lan
   fi
-  fail start "重启服务失败"
+  say "systemd 接管：通过 $START_DIR/deploy/deploy.sh $DEPLOY_MODE 部署"
+  if (( ! PROXIES_READY )); then
+    say "局域网入口 unit 未加载，本次只部署实例（deploy.sh local）"
+  fi
+  write_status running start "正在构建并重启服务（systemd）"
+  run_redacted deploy_via_systemd "$START_DIR" "$DEPLOY_MODE"
+  START_RC=$?
+  if (( START_RC != 0 )); then
+    if (( START_RC == 3 )); then
+      # deploy.sh 的忙碌保护：保持 failed/busy 语义而不是吞成 1。
+      say "有进行中的会话，重启已中止（deploy.sh 退出码 3）"
+      write_status failed busy "有进行中的会话，已中止重启（可设 QUBIUS_DEPLOY_FORCE=1 强制重启，或 QUBIUS_DEPLOY_WAIT=<秒> 等待空闲）"
+      exit 3
+    fi
+    fail start "构建或重启服务失败"
+  fi
+else
+  say "重启服务：$START_DIR/deploy/start-all.sh --restart"
+  write_status running start "正在重启服务"
+  run_redacted start_all_at "$START_DIR"
+  START_RC=$?
+  if (( START_RC != 0 )); then
+    if (( START_RC == 3 )); then
+      # start-all 的忙碌保护：识别退出码 3，保持 failed/busy 语义而不是吞成 1。
+      say "有进行中的会话，重启已中止（start-all 退出码 3）"
+      write_status failed busy "有进行中的会话，已中止重启（可设 QUBIUS_DEPLOY_FORCE=1 强制重启，或 QUBIUS_DEPLOY_WAIT=<秒> 等待空闲）"
+      exit 3
+    fi
+    fail start "重启服务失败"
+  fi
 fi
 
 write_status success done "部署完成"

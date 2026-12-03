@@ -294,4 +294,70 @@ assert_rc "start-all rc3 job exit 3" 3 "$RC"
 assert_contains "start-all rc3 status failed" '"state":"failed"' "$(cat "$STATUS")"
 assert_contains "start-all rc3 step busy" '"step":"busy"' "$(cat "$STATUS")"
 
+# ── 8. systemd 接管：不手工停父进程，交给 deploy.sh 构建并重启 ─────────────
+rm -f "$DATA/.deploy-stamp"
+cat >"$TMP/fakebin/systemctl" <<'EOF'
+#!/bin/sh
+if [ "$1" = "--user" ] && [ "$2" = "is-enabled" ] && [ "$3" = "qubius.service" ]; then exit 0; fi
+exit 1
+EOF
+chmod +x "$TMP/fakebin/systemctl"
+DEPLOY_SH_LOG=$TMP/deploy-sh.log
+printf '#!/bin/sh\necho "deploy.sh $*" >>"%s"\nexit 0\n' "$DEPLOY_SH_LOG" >"$REPO/deploy/deploy.sh"
+chmod +x "$REPO/deploy/deploy.sh"
+spawn_parent primary
+PID_BEFORE=$PARENT_PID
+: >"$START_LOG"; : >"$LOG"; : >"$DEPLOY_SH_LOG"
+capture run_job
+assert_rc "systemd job exit 0" 0 "$RC"
+assert_contains "systemd managed detected" "systemd 已接管" "$(cat "$LOG")"
+kill -0 "$PID_BEFORE" 2>/dev/null || fail "systemd 接管时父进程不应被手工停止"
+assert_contains "systemd delegates to deploy.sh" "deploy.sh local" "$(cat "$DEPLOY_SH_LOG")"
+assert_not_contains "systemd skips start-all" "start-all" "$(cat "$START_LOG")"
+assert_contains "systemd status success" '"state":"success"' "$(cat "$STATUS")"
+stop_parent
+rm -f "$REPO/deploy/deploy.sh" "$DATA/.deploy-stamp"
+
+# ── 9. systemd 接管时 deploy.sh 忙碌（退出 3）：保持 failed/busy ───────────
+printf '#!/bin/sh\nexit 3\n' >"$REPO/deploy/deploy.sh"
+chmod +x "$REPO/deploy/deploy.sh"
+spawn_parent primary
+PID_BEFORE=$PARENT_PID
+: >"$START_LOG"; : >"$LOG"
+capture run_job
+assert_rc "systemd deploy.sh rc3 exit 3" 3 "$RC"
+assert_contains "systemd deploy.sh rc3 status failed" '"state":"failed"' "$(cat "$STATUS")"
+assert_contains "systemd deploy.sh rc3 step busy" '"step":"busy"' "$(cat "$STATUS")"
+kill -0 "$PID_BEFORE" 2>/dev/null || fail "systemd 忙碌中止时父进程不应被停止"
+stop_parent
+rm -f "$REPO/deploy/deploy.sh"
+printf '#!/bin/sh\nexit 1\n' >"$TMP/fakebin/systemctl"
+chmod +x "$TMP/fakebin/systemctl"
+
+# ── 10. systemd 接管且代理 unit 已加载：选择 deploy.sh lan ─────────────────
+cat >"$TMP/fakebin/systemctl" <<'EOF'
+#!/bin/sh
+if [ "$1" = "--user" ] && [ "$2" = "is-enabled" ] && [ "$3" = "qubius.service" ]; then exit 0; fi
+if [ "$1" = "--user" ] && [ "$2" = "show" ] && [ "$3" = "-p" ] && [ "$4" = "LoadState" ] \
+  && [ "$5" = "--value" ] && [ "$6" = "qubius-proxy.service" ]; then printf 'loaded\n'; exit 0; fi
+exit 1
+EOF
+chmod +x "$TMP/fakebin/systemctl"
+printf '#!/bin/sh\necho "deploy.sh $*" >>"%s"\nexit 0\n' "$DEPLOY_SH_LOG" >"$REPO/deploy/deploy.sh"
+chmod +x "$REPO/deploy/deploy.sh"
+rm -f "$DATA/.deploy-stamp"
+spawn_parent primary
+PID_BEFORE=$PARENT_PID
+: >"$START_LOG"; : >"$LOG"; : >"$DEPLOY_SH_LOG"
+EXTRA_ENV=(QUBIUS_START_LAN=1)
+capture run_job
+EXTRA_ENV=()
+assert_rc "systemd lan job exit 0" 0 "$RC"
+assert_contains "systemd lan delegates to deploy.sh lan" "deploy.sh lan" "$(cat "$DEPLOY_SH_LOG")"
+kill -0 "$PID_BEFORE" 2>/dev/null || fail "systemd lan 时父进程不应被手工停止"
+stop_parent
+rm -f "$REPO/deploy/deploy.sh"
+printf '#!/bin/sh\nexit 1\n' >"$TMP/fakebin/systemctl"
+chmod +x "$TMP/fakebin/systemctl"
+
 echo "deploy/deploy-job.sh 决策路径测试通过"

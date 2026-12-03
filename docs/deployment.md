@@ -210,7 +210,7 @@ Windows/macOS 上，`make start`、`make restart`、`make deploy`、`make deploy
 
 配置目录里还没有 `config.yaml` / `config-secondary.yaml` 时，服务进入首次部署模式：打开 `/deploy` 会先进入分步向导，依次选择使用方式（仅本机 / 远程访问 / 主副双实例）、确认当前实例的 checkout、数据目录、端口和访问域名，双实例再补另一个实例的信息，最后确认并部署。向导会把当前运行的 checkout 和 git origin 作为默认值；归档等可选参数放在「高级选项」里，也可以随时切换到完整部署表单。
 
-无论是向导还是完整表单，服务端都会写入实际生效的 env 文件和 `<configDir>/projects.yaml`（`configDir` 默认是当前 checkout 的 `.qubius/`）。Linux 按角色执行一次 `deploy/install.sh --force-config`，最后执行 `deploy/start-all.sh --restart`；Windows 和 macOS 由纯 Node 任务 `deploy/deploy-job.mjs` 完成等价的配置渲染、构建、停旧进程和启动，不依赖 bash/systemd/flock，见下面的平台章节。部署成功后向导会给出「进入 qubius」和「填写模型 API Key」两个下一步。任务日志在 `<configDir>/deploy.log`，状态在 `deploy.json`。
+无论是向导还是完整表单，服务端都会写入实际生效的 env 文件和 `<configDir>/projects.yaml`（`configDir` 默认是当前 checkout 的 `.qubius/`）。Linux 按角色执行一次 `deploy/install.sh --force-config`，最后执行 `deploy/start-all.sh --restart`；检测到 systemd user unit 已接管时（`systemctl --user is-enabled` / `is-active` 成立），最后一步改为 `deploy/deploy.sh <local|lan>`：同样做 staging 构建、忙碌保护、`systemctl --user stop/restart`、健康校验和失败回滚，与 `make deploy` / `make deploy-lan` 走同一条路径，不再中止部署。局域网入口的 unit 未加载时退化为 `local`，只部署实例。Windows 和 macOS 由纯 Node 任务 `deploy/deploy-job.mjs` 完成等价的配置渲染、构建、停旧进程和启动，不依赖 bash/systemd/flock，见下面的平台章节。部署成功后向导会给出「进入 qubius」和「填写模型 API Key」两个下一步。任务日志在 `<configDir>/deploy.log`，状态在 `deploy.json`。
 
 正常运行后也可回 `/deploy` 改配置并重新部署；部署页顶部的「重新部署」按钮会从向导第一步开始重新确认使用方式、目录和端口，当前配置作为预填值。「从 GitHub 更新并部署」则是不需要逐项确认的一键更新：服务端读取当前已保存的 env/配置，按原样重新部署，并在构建前拉取最新代码（`POST /api/deploy/update`）。拉取优先使用名为 `github` 的远端；没有时如果 `origin` 指向 github.com 就用 `origin`，否则回落到 `origin`。这个强制拉取只作用于本次任务，不会改动 env 里保存的 `QUBIUS_PULL_LATEST`。GitHub 版本比当前新时，按钮会显示目标版本号；进行中的会话会导致更新中止（不会打断会话），工作区有未提交改动或与远端分叉时更新也会失败并保留本地内容。`--force-config` 仅在内容有差异时用页面生成的内容覆盖已有配置，并备份 `*.bak.<时间戳>`；内容一致时保持原文件。
 
@@ -226,7 +226,7 @@ npm ci && npm run build && npm start
 
 限制：
 
-- systemd user unit 已接管（已启用或运行中）时，部署任务中止，改用 `systemctl --user restart <unit>`。
+- systemd user unit 已接管（已启用或运行中）时，页面部署由 `deploy/deploy.sh` 接管：构建后执行 `systemctl --user stop/restart <unit>`，忙碌保护（`QUBIUS_DEPLOY_FORCE` / `QUBIUS_DEPLOY_WAIT`）与失败回滚和命令行部署一致。若局域网入口的 unit 未加载，本次只部署实例。
 - edgectl 站点和域名可在部署页「公网入口」配置（需服务端设置 `QUBIUS_EDGECTL_CONFIG`）；本地网关的 `apply-local` 仍需手工或提权。
 - 任务结束时会先停当前进程，再按新端口重启。端口不变时页面短暂断开后自动刷新；端口变化时页面提前给出新地址（`127.0.0.1:<port>` 和公网域名）。
 
