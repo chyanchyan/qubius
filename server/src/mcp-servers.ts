@@ -410,8 +410,11 @@ function testStdioServer(raw: Record<string, unknown>, options: StdioTestOptions
       if (deadline) clearTimeout(deadline);
       if (toolsTimer) clearTimeout(toolsTimer);
       child?.removeAllListeners();
+      child?.on("error", () => {});
       child?.stdout?.removeAllListeners();
+      child?.stdout?.on("error", () => {});
       child?.stderr?.removeAllListeners();
+      child?.stderr?.on("error", () => {});
       try {
         child?.stdin?.end();
       } catch {
@@ -439,7 +442,7 @@ function testStdioServer(raw: Record<string, unknown>, options: StdioTestOptions
     const fail = (message: string): void => finish({ ok: false, durationMs: 0, error: message });
 
     const send = (message: Record<string, unknown>): void => {
-      if (!child?.stdin || child.stdin.destroyed) return;
+      if (!child?.stdin || child.stdin.destroyed || child.stdin.writableEnded) return;
       try {
         child.stdin.write(`${JSON.stringify(message)}\n`);
       } catch (error) {
@@ -521,6 +524,9 @@ function testStdioServer(raw: Record<string, unknown>, options: StdioTestOptions
       return;
     }
 
+    child.stdin?.on("error", () => {});
+    child.stdout?.on("error", () => {});
+    child.stderr?.on("error", () => {});
     child.on("error", (error) => {
       fail(`无法启动命令 ${command}：${errorText(error)}`);
     });

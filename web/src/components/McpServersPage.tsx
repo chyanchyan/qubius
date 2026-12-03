@@ -406,6 +406,8 @@ export function McpServersPage() {
         servers: current.servers.map((item) => (item.id === next.id ? next : item)),
       };
     });
+    // 同一配置文件里的其它条目 updatedAt 也变了；重新拉取，避免下一次保存 409。
+    void refresh();
   }
 
   function removeServer(server: McpServerSummary): void {
@@ -414,6 +416,7 @@ export function McpServersPage() {
       return { ...current, servers: current.servers.filter((item) => item.id !== server.id) };
     });
     setMessage(`已从 ${server.path} 删除 ${server.name}。`);
+    void refresh();
   }
 
   if (!data) {
