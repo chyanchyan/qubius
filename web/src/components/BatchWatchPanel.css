@@ -359,3 +359,11 @@
   resize: vertical;
   min-height: calc(52px * var(--control-scale));
 }
+
+/* 创建监听是表单的主操作：用主色铺满整行，和周围的次要文本按钮拉开层次。 */
+.bw-submit {
+  flex: 1 1 100%;
+  justify-content: center;
+  padding: calc(8px * var(--control-scale)) calc(12px * var(--control-scale));
+  font-weight: 600;
+}

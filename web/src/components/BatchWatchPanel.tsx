@@ -773,10 +773,10 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
               />
             </div>
 
-            <div className="actions">
+            <div className="actions bw-submit-row">
               <button
                 type="submit"
-                className="btn"
+                className="btn btn-primary bw-submit"
                 disabled={busyAnywhere || selectedIds.size === 0 || providers.length === 0}
               >
                 {busy.has("create") ? "创建中…" : `开始监听（已选 ${selectedIds.size} 个）`}
