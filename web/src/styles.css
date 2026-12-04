@@ -611,6 +611,32 @@ button.agent-badge:hover:not(:disabled) { border-color: var(--muted); color: var
 /* 详情页头部的「更多」菜单不能随标题收缩。 */
 .session-menu { flex: none; }
 
+/* 会话列表搜索栏右侧的主分支状态：仿命令行提示符，只显示分支名和
+   `*`（未提交改动）、`↑n`（领先）、`↓n`（落后），完整说明放进悬停提示。 */
+.board-git {
+  flex: none;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 1px;
+  margin-left: auto;
+  max-width: 45%;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  color: var(--muted);
+  font-family: Consolas, "Cascadia Mono", ui-monospace, monospace;
+  font-size: var(--fs-12);
+}
+.board-git-branch {
+  display: inline-block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.board-git-dirty { color: var(--warn); }
+.board-git-ahead { color: var(--blue); }
+.board-git-behind { color: var(--warn); }
+
 .provider-head { padding: 0; }
 .provider-head .text-btn { margin-left: auto; }
 
@@ -2709,6 +2735,9 @@ h1 { font-size: var(--fs-15); font-weight: 600; margin: calc(4px * var(--control
   .chat-head .wide-only,
   .chat-head .chat-archive-wide,
   .schedules-bar-wide { display: none; }
+
+  /* 窄屏搜索栏还要留给输入框，主分支状态收窄一点。 */
+  .board-git { max-width: 32%; }
 
   .chat-back .narrow-only { display: inline; }
 

@@ -1314,7 +1314,13 @@ test("设置页不能删除 config.yaml 项目和内置项目", async () => {
 });
 
 test("合入状态接口返回基准分支、已合入分支和未提交改动", async () => {
-  type MergeStatusBody = { base: string | null; merged: string[]; untouched: string[]; dirty: string[] };
+  type MergeStatusBody = {
+    base: string | null;
+    merged: string[];
+    untouched: string[];
+    dirty: string[];
+    head?: { branch: string; dirty: number; ahead: number | null; behind: number | null; upstream: string | null } | null;
+  };
   const harness = await startHarness();
   try {
     const empty = await call<MergeStatusBody>(
@@ -1329,6 +1335,23 @@ test("合入状态接口返回基准分支、已合入分支和未提交改动",
     assert.deepEqual(empty.data.merged, []);
     assert.deepEqual(empty.data.untouched, []);
     assert.deepEqual(empty.data.dirty, []);
+    // 不传 head=1 时不额外读主检出状态。
+    assert.equal(empty.data.head, undefined);
+
+    // 顶栏按需请求主检出的分支状态：干净、没有上游。
+    const head = await call<MergeStatusBody>(
+      harness,
+      "GET",
+      "/api/projects/p2/merge-status?head=1",
+    );
+    assert.equal(head.status, 200);
+    assert.deepEqual(head.data.head, {
+      branch: base,
+      dirty: 0,
+      ahead: null,
+      behind: null,
+      upstream: null,
+    });
 
     // 新会话的分支从默认分支的 HEAD 建立，还没有自己的提交，因此已经算合入，
     // 同时也被标记为从未改过代码；工作区干净时不在 dirty 里。
@@ -1365,6 +1388,12 @@ test("合入状态接口返回基准分支、已合入分支和未提交改动",
     assert.deepEqual(plain.data.merged, []);
     assert.deepEqual(plain.data.untouched, []);
     assert.deepEqual(plain.data.dirty, []);
+    const plainHead = await call<MergeStatusBody>(
+      harness,
+      "GET",
+      "/api/projects/p1/merge-status?head=1",
+    );
+    assert.equal(plainHead.data.head, null);
 
     const missing = await call(harness, "GET", "/api/projects/nope/merge-status");
     assert.equal(missing.status, 404);

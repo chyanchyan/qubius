@@ -664,6 +664,22 @@ export interface GitStatus {
   dirty: string[];
 }
 
+/**
+ * 项目主检出的当前分支状态，供会话列表搜索栏右侧模仿命令行提示符展示。
+ * 只给汇总信息，不返回具体改动文件，避免大仓库把响应撑大。
+ */
+export interface ProjectHeadStatus {
+  /** 当前分支短名；分离 HEAD 时为 "HEAD"。 */
+  branch: string;
+  /** 未提交改动条目数（含未跟踪文件和目录）。 */
+  dirty: number;
+  /** 相对上游分支的领先/落后提交数；没有上游时为 null。 */
+  ahead: number | null;
+  behind: number | null;
+  /** 上游分支短名（如 origin/main）；没有上游时为 null。 */
+  upstream: string | null;
+}
+
 export interface MergeStatus {
   /** 比较用的基准分支短名；仓库里找不到 main/master 时为 null。 */
   base: string | null;
@@ -1332,6 +1348,71 @@ export async function gitStatus(cwd: string): Promise<GitStatus> {
     readStatusEntries(cwd),
   ]);
   return { branch, clean: dirty.length === 0, dirty };
+}
+
+/**
+ * 读取主检出的分支、未提交改动数和与上游的领先/落后关系。
+ *
+ * 用 `--porcelain=v2 --branch` 一次拿到所有字段：上游和 ahead/behind 是
+ * 机器可读格式，不受 git 输出的本地化影响。读取失败（不是仓库、超时、
+ * 大仓库输出超限）时返回 null，界面隐藏这一块，不影响会话列表。
+ */
+export async function projectHeadStatus(projectPath: string): Promise<ProjectHeadStatus | null> {
+  let stdout: string;
+  try {
+    ({ stdout } = await exec(
+      "git",
+      [
+        "-C",
+        projectPath,
+        ...READ_ONLY_GIT_CONFIG,
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "-z",
+        "--untracked-files=normal",
+      ],
+      {
+        windowsHide: true,
+        timeout: DIRTY_PROBE_TIMEOUT_MS,
+        maxBuffer: PROBE_MAX_BUFFER,
+        // 只读查询不要刷新 index / 和 agent 的 git 操作抢锁。
+        env: { ...childEnv(process.env), GIT_OPTIONAL_LOCKS: "0" },
+      },
+    ));
+  } catch {
+    return null;
+  }
+
+  let branch = "HEAD";
+  let upstream: string | null = null;
+  let ahead: number | null = null;
+  let behind: number | null = null;
+  let dirty = 0;
+  const tokens = stdout.split("\0");
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (!token) continue;
+    if (token.startsWith("# ")) {
+      const space = token.indexOf(" ", 2);
+      const key = space === -1 ? token.slice(2) : token.slice(2, space);
+      const value = space === -1 ? "" : token.slice(space + 1);
+      if (key === "branch.head") branch = value && value !== "(detached)" ? value : "HEAD";
+      else if (key === "branch.upstream") upstream = value || null;
+      else if (key === "branch.ab") {
+        const ab = /^\+(\d+) -(\d+)$/.exec(value);
+        if (ab) {
+          ahead = Number(ab[1]);
+          behind = Number(ab[2]);
+        }
+      }
+      continue;
+    }
+    // 改名/复制条目在 -z 下占两个字段：第二个是原路径，不是新条目。
+    if (token.startsWith("2 ")) index += 1;
+    dirty += 1;
+  }
+  return { branch, dirty, ahead, behind, upstream };
 }
 
 /**

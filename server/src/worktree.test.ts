@@ -16,6 +16,7 @@ import {
   isGitRepo,
   mergedSessionBranches,
   normalizeReviewPaths,
+  projectHeadStatus,
   redactGitCredentials,
   removeWorktree,
   sessionLandingStatus,
@@ -418,6 +419,51 @@ test("changedPaths 达到上限时只返回已收集的前 1000 条", async () =
     const paths = await changedPaths(work, true);
     assert.equal(paths.length, 1_000);
     assert.ok(paths.every((file) => file.startsWith("many/")));
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("projectHeadStatus 报告分支、未提交改动和与上游的距离", async () => {
+  const { base, work } = setupRepo();
+  try {
+    // 不是仓库或路径不存在时静默返回 null，顶栏据此隐藏。
+    assert.equal(await projectHeadStatus(path.join(base, "missing")), null);
+
+    git(work, "push", "-q", "-u", "origin", "main");
+    let status = await projectHeadStatus(work);
+    assert.deepEqual(status, {
+      branch: "main",
+      dirty: 0,
+      ahead: 0,
+      behind: 0,
+      upstream: "origin/main",
+    });
+
+    // 未跟踪目录按一条条目计数，和命令行 `git status` 的显示一致。
+    fs.writeFileSync(path.join(work, "dirty.txt"), "dirty\n");
+    fs.mkdirSync(path.join(work, "untracked-dir"));
+    fs.writeFileSync(path.join(work, "untracked-dir", "a.txt"), "a\n");
+    status = await projectHeadStatus(work);
+    assert.equal(status?.dirty, 2);
+
+    // 提交后工作区干净，领先上游 1 个提交。
+    git(work, "add", "dirty.txt");
+    git(work, "commit", "-qm", "local");
+    fs.rmSync(path.join(work, "untracked-dir"), { recursive: true, force: true });
+    status = await projectHeadStatus(work);
+    assert.deepEqual(status, {
+      branch: "main",
+      dirty: 0,
+      ahead: 1,
+      behind: 0,
+      upstream: "origin/main",
+    });
+
+    // 分离 HEAD 没有当前分支名，用 HEAD 代替。
+    git(work, "checkout", "-q", "--detach");
+    status = await projectHeadStatus(work);
+    assert.equal(status?.branch, "HEAD");
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }

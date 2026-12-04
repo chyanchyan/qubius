@@ -180,6 +180,7 @@ import {
   gitStatus,
   isGitRepo,
   mergedSessionBranches,
+  projectHeadStatus,
   removeWorktree,
   sessionBranch,
   sessionLandingStatus,
@@ -2093,19 +2094,30 @@ export function createAppServer(options: {
       if (method !== "GET") throw new HttpError(405, "不支持的方法");
       const project = findProject(config, projectMergeStatus[1] || "");
       const info = await describeProject(project);
+      // 会话列表搜索栏还要显示主检出的分支状态；项目列表等其它调用方不传
+      // head=1，避免每次轮询都为每个项目多跑一次 git status。
+      const withHead = url.searchParams.get("head") === "1";
       if (!info.git) {
-        sendJson(res, 200, { base: null, merged: [], untouched: [], dirty: [], tipTimes: {} });
+        sendJson(res, 200, {
+          base: null,
+          merged: [],
+          untouched: [],
+          dirty: [],
+          tipTimes: {},
+          ...(withHead ? { head: null } : {}),
+        });
         return;
       }
       // 未提交改动按每个会话自己的 worktree 探测，和分支合入状态一起下发。
       const worktrees = store.list(project.id).flatMap((session) => (
         session.branch ? [{ branch: session.branch, cwd: session.cwd }] : []
       ));
-      const [status, dirty] = await Promise.all([
+      const [status, dirty, head] = await Promise.all([
         mergedSessionBranches(project.path),
         dirtySessionBranches(worktrees),
+        withHead ? projectHeadStatus(project.path) : Promise.resolve(null),
       ]);
-      sendJson(res, 200, { ...status, dirty });
+      sendJson(res, 200, { ...status, dirty, ...(withHead ? { head } : {}) });
       return;
     }
     const projectSchedules = url.pathname.match(/^\/api\/projects\/([a-z0-9][a-z0-9-]{0,62})\/schedules$/);

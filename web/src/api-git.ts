@@ -13,6 +13,19 @@ export interface GitPushResult {
   output: string;
 }
 
+/** 项目主检出的分支状态，用于会话列表搜索栏右侧的命令行风格提示。 */
+export interface ProjectHeadStatus {
+  /** 当前分支短名；分离 HEAD 时为 "HEAD"。 */
+  branch: string;
+  /** 未提交改动条目数（含未跟踪文件和目录）。 */
+  dirty: number;
+  /** 相对上游分支的领先/落后提交数；没有上游时为 null。 */
+  ahead: number | null;
+  behind: number | null;
+  /** 上游分支短名（如 origin/main）；没有上游时为 null。 */
+  upstream: string | null;
+}
+
 /** 项目里会话分支的状态，用于列表里的分支标签和批量归档过滤。 */
 export interface MergeStatus {
   /** 基准分支短名（main / master / origin/main…）；项目不是 git 或找不到时为 null。 */
@@ -28,10 +41,24 @@ export interface MergeStatus {
    * 和会话的本轮开始时间比较，判断这一轮有没有产出提交。
    */
   tipTimes?: Record<string, string>;
+  /** 主检出当前分支的状态；只有请求时带 head=1 才返回，旧服务端或非 git 项目为 null。 */
+  head?: ProjectHeadStatus | null;
 }
 
-export function getMergeStatus(projectId: string, signal?: AbortSignal): Promise<MergeStatus> {
-  return request(`/api/projects/${projectId}/merge-status`, undefined, signal);
+/**
+ * `withHead` 为真时让服务端额外读一次主检出的分支状态（多一次 git status）。
+ * 只有会话列表顶栏需要，项目列表等低频调用保持默认关闭。
+ */
+export function getMergeStatus(
+  projectId: string,
+  signal?: AbortSignal,
+  withHead = false,
+): Promise<MergeStatus> {
+  return request(
+    `/api/projects/${projectId}/merge-status${withHead ? "?head=1" : ""}`,
+    undefined,
+    signal,
+  );
 }
 
 /**

@@ -75,8 +75,10 @@ import {
   getMergeStatus,
   getSessionLanding,
   type MergeStatus,
+  type ProjectHeadStatus,
   type SessionLandingStatus,
 } from "./api-git";
+import { gitHeadTitle } from "./git-head";
 import { branchLampState, type BranchLamp } from "./branch-state";
 import { isActivePhase } from "./project-activity";
 import { patchSession } from "./api-sessions";
@@ -1504,6 +1506,8 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   /* 有未提交改动的分支：橙灯，归档会连同这些文件一起删掉。 */
   const dirtyBranches = useMemo(() => new Set(mergeStatus?.dirty ?? []), [mergeStatus]);
   const mergeBase = mergeStatus?.base ?? undefined;
+  /* 主检出当前分支的汇总状态：搜索栏右侧用命令行提示符风格展示。 */
+  const headStatus = mergeStatus?.head ?? null;
   const [archived, setArchived] = useState<ArchivedSession[]>([]);
   const [archiveStatus, setArchiveStatus] = useState<ArchiveStatus | null>(null);
   /* 所有「归档/删除」文案按服务端是否开启冷归档切换：未开启时实际是永久删除。 */
@@ -1582,11 +1586,19 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   const refreshMerge = useCallback(async () => {
     const seq = ++mergeSeq.current;
     try {
-      const status = await getMergeStatus(projectId);
+      const status = await getMergeStatus(projectId, undefined, true);
       if (seq !== mergeSeq.current) return;
       // 内容没变时保留旧对象，避免定时刷新让整个列表重渲染。
       const sameBranches = (a: readonly string[], b: readonly string[]) => (
         a.length === b.length && a.every((branch, index) => branch === b[index])
+      );
+      const sameHead = (a: ProjectHeadStatus | null | undefined, b: ProjectHeadStatus | null | undefined) => (
+        a === b || Boolean(a && b
+          && a.branch === b.branch
+          && a.dirty === b.dirty
+          && a.ahead === b.ahead
+          && a.behind === b.behind
+          && a.upstream === b.upstream)
       );
       // 分支 tip 的提交时间也要比较：本轮提交后即使合入/改动状态没变，
       // 灯也要从灰灯切到黄灯或绿灯。
@@ -1607,6 +1619,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         && sameBranches(current.untouched, status.untouched)
         && sameBranches(current.dirty ?? [], status.dirty ?? [])
         && sameTipTimes(current.tipTimes, status.tipTimes)
+        && sameHead(current.head, status.head)
           ? current
           : status
       ));
@@ -3036,6 +3049,23 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
             <span className="archive-path">
               匹配 {boardEntries.length - alwaysVisibleCount} 个
               {alwaysVisibleCount > 0 && ` · ${alwaysVisibleCount} 个进行中/监听中始终显示`}
+            </span>
+          )}
+          {headStatus && (
+            <span
+              className="board-git"
+              role="img"
+              title={gitHeadTitle(headStatus)}
+              aria-label={gitHeadTitle(headStatus)}
+            >
+              <span className="board-git-branch">{headStatus.branch}</span>
+              {headStatus.dirty > 0 && <span className="board-git-dirty" aria-hidden="true">*</span>}
+              {headStatus.ahead !== null && headStatus.ahead > 0 && (
+                <span className="board-git-ahead" aria-hidden="true">↑{headStatus.ahead}</span>
+              )}
+              {headStatus.behind !== null && headStatus.behind > 0 && (
+                <span className="board-git-behind" aria-hidden="true">↓{headStatus.behind}</span>
+              )}
             </span>
           )}
         </div>
