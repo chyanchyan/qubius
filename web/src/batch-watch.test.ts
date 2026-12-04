@@ -127,7 +127,7 @@ test("toggleWatchAction 保持动作组合的一致性", () => {
   assert.deepEqual(merged, { commit: true, mergeMode: "rebase", push: false, deploy: false });
 
   const deployed = toggleWatchAction(initial, { deploy: true });
-  assert.deepEqual(deployed, { commit: true, mergeMode: "merge", push: false, deploy: true });
+  assert.deepEqual(deployed, { commit: true, mergeMode: "rebase", push: false, deploy: true });
 
   const noMerge = toggleWatchAction(deployed, { mergeMode: "none" });
   assert.deepEqual(noMerge, { commit: true, mergeMode: "none", push: false, deploy: false });

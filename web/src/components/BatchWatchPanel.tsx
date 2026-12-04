@@ -108,7 +108,7 @@ export const BatchWatchPanel = memo(function BatchWatchPanel({
   const [effort, setEffort] = useState<Effort>(defaultEffort);
   const [actions, setActions] = useState<BatchWatchActions>({
     commit: true,
-    mergeMode: "merge",
+    mergeMode: "rebase",
     push: false,
     deploy: false,
     baseBranch: "main",

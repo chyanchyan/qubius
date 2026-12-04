@@ -63,10 +63,10 @@ export function toggleWatchAction(
     next.push = false;
     next.deploy = false;
   }
-  // 勾选部署时，如果当前未合入，自动切到 merge 并勾选提交。
+  // 勾选部署时，如果当前未合入，自动切到 rebase 并勾选提交。
   if (patch.deploy === true && next.mergeMode === "none") {
     next.commit = true;
-    next.mergeMode = "merge";
+    next.mergeMode = "rebase";
   }
   // 取消合入时，联动关闭部署。
   if (patch.mergeMode === "none") {
