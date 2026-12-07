@@ -316,7 +316,7 @@ export function ProjectManager({
   const [loadError, setLoadError] = useState("");
   const [reloadToken, setReloadToken] = useState(0);
   const [form, setForm] = useState<null | "add" | "create">(null);
-  const [draft, setDraft] = useState({ id: "", name: "", path: "" });
+  const [draft, setDraft] = useState({ path: "" });
   const [addError, setAddError] = useState("");
   const [addBusy, setAddBusy] = useState(false);
   const [createDraft, setCreateDraft] = useState({ name: "", parent: "" });
@@ -408,13 +408,11 @@ export function ProjectManager({
     setError("");
     try {
       const { project } = await addProject({
-        id: draft.id.trim(),
-        name: draft.name.trim(),
         path: draft.path.trim(),
       });
       setProjects((current) => (current ? [...current, project] : [project]));
       setNotice(`已添加「${project.name}」；无需重启，刷新页面后仍保留。`);
-      setDraft({ id: "", name: "", path: "" });
+      setDraft({ path: "" });
       setForm(null);
       onChange?.();
     } catch (reason) {
@@ -486,7 +484,7 @@ export function ProjectManager({
   const ordered = projects
     ? [...projects].sort((a, b) => Number(b.builtin) - Number(a.builtin))
     : null;
-  const addDisabled = addBusy || !draft.id.trim() || !draft.name.trim() || !draft.path.trim();
+  const addDisabled = addBusy || !draft.path.trim();
   const createDisabled = createBusy || !createDraft.name.trim() || !createDraft.parent.trim();
 
   return (
@@ -500,37 +498,19 @@ export function ProjectManager({
       <div className="project-manage-add">
         {form === "add" ? (
           <form className="project-manage-add-form" onSubmit={(event) => void onAdd(event)}>
-            <div className="project-manage-add-grid">
+            <div className="project-manage-add-grid project-manage-add-single">
               <label className="field">
-                id
-                <input
-                  value={draft.id}
-                  placeholder="例如 qubius"
-                  autoComplete="off"
-                  onChange={(event) => setDraft((current) => ({ ...current, id: event.target.value }))}
-                />
-              </label>
-              <label className="field">
-                名称
-                <input
-                  value={draft.name}
-                  placeholder="显示名称"
-                  autoComplete="off"
-                  onChange={(event) => setDraft((current) => ({ ...current, name: event.target.value }))}
-                />
-              </label>
-              <label className="field project-manage-add-path">
                 路径
                 <input
                   value={draft.path}
                   placeholder="/home/you/repo"
                   autoComplete="off"
-                  onChange={(event) => setDraft((current) => ({ ...current, path: event.target.value }))}
+                  onChange={(event) => setDraft({ path: event.target.value })}
                 />
               </label>
             </div>
             <p className="project-manage-add-hint">
-              路径必须在运行服务的开发机上；目录不存在时会自动创建并初始化 git 仓库，已存在的目录必须是 git 仓库。添加后立即出现在项目列表里，重启后仍保留。
+              名称取 git 仓库名，id 由名称自动生成。路径必须在运行服务的开发机上；目录不存在时会自动创建并初始化 git 仓库，已存在的目录必须是 git 仓库。添加后立即出现在项目列表里，重启后仍保留。
             </p>
             {addError && <p className="error" role="alert">{addError}</p>}
             <div className="project-manage-add-actions">

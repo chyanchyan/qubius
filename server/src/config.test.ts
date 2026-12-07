@@ -83,6 +83,43 @@ test("项目路径支持 ~ 和 ~/，~user 被拒绝", () => {
   );
 });
 
+test("projectRoots 从 config.yaml 读取，支持相对路径和 ~，并拒绝非法条目", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "rc-roots-home-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-roots-config-"));
+  const file = path.join(dir, "config.yaml");
+  const write = (...lines: string[]) => fs.writeFileSync(
+    file,
+    ["listen: 127.0.0.1:8787", ...lines, ""].join("\n"),
+  );
+
+  // 未配置时保持 undefined，由 HTTP 层回退到 QUBIUS_PROJECT_ROOTS / 默认目录。
+  write();
+  assert.equal(loadConfig(file, { HOME: home }).projectRoots, undefined);
+
+  write(
+    "projectRoots:",
+    "  - ./code",
+    "  - ~/repos",
+    "  - /srv/abs",
+    "  - ./code",
+  );
+  assert.deepEqual(loadConfig(file, { HOME: home }).projectRoots, [
+    path.join(dir, "code"),
+    path.join(home, "repos"),
+    "/srv/abs",
+  ]);
+
+  // 显式空数组表示全部拒绝；类型和条目不合法时启动报错。
+  write("projectRoots: []");
+  assert.deepEqual(loadConfig(file, { HOME: home }).projectRoots, []);
+  write("projectRoots: ./code");
+  assert.throws(() => loadConfig(file, { HOME: home }), /projectRoots 必须是路径数组/);
+  write("projectRoots:", "  - \"  \"");
+  assert.throws(() => loadConfig(file, { HOME: home }), /projectRoots\[0\] 必须是非空字符串/);
+  write("projectRoots:", "  - ~other/repo");
+  assert.throws(() => loadConfig(file, { HOME: home }), /projectRoots\[0\] 不支持 ~user 写法/);
+});
+
 test("遗留的 auth / authToken 配置不再生效，也不会报错", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "remote-coder-token-legacy-"));
   const file = path.join(dir, "config.yaml");

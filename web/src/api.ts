@@ -1275,11 +1275,14 @@ export function saveProjectPermission(id: string, permission: PermissionLevel, s
   return request(`/api/projects/${id}`, { method: "PUT", body: JSON.stringify({ permission }) }, signal);
 }
 
-/** 运行期添加本机的 git 仓库；目录不存在时服务端会自动创建并初始化 git 仓库，写入额外项目文件后立即生效。 */
+/**
+ * 运行期添加本机的 git 仓库；目录不存在时服务端会自动创建并初始化 git 仓库，
+ * 写入额外项目文件后立即生效。不传 name 时取 git 仓库名，不传 id 时自动生成。
+ */
 export function addProject(body: {
-  id: string;
-  name: string;
   path: string;
+  name?: string;
+  id?: string;
   permission?: PermissionLevel;
 }, signal?: AbortSignal): Promise<{ project: Project }> {
   return request("/api/projects", { method: "POST", body: JSON.stringify(body) }, signal);

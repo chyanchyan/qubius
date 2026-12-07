@@ -80,6 +80,7 @@ import { appendProjectToFile, readProjectsFile, removeProjectFromFile } from "./
 import { describeProject } from "./projects.js";
 import {
   createGitRepo,
+  gitRepoName,
   projectIdFromName,
   RepoCreateError,
   resolveNewRepoPath,
@@ -531,11 +532,17 @@ function isAdminApiPath(pathname: string): boolean {
     || pathname === "/api/secondary/rollback";
 }
 
-/** 允许创建项目的根目录：QUBIUS_PROJECT_ROOTS（path.delimiter 分隔）优先，否则 home + 配置/数据目录。 */
+/**
+ * 允许创建项目的根目录：config.yaml 的 projectRoots 优先，其次是
+ * QUBIUS_PROJECT_ROOTS（path.delimiter 分隔），否则 home + 配置/数据目录。
+ */
 function projectRoots(
-  config: Pick<AppConfig, "configDir" | "dataDir">,
+  config: Pick<AppConfig, "configDir" | "dataDir" | "projectRoots">,
   env: NodeJS.ProcessEnv,
 ): string[] {
+  // config.yaml 里显式写了 projectRoots 就完全以它为准（空数组 = 全部拒绝），
+  // 不再读取环境变量，避免两处配置互相覆盖、结果难以预料。
+  if (config.projectRoots !== undefined) return config.projectRoots;
   const raw = env.QUBIUS_PROJECT_ROOTS ?? "";
   // 未设置或显式置空视为“沿用默认根目录”；只写分隔符/空白也算显式配置，
   // 不能悄悄回退到更宽的家目录默认值，否则打成空值的配置会变成放行。
@@ -562,7 +569,7 @@ function projectRoots(
 
 function projectPathAllowed(
   target: string,
-  config: Pick<AppConfig, "configDir" | "dataDir">,
+  config: Pick<AppConfig, "configDir" | "dataDir" | "projectRoots">,
   env: NodeJS.ProcessEnv,
 ): boolean {
   return projectRoots(config, env).some((root) => (
@@ -1847,24 +1854,26 @@ export function createAppServer(options: {
     }
     if (url.pathname === "/api/projects" && method === "POST") {
       // 运行期新增项目：目录不存在时自动创建并初始化 git 仓库，已有目录必须是 git 仓库；
-      // 写入额外项目文件后立即生效。
+      // 写入额外项目文件后立即生效。id 和名称都可以省略：名称取 git 仓库名，
+      // id 由名称推导并自动避开冲突。
       const body = asRecord(await readJson(req));
-      const id = typeof body.id === "string" ? body.id.trim() : "";
-      const name = typeof body.name === "string" ? body.name.trim() : "";
+      const explicitId = typeof body.id === "string" ? body.id.trim() : "";
+      const explicitName = typeof body.name === "string" ? body.name.trim() : "";
       const rawPath = typeof body.path === "string" ? body.path.trim() : "";
       const permission = body.permission === undefined ? "acceptEdits" : body.permission;
-      if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(id)) {
+      if (explicitId && !/^[a-z0-9][a-z0-9-]{0,62}$/.test(explicitId)) {
         throw new HttpError(400, "项目 id 只能用小写字母、数字和连字符");
       }
-      if (id === CHAT_PROJECT_ID) throw new HttpError(400, "「普通对话」是内置项目，不能重复添加");
-      if (!name) throw new HttpError(400, "名称不能为空");
+      if (explicitId === CHAT_PROJECT_ID) {
+        throw new HttpError(400, "「普通对话」是内置项目，不能重复添加");
+      }
       if (!rawPath) throw new HttpError(400, "路径不能为空");
       if (!isPermission(permission)) {
         throw new HttpError(400, "permission 必须是 default、acceptEdits、plan、auto 或 bypassPermissions");
       }
       requireAdminForBypass(req, permission);
-      if (config.projects.some((project) => project.id === id)) {
-        throw new HttpError(409, `项目 id 已存在：${id}`);
+      if (explicitId && config.projects.some((project) => project.id === explicitId)) {
+        throw new HttpError(409, `项目 id 已存在：${explicitId}`);
       }
       // 允许 ~/ 写法：与部署 env 的路径展开一致，避免把 ~ 当作配置目录下的名字。
       const projectPath = path.resolve(config.configDir, expandProjectPath(rawPath, "路径"));
@@ -1872,7 +1881,7 @@ export function createAppServer(options: {
       if (!projectPathAllowed(projectPath, config, process.env)) {
         throw new HttpError(
           403,
-          `目标路径不在允许的项目根目录内：${projectPath}；可设置 QUBIUS_PROJECT_ROOTS（${path.delimiter} 分隔）`,
+          `目标路径不在允许的项目根目录内：${projectPath}；可在 config.yaml 设置 projectRoots，或设置 QUBIUS_PROJECT_ROOTS（${path.delimiter} 分隔）`,
         );
       }
       // 先预检额外项目文件：文件损坏或 id 已占用时不要先在磁盘上建出目录/仓库。
@@ -1881,8 +1890,8 @@ export function createAppServer(options: {
       if (precheck.error) {
         throw new HttpError(400, `项目文件无法读取，先修复 ${projectsFile}：${precheck.error}`);
       }
-      if (precheck.projects.some((project) => project.id === id)) {
-        throw new HttpError(409, `项目 id 已存在：${id}`);
+      if (explicitId && precheck.projects.some((project) => project.id === explicitId)) {
+        throw new HttpError(409, `项目 id 已存在：${explicitId}`);
       }
 
       let isDir = false;
@@ -1922,18 +1931,31 @@ export function createAppServer(options: {
         discardAutoCreated();
         throw new HttpError(400, `不是 git 仓库：${projectPath}`);
       }
+      // 名称取 git 仓库根目录名（输入子目录时也得到真正的仓库名），
+      // 拿不到时退回路径本身的最后一段。
+      const name = explicitName
+        || (await gitRepoName(projectPath))?.trim()
+        || path.basename(projectPath).trim();
+      if (!name) {
+        discardAutoCreated();
+        throw new HttpError(400, "无法从仓库推导名称，请显式提供 name");
+      }
       const existing = readProjectsFile(projectsFile, config.configDir);
       if (existing.error) {
         discardAutoCreated();
         throw new HttpError(400, `项目文件无法读取，先修复 ${projectsFile}：${existing.error}`);
       }
-      // 探测 git 期间可能有另一个请求写入同一 id，落盘前再查一次。
-      if (
-        existing.projects.some((project) => project.id === id)
-        || config.projects.some((project) => project.id === id)
-      ) {
+      const idTaken = (candidate: string): boolean => (
+        candidate === CHAT_PROJECT_ID
+        || existing.projects.some((project) => project.id === candidate)
+        || config.projects.some((project) => project.id === candidate)
+      );
+      // 探测 git 期间可能有另一个请求写入同一 id，落盘前再查一次；
+      // 自动生成的 id 在这里重新取一个可用值，显式 id 则报冲突。
+      const id = explicitId || autoProjectId(name, idTaken);
+      if (explicitId && idTaken(explicitId)) {
         discardAutoCreated();
-        throw new HttpError(409, `项目 id 已存在：${id}`);
+        throw new HttpError(409, `项目 id 已存在：${explicitId}`);
       }
       const project: ProjectConfig = { id, name, path: projectPath, permission, isolated: false };
       try {
@@ -1975,7 +1997,7 @@ export function createAppServer(options: {
         if (!projectPathAllowed(target, config, process.env)) {
           throw new HttpError(
             403,
-            `目标路径不在允许的项目根目录内：${target}；可设置 QUBIUS_PROJECT_ROOTS（${path.delimiter} 分隔）`,
+            `目标路径不在允许的项目根目录内：${target}；可在 config.yaml 设置 projectRoots，或设置 QUBIUS_PROJECT_ROOTS（${path.delimiter} 分隔）`,
           );
         }
         await createGitRepo(target);
@@ -3900,6 +3922,28 @@ async function forkSession(
   } finally {
     unlockSession(id);
   }
+}
+
+/**
+ * 自动生成项目 id：优先用名称推导的 slug；已被占用时依次尝试 `slug-2`、
+ * `slug-3`…，推不出（例如纯中文）时用随机 id。调用方负责提供占用判断，
+ * 这样自动生成的 id 不会和已有项目（含 config.yaml 与 projects.yaml）冲突。
+ */
+function autoProjectId(name: string, taken: (id: string) => boolean): string {
+  const slug = projectIdFromName(name);
+  if (slug) {
+    if (!taken(slug)) return slug;
+    for (let suffix = 2; suffix <= 999; suffix += 1) {
+      const tail = `-${suffix}`;
+      const candidate = `${slug.slice(0, 63 - tail.length).replace(/-+$/, "")}${tail}`;
+      if (!taken(candidate)) return candidate;
+    }
+  }
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const id = `repo-${randomUUID().replace(/-/g, "").slice(0, 8)}`;
+    if (!taken(id)) return id;
+  }
+  throw new HttpError(400, "无法生成唯一的项目 id");
 }
 
 /**

@@ -98,3 +98,11 @@ maxConcurrent: 4
 #     #   setupTimeoutSeconds: 300
 #     #   sharedDirectories: [node_modules, .cache]
 #     #   include: [.env, .env.local]
+
+# 运行期在「管理项目」里添加项目或新建仓库时，只允许落在这些目录下。
+# 相对路径按本文件所在目录解析，支持 ~/；写了该字段就不再读取 QUBIUS_PROJECT_ROOTS。
+# 不写时回退到 QUBIUS_PROJECT_ROOTS，仍未设置则默认用户主目录、配置目录和数据目录。
+# 显式空数组表示拒绝所有新增项目（fail-closed）。
+# projectRoots:
+#   - ~/code
+#   - /srv/repos

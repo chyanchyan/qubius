@@ -147,6 +147,10 @@
 .project-manage-create-grid {
   grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
 }
+/* 添加已有仓库只需要路径：名称和 id 由服务端推导。 */
+.project-manage-add-single {
+  grid-template-columns: minmax(0, 1fr);
+}
 
 .project-manage-add-grid .field { min-width: 0; }
 

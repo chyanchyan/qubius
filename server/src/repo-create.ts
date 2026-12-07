@@ -37,6 +37,26 @@ export function projectIdFromName(name: string): string | null {
   return PROJECT_ID_RE.test(slug) ? slug : null;
 }
 
+/**
+ * 读取目录所在 git 仓库的根目录名称（例如 `/srv/code/app` → `app`）。
+ * 用于「添加已有仓库」时默认项目名称：传入子目录也能得到真正的仓库名。
+ * 不在仓库里、git 不可用或根目录为文件系统根时返回 null，由调用方回退。
+ */
+export async function gitRepoName(dir: string): Promise<string | null> {
+  try {
+    const { stdout } = await exec("git", ["-C", dir, "rev-parse", "--show-toplevel"], {
+      windowsHide: true,
+      timeout: GIT_TIMEOUT_MS,
+      maxBuffer: GIT_MAX_BUFFER,
+    });
+    const root = stdout.trim();
+    if (!root) return null;
+    return path.basename(root).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 /** 校验仓库名称并解析目标目录；目录必须不存在，母目录必须已存在。 */
 export function resolveNewRepoPath(parent: string, name: string): string {
   const repoName = name.trim();

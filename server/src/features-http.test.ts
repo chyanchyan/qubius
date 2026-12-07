@@ -1063,6 +1063,73 @@ test("运行期添加仓库：目录不存在时自动创建并初始化 git 仓
   });
 });
 
+test("运行期添加仓库：省略 id 和名称时取 git 仓库名并自动生成 id", async () => {
+  const harness = await startHarness();
+  try {
+    const repo = path.join(harness.base, "datawarehouse");
+    fs.mkdirSync(repo);
+    await exec("git", ["-C", repo, "init", "-q"]);
+    // 传仓库内的子目录也应得到真正的仓库名，项目路径保持用户输入的子目录。
+    const sub = path.join(repo, "sub");
+    fs.mkdirSync(sub);
+    const created = await call<{
+      project: { id: string; name: string; path: string; git: boolean };
+    }>(harness, "POST", "/api/projects", { path: sub });
+    assert.equal(created.status, 201);
+    assert.equal(created.data.project.name, "datawarehouse");
+    assert.equal(created.data.project.id, "datawarehouse");
+    assert.equal(created.data.project.path, sub);
+    assert.equal(created.data.project.git, true);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("运行期添加仓库：自动 id 重名时追加后缀，不覆盖已有项目", async () => {
+  const harness = await startHarness();
+  try {
+    const ids: string[] = [];
+    for (const parent of ["a", "b"]) {
+      const repo = path.join(harness.base, parent, "demo");
+      fs.mkdirSync(repo, { recursive: true });
+      await exec("git", ["-C", repo, "init", "-q"]);
+      const created = await call<{ project: { id: string; name: string } }>(
+        harness,
+        "POST",
+        "/api/projects",
+        { path: repo },
+      );
+      assert.equal(created.status, 201);
+      assert.equal(created.data.project.name, "demo");
+      ids.push(created.data.project.id);
+    }
+    assert.deepEqual(ids, ["demo", "demo-2"]);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("运行期添加仓库：自动创建的目录用路径名作为名称和 id", async () => {
+  await withGitIdentity(async () => {
+    const harness = await startHarness();
+    try {
+      const target = path.join(harness.base, "fresh", "NewRepo");
+      const created = await call<{ project: { id: string; name: string; path: string } }>(
+        harness,
+        "POST",
+        "/api/projects",
+        { path: target },
+      );
+      assert.equal(created.status, 201);
+      assert.equal(created.data.project.name, "NewRepo");
+      assert.equal(created.data.project.id, "newrepo");
+      assert.equal(created.data.project.path, target);
+    } finally {
+      await harness.close();
+    }
+  });
+});
+
 test("运行期添加仓库：项目文件损坏时不会先创建目录", async () => {
   await withGitIdentity(async () => {
     const harness = await startHarness();

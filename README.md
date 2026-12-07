@@ -191,6 +191,10 @@ maxConcurrent: 4              # 同时进行的对话数初始值，之后可在
 # 通过域名或局域网地址访问时，必须在这里列出实际主机名
 # allowedHosts: [127.0.0.1, localhost, "[::1]", code.example.com]
 
+# 运行期「管理项目」新增项目/仓库时只允许这些根目录；不写则回退到
+# QUBIUS_PROJECT_ROOTS 或用户主目录、配置目录、数据目录
+# projectRoots: [~/code, /srv/repos]
+
 projects:
   - id: my-app
     name: My App
@@ -198,7 +202,7 @@ projects:
     permission: default        # default / acceptEdits / plan / auto / bypassPermissions
 ```
 
-- **`projects`** 是白名单，页面不能提交白名单以外的路径。运行中也可以在主页的「管理项目」里添加或删除跟踪的 git 仓库，或者填仓库名称和母目录直接新建一个 git 仓库，都不需要重启。另外始终有一个内置的「普通对话」项目，目录在 `<dataDir>/chat`。
+- **`projects`** 是白名单，页面不能提交白名单以外的路径。运行中也可以在主页的「管理项目」里添加或删除跟踪的 git 仓库（只填路径，名称取仓库名、id 自动生成），或者填仓库名称和母目录直接新建一个 git 仓库，都不需要重启。另外始终有一个内置的「普通对话」项目，目录在 `<dataDir>/chat`。`projectRoots` 限制运行期新增项目/仓库的落点目录，未配置时默认用户主目录、配置目录和数据目录。
 - **`permission`** 决定 agent 的操作要不要确认：`default` 表示改动和命令都要确认；`acceptEdits`（默认值）表示工作区内自动放行；`plan` 只做规划；`auto` 由模型判断，拿不准时再确认；`bypassPermissions` 全部放行，不建议使用。页面上也可以修改。
 - **`allowedHosts`** 不配置时只允许 `127.0.0.1`、`localhost` 和 `[::1]`，用来防御 DNS rebinding 攻击。通过反向代理或局域网访问时，要把实际的主机名加进来；部署页的「公网域名」由模板写进 `config.yaml`，「额外允许的访问域名」写进 env 的 `QUBIUS_ALLOWED_HOSTS`，启动时合并，重新部署不会丢。部署页「当前环境」里能看到实际生效的完整列表。
 - **`limits`**、归档目录、归档保留天数、命令行页开关、并发上限和确认超时都可以在页面「设置 → 其他」修改，保存后立即生效、不需要重新部署。部署页/向导里的对应项只作为首次启动的默认值；之后以设置为准。归档目录变更时会提示迁移、保留或删除旧归档数据。

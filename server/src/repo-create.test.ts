@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { createGitRepo, projectIdFromName, RepoCreateError, resolveNewRepoPath } from "./repo-create.js";
+import { createGitRepo, gitRepoName, projectIdFromName, RepoCreateError, resolveNewRepoPath } from "./repo-create.js";
 
 function tempBase(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "rc-repo-create-"));
@@ -38,6 +38,20 @@ async function withEnv<T>(values: Record<string, string | undefined>, fn: () => 
 function git(dir: string, ...args: string[]): string {
   return execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" }).trim();
 }
+
+test("gitRepoName 取仓库根目录名，子目录和外部目录都能正确处理", async () => {
+  const base = tempBase();
+  const repo = path.join(base, "my-app");
+  fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+  git(repo, "init", "-q");
+  assert.equal(await gitRepoName(repo), "my-app");
+  // 传入仓库内的子目录时仍返回仓库名。
+  assert.equal(await gitRepoName(path.join(repo, "src")), "my-app");
+  // 不在任何仓库里时返回 null，由调用方回退。
+  const outside = path.join(base, "plain");
+  fs.mkdirSync(outside);
+  assert.equal(await gitRepoName(outside), null);
+});
 
 test("projectIdFromName 把名称压成合法 id，推不出时返回 null", () => {
   assert.equal(projectIdFromName("Demo Repo"), "demo-repo");

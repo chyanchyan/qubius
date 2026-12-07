@@ -337,6 +337,55 @@ test("QUBIUS_PROJECT_ROOTS 覆盖默认项目根目录", async () => {
   }
 });
 
+test("config.projectRoots 优先于 QUBIUS_PROJECT_ROOTS 和默认目录", async () => {
+  const roots = fs.mkdtempSync(path.join(os.tmpdir(), "rc-auth-cfg-roots-"));
+  const insidePath = path.join(roots, "repo");
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "rc-auth-cfg-notroot-"));
+  fs.mkdirSync(insidePath, { recursive: true });
+  const harness = await startHarness({ config: { projectRoots: [roots] } });
+  // 配置文件里的 projectRoots 应该完全取代环境变量。
+  const savedRoots = process.env.QUBIUS_PROJECT_ROOTS;
+  process.env.QUBIUS_PROJECT_ROOTS = outside;
+  try {
+    const inside = await request(harness.port, "POST", "/api/projects", {}, {
+      id: "cfg-root-inside",
+      name: "配置根内",
+      path: insidePath,
+    });
+    assert.equal(inside.status, 400);
+    assert.match(String(inside.data.error), /不是 git 仓库/);
+
+    const rejected = await request(harness.port, "POST", "/api/projects", {}, {
+      id: "cfg-root-outside",
+      name: "配置根外",
+      path: outside,
+    });
+    assert.equal(rejected.status, 403);
+    assert.match(String(rejected.data.error), /config\.yaml 设置 projectRoots/);
+  } finally {
+    if (savedRoots === undefined) delete process.env.QUBIUS_PROJECT_ROOTS;
+    else process.env.QUBIUS_PROJECT_ROOTS = savedRoots;
+    fs.rmSync(roots, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+    await harness.close();
+  }
+});
+
+test("config.projectRoots 显式空数组时 fail-closed", async () => {
+  const harness = await startHarness({ config: { projectRoots: [] } });
+  try {
+    // configDir 本来在默认根目录内；显式空数组必须拒绝所有新增。
+    const rejected = await request(harness.port, "POST", "/api/projects", {}, {
+      id: "cfg-empty-roots",
+      name: "空根",
+      path: harness.configDir,
+    });
+    assert.equal(rejected.status, 403);
+  } finally {
+    await harness.close();
+  }
+});
+
 test("QUBIUS_PROJECT_ROOTS 只含分隔符时 fail-closed，不回退默认根目录", async () => {
   const harness = await startHarness();
   const savedRoots = process.env.QUBIUS_PROJECT_ROOTS;

@@ -129,6 +129,11 @@ export interface AppConfig {
   archive?: ArchiveConfig;
   /** 校验请求的 Host 头；未配置时使用 DEFAULT_ALLOWED_HOSTS（只允许回环主机）。 */
   allowedHosts?: string[];
+  /**
+   * 允许运行期新增项目/仓库的根目录；undefined 表示未配置，由调用方回退到
+   * QUBIUS_PROJECT_ROOTS 或默认目录。显式空数组表示拒绝所有新增（fail-closed）。
+   */
+  projectRoots?: string[];
   /** 浏览器命令行页；只有显式 false 才关闭（未写时开启）。 */
   terminal?: boolean;
   /** 会话/请求上限；未配置时使用 DEFAULT_LIMITS（旧测试夹具可以省略）。 */
@@ -183,6 +188,7 @@ export function loadConfig(file: string, env: NodeJS.ProcessEnv = process.env): 
   const secondary = normalizeSecondary(record.secondary, role, configDir);
   const archive = normalizeArchive(record.archive, configDir, role);
   const allowedHosts = normalizeAllowedHosts(record.allowedHosts, env);
+  const projectRoots = normalizeProjectRoots(record.projectRoots, configDir, env);
   const terminal = normalizeTerminal(record.terminal, env);
   const limits = normalizeLimits(record.limits, env);
   return {
@@ -203,6 +209,7 @@ export function loadConfig(file: string, env: NodeJS.ProcessEnv = process.env): 
     allowedHosts,
     terminal,
     limits,
+    ...(projectRoots ? { projectRoots } : {}),
   };
 }
 
@@ -295,6 +302,36 @@ function normalizeAllowedHosts(value: unknown, env: NodeJS.ProcessEnv): string[]
   if (value.length === 0) throw new Error("allowedHosts 不能为空数组；删除该字段则默认只允许回环主机");
   // 显式数组仍作为基础列表；env 追加的域名同样生效，避免部署后丢失。
   return normalizeHosts([...value, ...fromEnv], "allowedHosts");
+}
+
+/**
+ * config.yaml 的 projectRoots：运行期新增项目/仓库只允许落在这些目录下。
+ * 相对路径按配置文件所在目录解析，支持 `~/`；显式空数组表示全部拒绝。
+ * 未写该字段时返回 undefined，由 HTTP 层回退到 QUBIUS_PROJECT_ROOTS 或默认目录。
+ */
+function normalizeProjectRoots(
+  value: unknown,
+  configDir: string,
+  env: NodeJS.ProcessEnv,
+): string[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) throw new Error("projectRoots 必须是路径数组");
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  for (const [index, item] of value.entries()) {
+    if (typeof item !== "string" || !item.trim()) {
+      throw new Error(`projectRoots[${index}] 必须是非空字符串`);
+    }
+    const raw = item.trim();
+    if (isTildeUserPath(raw)) {
+      throw new Error(`projectRoots[${index}] 不支持 ~user 写法，请使用 ~/... 或绝对路径`);
+    }
+    const resolved = path.resolve(configDir, expandHomePath(raw, env));
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    roots.push(resolved);
+  }
+  return roots;
 }
 
 function normalizeArchive(
