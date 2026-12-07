@@ -697,8 +697,54 @@ test("旧文件没有运行参数时使用调用方给的初始默认值", () =>
   assert.equal(fallback.archiveRetentionDays, 30);
 });
 
-test("确认超时、限制和归档保留天数只接受合法区间", () => {
-  for (const value of [0, 10, 1440]) {
+test("归档目录和命令行开关随设置保存、加载并出现在对外设置里", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-archive-settings-"));
+  saveSettings(dir, {
+    ...sample(),
+    archiveDir: "/archive/qubius",
+    archiveRetentionDays: 14,
+    terminal: false,
+  });
+  const loaded = loadSettings(dir);
+  assert.equal(loaded.archiveDir, "/archive/qubius");
+  assert.equal(loaded.archiveRetentionDays, 14);
+  assert.equal(loaded.terminal, false);
+  const view = publicSettings(loaded);
+  assert.equal(view.archiveDir, "/archive/qubius");
+  assert.equal(view.terminal, false);
+
+  // 清空表示关闭归档，仍要落盘为显式空串，重启后不能又继承 config.yaml。
+  saveSettings(dir, { ...loaded, archiveDir: "" });
+  assert.equal(loadSettings(dir).archiveDir, "");
+});
+
+test("旧设置文件没有归档目录和命令行开关时继承调用方默认值", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-archive-defaults-"));
+  fs.writeFileSync(path.join(dir, "secrets.json"), JSON.stringify({
+    effort: "high",
+    maxConcurrent: 4,
+    providers: [],
+  }));
+  const loaded = loadSettings(dir, { archiveDir: "/archive/from-config", terminal: false });
+  assert.equal(loaded.archiveDir, "/archive/from-config");
+  assert.equal(loaded.terminal, false);
+  // 没有注入默认值时：不归档、命令行页默认开启。
+  const fallback = loadSettings(dir);
+  assert.equal(fallback.archiveDir, "");
+  assert.equal(fallback.terminal, true);
+});
+
+test("归档目录只接受绝对路径或空串，命令行开关必须是布尔值", () => {
+  assert.equal(applySettingsPatch(sample(), { archiveDir: "" }).archiveDir, "");
+  assert.equal(applySettingsPatch(sample(), { archiveDir: "/archive/qubius" }).archiveDir, "/archive/qubius");
+  for (const value of ["relative/archive", ".", "~/archive", 1, null]) {
+    assert.throws(() => applySettingsPatch(sample(), { archiveDir: value }), /归档目录/);
+  }
+  assert.equal(applySettingsPatch(sample(), { terminal: false }).terminal, false);
+  assert.throws(() => applySettingsPatch(sample(), { terminal: "false" }), /命令行页开关/);
+});
+
+test("确认超时、限制和归档保留天数只接受合法区间", () => {  for (const value of [0, 10, 1440]) {
     assert.equal(applySettingsPatch(sample(), { approvalTimeoutMinutes: value }).approvalTimeoutMinutes, value);
   }
   for (const value of [-1, 1.5, 1441, "10", null]) {

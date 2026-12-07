@@ -85,8 +85,15 @@ export interface StoredSettings {
   approvalTimeoutMinutes?: number;
   /** 会话裁剪与请求体/历史分页上限；可以只写部分字段。 */
   limits?: Partial<LimitsConfig>;
+  /**
+   * 归档根目录；留空表示不归档。保存后立即生效，不需要重新部署。
+   * 旧设置文件没有该字段时，首次加载继承 config.yaml / env 的 archive.dir。
+   */
+  archiveDir?: string;
   /** 会话在本机保留多少天后归档；只有配置了归档目录时生效。 */
   archiveRetentionDays?: number;
+  /** 浏览器命令行页；保存后立即生效。 */
+  terminal?: boolean;
   /**
    * 「普通对话」可以检索全局未归档会话的记忆；默认关闭。
    * 只影响内置普通对话项目，不会给代码项目的 agent 开放跨会话读取。
@@ -107,7 +114,9 @@ export interface StoredAnalyticsSettings {
 export type ResolvedSettings = StoredSettings & {
   approvalTimeoutMinutes: number;
   limits: LimitsConfig;
+  archiveDir: string;
   archiveRetentionDays: number;
+  terminal: boolean;
   sessionMemory: boolean;
 };
 
@@ -116,7 +125,9 @@ export function resolveSettings(settings: StoredSettings): ResolvedSettings {
     ...settings,
     approvalTimeoutMinutes: settings.approvalTimeoutMinutes ?? DEFAULT_APPROVAL_TIMEOUT_MINUTES,
     limits: { ...DEFAULT_LIMITS, ...(settings.limits ?? {}) },
+    archiveDir: settings.archiveDir ?? "",
     archiveRetentionDays: settings.archiveRetentionDays ?? DEFAULT_ARCHIVE_RETENTION_DAYS,
+    terminal: settings.terminal !== false,
     sessionMemory: settings.sessionMemory === true,
   };
 }
@@ -141,7 +152,9 @@ export interface SettingsDefaults {
   maxConcurrent?: number;
   approvalTimeoutMinutes?: number;
   limits?: Partial<LimitsConfig>;
+  archiveDir?: string;
   archiveRetentionDays?: number;
+  terminal?: boolean;
 }
 
 function defaultSettings(defaults?: SettingsDefaults): ResolvedSettings {
@@ -151,7 +164,9 @@ function defaultSettings(defaults?: SettingsDefaults): ResolvedSettings {
     maxConcurrent: defaults?.maxConcurrent ?? DEFAULT_MAX_CONCURRENT,
     approvalTimeoutMinutes: defaults?.approvalTimeoutMinutes ?? DEFAULT_APPROVAL_TIMEOUT_MINUTES,
     limits: { ...DEFAULT_LIMITS, ...(defaults?.limits ?? {}) },
+    archiveDir: defaults?.archiveDir ?? "",
     archiveRetentionDays: defaults?.archiveRetentionDays ?? DEFAULT_ARCHIVE_RETENTION_DAYS,
+    terminal: defaults?.terminal !== false,
     sessionMemory: false,
   };
 }
@@ -261,7 +276,9 @@ export function saveSettings(dataDir: string, stored: StoredSettings): void {
       maxConcurrent: settings.maxConcurrent,
       approvalTimeoutMinutes: settings.approvalTimeoutMinutes,
       limits: { ...settings.limits },
+      archiveDir: settings.archiveDir,
       archiveRetentionDays: settings.archiveRetentionDays,
+      terminal: settings.terminal,
       sessionMemory: settings.sessionMemory,
       ...(settings.roleTeam ? { roleTeam: settings.roleTeam } : {}),
       ...(settings.analytics?.postgresUrl
@@ -299,7 +316,9 @@ export function publicSettings(stored: StoredSettings): PublicSettingsView {
     maxConcurrent: settings.maxConcurrent,
     approvalTimeoutMinutes: settings.approvalTimeoutMinutes,
     limits: { ...settings.limits },
+    archiveDir: settings.archiveDir,
     archiveRetentionDays: settings.archiveRetentionDays,
+    terminal: settings.terminal,
     sessionMemory: settings.sessionMemory,
     ...(settings.roleTeam ? { roleTeam: settings.roleTeam } : {}),
     // 分析库连接串只在服务端使用：对外只回发是否已配置和脱敏后的地址。
@@ -334,7 +353,9 @@ export interface SettingsPatch {
   maxConcurrent?: unknown;
   approvalTimeoutMinutes?: unknown;
   limits?: unknown;
+  archiveDir?: unknown;
   archiveRetentionDays?: unknown;
+  terminal?: unknown;
   sessionMemory?: unknown;
   roleTeam?: unknown;
   /** { postgresUrl } 或 null（清除）；undefined 表示保留当前值。 */
@@ -348,7 +369,9 @@ export function applySettingsPatch(current: StoredSettings, patch: SettingsPatch
     maxConcurrent: base.maxConcurrent,
     approvalTimeoutMinutes: base.approvalTimeoutMinutes,
     limits: { ...base.limits },
+    archiveDir: base.archiveDir,
     archiveRetentionDays: base.archiveRetentionDays,
+    terminal: base.terminal,
     sessionMemory: base.sessionMemory,
     ...(base.roleTeam ? { roleTeam: base.roleTeam } : {}),
     ...(base.analytics?.postgresUrl
@@ -369,8 +392,15 @@ export function applySettingsPatch(current: StoredSettings, patch: SettingsPatch
   if (patch.limits !== undefined) {
     next.limits = readLimits(patch.limits, base.limits);
   }
+  if (patch.archiveDir !== undefined) {
+    next.archiveDir = readArchiveDir(patch.archiveDir);
+  }
   if (patch.archiveRetentionDays !== undefined) {
     next.archiveRetentionDays = readArchiveRetentionDays(patch.archiveRetentionDays);
+  }
+  if (patch.terminal !== undefined) {
+    if (typeof patch.terminal !== "boolean") throw new Error("命令行页开关必须是布尔值");
+    next.terminal = patch.terminal;
   }
   if (patch.sessionMemory !== undefined) {
     if (typeof patch.sessionMemory !== "boolean") {
@@ -446,6 +476,17 @@ function parseStored(
       () => readArchiveRetentionDays(record.archiveRetentionDays),
       defaults.archiveRetentionDays,
     );
+  const archiveDir = record.archiveDir === undefined
+    ? defaults.archiveDir
+    : readOrDefault(
+      "archiveDir",
+      () => readArchiveDir(record.archiveDir),
+      defaults.archiveDir,
+    );
+  // 手改或旧数据里的非布尔值按开启处理，和 config.yaml 的缺省行为一致。
+  const terminal = record.terminal === undefined
+    ? defaults.terminal
+    : record.terminal !== false;
   // 手改或旧数据里的非布尔值按关闭处理，不让整份设置加载失败。
   const sessionMemory = record.sessionMemory === undefined
     ? defaults.sessionMemory
@@ -458,7 +499,9 @@ function parseStored(
     maxConcurrent,
     approvalTimeoutMinutes,
     limits,
+    archiveDir,
     archiveRetentionDays,
+    terminal,
     sessionMemory,
     ...(analytics ? { analytics } : {}),
   };
@@ -680,6 +723,19 @@ function readArchiveRetentionDays(value: unknown): number {
     throw new Error(`归档保留天数必须是 ${ARCHIVE_RETENTION_MIN} 到 ${ARCHIVE_RETENTION_MAX} 之间的整数`);
   }
   return value;
+}
+
+/**
+ * 设置里的归档目录：空串表示关闭归档；非空必须是绝对路径。
+ * 与 config.yaml 的相对路径不同，设置页要求绝对路径，避免解析基准随配置目录变化。
+ */
+export function readArchiveDir(value: unknown): string {
+  if (typeof value !== "string") throw new Error("归档目录必须是字符串");
+  const dir = value.trim();
+  if (!dir) return "";
+  if (/[\u0000-\u001f\u007f]/.test(dir)) throw new Error("归档目录不能包含控制字符");
+  if (!path.isAbsolute(dir)) throw new Error("归档目录必须是绝对路径，或留空");
+  return path.normalize(dir);
 }
 
 function readSavedProvider(value: unknown, tolerantPricing = false): ProviderConfig {

@@ -441,6 +441,28 @@ test("副实例使用 config-secondary.yaml、QUBIUS_DATA_SECONDARY 和默认端
   assert.equal(readManifestFile(dest).role, "secondary");
 });
 
+test("归档目录以设置文件为准，空串表示关闭；旧配置只作为回落", async () => {
+  const fixture = await makeFixture();
+  const settingsFile = path.join(fixture.dataDir, "secrets.json");
+  writeFile(settingsFile, JSON.stringify({ providers: [], archiveDir: "/tmp/qubius-archive-settings" }));
+  const settings = await resolveSettings(cleanEnv({
+    HOME: fixture.home,
+    QUBIUS_REPO_DIR: fixture.repo,
+    QUBIUS_CONFIG_DIR: fixture.configDir,
+  }));
+  assert.equal(settings.archiveDir, "/tmp/qubius-archive-settings");
+  assert.match(settings.archiveSource, /设置/);
+
+  // 显式空串表示用户关闭归档，不能再回落到底层 config.yaml。
+  writeFile(settingsFile, JSON.stringify({ providers: [], archiveDir: "" }));
+  const disabled = await resolveSettings(cleanEnv({
+    HOME: fixture.home,
+    QUBIUS_REPO_DIR: fixture.repo,
+    QUBIUS_CONFIG_DIR: fixture.configDir,
+  }));
+  assert.equal(disabled.archiveDir, "");
+});
+
 test("文件被篡改或 manifest.json 被改动时 restore 拒绝执行且不覆盖现有数据", async () => {
   const fixture = await makeFixture();
 
@@ -522,7 +544,7 @@ test("备份含归档但当前未配置归档目录时 restore 拒绝执行", as
 
   result = runSync(RESTORE_SCRIPT, [dest], envFor(fixture), fixture.base);
   assert.notEqual(result.code, 0);
-  assert.match(result.stderr, /未配置 archive\.dir/);
+  assert.match(result.stderr, /未配置归档目录/);
   assert.equal(readFile(fixture.files.session), "live-before-archive-test\n");
 });
 

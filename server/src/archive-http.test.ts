@@ -10,6 +10,7 @@ import type { AppConfig } from "./config.js";
 import { createAppServer } from "./http.js";
 import { ArchiveSweeper } from "./retention.js";
 import type { Runtime } from "./runtime.js";
+import type { StoredSettings } from "./settings.js";
 import { tryLockSession, unlockSession } from "./session-lock.js";
 import { Store } from "./store.js";
 import type { Effort } from "./types.js";
@@ -27,6 +28,7 @@ interface Harness {
   projectPath: string;
   store: Store;
   runtime: Runtime;
+  settings: { current: StoredSettings };
   archive: ArchiveStore;
   close: () => Promise<void>;
 }
@@ -63,14 +65,25 @@ async function startHarness(options: { serveArchive?: boolean } = {}): Promise<H
   const runtime = {
     stop: async () => {},
     isShuttingDown: () => false,
+    setMaxConcurrent: () => {},
+    setApprovalTimeoutMinutes: () => {},
   } as unknown as Runtime;
   const sweeper = new ArchiveSweeper({ archive, store, runtime, retentionDays: 30 });
+  const settings = {
+    current: {
+      providers: [],
+      effort: "high" as Effort,
+      maxConcurrent: 4,
+      archiveDir,
+      archiveRetentionDays: 30,
+    } satisfies StoredSettings,
+  };
   const server = createAppServer({
     config,
     store,
     runtime,
     webDist: path.join(base, "web"),
-    settings: { current: { providers: [], effort: "high" as Effort, maxConcurrent: 4 } },
+    settings,
     permissions: { current: {} },
     repoRoot: base,
     archive: serveArchive ? archive : undefined,
@@ -87,6 +100,7 @@ async function startHarness(options: { serveArchive?: boolean } = {}): Promise<H
     projectPath,
     store,
     runtime,
+    settings,
     archive,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
@@ -671,6 +685,109 @@ test("冷备完成后清理失败：归档列表显示待清理，重试只补�
     assert.ok(normal);
     assert.equal(normal.local, false);
     assert.equal(normal.pendingDelete, undefined);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("设置页修改归档目录：旧数据存在时必须选择处理方式，迁移后立即切换", async () => {
+  const harness = await startHarness();
+  try {
+    const oldRoot = path.join(harness.archiveDir, "main");
+    const oldFile = path.join(oldRoot, "sessions", `${ID}.meta.json`);
+    fs.mkdirSync(path.dirname(oldFile), { recursive: true });
+    fs.writeFileSync(oldFile, "{}");
+    const newDir = path.join(harness.base, "hdd-new");
+
+    const before = await json(`${harness.url}/api/settings`);
+    assert.equal(before.status, 200);
+    assert.equal(before.body.archive.hasData, true);
+    assert.equal(before.body.archive.root, oldRoot);
+
+    // 没有选择处理方式：拒绝保存，数据保持原位。
+    const missingAction = await json(`${harness.url}/api/settings`, {
+      method: "PUT",
+      body: JSON.stringify({ archiveDir: newDir }),
+    });
+    assert.equal(missingAction.status, 400);
+    assert.match(String(missingAction.body.error), /迁移、保留或删除/);
+    assert.equal(fs.existsSync(oldFile), true);
+    assert.equal(harness.settings.current.archiveDir, harness.archiveDir);
+
+    const moved = await json(`${harness.url}/api/settings`, {
+      method: "PUT",
+      body: JSON.stringify({ archiveDir: newDir, archiveAction: "move" }),
+    });
+    assert.equal(moved.status, 200);
+    assert.equal(moved.body.archiveDir, newDir);
+    assert.equal(moved.body.archive.root, path.join(newDir, "main"));
+    assert.equal(moved.body.archive.hasData, true);
+    assert.equal(fs.existsSync(oldRoot), false);
+    assert.equal(fs.readFileSync(path.join(newDir, "main", "sessions", `${ID}.meta.json`), "utf8"), "{}");
+    assert.equal(harness.archive.dir, newDir);
+    assert.equal(harness.archive.root, path.join(newDir, "main"));
+    assert.equal(harness.settings.current.archiveDir, newDir);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("设置页修改归档目录：选择保留或删除旧数据的语义", async () => {
+  const keepHarness = await startHarness();
+  try {
+    const oldRoot = path.join(keepHarness.archiveDir, "main");
+    const oldFile = path.join(oldRoot, "keep.txt");
+    fs.mkdirSync(oldRoot, { recursive: true });
+    fs.writeFileSync(oldFile, "旧数据");
+    const newDir = path.join(keepHarness.base, "hdd-keep");
+    const kept = await json(`${keepHarness.url}/api/settings`, {
+      method: "PUT",
+      body: JSON.stringify({ archiveDir: newDir, archiveAction: "keep" }),
+    });
+    assert.equal(kept.status, 200);
+    assert.equal(fs.readFileSync(oldFile, "utf8"), "旧数据");
+    assert.equal(fs.existsSync(path.join(newDir, "main")), false);
+    assert.equal(kept.body.archive.hasData, false);
+  } finally {
+    await keepHarness.close();
+  }
+
+  const deleteHarness = await startHarness();
+  try {
+    const oldRoot = path.join(deleteHarness.archiveDir, "main");
+    fs.mkdirSync(oldRoot, { recursive: true });
+    fs.writeFileSync(path.join(oldRoot, "delete.txt"), "旧数据");
+    const newDir = path.join(deleteHarness.base, "hdd-delete");
+    const deleted = await json(`${deleteHarness.url}/api/settings`, {
+      method: "PUT",
+      body: JSON.stringify({ archiveDir: newDir, archiveAction: "delete" }),
+    });
+    assert.equal(deleted.status, 200);
+    assert.equal(fs.existsSync(oldRoot), false);
+    assert.equal(deleted.body.archiveDir, newDir);
+  } finally {
+    await deleteHarness.close();
+  }
+});
+
+test("设置页清空归档目录时保留旧数据并关闭归档", async () => {
+  const harness = await startHarness();
+  try {
+    const oldRoot = path.join(harness.archiveDir, "main");
+    fs.mkdirSync(oldRoot, { recursive: true });
+    fs.writeFileSync(path.join(oldRoot, "keep.txt"), "旧数据");
+    const saved = await json(`${harness.url}/api/settings`, {
+      method: "PUT",
+      body: JSON.stringify({ archiveDir: "", archiveAction: "keep" }),
+    });
+    assert.equal(saved.status, 200);
+    assert.equal(saved.body.archiveDir, "");
+    assert.equal(harness.archive.enabled, false);
+    const status = await json(`${harness.url}/api/archive/status`);
+    assert.equal(status.body.archive.enabled, false);
+    const sessions = await json(`${harness.url}/api/archive/sessions`);
+    assert.equal(sessions.body.enabled, false);
+    assert.equal(fs.readFileSync(path.join(oldRoot, "keep.txt"), "utf8"), "旧数据");
   } finally {
     await harness.close();
   }

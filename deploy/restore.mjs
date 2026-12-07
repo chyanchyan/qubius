@@ -17,6 +17,7 @@ import {
   MANIFEST_NAME,
   fileSha256,
   isSameOrInside,
+  readArchiveDirFromSettingsFile,
   resolvePath,
   resolveSettings,
   serviceReachable,
@@ -341,9 +342,16 @@ export async function runRestore(argv = process.argv.slice(2), env = process.env
   // 导致数据恢复到默认路径、与恢复后的 env 不一致。
   const settings = await resolveSettings(env, { envFileOverride: snapshotEnv?.source });
   const prefixes = new Set(files.map((file) => file.segments[0]));
+  // 归档目录以备份里的设置为准：备份数据中的 secrets.json 会随恢复写回，
+  // 运行中的服务也会按它归档；用快照里的值恢复归档才能落在同一个位置。
+  const snapshotSettingsFile = files.find((file) => file.path === "data/secrets.json");
+  const snapshotArchiveDir = snapshotSettingsFile
+    ? readArchiveDirFromSettingsFile(snapshotSettingsFile.source)
+    : undefined;
+  if (snapshotArchiveDir) settings.archiveDir = snapshotArchiveDir;
   if (prefixes.has("archive") && !settings.archiveDir) {
     console.error(
-      "qubius-restore: 备份包含归档，但当前未配置 archive.dir / QUBIUS_ARCHIVE_DIR。请先在配置文件或 env 中配置归档目录后再恢复。",
+      "qubius-restore: 备份包含归档，但当前未配置归档目录（设置、archive.dir 或 QUBIUS_ARCHIVE_DIR）。请先配置归档目录后再恢复。",
     );
     return 1;
   }

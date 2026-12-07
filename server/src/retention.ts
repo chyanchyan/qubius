@@ -62,6 +62,11 @@ export class ArchiveSweeper {
     this.retentionDays = days;
   }
 
+  /** 等待正在进行的整理结束；切换归档目录前调用，避免写入和迁移同时进行。 */
+  async waitForIdle(): Promise<void> {
+    if (this.running) await this.running.catch(() => undefined);
+  }
+
   run(): Promise<SweepResult> {
     if (!this.running) {
       this.running = this.doSweep().finally(() => {
@@ -88,6 +93,12 @@ export class ArchiveSweeper {
       finishedAt: "",
     };
     let fatal: string | undefined;
+    // 未配置归档目录时什么都不做；设置页启用后下一轮（或手动整理）自动生效。
+    if (!this.deps.archive.enabled) {
+      result.enabled = false;
+      result.finishedAt = now().toISOString();
+      return result;
+    }
     this.deps.archive.beginSweep();
     try {
       const status = await this.deps.archive.status();

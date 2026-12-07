@@ -61,7 +61,7 @@
 | `QUBIUS_LAN_HOST` | 内网入口绑定地址（也接受 `LAN_PROXY_HOST`，后者优先）；留空时自动选择私有/链路本地/CGNAT IPv4，不会选公网或回环地址 | 空 |
 | `LAN_PROXY_SESSION_DAYS` | 外网/局域网登录 Cookie 保留天数；修改登录密码后旧 Cookie 立即失效 | `30` |
 | `LAN_PROXY_TLS_CERT` / `LAN_PROXY_TLS_KEY` | 局域网入口 HTTPS 的证书和私钥（PEM）路径；两个都设置时用 HTTPS 且 Cookie 带 `Secure`，都不设时用明文 HTTP。只设一个或文件不可读时启动失败 | 空 |
-| `QUBIUS_ARCHIVE_DIR` / `QUBIUS_ARCHIVE_RETENTION_DAYS` | 归档根目录和列表保留天数的首次启动默认值（到期后会话归档到冷存储并永久保留）；目录留空不归档，保留天数之后在页面「设置」修改 | 空 / `30` |
+| `QUBIUS_ARCHIVE_DIR` / `QUBIUS_ARCHIVE_RETENTION_DAYS` | 归档根目录和列表保留天数的首次启动默认值（到期后会话归档到冷存储并永久保留）；之后在页面「设置 → 其他」修改，保存后立即生效；目录留空不归档，目录变更时可选择迁移、保留或删除旧数据 | 空 / `30` |
 | `QUBIUS_PROJECTS_FILE` | 额外项目白名单 YAML；内置会加入另一实例的 checkout。主页的「管理项目」添加或删除仓库时写这里，文件变化会热加载 | 空 |
 | `QUBIUS_NODE_BIN` | Node.js 22+ 可执行文件；留空依次找 PATH 和 `~/.nvm` | 空 |
 | `QUBIUS_CLONE_PEER` | `install.sh` 是否自动克隆另一实例的 checkout（等同 `--clone-peer`） | `0` |
@@ -92,7 +92,7 @@
 
 ## 安装与启停
 
-新机器克隆仓库后，可以先运行 `npm run quickstart`：它会让用户选择 npm 官方源或国内镜像（npmmirror、腾讯云、华为云）、配置目录（默认 `<checkout>/.qubius`）、数据目录（默认 `<checkout>/.qubius/data`）和监听端口，然后执行 `npm ci`、`npm run build`、`npm start`。启动后打开 `http://127.0.0.1:<端口>`（默认 8787）进入首次部署向导，其余参数（访问域名、登录密码、归档、终端、并发/超时）都在向导里；服务只绑定 `127.0.0.1`。`npm run quickstart -- --registry 2 --config-dir <绝对路径> --data-dir <绝对路径> --port 8790 --dry-run` 可以非交互地预览将执行的步骤；配置目录只在启动前可选，运行中的服务不能切换。
+新机器克隆仓库后，可以先运行 `npm run quickstart`：它会让用户选择 npm 官方源或国内镜像（npmmirror、腾讯云、华为云）、配置目录（默认 `<checkout>/.qubius`）、数据目录（默认 `<checkout>/.qubius/data`）和监听端口，然后执行 `npm ci`、`npm run build`、`npm start`。启动后打开 `http://127.0.0.1:<端口>`（默认 8787）进入首次部署向导，其余参数（访问域名、登录密码、归档、终端、并发/超时）都在向导里作为首次启动默认值；归档目录、保留天数、命令行页开关和并发/超时之后可在「设置」里修改，保存后立即生效。服务只绑定 `127.0.0.1`。`npm run quickstart -- --registry 2 --config-dir <绝对路径> --data-dir <绝对路径> --port 8790 --dry-run` 可以非交互地预览将执行的步骤；配置目录只在启动前可选，运行中的服务不能切换。
 
 安装和构建过程默认按 npm 的 `notice` 级别输出，只显示每个步骤的最终结果。排查依赖安装、node-pty 编译等问题时加 `--verbose`（等价于 `--loglevel=verbose` 并打开 `--foreground-scripts`），会输出 npm 的详细日志并实时显示依赖安装脚本的输出；需要最全的日志可以加 `--loglevel=silly`，只想看 quickstart 自己的提示则用 `--loglevel=silent`。
 

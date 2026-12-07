@@ -28,7 +28,7 @@ make start
 | 配置目录 | `config.yaml`、`config-secondary.yaml`、`projects.yaml`、`lan-proxy.credentials`（存在才备份） |
 | env 文件 | 实际被读取的 env 文件（`<configDir>/env`、旧布局 `<repo>/deploy/env` 或显式 `QUBIUS_ENV`），快照内统一存为 `config/env` |
 | 数据目录 | `sessions/`、`secrets/`、`push/`、`skills/`、`images/`、项目文件和其他运行期数据（旧版本留下的 `auth-token` 若存在也会一并备份） |
-| 归档目录 | 配置文件的 `archive.dir` 内容（默认包含，`--without-archive` 排除） |
+| 归档目录 | 设置文件 `secrets.json` 的 `archiveDir`（设置页保存后为准）；旧版本没有该字段时用配置文件的 `archive.dir` / `QUBIUS_ARCHIVE_DIR`。默认包含，`--without-archive` 排除 |
 
 默认排除：
 
@@ -57,7 +57,7 @@ make start
 | `QUBIUS_ENV` | 未设置时按上面的顺序找 env 文件 |
 | `QUBIUS_SECONDARY` | `0`；设为 `1` 时按副实例处理 |
 | `QUBIUS_DATA_PRIMARY` / `QUBIUS_DATA_SECONDARY` | 数据目录显式覆盖（按角色选择） |
-| `QUBIUS_ARCHIVE_DIR` | 未设置时读配置文件的 `archive.dir`（相对 configDir 解析） |
+| `QUBIUS_ARCHIVE_DIR` | 设置文件没有归档目录时作为回落；再没有时读配置文件的 `archive.dir`（相对 configDir 解析） |
 | `QUBIUS_PRIMARY_PORT` / `QUBIUS_SECONDARY_PORT` | `8787` / `8788`（健康探测端口） |
 | `QUBIUS_BACKUP_DIR` | `$HOME/qubius-backups`（默认备份根目录） |
 
@@ -107,7 +107,7 @@ make restore BACKUP=<backup-dir>
 3. 默认要求服务未运行（同一健康探测）。服务在运行时拒绝恢复；`--force` 可强制继续。
 4. 把将被替换的 `configDir` / `dataDir` / `archiveDir` 改名成 `<path>.pre-restore.<时间戳>`，**不删除**任何旧数据；嵌套目录只随父目录保存一次。
 5. 把快照内容复制回去并再次校验哈希；复制或校验失败时自动回滚（删除新写入内容、把 `.pre-restore.*` 改回原名，不残留新目录）。敏感文件（`env`、`lan-proxy.credentials`、`secrets/` 以及配置目录下的文件）恢复后权限收紧到 `0600`，不依赖 umask。
-6. 如果备份包含归档而当前没有配置 `archive.dir` / `QUBIUS_ARCHIVE_DIR`，恢复会拒绝执行，避免把归档内容写到意外位置。
+6. 如果备份包含归档而当前解析不到归档目录（设置、`archive.dir` 或 `QUBIUS_ARCHIVE_DIR`），恢复会拒绝执行，避免把归档内容写到意外位置。备份里数据目录的 `secrets.json` 带有归档目录时，以它为准恢复到同一位置。
 
 恢复完成后会打印旧数据位置。确认无误后再自行清理这些目录：
 

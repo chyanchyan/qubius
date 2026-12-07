@@ -733,3 +733,31 @@ test("终端 input/resize/delete 的 204 响应也带安全头", async (t) => {
   assert.equal(remove.headers.get("x-content-type-options"), "nosniff");
 });
 
+
+test("设置页关闭命令行后立即生效，并结束正在运行的终端", async (t) => {
+  const harness = await startHarness();
+  t.after(() => harness.close());
+  const id = await createTerminal(harness.port);
+  assert.equal(harness.ptys.length, 1);
+
+  const saved = await request(harness.port, "PUT", "/api/settings", { body: { terminal: false } });
+  assert.equal(saved.status, 200);
+  assert.equal(saved.json.terminal, false);
+  assert.equal(harness.ptys[0]?.kills, 1);
+
+  const instance = await request(harness.port, "GET", "/api/instance");
+  assert.equal(instance.json.terminal, false);
+  const input = await request(harness.port, "POST", `/api/terminal/${id}/input`, {
+    body: { data: "echo hi\n" },
+  });
+  assert.equal(input.status, 404);
+  assert.match(String(input.json.error), /命令行已关闭/);
+  const create = await request(harness.port, "POST", "/api/terminal", { body: {} });
+  assert.equal(create.status, 404);
+
+  // 再打开后可以重新创建终端。
+  const reopened = await request(harness.port, "PUT", "/api/settings", { body: { terminal: true } });
+  assert.equal(reopened.status, 200);
+  await createTerminal(harness.port);
+  assert.equal(harness.ptys.length, 2);
+});

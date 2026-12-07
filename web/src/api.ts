@@ -842,8 +842,19 @@ export interface Settings {
   approvalTimeoutMinutes: number;
   /** 会话裁剪与请求体/历史分页上限。 */
   limits: Limits;
+  /** 归档根目录；空串表示不归档。保存后立即生效，不需要重新部署。 */
+  archiveDir?: string;
   /** 会话在本机保留多少天后归档；只有配置了归档目录时生效。 */
   archiveRetentionDays: number;
+  /** 浏览器命令行页开关；保存后立即生效。 */
+  terminal?: boolean;
+  /** 当前归档位置与旧数据情况；旧服务端没有这个字段。 */
+  archive?: {
+    dir: string;
+    instance: string;
+    root: string;
+    hasData: boolean;
+  };
   /** 「普通对话」可以检索全局未归档会话的记忆；默认关闭。 */
   sessionMemory: boolean;
   /** 设置页保存的 prl-role 默认四角色团队；没有配置时缺省。 */
@@ -1315,7 +1326,16 @@ export function saveSettings(body: {
   maxConcurrent?: number;
   approvalTimeoutMinutes?: number;
   limits?: Limits;
+  /** 归档根目录；空串表示关闭归档。保存后立即生效。 */
+  archiveDir?: string;
   archiveRetentionDays?: number;
+  /**
+   * 归档目录变更时如何处理旧数据：move=迁移，keep=保留，delete=删除。
+   * 旧目录已有归档时必填。
+   */
+  archiveAction?: "move" | "keep" | "delete";
+  /** 浏览器命令行页开关；保存后立即生效。 */
+  terminal?: boolean;
   /** 「普通对话」的全局未归档会话记忆；默认关闭。 */
   sessionMemory?: boolean;
   /** null 表示清除默认团队，弹窗退回会话当前模型。 */

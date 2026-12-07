@@ -61,6 +61,8 @@ interface Entry {
 }
 
 export interface TerminalControllerOptions {
+  /** 是否允许创建新终端；设置页保存后可以运行时切换。默认开启。 */
+  enabled?: boolean;
   /** 创建后多久还没人订阅输出就回收，避免断网留下孤儿 PTY。 */
   createTimeoutMs?: number;
   /** SSE 心跳，防止中间代理因为长时间无数据而断开。 */
@@ -71,11 +73,24 @@ export interface TerminalControllerOptions {
 
 export class TerminalController {
   private readonly entries = new Map<string, Entry>();
+  private enabledState: boolean;
 
   constructor(
     private readonly manager: TerminalManager,
     private readonly options: TerminalControllerOptions = {},
-  ) {}
+  ) {
+    this.enabledState = options.enabled !== false;
+  }
+
+  get enabled(): boolean {
+    return this.enabledState;
+  }
+
+  /** 设置页切换命令行页开关；关闭时结束所有正在运行的终端。 */
+  setEnabled(enabled: boolean): void {
+    this.enabledState = enabled;
+    if (!enabled) this.closeAll();
+  }
 
   get size(): number {
     return this.entries.size;

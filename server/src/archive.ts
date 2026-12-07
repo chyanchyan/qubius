@@ -140,9 +140,48 @@ export class ArchiveStore {
     }
   }
 
-  /** <dir>/<instance>，所有归档内容都在这里。 */
+  /** 归档根目录；设置页保存后可以在运行中切换，不需要重启。 */
+  get dir(): string {
+    return this.options.dir;
+  }
+
+  get instance(): string {
+    return this.options.instance;
+  }
+
+  /** 没有配置归档目录时归档功能关闭，定时整理和会话删除都会跳过归档。 */
+  get enabled(): boolean {
+    return this.options.dir.trim() !== "";
+  }
+
+  /** 切换归档根目录；调用方负责先处理旧目录里的数据。 */
+  setDir(dir: string): void {
+    this.options.dir = dir.trim();
+    // SDK 目录索引与归档目录无关，但清掉可避免跨实例复用旧快照的误解。
+    this.configSdkIndexCache = undefined;
+  }
+
+  setRetentionDays(days: number): void {
+    if (Number.isInteger(days) && days >= 1) this.options.retentionDays = days;
+  }
+
+  /** 当前实例根目录是否已有内容；设置页据此决定是否提示迁移旧数据。 */
+  hasData(): boolean {
+    if (!this.enabled) return false;
+    try {
+      return fs.readdirSync(this.root).length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /** <dir>/<instance>，所有归档内容都在这里；未启用时为空串。 */
   get root(): string {
-    return path.join(this.options.dir, this.options.instance);
+    return this.enabled ? path.join(this.options.dir, this.options.instance) : "";
+  }
+
+  private assertEnabled(): void {
+    if (!this.enabled) throw new ArchiveError("未配置归档目录");
   }
 
   get sdkDir(): string {
@@ -164,6 +203,19 @@ export class ArchiveStore {
   }
 
   async status(): Promise<ArchiveStatus> {
+    if (!this.enabled) {
+      return {
+        enabled: false,
+        dir: "",
+        instance: this.options.instance,
+        retentionDays: this.options.retentionDays,
+        writable: false,
+        archived: 0,
+        sweeping: this.sweeping,
+        ...(this.lastSweepAt ? { lastSweepAt: this.lastSweepAt } : {}),
+        ...(this.lastSweepError ? { lastSweepError: this.lastSweepError } : {}),
+      };
+    }
     // 状态栏只需要数量：直接数 meta 文件，不要把所有 meta 读出来解析 JSON。
     let archived = 0;
     try {
@@ -216,6 +268,7 @@ export class ArchiveStore {
   }
 
   async list(projectId?: string): Promise<ArchivedSessionSummary[]> {
+    this.assertEnabled();
     const dir = path.join(this.root, "sessions");
     const names = await readdir(dir);
     const ids = names
@@ -243,11 +296,13 @@ export class ArchiveStore {
 
   /** 读取归档 meta；不存在或损坏时返回 undefined。 */
   async meta(id: string): Promise<ArchiveMeta | undefined> {
+    this.assertEnabled();
     assertId(id);
     return this.readMeta(id);
   }
 
   async detail(id: string): Promise<{ session: SessionSummary; archivedAt: string }> {
+    this.assertEnabled();
     assertId(id);
     const meta = await this.readMeta(id);
     if (!meta) throw new ArchiveError("找不到归档");
@@ -262,6 +317,7 @@ export class ArchiveStore {
    * 所有文件写完后才写 meta；meta 存在且校验通过才算归档成功。
    */
   async archive(session: SessionCore, options: { pendingDelete?: boolean } = {}): Promise<ArchiveMeta> {
+    this.assertEnabled();
     assertId(session.id);
     await this.ensureRoot();
 
@@ -364,6 +420,7 @@ export class ArchiveStore {
    * 删除。磁盘不可写等其它错误直接抛出，保持 fail-closed。
    */
   async archiveBeforeDelete(session: SessionCore): Promise<ArchiveMeta> {
+    this.assertEnabled();
     assertId(session.id);
     // 不能复用整理期间（或 5 秒窗口内）的旧 SDK 索引：随后 removeSdk 会用
     // 新索引删除 transcript，两边必须看到同一批文件。
@@ -409,6 +466,7 @@ export class ArchiveStore {
    * 失败不影响主流程：归档列表还会用本机是否还有同名会话兜底。
    */
   async clearPendingDelete(id: string): Promise<void> {
+    this.assertEnabled();
     assertId(id);
     const meta = await this.readMeta(id);
     if (!meta?.pendingDelete) return;
@@ -419,6 +477,7 @@ export class ArchiveStore {
 
   /** 校验归档里的每个文件；失败时抛 ArchiveError。返回 meta。 */
   async verify(id: string): Promise<ArchiveMeta> {
+    this.assertEnabled();
     assertId(id);
     const meta = await this.readMeta(id);
     if (!meta) throw new ArchiveError("没有找到归档");
@@ -449,6 +508,7 @@ export class ArchiveStore {
    * Store 重新载入该会话（loadFromDisk）。
    */
   async restore(id: string, target: RestoreTarget): Promise<SessionCore> {
+    this.assertEnabled();
     assertId(id);
     if (!path.isAbsolute(target.projectPath) || !path.isAbsolute(target.cwd)) {
       throw new ArchiveError("恢复目标路径必须是绝对路径");
@@ -576,6 +636,7 @@ export class ArchiveStore {
 
   /** 永久删除归档副本（不会删除 SSD 上的源文件）。 */
   async remove(id: string): Promise<boolean> {
+    this.assertEnabled();
     assertId(id);
     const root = this.root;
     const meta = await this.readMeta(id);
@@ -611,16 +672,19 @@ export class ArchiveStore {
 
   /** 删除 SSD 上这些 SDK session 的 Claude transcript / session-env（归档副本保留）。 */
   removeSdkIds(ids: readonly string[]): void {
+    this.assertEnabled();
     removeSdkSessionFilesForIds(ids, this.sdkDir);
   }
 
   /** removeSdkIds 的异步版本：复用 sweep 期间建好的目录索引。 */
   async removeSdkIdsAsync(ids: readonly string[]): Promise<void> {
+    this.assertEnabled();
     await removeSdkSessionFilesForIdsFromIndex(ids, await this.configSdkIndex());
   }
 
   /** 兼容旧调用：删除单个 SDK session id 的 SSD 文件。 */
   removeSdk(id: string): void {
+    this.assertEnabled();
     this.removeSdkIds([id]);
   }
 
@@ -729,6 +793,110 @@ export class ArchiveStore {
 
   private now(): Date {
     return this.options.now ? this.options.now() : new Date();
+  }
+}
+
+/**
+ * 归档目录切换时处理旧数据。只移动当前实例的根目录（<dir>/<instance>），
+ * 不动同一块盘上另一个实例的归档。
+ *
+ * 同文件系统用 rename，支持跨盘时才退化为「复制到临时目录 → 校验 → 改名 → 删旧」。
+ * 新目录已有内容时拒绝覆盖，避免把用户现有的归档混在一起。
+ */
+export async function migrateArchiveRoot(fromRoot: string, toRoot: string): Promise<void> {
+  assertArchiveRoot(fromRoot, "旧归档目录");
+  assertArchiveRoot(toRoot, "新归档目录");
+  const fromResolved = path.resolve(fromRoot);
+  const toResolved = path.resolve(toRoot);
+  if (fromResolved === toResolved) return;
+  // 目标位于旧目录内部（或反过来）时无法安全搬移，直接拒绝。
+  if (isInside(fromResolved, toResolved) || isInside(toResolved, fromResolved)) {
+    throw new ArchiveError("新旧归档目录不能互相包含");
+  }
+
+  let fromStat: fs.Stats;
+  try {
+    fromStat = await fs.promises.stat(fromRoot);
+  } catch {
+    // 旧目录不存在或没有数据：新目录按需创建即可，无需迁移。
+    return;
+  }
+  if (!fromStat.isDirectory()) throw new ArchiveError(`旧归档路径不是目录：${fromRoot}`);
+
+  try {
+    const entries = await fs.promises.readdir(toRoot);
+    if (entries.length > 0) throw new ArchiveError(`新归档目录已有数据：${toRoot}`);
+    // 空目录可以直接让 rename 替换；先清掉避免平台差异。
+    await fs.promises.rm(toRoot, { recursive: true, force: true });
+  } catch (error) {
+    if (error instanceof ArchiveError) throw error;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+
+  await fs.promises.mkdir(path.dirname(toRoot), { recursive: true, mode: 0o700 });
+  try {
+    await fs.promises.rename(fromRoot, toRoot);
+    return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
+  }
+
+  // 跨文件系统：先复制到同盘的临时目录，校验文件树后再改名，最后才删旧目录。
+  const tmp = `${toRoot}.migrate-${process.pid}-${Date.now().toString(36)}`;
+  try {
+    await fs.promises.cp(fromRoot, tmp, {
+      recursive: true,
+      force: false,
+      errorOnExist: true,
+      preserveTimestamps: true,
+    });
+    await assertSameTree(fromRoot, tmp);
+    await fs.promises.rename(tmp, toRoot);
+    await fs.promises.rm(fromRoot, { recursive: true, force: true });
+  } catch (error) {
+    await fs.promises.rm(tmp, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+/** 删除当前实例的归档根目录（设置页选择「删除旧数据」时调用）。 */
+export async function removeArchiveRoot(root: string): Promise<void> {
+  assertArchiveRoot(root, "归档目录");
+  await fs.promises.rm(root, { recursive: true, force: true });
+}
+
+function assertArchiveRoot(root: string, label: string): void {
+  if (typeof root !== "string" || !root.trim()) throw new ArchiveError(`${label}不能为空`);
+  if (!path.isAbsolute(root)) throw new ArchiveError(`${label}必须是绝对路径`);
+  const resolved = path.resolve(root);
+  if (resolved === path.parse(resolved).root) throw new ArchiveError(`${label}不能是文件系统根目录`);
+  const base = path.basename(resolved);
+  if (!base || base === "." || base === "..") throw new ArchiveError(`${label}无效`);
+}
+
+/** child 与 parent 相同或位于其内部；用于阻止把归档目录搬进自己的子目录。 */
+function isInside(parent: string, child: string): boolean {
+  const rel = path.relative(parent, child);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+/** 跨盘复制后的轻量校验：文件列表和大小一致即可。 */
+async function assertSameTree(source: string, dest: string): Promise<void> {
+  const [sourceFiles, destFiles] = await Promise.all([walkFiles(source), walkFiles(dest)]);
+  const destByRel = new Map(destFiles.map((file) => [file.rel, file]));
+  if (sourceFiles.length !== destFiles.length) {
+    throw new ArchiveError("归档迁移校验失败：文件数量不一致");
+  }
+  for (const file of sourceFiles) {
+    const copied = destByRel.get(file.rel);
+    if (!copied) throw new ArchiveError(`归档迁移校验失败：缺少 ${file.rel}`);
+    const [sourceSize, copiedSize] = await Promise.all([
+      fs.promises.stat(file.abs).then((stat) => stat.size),
+      fs.promises.stat(copied.abs).then((stat) => stat.size),
+    ]);
+    if (sourceSize !== copiedSize) {
+      throw new ArchiveError(`归档迁移校验失败：大小不一致 ${file.rel}`);
+    }
   }
 }
 

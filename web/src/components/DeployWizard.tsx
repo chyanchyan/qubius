@@ -219,12 +219,12 @@ function OptionalSettings({
           部署成功后会一次性显示访问地址和登录密码。
         </p>
         <Field
-          label="归档目录（留空不归档）"
+          label="归档目录（首次启动默认值，留空不归档）"
           value={form.archiveDir}
           placeholder={`绝对路径，例如 ${placeholders.archive}`}
           mono
           disabled={disabled}
-          hint="列表里超过保留天数的旧对话会先归档到这里，再从列表移除；归档不会自动清理。"
+          hint="之后在「设置 → 其他」修改，保存后立即生效；目录变更时可以选择迁移、保留或删除旧数据。"
           onChange={(value) => onUpdate({ archiveDir: value })}
         />
         <NumberField
@@ -247,8 +247,8 @@ function OptionalSettings({
         />
       </div>
       <p className="wizard-hint">
-        并发上限、确认超时和归档保留天数只是首次启动的默认值（会话/请求上限在部署页的完整表单里）；
-        之后请到「设置」页修改，保存后立即生效，不需要重新部署。
+        并发上限、确认超时、归档目录/保留天数、命令行页开关和会话/请求上限只作为首次启动默认值；
+        部署完成后请到「设置 → 其他」修改，保存后立即生效，不需要重新部署。
       </p>
       <p className="wizard-hint">额外项目可以在部署完成后到主页的「管理项目」里添加，不需要在这里填写。</p>
     </section>

@@ -146,6 +146,36 @@ export async function readConfigDirs(configFile, configDir) {
 }
 
 /**
+ * 读取设置文件里的归档目录。
+ *
+ * 设置页保存后，归档目录以 secrets.json 为准；这里返回 undefined 表示设置文件
+ * 不存在/不可解析/还没有该字段（继续回落到 env 和 config.yaml），空串表示
+ * 用户明确关闭了归档。
+ */
+export function readArchiveDirFromSettingsFile(file) {
+  if (!fs.existsSync(file)) return undefined;
+  let doc;
+  try {
+    doc = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return undefined;
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return undefined;
+  if (typeof doc.archiveDir !== "string") return undefined;
+  const text = doc.archiveDir.trim();
+  if (!text) return "";
+  if (!path.isAbsolute(text)) {
+    console.warn(`qubius-backup: 设置里的 archiveDir 不是绝对路径，已忽略：${text}`);
+    return undefined;
+  }
+  return path.normalize(text);
+}
+
+export function readArchiveDirFromSettings(dataDir) {
+  return readArchiveDirFromSettingsFile(path.join(dataDir, "secrets.json"));
+}
+
+/**
  * 解析本次操作涉及的路径。
  *
  * env 文件优先级：进程 QUBIUS_ENV → <configDir>/env → <repo>/deploy/env（取第一个存在的）。
@@ -211,8 +241,13 @@ export async function resolveSettings(env = process.env, { envFileOverride } = {
 
   let archiveDir = "";
   let archiveSource = "";
+  // 设置页保存的归档目录优先；旧版本没有该字段时继续用 env / config.yaml。
+  const settingsArchiveDir = readArchiveDirFromSettings(dataDir);
   const archiveRaw = get("QUBIUS_ARCHIVE_DIR");
-  if (archiveRaw) {
+  if (settingsArchiveDir !== undefined) {
+    archiveDir = settingsArchiveDir;
+    archiveSource = "设置中的归档目录";
+  } else if (archiveRaw) {
     archiveDir = resolvePath(archiveRaw, env, root);
     archiveSource = "QUBIUS_ARCHIVE_DIR";
   } else if (configDirs.archiveDir) {

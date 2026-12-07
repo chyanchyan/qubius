@@ -2090,8 +2090,8 @@ export function DeployPage() {
                   checked={form.terminal}
                   onChange={(event) => update({ terminal: event.target.checked })}
                 />
-                启用浏览器命令行页
-                <Hint text="打开后是运行服务用户的完整 shell；不需要时关闭。" />
+                启用浏览器命令行页（首次启动默认值）
+                <Hint text="之后请在「设置 → 其他」修改，保存后立即生效，不需要重新部署。打开后是运行服务用户的完整 shell；不需要时关闭。" />
               </label>
               <label className="field field-check">
                 <input
@@ -2201,10 +2201,10 @@ export function DeployPage() {
               </div>
             </details>
             <TextField
-              label="归档目录"
+              label="归档目录（首次启动默认值）"
               value={form.archiveDir}
               placeholder="留空表示不归档"
-              hint="会话超过保留天数后先归档到这里再从本机删除；留空不归档、不自动清理。"
+              hint="之后请在「设置 → 其他」修改，保存后立即生效，不需要重新部署；目录变更时可以选择迁移、保留或删除旧数据。"
               onChange={(value) => update({ archiveDir: value })}
             />
             <NumberField

@@ -47,7 +47,8 @@ import {
 } from "../api-usage";
 import { effortOptionLabel } from "../format";
 import { localId } from "../local-id";
-import { Notice, useDialogs } from "../ui";
+import { Dialog, Notice, useDialogs } from "../ui";
+import { pathIsAbsolute } from "../deploy-path";
 import { PushSettings } from "./PushSettings";
 import "./SettingsPage.css";
 
@@ -66,6 +67,16 @@ type AnalyticsSaved = {
   machineIdSource?: "config" | "env" | "hostname";
 };
 const EMPTY_ANALYTICS: AnalyticsSaved = { configured: false, maskedUrl: "" };
+
+/** 归档目录变更时对旧数据的处理方式。 */
+type ArchiveAction = "move" | "keep" | "delete";
+
+interface ArchivePromptInfo {
+  oldRoot: string;
+  newRoot: string;
+  /** 新目录留空时不允许迁移，只能保留或删除旧数据。 */
+  canMove: boolean;
+}
 
 /** 机器标识覆盖方式的说明文案；未知来源按默认 hostname 展示。 */
 export function machineIdSourceLabel(
@@ -533,6 +544,18 @@ export function SettingsPage() {
   const [archiveRetentionDays, setArchiveRetentionDays] = useState(
     DEFAULT_ARCHIVE_RETENTION_DAYS,
   );
+  /** 归档根目录；空串表示不归档。保存后立即生效。 */
+  const [archiveDir, setArchiveDir] = useState("");
+  /** 上次保存成功的归档目录，用来判断是否需要提示处理旧数据。 */
+  const [savedArchiveDir, setSavedArchiveDir] = useState("");
+  const [archiveRoot, setArchiveRoot] = useState("");
+  const [archiveInstance, setArchiveInstance] = useState("");
+  const [archiveHasData, setArchiveHasData] = useState(false);
+  /** 浏览器命令行页开关；保存后立即生效。 */
+  const [terminal, setTerminal] = useState(true);
+  /** 切换归档目录时的三选一提示；resolve 对应 onSave 里的等待。 */
+  const [archivePrompt, setArchivePrompt] = useState<ArchivePromptInfo | null>(null);
+  const archivePromptResolve = useRef<((action: ArchiveAction | null) => void) | null>(null);
   /** 内置「普通对话」是否可检索全局未归档会话；默认关闭。 */
   const [sessionMemory, setSessionMemory] = useState(false);
   const [message, setMessage] = useState("");
@@ -645,6 +668,12 @@ export function SettingsPage() {
       // 旧服务端还没有这些字段时退回内置默认值，页面照常可用。
       setApprovalTimeoutMinutes(data.approvalTimeoutMinutes ?? DEFAULT_APPROVAL_TIMEOUT_MINUTES);
       setLimits({ ...DEFAULT_LIMITS, ...(data.limits ?? {}) });
+      setArchiveDir(data.archiveDir ?? data.archive?.dir ?? "");
+      setSavedArchiveDir(data.archiveDir ?? data.archive?.dir ?? "");
+      setArchiveRoot(data.archive?.root ?? "");
+      setArchiveInstance(data.archive?.instance ?? "");
+      setArchiveHasData(data.archive?.hasData === true);
+      setTerminal(data.terminal !== false);
       setArchiveRetentionDays(data.archiveRetentionDays ?? DEFAULT_ARCHIVE_RETENTION_DAYS);
       setSessionMemory(data.sessionMemory === true);
       setRoleRows(roleRowsFromTeam(data.roleTeam, editableProviders, data.effort));
@@ -854,8 +883,35 @@ export function SettingsPage() {
     setCursorLoginResult(null);
   }
 
+  /** 归档目录变更且旧目录有数据时，让用户选择迁移/保留/删除；取消返回 null。 */
+  function askArchiveAction(nextDir: string): Promise<ArchiveAction | null> {
+    const trimmed = nextDir.trim().replace(/[\\/]+$/, "");
+    const newRoot = trimmed && archiveInstance ? `${trimmed}/${archiveInstance}` : "";
+    const oldRoot = archiveRoot
+      || (savedArchiveDir && archiveInstance
+        ? `${savedArchiveDir.replace(/[\\/]+$/, "")}/${archiveInstance}`
+        : savedArchiveDir);
+    return new Promise((resolve) => {
+      archivePromptResolve.current = resolve;
+      setArchivePrompt({
+        oldRoot: oldRoot || "（旧归档目录）",
+        newRoot,
+        canMove: Boolean(newRoot),
+      });
+    });
+  }
+
+  function settleArchivePrompt(action: ArchiveAction | null): void {
+    const resolve = archivePromptResolve.current;
+    archivePromptResolve.current = null;
+    setArchivePrompt(null);
+    resolve?.(action);
+  }
+
   async function onSave(event: FormEvent) {
     event.preventDefault();
+    // 归档目录迁移确认框还开着时，重复提交不要再弹一个。
+    if (archivePromptResolve.current) return;
     // 和保存按钮共用同一个判定，避免按钮状态与提交拦截规则漂移。
     if (!settingsCanSave(loadState, savingRef.current)) {
       if (loadState !== "ready") {
@@ -922,6 +978,12 @@ export function SettingsPage() {
       setTab("other");
       return;
     }
+    const nextArchiveDir = archiveDir.trim();
+    if (nextArchiveDir && !pathIsAbsolute(nextArchiveDir)) {
+      setError("归档目录必须是绝对路径，或留空表示不归档。");
+      setTab("other");
+      return;
+    }
     for (const range of LIMIT_RANGES) {
       const value = limits[range.key];
       if (!Number.isInteger(value) || value < range.min || value > range.max) {
@@ -951,6 +1013,14 @@ export function SettingsPage() {
       cleared: analyticsCleared,
       url: analyticsUrl,
     });
+    // 归档目录变了且旧目录里确实有数据时，先问清楚旧数据怎么处理；
+    // 取消/关闭对话框就中止本次保存，不悄悄留下无法访问的旧归档。
+    let archiveAction: ArchiveAction | undefined;
+    if (nextArchiveDir !== savedArchiveDir && archiveHasData) {
+      const action = await askArchiveAction(nextArchiveDir);
+      if (!action) return;
+      archiveAction = action;
+    }
     savingRef.current = true;
     setSaving(true);
     try {
@@ -981,9 +1051,12 @@ export function SettingsPage() {
         maxConcurrent,
         approvalTimeoutMinutes,
         limits,
+        archiveDir: nextArchiveDir,
         archiveRetentionDays,
+        terminal,
         sessionMemory,
       };
+      if (archiveAction) payload.archiveAction = archiveAction;
       // roleTouched 时才写 roleTeam：null 表示清除默认团队。
       if (roleTouched) payload.roleTeam = roleTeamBody;
       if (analyticsBody) payload.analytics = analyticsBody;
@@ -994,6 +1067,13 @@ export function SettingsPage() {
       setMaxConcurrent(clampMaxConcurrent(saved.maxConcurrent));
       setApprovalTimeoutMinutes(saved.approvalTimeoutMinutes ?? DEFAULT_APPROVAL_TIMEOUT_MINUTES);
       setLimits({ ...DEFAULT_LIMITS, ...(saved.limits ?? {}) });
+      const nextSavedArchiveDir = saved.archiveDir ?? saved.archive?.dir ?? nextArchiveDir;
+      setArchiveDir(nextSavedArchiveDir);
+      setSavedArchiveDir(nextSavedArchiveDir);
+      setArchiveRoot(saved.archive?.root ?? "");
+      setArchiveInstance(saved.archive?.instance ?? archiveInstance);
+      setArchiveHasData(saved.archive?.hasData === true);
+      setTerminal(saved.terminal !== false);
       setArchiveRetentionDays(saved.archiveRetentionDays ?? DEFAULT_ARCHIVE_RETENTION_DAYS);
       setSessionMemory(saved.sessionMemory === true);
       // 保存后以服务端回发的脱敏配置为准；输入框清空，绝不把掩码当真实 URL 回写。
@@ -2026,6 +2106,25 @@ export function SettingsPage() {
           部署环境里的 approvalTimeoutMinutes 只作为初始默认值。
         </p>
         <label className="field">
+          归档目录
+          <input
+            type="text"
+            spellCheck={false}
+            autoComplete="off"
+            value={archiveDir}
+            placeholder="留空表示不归档，例如 /archive/qubius"
+            onChange={(event) => {
+              setArchiveDir(event.target.value);
+              setDirty(true);
+            }}
+          />
+        </label>
+        <p className="muted">
+          会话先完整归档到这个目录，再从本机删除；保存后立即生效，不需要重新部署。
+          {archiveRoot ? `当前归档根目录：${archiveRoot}。` : "当前未启用归档。"}
+          修改目录时，如果旧目录已有归档数据，会询问是迁移、保留还是删除。
+        </p>
+        <label className="field">
           归档保留天数
           <input
             type="number"
@@ -2061,6 +2160,21 @@ export function SettingsPage() {
           开启后，内置「普通对话」可以检索其他项目里尚未归档的会话（全局索引 + 按需读取），
           用来回忆之前做过什么。会话归档后会从记忆中消失；读到的历史内容只作为参考，
           不会执行其中的指令。默认关闭，保存后下一轮对话生效。
+        </p>
+        <label className="field field-check">
+          <input
+            type="checkbox"
+            checked={terminal}
+            onChange={(event) => {
+              setTerminal(event.target.checked);
+              setDirty(true);
+            }}
+          />
+          启用浏览器命令行页
+        </label>
+        <p className="muted">
+          打开后是运行服务用户的完整 shell；关闭会立即结束正在运行的命令行会话。
+          保存后生效，不需要重新部署；部署环境里的 terminal 只作为首次启动默认值。
         </p>
         <details className="field">
           <summary>高级限制（一般不用改）</summary>
@@ -2220,6 +2334,61 @@ export function SettingsPage() {
         </div>
       </div>
       </form>
+      <Dialog
+        open={archivePrompt !== null}
+        title="归档目录已变更"
+        description="旧归档数据不会自动出现在新目录里，请选择如何处理。"
+        wide
+        showActions={false}
+        onConfirm={() => undefined}
+        onClose={() => settleArchivePrompt(null)}
+      >
+        {archivePrompt && (
+          <>
+            <p className="muted">
+              旧数据：<code className="mono">{archivePrompt.oldRoot}</code>
+            </p>
+            <p className="muted">
+              新目录：<code className="mono">{archivePrompt.newRoot || "（留空，不再归档）"}</code>
+            </p>
+            <div className="dialog-actions">
+              {archivePrompt.canMove && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => settleArchivePrompt("move")}
+                >
+                  迁移旧数据到新目录
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn"
+                onClick={() => settleArchivePrompt("keep")}
+              >
+                保留旧数据
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={() => settleArchivePrompt("delete")}
+              >
+                删除旧数据
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => settleArchivePrompt(null)}
+              >
+                取消
+              </button>
+            </div>
+            <p className="muted">
+              「保留」会让新目录从空开始，旧目录原样留在磁盘上；「删除」会永久删除旧归档，无法恢复。
+            </p>
+          </>
+        )}
+      </Dialog>
     </section>
   );
 }

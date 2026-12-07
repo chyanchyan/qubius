@@ -804,8 +804,12 @@ export interface PublicSettings {
   approvalTimeoutMinutes: number;
   /** 会话裁剪与请求体/历史分页上限。 */
   limits: LimitsConfig;
+  /** 归档根目录；空串表示不归档。保存后立即生效。 */
+  archiveDir: string;
   /** 会话在本机保留多少天后归档；只有配置了归档目录时生效。 */
   archiveRetentionDays: number;
+  /** 浏览器命令行页开关；保存后立即生效。 */
+  terminal: boolean;
   /** 「普通对话」可以检索全局未归档会话的记忆；默认关闭。 */
   sessionMemory: boolean;
   /** 设置页保存的 prl-role 默认四角色团队；没有配置时缺省。 */

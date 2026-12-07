@@ -191,7 +191,9 @@ const settings = {
     maxConcurrent: config.maxConcurrent,
     approvalTimeoutMinutes: config.approvalTimeoutMinutes,
     limits: config.limits,
+    archiveDir: config.archive?.dir,
     archiveRetentionDays: config.archive?.retentionDays,
+    terminal: config.terminal,
   }),
 };
 // 会话裁剪/截断上限来自设置（首次启动时继承配置）；在加载会话前生效，旧文件也会按新上限收敛。
@@ -390,29 +392,27 @@ const runtime = new Runtime(store, {
     }),
   },
 });
-const archiveConfig = config.archive;
-const archive = archiveConfig
-  ? new ArchiveStore({
-    dir: archiveConfig.dir,
-    instance: archiveConfig.instance,
-    dataDir: config.dataDir,
-    retentionDays: settings.current.archiveRetentionDays,
-    projects: config.projects,
-  })
-  : undefined;
-const sweeper = archive && archiveConfig
-  ? new ArchiveSweeper({
-    archive,
-    store,
-    runtime,
-    retentionDays: settings.current.archiveRetentionDays,
-    dataDir: config.dataDir,
-  })
-  : undefined;
-if (archive) {
+// 归档目录可以在「设置」里运行时切换；首次启动时继承 config.yaml / env。
+// 即使未配置也保留 ArchiveStore 实例，设置页保存后立即启用，不需要重启。
+const archiveInstance = config.archive?.instance ?? (config.role === "secondary" ? "bak" : "main");
+const archive = new ArchiveStore({
+  dir: settings.current.archiveDir,
+  instance: archiveInstance,
+  dataDir: config.dataDir,
+  retentionDays: settings.current.archiveRetentionDays,
+  projects: config.projects,
+});
+const sweeper = new ArchiveSweeper({
+  archive,
+  store,
+  runtime,
+  retentionDays: settings.current.archiveRetentionDays,
+  dataDir: config.dataDir,
+});
+if (archive.enabled) {
   console.log(`归档目录：${archive.root}（列表保留 ${settings.current.archiveRetentionDays} 天）`);
 } else {
-  console.warn("未配置 archive：会话不会归档，也不会按 30 天自动清理");
+  console.log("未配置归档目录：会话不会自动归档；可在「设置」里配置，保存后立即生效");
 }
 const webDist = path.resolve(here, "../../web/dist");
 // 日程文件损坏时不能拖垮整个服务：记录错误并禁用定时任务。
@@ -477,10 +477,11 @@ try {
   console.error("[batch-watch] 初始化批量会话监听失败，该功能暂不可用:", error);
 }
 // 命令行与 /api 共用同一套 Host/令牌校验；PTY 走普通 HTTP 流。
-const terminalController = config.terminal === false
-  ? undefined
-  : new TerminalController(new TerminalManager());
-if (!terminalController) console.log("命令行页已关闭（terminal: false / QUBIUS_TERMINAL=0）");
+// 开关放在设置里，保存后运行时生效；关闭时立即结束所有正在运行的终端。
+const terminalController = new TerminalController(new TerminalManager(), {
+  enabled: settings.current.terminal,
+});
+if (!terminalController.enabled) console.log("命令行页已关闭（设置里可重新开启）");
 // 部署任务用这个令牌让旧进程优雅退出：Windows 上 process.kill 不会触发 SIGTERM
 // 处理器，直接硬杀会跳过 store.flush()，最多丢掉一个防抖窗口的会话改动。
 // 令牌每次启动重新生成，写到 dataDir 供本机的部署任务读取。

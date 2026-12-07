@@ -10,7 +10,12 @@ import { readAccessEntries } from "./access-entries.js";
 import { readPostgresUrl } from "./analytics/sanitize.js";
 import type { AnalyticsServiceLike, PostgresTestResult } from "./analytics/types.js";
 import { applyUnifiedDiff, MAX_APPLY_DIFF_CHARS } from "./apply-diff.js";
-import { ArchiveError, type ArchiveStore } from "./archive.js";
+import {
+  ArchiveError,
+  migrateArchiveRoot,
+  removeArchiveRoot,
+  type ArchiveStore,
+} from "./archive.js";
 import type { BatchWatchManager } from "./batch-watch.js";
 import { queryProviderBalance, supportsBalance } from "./balance.js";
 import { readBuildInfo, resolveBuildInfo } from "./build-info.js";
@@ -717,14 +722,34 @@ function memoryMb(): {
   };
 }
 
+/** 归档目录变更时对旧数据的处理方式；只作用于本次保存，不写入设置文件。 */
+type ArchiveRelocateAction = "move" | "keep" | "delete";
+
+function readArchiveAction(value: unknown): ArchiveRelocateAction | undefined {
+  if (value === undefined) return undefined;
+  if (value === "move" || value === "keep" || value === "delete") return value;
+  throw new HttpError(400, "旧归档数据处理方式无效");
+}
+
 /**
  * 设置页视图：分析库连接串只回发脱敏地址；机器标识来自启动配置（不是设置文件），
  * 只读展示当前生效值和覆盖来源，保存设置时也不会回写。
  */
-function settingsView(current: StoredSettings, config: AppConfig) {
+function settingsView(current: StoredSettings, config: AppConfig, archive?: ArchiveStore) {
   const view = publicSettings(current);
+  const instance = archive?.instance
+    ?? config.archive?.instance
+    ?? (config.role === "secondary" ? "bak" : "main");
+  const dir = view.archiveDir;
   return {
     ...view,
+    // 设置页需要知道旧归档数据在哪里、是否非空，才能决定是否提示迁移。
+    archive: {
+      dir,
+      instance,
+      root: dir ? path.join(dir, instance) : "",
+      hasData: archive?.hasData() ?? false,
+    },
     analytics: {
       ...view.analytics,
       machineId: config.machineId ?? "",
@@ -980,7 +1005,7 @@ export function createAppServer(options: {
       sendJson(res, 200, {
         role: config.role,
         secondary: readSecondaryStatus(config, repoRoot, BUILD_HEAD),
-        terminal: Boolean(ctx.terminal),
+        terminal: ctx.terminal?.enabled === true,
         activeSessions,
         // 顶栏据此在「当前入口」图标旁标出实例还开放了哪些入口。
         access: readAccessEntries({
@@ -1011,12 +1036,18 @@ export function createAppServer(options: {
       return;
     }
     if (url.pathname === "/api/deploy" && method === "GET") {
+      const runtimeSettings = resolveSettings(ctx.settings.current);
       sendJson(res, 200, await readDeployState({
         role: config.role,
         repoRoot,
         port: config.port,
         setupRequired: options.setupRequired,
         config,
+        runtime: {
+          archiveDir: runtimeSettings.archiveDir,
+          archiveRetentionDays: runtimeSettings.archiveRetentionDays,
+          terminal: runtimeSettings.terminal,
+        },
         ...(options.configFile ? { configFile: options.configFile } : {}),
       }));
       return;
@@ -1193,7 +1224,7 @@ export function createAppServer(options: {
     }
     if (url.pathname === "/api/terminal" && method === "POST") {
       const terminal = ctx.terminal;
-      if (!terminal) throw new HttpError(404, "命令行已关闭");
+      if (!terminal?.enabled) throw new HttpError(404, "命令行已关闭");
       const body = asRecord(await readJson(req));
       /* 从项目页点「命令行」时带上 project，PTY 直接在该项目仓库路径下打开；
          从会话详情点工作目录时带上 session，在会话自己的 worktree（或隔离目录）
@@ -1241,7 +1272,7 @@ export function createAppServer(options: {
     );
     if (terminalRoute) {
       const terminal = ctx.terminal;
-      if (!terminal) throw new HttpError(404, "命令行已关闭");
+      if (!terminal?.enabled) throw new HttpError(404, "命令行已关闭");
       const id = terminalRoute[1] as string;
       const action = terminalRoute[2] ?? "";
       if (action === "/stream") {
@@ -1278,30 +1309,83 @@ export function createAppServer(options: {
       return;
     }
     if (url.pathname === "/api/settings" && method === "GET") {
-      sendJson(res, 200, settingsView(ctx.settings.current, config));
+      sendJson(res, 200, settingsView(ctx.settings.current, config, ctx.archive));
       return;
     }
     if (url.pathname === "/api/settings" && method === "PUT") {
       const body = await readJson(req);
       if (!body || typeof body !== "object") throw new HttpError(400, "请求不是 JSON 对象");
+      const record = body as Record<string, unknown>;
       let next: ReturnType<typeof applySettingsPatch>;
       try {
-        next = applySettingsPatch(ctx.settings.current, body as Record<string, unknown>);
+        next = applySettingsPatch(ctx.settings.current, record);
       } catch (error) {
         throw new HttpError(400, error instanceof Error ? error.message : "设置无效");
+      }
+      const previous = resolveSettings(ctx.settings.current);
+      const resolved = resolveSettings(next);
+      const archiveAction = readArchiveAction(record.archiveAction);
+      const archiveInstance = ctx.archive?.instance
+        ?? config.archive?.instance
+        ?? (config.role === "secondary" ? "bak" : "main");
+      const archiveDirChanged = resolved.archiveDir !== previous.archiveDir;
+      const oldArchiveRoot = previous.archiveDir
+        ? path.join(previous.archiveDir, archiveInstance)
+        : "";
+      const newArchiveRoot = resolved.archiveDir
+        ? path.join(resolved.archiveDir, archiveInstance)
+        : "";
+      let movedFrom: string | undefined;
+      if (archiveDirChanged) {
+        // 旧目录里有归档时，切换目录必须显式处理：迁移、保留还是删除。
+        // 否则新目录看起来“少了归档”，旧数据还留在原处却没有任何入口。
+        const hasData = Boolean(oldArchiveRoot) && (ctx.archive?.hasData() ?? false);
+        if (hasData) {
+          if (!archiveAction) {
+            throw new HttpError(400, "归档目录已变更，请选择迁移、保留或删除旧归档数据");
+          }
+          // 等当前整理结束，避免一边迁移一边写入旧目录。
+          await ctx.sweeper?.waitForIdle();
+          try {
+            if (archiveAction === "move") {
+              if (!newArchiveRoot) throw new HttpError(400, "未设置新的归档目录，无法迁移旧数据");
+              await migrateArchiveRoot(oldArchiveRoot, newArchiveRoot);
+              movedFrom = oldArchiveRoot;
+            } else if (archiveAction === "delete") {
+              await removeArchiveRoot(oldArchiveRoot);
+            }
+            // keep：保留旧目录原地不动。
+          } catch (error) {
+            if (error instanceof HttpError) throw error;
+            throw new HttpError(
+              500,
+              `处理旧归档数据失败：${error instanceof Error ? error.message : "未知错误"}`,
+            );
+          }
+        }
       }
       // 先落盘再改内存：写盘失败时返回 500，运行参数保持旧值，
       // 避免内存里已是新设置、重启后又退回旧文件的不一致状态。
       const previousAnalyticsUrl = ctx.settings.current.analytics?.postgresUrl;
-      saveSettings(config.dataDir, next);
+      try {
+        saveSettings(config.dataDir, next);
+      } catch (error) {
+        // 已经移动过数据时尽力移回去，别让设置文件和归档内容分居两地。
+        if (movedFrom && newArchiveRoot) {
+          await migrateArchiveRoot(newArchiveRoot, movedFrom).catch(() => undefined);
+        }
+        throw error;
+      }
       ctx.settings.current = next;
       // 运行参数即时生效：并发上限调高后立即启动排队中的对话；确认超时、
-      // 会话/请求上限和归档保留天数同样不需要重启。
-      const resolved = resolveSettings(next);
+      // 会话/请求上限、归档目录/保留天数和命令行页开关同样不需要重启。
       ctx.runtime.setMaxConcurrent(resolved.maxConcurrent);
       ctx.runtime.setApprovalTimeoutMinutes(resolved.approvalTimeoutMinutes);
       configureLimits(resolved.limits);
       ctx.sweeper?.setRetentionDays(resolved.archiveRetentionDays);
+      ctx.archive?.setRetentionDays(resolved.archiveRetentionDays);
+      ctx.archive?.setDir(resolved.archiveDir);
+      ctx.terminal?.setEnabled(resolved.terminal);
       // 分析库已先落盘；只有连接串真的变了才重连，避免保存无关字段时
       // 反复建连。热切换失败只记录固定文案（错误对象可能含 DSN/密码），
       // 不回滚已保存的配置；服务内部会继续退避重试，重复保存同一连接串
@@ -1317,7 +1401,7 @@ export function createAppServer(options: {
           );
         }
       }
-      sendJson(res, 200, settingsView(next, config));
+      sendJson(res, 200, settingsView(next, config, ctx.archive));
       return;
     }
     if (url.pathname === "/api/settings/postgres/test" && method === "POST") {
@@ -2267,7 +2351,7 @@ export function createAppServer(options: {
         return;
       }
       const status = await ctx.archive.status();
-      // 保留天数以设置页为准（首次启动时继承部署配置），归档目录本身仍是部署配置。
+      // 保留天数以设置页为准（首次启动时继承部署配置），归档目录同样在设置页管理。
       sendJson(res, 200, {
         archive: {
           ...status,
@@ -2278,7 +2362,7 @@ export function createAppServer(options: {
     }
     if (url.pathname === "/api/archive/sessions") {
       if (method !== "GET") throw new HttpError(405, "不支持的方法");
-      if (!ctx.archive) {
+      if (!ctx.archive?.enabled) {
         sendJson(res, 200, { enabled: false, sessions: [] });
         return;
       }
@@ -2295,7 +2379,7 @@ export function createAppServer(options: {
     }
     const archiveSession = url.pathname.match(/^\/api\/archive\/sessions\/([^/]+)(\/restore)?$/);
     if (archiveSession) {
-      if (!ctx.archive) throw new HttpError(503, "未配置归档");
+      if (!ctx.archive?.enabled) throw new HttpError(503, "未配置归档目录");
       const id = (archiveSession[1] || "").toLowerCase();
       if (!ID_RE.test(id)) throw new HttpError(400, "对话 id 无效");
       const action = archiveSession[2] || "";
@@ -2360,7 +2444,7 @@ export function createAppServer(options: {
     }
     if (url.pathname === "/api/archive/sweep") {
       if (method !== "POST") throw new HttpError(405, "不支持的方法");
-      if (!ctx.sweeper) throw new HttpError(503, "未配置归档");
+      if (!ctx.sweeper || !ctx.archive?.enabled) throw new HttpError(503, "未配置归档目录");
       void ctx.sweeper.run().catch((error) => {
         console.error("[archive] 手动整理失败:", error);
       });
@@ -3199,9 +3283,10 @@ function requireWritableSession(store: Store, id: string) {
   return requireSession(store, id);
 }
 
-/** 归档相关错误：找不到 → 404，内容损坏/不一致 → 409，其余 → 500。 */
+/** 归档相关错误：未配置 → 503，找不到 → 404，内容损坏/不一致 → 409，其余 → 500。 */
 function archiveHttpError(error: unknown, fallback: string): HttpError {
   if (error instanceof ArchiveError) {
+    if (/未配置归档目录/.test(error.message)) return new HttpError(503, error.message);
     return new HttpError(/找不到归档|没有找到归档/.test(error.message) ? 404 : 409, error.message);
   }
   return new HttpError(500, error instanceof Error ? error.message : fallback);
@@ -3215,7 +3300,7 @@ async function deleteSession(
   if (!tryLockSession(id)) throw new HttpError(409, "对话正在归档或清理，请稍后再试");
   try {
     // 归档盘已知不可写时先失败，不要把用户正在跑的轮次停掉。
-    if (ctx.archive) {
+    if (ctx.archive?.enabled) {
       const status = await ctx.archive.status();
       if (!status.writable) {
         throw new HttpError(500, `归档失败，会话仍在：归档目录不可写 ${status.dir}`);
@@ -3228,7 +3313,7 @@ async function deleteSession(
     const latest = ctx.store.get(id) ?? session;
     // 顺序：冷备份 → transcript → workspace → store。归档副本保留，可在归档
     // 面板恢复或永久删除；前一步失败时会话和后续资源都还在，用户可以重试 DELETE。
-    if (ctx.archive) {
+    if (ctx.archive?.enabled) {
       try {
         await ctx.archive.archiveBeforeDelete(latest);
       } catch (error) {
@@ -3262,7 +3347,7 @@ async function deleteSession(
     });
     ctx.store.remove(id);
     // 本机副本已删除：把归档条目标记回普通归档（失败不影响删除结果）。
-    if (ctx.archive) {
+    if (ctx.archive?.enabled) {
       await ctx.archive.clearPendingDelete(id).catch((error) => {
         console.warn(`[archive] 清理待删除标记失败 ${id}:`, error);
       });

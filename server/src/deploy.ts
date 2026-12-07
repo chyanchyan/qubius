@@ -2313,6 +2313,15 @@ export interface ReadDeployStateOptions {
   env?: NodeJS.ProcessEnv;
   /** 当前进程的配置；传入后在 /api/deploy 里附带 current 摘要。 */
   config?: AppConfig;
+  /**
+   * 运行时以设置页为准的归档和命令行开关；首启动默认值仍在 config / env 里。
+   * 不传时退回 config，兼容旧调用和测试。
+   */
+  runtime?: {
+    archiveDir: string;
+    archiveRetentionDays: number;
+    terminal: boolean;
+  };
   /** 服务实际加载的配置文件；--config 指定时用它而不是按 configDir 推导。 */
   configFile?: string;
 }
@@ -2335,24 +2344,29 @@ export async function readDeployState(options: ReadDeployStateOptions): Promise<
   const detectedRepoUrl = options.setupRequired === true
     ? detectRepoUrl(path.resolve(options.repoRoot))
     : undefined;
+  const effectiveArchiveDir = options.runtime?.archiveDir ?? options.config?.archive?.dir ?? "";
+  const effectiveArchiveRetention = options.runtime?.archiveRetentionDays
+    ?? options.config?.archive?.retentionDays
+    ?? 30;
   const current: DeployCurrentConfig | undefined = options.config
     ? {
       dataDir: options.config.dataDir,
       allowedHosts: options.config.allowedHosts?.length
         ? [...options.config.allowedHosts]
         : [...DEFAULT_ALLOWED_HOSTS],
-      terminal: options.config.terminal !== false,
+      terminal: options.runtime?.terminal ?? options.config.terminal !== false,
       lan: {
         enabled: form.lanEnabled,
         passwordSet: form.lanAuthPasswordSet === true,
         file: lanCredentialsFile(configDir, options.env ?? process.env),
       },
-      ...(options.config.archive
+      ...(effectiveArchiveDir
         ? {
           archive: {
-            dir: options.config.archive.dir,
-            retentionDays: options.config.archive.retentionDays,
-            instance: options.config.archive.instance,
+            dir: effectiveArchiveDir,
+            retentionDays: effectiveArchiveRetention,
+            instance: options.config.archive?.instance
+              ?? (options.config.role === "secondary" ? "bak" : "main"),
           },
         }
         : {}),
