@@ -16,6 +16,11 @@ import {
   removeArchiveRoot,
   type ArchiveStore,
 } from "./archive.js";
+import {
+  ArchiveBatchBusyError,
+  ArchiveBatchRunner,
+  MAX_ARCHIVE_BATCH_IDS,
+} from "./archive-batch.js";
 import type { BatchWatchManager } from "./batch-watch.js";
 import { queryProviderBalance, supportsBalance } from "./balance.js";
 import { readBuildInfo, resolveBuildInfo } from "./build-info.js";
@@ -889,6 +894,15 @@ export function createAppServer(options: {
     if (!webDistReady) webDistReady = fs.existsSync(path.join(webDist, "index.html"));
     return webDistReady;
   };
+
+  /**
+   * 批量归档任务：状态保存在服务进程里，浏览器刷新后仍能通过
+   * GET /api/archive/batch 恢复进度。复用单会话删除的完整流程。
+   */
+  const archiveBatches = new ArchiveBatchRunner({
+    getSession: (id) => store.get(id),
+    deleteSession: (id) => deleteSession(id, options),
+  });
 
   /** 列表/详情事件都补上运行时队列和文件检查点状态；测试 stub 可能没有这些方法。 */
   function withQueue(summary: SessionEvent): SessionEvent {
@@ -2362,6 +2376,62 @@ export function createAppServer(options: {
       if (method === "DELETE") {
         schedules.remove(id);
         sendJson(res, 200, { ok: true });
+        return;
+      }
+      throw new HttpError(405, "不支持的方法");
+    }
+    if (url.pathname === "/api/archive/batch/cancel") {
+      if (method !== "POST") throw new HttpError(405, "不支持的方法");
+      const batch = archiveBatches.cancel();
+      if (!batch) throw new HttpError(404, "没有归档任务");
+      sendJson(res, 200, { batch });
+      return;
+    }
+    if (url.pathname === "/api/archive/batch") {
+      if (method === "GET") {
+        sendJson(res, 200, { batch: archiveBatches.get() });
+        return;
+      }
+      if (method === "DELETE") {
+        if (!archiveBatches.dismiss()) throw new HttpError(409, "归档任务还在进行中");
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      if (method === "POST") {
+        const body = asRecord(await readJson(req));
+        const projectId = typeof body.projectId === "string" ? body.projectId.trim() : "";
+        const project = findProject(config, projectId);
+        if (!Array.isArray(body.ids)) throw new HttpError(400, "ids 必须是数组");
+        if (body.ids.length > MAX_ARCHIVE_BATCH_IDS) {
+          throw new HttpError(400, `一次最多${MAX_ARCHIVE_BATCH_IDS}个对话`);
+        }
+        const ids: string[] = [];
+        const seen = new Set<string>();
+        for (const raw of body.ids) {
+          if (typeof raw !== "string" || !ID_RE.test(raw)) throw new HttpError(400, "对话 id 无效");
+          const id = raw.toLowerCase();
+          if (seen.has(id)) continue;
+          seen.add(id);
+          // 只能删除本项目自己的会话；数据损坏或请求伪造不能跨项目删。
+          const session = store.get(id);
+          if (session && session.projectId !== project.id) {
+            throw new HttpError(400, "对话不属于这个项目");
+          }
+          ids.push(id);
+        }
+        if (ids.length === 0) throw new HttpError(400, "没有可归档的对话");
+        if (ctx.runtime.isShuttingDown()) throw new HttpError(503, "服务正在退出");
+        try {
+          const batch = archiveBatches.start({
+            projectId: project.id,
+            archiveEnabled: ctx.archive?.enabled === true,
+            ids,
+          });
+          sendJson(res, 202, { batch });
+        } catch (error) {
+          if (error instanceof ArchiveBatchBusyError) throw new HttpError(409, error.message);
+          throw error;
+        }
         return;
       }
       throw new HttpError(405, "不支持的方法");

@@ -1896,15 +1896,22 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
       ...deletingIdsRef.current,
       ...removedIds.current.keys(),
     ]);
-    const task = bulkArchive.start({ projectId, archiveEnabled, targets, excludedIds: excluded });
-    if (!task) return null;
-    const result = await task;
-    if (mountedRef.current) {
-      // SSE 会逐条移除列表；完成后再兜底刷新一次，断线期间也不会留下旧行/旧归档数。
-      void refreshSessions();
-      void refreshArchive();
+    try {
+      const result = await bulkArchive.start({ projectId, targets, excludedIds: excluded });
+      if (!result) {
+        reportActionError("已有归档任务在进行");
+        return null;
+      }
+      if (mountedRef.current) {
+        // SSE 会逐条移除列表；完成后再兜底刷新一次，断线期间也不会留下旧行/旧归档数。
+        void refreshSessions();
+        void refreshArchive();
+      }
+      return result;
+    } catch (reason) {
+      reportActionError(reason instanceof Error ? reason.message : "启动归档任务失败");
+      return null;
     }
-    return result;
   }
 
   async function onClearAll() {
@@ -1967,8 +1974,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
       );
       return;
     }
-    const result = await startArchiveTask(targets);
-    if (!result) reportActionError("已有归档任务在进行");
+    await startArchiveTask(targets);
   }
 
   async function onArchiveSelected() {
@@ -1992,11 +1998,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
       return;
     }
     const result = await startArchiveTask(latestTargets);
-    if (!result) {
-      reportActionError("已有归档任务在进行");
-      return;
-    }
-    if (!mountedRef.current) return;
+    if (!result || !mountedRef.current) return;
     // 失败或运行中跳过的目标仍在选中集合里，保留选择模式方便直接重试。
     if (
       result.status === "done"
@@ -2170,6 +2172,11 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bulkFinished]);
 
+  /* 整页刷新或切换项目后，从服务端恢复仍在跑/刚结束的批量归档任务。 */
+  useEffect(() => {
+    void bulkArchive.sync();
+  }, [projectId]);
+
   /* SSE / 整表刷新可能比创建请求先带回真实会话：同一条对话不能同时出现两行。 */
   useEffect(() => {
     setPendingSessions((current) => dropMatchedPending(current, sessions));
@@ -2219,6 +2226,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   useEffect(() => {
     function onVisibility() {
       if (document.visibilityState === "visible") {
+        void bulkArchive.sync();
         void refreshSessions();
         void refreshUsage();
         void refreshArchive();
@@ -3014,8 +3022,8 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
       {bulkTaskForProject && (
         <BulkArchiveProgress
           task={bulkTaskForProject}
-          onCancel={() => bulkArchive.cancel()}
-          onDismiss={() => bulkArchive.dismiss()}
+          onCancel={() => void bulkArchive.cancel()}
+          onDismiss={() => void bulkArchive.dismiss()}
           onOpenArchive={() => {
             setShowArchive(true);
             void refreshArchive();

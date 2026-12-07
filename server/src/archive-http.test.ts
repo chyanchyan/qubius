@@ -792,3 +792,45 @@ test("设置页清空归档目录时保留旧数据并关闭归档", async () =>
     await harness.close();
   }
 });
+
+test("批量归档任务在服务端执行，刷新后仍可查询进度并关闭结果", async () => {
+  const harness = await startHarness();
+  try {
+    createSession(harness, ID);
+    createSession(harness, ID2);
+    // 新建会话默认是 queued；批量删除会跳过运行中的会话，这里先让它们落定。
+    harness.store.stop(ID, "已完成");
+    harness.store.stop(ID2, "已完成");
+    const started = await json(`${harness.url}/api/archive/batch`, {
+      method: "POST",
+      body: JSON.stringify({ projectId: "p1", ids: [ID, ID2] }),
+    });
+    assert.equal(started.status, 202);
+    assert.equal(started.body.batch.total, 2);
+    assert.equal(started.body.batch.projectId, "p1");
+    assert.equal(started.body.batch.archiveEnabled, true);
+
+    // 模拟页面刷新后重新查询同一个任务。
+    let batch = started.body.batch;
+    for (let index = 0; index < 200; index += 1) {
+      if (batch.status !== "running" && batch.status !== "cancelling") break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const polled = await json(`${harness.url}/api/archive/batch`);
+      assert.equal(polled.status, 200);
+      batch = polled.body.batch;
+    }
+    assert.equal(batch.status, "done");
+    assert.equal(batch.processed, 2);
+    assert.equal(batch.archived, 2);
+    assert.equal(batch.active.length, 0);
+    assert.equal(harness.store.get(ID), undefined);
+    assert.equal(harness.store.get(ID2), undefined);
+
+    const dismissed = await json(`${harness.url}/api/archive/batch`, { method: "DELETE" });
+    assert.equal(dismissed.status, 200);
+    const after = await json(`${harness.url}/api/archive/batch`);
+    assert.equal(after.body.batch, null);
+  } finally {
+    await harness.close();
+  }
+});

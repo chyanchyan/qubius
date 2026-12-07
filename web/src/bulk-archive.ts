@@ -1,49 +1,23 @@
-import { deleteSession as apiDeleteSession, getSessions as apiGetSessions, type Session } from "./api";
-import { forEachConcurrent } from "./concurrency";
-import { isActivePhase } from "./project-activity";
+import {
+  cancelArchiveBatch as apiCancelArchiveBatch,
+  dismissArchiveBatch as apiDismissArchiveBatch,
+  getArchiveBatch as apiGetArchiveBatch,
+  startArchiveBatch as apiStartArchiveBatch,
+  type ArchiveBatchState as BulkArchiveState,
+} from "./api";
 
 /**
- * 「全部归档 / 批量删除」的后台任务。
+ * 「全部归档 / 批量删除」任务的浏览器端控制器。
  *
- * 以前批量删除是页面内的循环：离开页面组件就卸载，回来后按钮恢复可用，既看不到
- * 进度也无法终止，下一次点击还可能和仍在跑的循环重复删除。这里把任务状态放到
- * 模块级单例里，组件只订阅状态；离开页面再回来仍能看到 `processed / total`、
- * 正在处理的会话和终止按钮，任务本身也不受组件挂载影响。
- *
- * 每个目标删除前都按服务端最新会话列表复查 phase：任务可能在别的页面停留很久，
- * 期间会话完全可能在其它标签页重新运行，不能拿开始时的旧快照直接删。
+ * 真正的删除在服务端执行（`POST /api/archive/batch`），状态也保存在服务端：
+ * 页面整页刷新后，新页面用 `sync()` 读取同一个任务，仍能看到进度、终止或结果。
+ * 这里只维护一份镜像状态，运行中定时轮询；组件通过 useSyncExternalStore 订阅。
  */
 
-/** 同时处理的会话数：冷备复制与 worktree 删除大多在等磁盘/子进程，串行太慢。 */
-export const BULK_ARCHIVE_CONCURRENCY = 3;
-/** 复查用的会话列表缓存时长；批量删除期间至少每 2 秒重新读一次服务端状态。 */
-const SESSION_SNAPSHOT_TTL_MS = 2_000;
+/** 运行中的轮询间隔；服务端进度按每个会话完成推进，1 秒足够及时。 */
+export const BULK_ARCHIVE_POLL_MS = 800;
 
-export type BulkArchiveStatus = "running" | "cancelling" | "done" | "cancelled";
-
-export interface BulkArchiveActive {
-  id: string;
-  title: string;
-}
-
-export interface BulkArchiveState {
-  projectId: string;
-  /** 任务开始时的归档开关；结果文案按它决定说「归档」还是「删除」。 */
-  archiveEnabled: boolean;
-  status: BulkArchiveStatus;
-  total: number;
-  /** 已经有结论的目标数（成功、失败、运行中跳过、已不存在）。 */
-  processed: number;
-  archived: number;
-  failed: readonly string[];
-  /** 删除前复查发现正在运行、主动跳过的会话标题。 */
-  skippedRunning: readonly string[];
-  missing: number;
-  /** 正在删除的会话；终止时用来显示还要等几个在途请求。 */
-  active: readonly BulkArchiveActive[];
-  startedAt: number;
-  finishedAt?: number;
-}
+export type { ArchiveBatchState as BulkArchiveState } from "./api";
 
 export interface BulkArchiveResult {
   status: "done" | "cancelled";
@@ -55,154 +29,140 @@ export interface BulkArchiveResult {
   missing: number;
 }
 
-export interface BulkArchiveInput {
+export interface BulkArchiveStartInput {
   projectId: string;
-  archiveEnabled: boolean;
-  targets: ReadonlyArray<Pick<Session, "id" | "title">>;
+  targets: ReadonlyArray<{ id: string; title: string }>;
   /** 已经在单个删除等流程里处理中的会话，直接从目标里剔除。 */
   excludedIds?: ReadonlySet<string>;
 }
 
 export interface BulkArchiveDeps {
-  listSessions(projectId: string): Promise<{ sessions: Session[] }>;
-  deleteSession(id: string): Promise<unknown>;
-  now(): number;
+  fetchState(): Promise<BulkArchiveState | null>;
+  start(body: { projectId: string; ids: string[] }): Promise<BulkArchiveState>;
+  cancel(): Promise<BulkArchiveState | null>;
+  dismiss(): Promise<void>;
+  pollIntervalMs: number;
 }
 
 export interface BulkArchiveStore {
-  /** 当前任务（含已完成但未关闭的结果），没有任务时为 null。 */
+  /** 当前任务（含已完成但未关闭的结果）；服务端没有任务时为 null。 */
   getState(): BulkArchiveState | null;
   subscribe(listener: () => void): () => void;
-  /** 启动任务；已有任务在跑时返回 null。 */
-  start(input: BulkArchiveInput): Promise<BulkArchiveResult> | null;
+  /** 启动任务并等到它结束；已有任务在跑时返回 null。 */
+  start(input: BulkArchiveStartInput): Promise<BulkArchiveResult | null>;
   /** 是否还有任务在跑（含正在终止、等待在途请求结束）。 */
   busy(): boolean;
   /** 停止领取新目标；在途请求会先完成。 */
-  cancel(): void;
-  /** 关闭已结束任务的结果条；运行中调用无效。 */
-  dismiss(): void;
+  cancel(): Promise<void>;
+  /** 关闭已结束任务的结果；运行中调用无效。 */
+  dismiss(): Promise<void>;
+  /** 读取服务端当前任务；页面挂载/重新可见时调用，刷新后据此恢复。 */
+  sync(): Promise<void>;
+}
+
+function isBusy(status: BulkArchiveState["status"]): boolean {
+  return status === "running" || status === "cancelling";
+}
+
+function toResult(state: BulkArchiveState): BulkArchiveResult {
+  return {
+    status: state.status === "cancelled" ? "cancelled" : "done",
+    total: state.total,
+    processed: state.processed,
+    archived: state.archived,
+    failed: [...state.failed],
+    skippedRunning: [...state.skippedRunning],
+    missing: state.missing,
+  };
 }
 
 export function createBulkArchiveStore(
   overrides: Partial<BulkArchiveDeps> = {},
 ): BulkArchiveStore {
   const deps: BulkArchiveDeps = {
-    listSessions: apiGetSessions,
-    deleteSession: apiDeleteSession,
-    now: Date.now,
+    fetchState: async () => (await apiGetArchiveBatch()).batch,
+    start: async (body) => (await apiStartArchiveBatch(body)).batch,
+    cancel: async () => (await apiCancelArchiveBatch()).batch,
+    dismiss: async () => {
+      await apiDismissArchiveBatch();
+    },
+    pollIntervalMs: BULK_ARCHIVE_POLL_MS,
     ...overrides,
   };
   let state: BulkArchiveState | null = null;
-  let running = false;
-  let cancelRequested = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  /** 等待任务结束的调用方；jobId 用来避免被旧任务的结果误结算。 */
+  let pending: { resolve: (result: BulkArchiveResult | null) => void; jobId?: string } | null = null;
+  /** 防止较慢的旧请求覆盖 start/cancel/dismiss 之后的新状态。 */
+  let revision = 0;
   const listeners = new Set<() => void>();
 
-  function publish(next: BulkArchiveState | null): void {
-    state = next;
+  function notify(): void {
     for (const listener of [...listeners]) {
       try {
         listener();
       } catch (error) {
-        // 一个订阅者出错不能挡住其它订阅者更新界面。
         console.error("[bulk-archive] 订阅者处理状态失败:", error);
       }
     }
   }
 
-  function patch(fields: Partial<BulkArchiveState>): void {
-    if (!state) return;
-    publish({ ...state, ...fields });
+  function stopPolling(): void {
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    timer = undefined;
   }
 
-  async function execute(
-    input: BulkArchiveInput,
-    targets: ReadonlyArray<Pick<Session, "id" | "title">>,
-  ): Promise<BulkArchiveResult> {
-    const failed: string[] = [];
-    const skippedRunning: string[] = [];
-    let archived = 0;
-    let missing = 0;
-    let processed = 0;
-    let snapshot: Session[] | null = null;
-    let snapshotAt = 0;
+  function schedulePolling(): void {
+    if (timer !== undefined) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      void poll();
+    }, deps.pollIntervalMs);
+  }
 
-    /** 服务端最新列表；读取失败时沿用上一份，从未成功读到则返回 null（不跳过任何目标）。 */
-    async function latestSessions(): Promise<Session[] | null> {
-      if (snapshot && deps.now() - snapshotAt < SESSION_SNAPSHOT_TTL_MS) return snapshot;
-      try {
-        const result = await deps.listSessions(input.projectId);
-        snapshot = result.sessions;
-        snapshotAt = deps.now();
-      } catch {
-        // 服务暂时读不到列表：继续用上一份；彻底没有时交给 DELETE 自己报错。
-      }
-      return snapshot;
+  function settlePending(result: BulkArchiveResult | null): void {
+    const current = pending;
+    pending = null;
+    current?.resolve(result);
+  }
+
+  function adopt(input: BulkArchiveState | null): void {
+    let next = input;
+    // 服务重启等情况下任务已经从服务端消失：用最后一次已知进度落定，避免界面
+    // 永远停在运行中、也避免等待中的调用方拿到 null 被误报成「已有任务」。
+    if (!next && state && isBusy(state.status)) {
+      next = { ...state, status: "cancelled", active: [], finishedAt: new Date().toISOString() };
     }
+    state = next;
+    notify();
+    if (next && isBusy(next.status)) {
+      schedulePolling();
+      return;
+    }
+    stopPolling();
+    // 旧任务（或还没有拿到新任务 id 时的旧读数）不能用来结算本次启动。
+    if (pending?.jobId && next && next.id !== pending.jobId) return;
+    settlePending(next ? toResult(next) : null);
+  }
 
+  /** 拉一次服务端状态；更晚的 start/cancel/dismiss 已经返回时丢弃这次结果。 */
+  async function refresh(): Promise<void> {
+    const mine = ++revision;
+    let next: BulkArchiveState | null;
     try {
-      await forEachConcurrent(targets, BULK_ARCHIVE_CONCURRENCY, async (target) => {
-        if (cancelRequested) return;
-        const sessions = await latestSessions();
-        if (cancelRequested) return;
-        // 任务可能已经运行很久，删除前再按最新状态复查一次 phase / 是否还在。
-        if (sessions) {
-          const current = sessions.find((item) => item.id === target.id);
-          if (!current) {
-            missing += 1;
-            processed += 1;
-            patch({ missing, processed });
-            return;
-          }
-          if (isActivePhase(current.phase)) {
-            skippedRunning.push(current.title || target.title);
-            processed += 1;
-            patch({ skippedRunning: [...skippedRunning], processed });
-            return;
-          }
-        }
-
-        const title = target.title;
-        patch({ active: [...(state?.active ?? []), { id: target.id, title }] });
-        try {
-          await deps.deleteSession(target.id);
-          archived += 1;
-        } catch {
-          failed.push(title);
-        } finally {
-          processed += 1;
-          patch({
-            archived,
-            failed: [...failed],
-            active: (state?.active ?? []).filter((item) => item.id !== target.id),
-            processed,
-          });
-        }
-      });
-    } catch (error) {
-      // 单项错误已在任务内处理；这里只兜底意外错误，任务仍要落定成一个可关闭的结果。
-      console.error("[bulk-archive] 批量处理意外失败:", error);
+      next = await deps.fetchState();
+    } catch {
+      // 网络抖动/服务重启：保留当前状态，运行中下一拍继续轮询。
+      if (state && isBusy(state.status)) schedulePolling();
+      return;
     }
+    if (mine !== revision) return;
+    adopt(next);
+  }
 
-    const status: BulkArchiveResult["status"] = cancelRequested ? "cancelled" : "done";
-    patch({
-      status,
-      archived,
-      failed: [...failed],
-      skippedRunning: [...skippedRunning],
-      missing,
-      active: [],
-      processed,
-      finishedAt: deps.now(),
-    });
-    return {
-      status,
-      total: targets.length,
-      processed,
-      archived,
-      failed,
-      skippedRunning,
-      missing,
-    };
+  async function poll(): Promise<void> {
+    await refresh();
   }
 
   return {
@@ -213,43 +173,62 @@ export function createBulkArchiveStore(
         listeners.delete(listener);
       };
     },
-    busy: () => running,
-    dismiss() {
-      if (running) return;
-      if (state) publish(null);
+    busy: () => state !== null && isBusy(state.status),
+    async sync() {
+      await refresh();
     },
-    cancel() {
-      if (!running || !state || state.status !== "running") return;
-      cancelRequested = true;
-      patch({ status: "cancelling" });
+    async cancel() {
+      if (!state || state.status !== "running") return;
+      const mine = ++revision;
+      try {
+        const next = await deps.cancel();
+        if (mine === revision && next) adopt(next);
+      } catch {
+        // 取消失败时继续轮询；服务端仍会推进或按原状态结束。
+        if (state && isBusy(state.status)) schedulePolling();
+      }
     },
-    start(input) {
-      if (running) return null;
+    async dismiss() {
+      if (state && isBusy(state.status)) return;
+      ++revision;
+      try {
+        await deps.dismiss();
+      } finally {
+        adopt(null);
+      }
+    },
+    async start(input) {
+      if (state && isBusy(state.status)) return null;
       const excluded = input.excludedIds;
-      const targets = excluded
-        ? input.targets.filter((target) => !excluded.has(target.id))
-        : [...input.targets];
-      running = true;
-      cancelRequested = false;
-      publish({
-        projectId: input.projectId,
-        archiveEnabled: input.archiveEnabled,
-        status: "running",
-        total: targets.length,
-        processed: 0,
-        archived: 0,
-        failed: [],
-        skippedRunning: [],
-        missing: 0,
-        active: [],
-        startedAt: deps.now(),
+      const ids = input.targets
+        .filter((target) => !excluded?.has(target.id))
+        .map((target) => target.id);
+      if (ids.length === 0) return null;
+
+      const result = new Promise<BulkArchiveResult | null>((resolve) => {
+        pending = { resolve };
       });
-      return execute(input, targets).finally(() => {
-        running = false;
-      });
+      const mine = ++revision;
+      try {
+        const initial = await deps.start({ projectId: input.projectId, ids });
+        // 先认领任务 id，再决定是否采用这次响应；这样旧任务的已完成状态不会
+        // 被拿来结算本次启动。
+        if (pending) pending.jobId = initial.id;
+        if (mine === revision) adopt(initial);
+        else schedulePolling();
+      } catch (error) {
+        pending = null;
+        // 已有任务在跑（另一个标签页/设备）：拉一次状态接管进度，再返回 null。
+        if ((error as { status?: unknown })?.status === 409) {
+          void refresh();
+          return null;
+        }
+        throw error;
+      }
+      return result;
     },
   };
 }
 
-/** 页面共享的单例：任务状态必须活过组件卸载，回到页面时才能接着显示。 */
+/** 页面共享的单例：任务状态必须活过组件卸载和整页刷新。 */
 export const bulkArchive = createBulkArchiveStore();

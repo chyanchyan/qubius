@@ -1684,6 +1684,52 @@ export function startArchiveSweep(signal?: AbortSignal): Promise<{ ok: boolean }
   return request("/api/archive/sweep", { method: "POST", body: "{}" }, signal);
 }
 
+/** 服务端批量归档任务的进度；页面刷新后仍可通过 GET 恢复。 */
+export type ArchiveBatchStatus = "running" | "cancelling" | "done" | "cancelled";
+
+export interface ArchiveBatchActive {
+  id: string;
+  title: string;
+}
+
+export interface ArchiveBatchState {
+  id: string;
+  projectId: string;
+  archiveEnabled: boolean;
+  status: ArchiveBatchStatus;
+  total: number;
+  processed: number;
+  archived: number;
+  failed: string[];
+  skippedRunning: string[];
+  missing: number;
+  active: ArchiveBatchActive[];
+  startedAt: string;
+  finishedAt?: string;
+}
+
+export function getArchiveBatch(signal?: AbortSignal): Promise<{ batch: ArchiveBatchState | null }> {
+  return request("/api/archive/batch", undefined, signal);
+}
+
+export function startArchiveBatch(
+  body: { projectId: string; ids: string[] },
+  signal?: AbortSignal,
+): Promise<{ batch: ArchiveBatchState }> {
+  return request("/api/archive/batch", {
+    method: "POST",
+    body: JSON.stringify(body),
+  }, signal);
+}
+
+export function cancelArchiveBatch(signal?: AbortSignal): Promise<{ batch: ArchiveBatchState }> {
+  return request("/api/archive/batch/cancel", { method: "POST", body: "{}" }, signal);
+}
+
+export function dismissArchiveBatch(signal?: AbortSignal): Promise<{ ok: boolean }> {
+  return request("/api/archive/batch", { method: "DELETE" }, signal);
+}
+
 export function getInstance(signal?: AbortSignal): Promise<InstanceInfo> {
   return request("/api/instance", undefined, signal);
 }
