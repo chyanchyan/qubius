@@ -10,6 +10,7 @@ import {
   prunePoolAssignments,
   type PoolAssignment,
 } from "./local-pool.js";
+import { sanitizeToolReferences } from "./local-request.js";
 
 /** 池里一个真实的 local 接口。 */
 export interface LocalPoolMember {
@@ -56,11 +57,12 @@ class BridgeHttpError extends Error {
 }
 
 /**
- * 本地模型池的回环代理。
+ * 本地模型池 / 直连 local 接口的回环代理。
  *
  * 每个请求按「模型 + system + 第一条 user 消息」计算粘性键：
  * 同一对话（主会话或某个子 agent）的所有轮次都落到同一个 local 实例，
  * 因此 prompt cache 不会因为调度而丢失；新的对话优先去空闲实例。
+ * 直连 local 接口也走这里，统一做 tool_reference 清理和内部 token 鉴权。
  *
  * 代理只监听回环地址，并额外要求一个每次启动随机生成的内部 token；
  * SDK 的 x-api-key 就是它，代理转发时会换成成员自己的 key。
@@ -155,6 +157,10 @@ export class LocalPoolBridge {
       if (!body || typeof body !== "object" || Array.isArray(body)) {
         throw new BridgeHttpError(400, "invalid_request_error", "请求体必须是对象");
       }
+      // Qwen4 的 llama.cpp 模板不认识 Anthropic 的 tool_reference，
+      // 转发前换成文本，避免上游 500 后被 SDK 无限重试。
+      sanitizeToolReferences(body);
+      const bodyText = JSON.stringify(body);
       const model = typeof body.model === "string" ? body.model.trim() : "";
       if (!model) throw new BridgeHttpError(400, "invalid_request_error", "缺少模型名");
       const pool = this.deps.pool(providerId, model);
@@ -162,7 +168,7 @@ export class LocalPoolBridge {
         throw new BridgeHttpError(
           404,
           "not_found_error",
-          `本地模型池不可用：请确认它是 local-pool 类型、模型 ${model} 在池里，且至少有一套 local 接口支持它`,
+          `本地模型接口不可用：请确认模型 ${model} 在配置里，且至少有一套 local 接口支持它`,
         );
       }
 
@@ -186,7 +192,7 @@ export class LocalPoolBridge {
         }
       }
 
-      await this.forward(req, res, member, rest, url.search, raw, key);
+      await this.forward(req, res, member, rest, url.search, bodyText, key);
     } catch (error) {
       if (res.destroyed || res.writableEnded) return;
       if (res.headersSent) {
@@ -225,7 +231,7 @@ export class LocalPoolBridge {
     member: LocalPoolMember,
     rest: string,
     search: string,
-    raw: Buffer,
+    bodyText: string,
     key: string,
   ): Promise<void> {
     const upstreamUrl = `${member.baseUrl.replace(/\/$/, "")}${rest}${search}`;
@@ -269,7 +275,7 @@ export class LocalPoolBridge {
         upstream = await doFetch(upstreamUrl, {
           method: "POST",
           headers,
-          body: raw.toString("utf8"),
+          body: bodyText,
           redirect: "manual",
           signal: controller.signal,
         });

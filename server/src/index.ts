@@ -42,7 +42,7 @@ import { CursorLoginManager } from "./cursor-login.js";
 import { GeminiBridge } from "./gemini-bridge.js";
 import { findProvider, loadSettings, providerKind } from "./settings.js";
 import type { ProviderKind } from "./types.js";
-import { isLocalPoolProviderKind, isLocalProviderKind } from "./types.js";
+import { isLocalProviderKind } from "./types.js";
 import { LocalPoolBridge } from "./local-pool-bridge.js";
 import { enabledSkillFilter, SkillSettings } from "./skills.js";
 import { McpSettings } from "./mcp-servers.js";
@@ -302,8 +302,23 @@ void geminiBridge.start().catch((error) => {
 const localPoolBridge = new LocalPoolBridge({
   pool: (providerId, model) => {
     const provider = findProvider(settings.current, providerId);
-    if (!provider || providerKind(provider) !== "local-pool") return undefined;
+    if (!provider) return undefined;
+    const kind = providerKind(provider);
     if (!provider.models.includes(model)) return undefined;
+    // 直连 local 接口也走代理：统一做 tool_reference 清理和内部 token 鉴权。
+    if (kind === "local") {
+      return {
+        id: provider.id,
+        name: provider.name,
+        members: [{
+          id: provider.id,
+          name: provider.name,
+          baseUrl: provider.baseUrl,
+          apiKey: provider.apiKey.trim(),
+        }],
+      };
+    }
+    if (kind !== "local-pool") return undefined;
     const members = settings.current.providers
       .filter((item) => providerKind(item) === "local" && item.models.includes(model))
       .map((item) => ({
@@ -324,14 +339,14 @@ const credential = (providerId: string) => {
   const provider = findProvider(settings.current, providerId);
   if (!provider) throw new Error("这个对话的接口配置已删除，请新开一个对话");
   const kind = providerKind(provider);
-  // local-pool 用代理的内部 token；其它本地接口可以不带鉴权，SDK 仍需要非空 key。
-  const apiKey = isLocalPoolProviderKind(kind)
+  // 本地接口（含池）统一走代理内部 token；代理转发时再换成成员自己的 key。
+  const apiKey = isLocalProviderKind(kind)
     ? localPoolBridge.authToken()
-    : provider.apiKey.trim() || (isLocalProviderKind(kind) ? "local" : "");
+    : provider.apiKey.trim();
   if (!apiKey) throw new Error("这个接口配置还没有 API key");
   const baseUrl = kind === "gemini"
     ? geminiBridge.baseUrl(provider.id)
-    : isLocalPoolProviderKind(kind)
+    : isLocalProviderKind(kind)
       ? localPoolBridge.baseUrl(provider.id)
       : provider.baseUrl;
   return { apiKey, baseUrl };

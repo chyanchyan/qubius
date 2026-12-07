@@ -323,6 +323,51 @@ test("上游 502 后清除粘性并换到健康实例", async () => {
   }
 });
 
+test("本地模型池转发前把 tool_reference 换成文本", async () => {
+  const a = await startUpstream("a");
+  const bridge = new LocalPoolBridge({
+    pool: () => ({
+      id: "pool",
+      name: "Pool",
+      members: [{ id: "a", name: "A", baseUrl: a.url, apiKey: "" }],
+    }),
+  });
+  await bridge.start();
+  try {
+    const body = {
+      model: "m",
+      system: "sys",
+      max_tokens: 16,
+      messages: [
+        { role: "user", content: "任务" },
+        { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "Monitor", input: {} }] },
+        {
+          role: "user",
+          content: [{
+            type: "tool_result",
+            tool_use_id: "t1",
+            content: [{ type: "tool_reference", tool_name: "Monitor" }],
+          }],
+        },
+      ],
+    };
+    const result = await post(
+      bridge.baseUrl("pool"),
+      "/v1/messages",
+      body,
+      bridge.authToken(),
+    );
+    assert.equal(result.status, 200);
+    assert.equal(JSON.stringify(a.requests[0]?.body).includes("tool_reference"), false);
+    const messages = a.requests[0]?.body.messages as Array<Record<string, unknown>>;
+    const toolResult = (messages[2]?.content as Array<Record<string, unknown>>)[0];
+    assert.deepEqual(toolResult?.content, [{ type: "text", text: "[tool reference: Monitor]" }]);
+  } finally {
+    await bridge.close();
+    await a.close();
+  }
+});
+
 test("本地模型池按 activeCounts 避开已有会话的实例", async () => {
   const a = await startUpstream("a");
   const b = await startUpstream("b");
