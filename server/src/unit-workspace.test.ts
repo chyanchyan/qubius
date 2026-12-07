@@ -531,6 +531,22 @@ test("removeUnitWorkspace 清理 worktree 和分支，重复调用不抛", async
   }
 });
 
+test("removeUnitWorkspace 在 Windows 直接删除目录并清理注册项", async () => {
+  const repo = setupRepo();
+  try {
+    const ws = await makeWorkspace(repo);
+    const cwd = ws.cwd;
+    const branch = ws.branch;
+
+    await removeUnitWorkspace(ws, { platform: "win32" });
+    assert.equal(fs.existsSync(cwd), false);
+    assert.equal(git(repo.project, "branch", "--list", branch), "");
+    assert.doesNotMatch(git(repo.project, "worktree", "list", "--porcelain"), new RegExp(escapeRegExp(cwd)));
+  } finally {
+    cleanup(repo);
+  }
+});
+
 test("removeUnitWorkspace 拒绝删除项目目录本身", async () => {
   const repo = setupRepo();
   try {

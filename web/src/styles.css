@@ -2761,6 +2761,41 @@ h1 { font-size: var(--fs-15); font-weight: 600; margin: calc(4px * var(--control
   font-size: var(--fs-12);
 }
 
+/* 批量归档任务条：离开页面再回来仍显示当前进度；结束后变成结果条。 */
+.bulk-archive {
+  background: color-mix(in srgb, var(--blue) 6%, transparent);
+}
+
+.bulk-archive.is-done {
+  background: color-mix(in srgb, var(--green) 5%, transparent);
+}
+
+.bulk-archive-title {
+  font-weight: 600;
+}
+
+.bulk-progress {
+  width: calc(120px * var(--control-scale));
+  min-width: 60px;
+  height: calc(6px * var(--control-scale));
+  border-radius: 999px;
+  background: var(--line);
+  overflow: hidden;
+  flex: 0 1 auto;
+}
+
+.bulk-progress > span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--blue);
+  transition: width 160ms ease;
+}
+
+.bulk-archive .bulk-failed {
+  color: var(--red);
+}
+
 /* 归档实例和保留期只在展开的归档面板里说明，顶栏保持简洁；右上角是关键词搜索。 */
 .archive-panel-head {
   position: sticky;

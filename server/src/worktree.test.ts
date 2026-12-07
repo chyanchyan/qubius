@@ -1070,6 +1070,44 @@ test("worktree 注册项丢失但目录还在时仍能删除并清理分支", as
   }
 });
 
+test("Windows 直接删除会话 worktree 目录，随后 prune 清掉注册项", async () => {
+  const { base, work } = setupRepo();
+  const dataDir = path.join(base, "data");
+  try {
+    const id = randomUUID();
+    const created = await createWorktree({
+      projectPath: work,
+      projectId: "p1",
+      sessionId: id,
+      dataDir,
+    });
+    fs.writeFileSync(path.join(created.cwd, "leftover.txt"), "still here\n");
+
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map((item) => String(item)).join(" "));
+    };
+    try {
+      await removeWorktree(work, created.cwd, created.branch, {
+        sessionId: id,
+        platform: "win32",
+      });
+    } finally {
+      console.warn = originalWarn;
+    }
+
+    assert.equal(fs.existsSync(created.cwd), false);
+    assert.equal(git(work, "branch", "--list", created.branch), "");
+    // 注册项必须已经清掉，否则同路径以后无法再建 worktree。
+    assert.equal(git(work, "worktree", "list", "--porcelain").includes(created.cwd), false);
+    // 直接删目录是 Windows 的正常路径，不应再打「git worktree remove 失败」。
+    assert.deepEqual(warnings.filter((line) => line.includes("worktree remove 失败")), []);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
 test("非会话 worktree 路径删除失败时不会递归误删目录", async () => {
   const { base, work } = setupRepo();
   try {
@@ -1077,6 +1115,8 @@ test("非会话 worktree 路径删除失败时不会递归误删目录", async (
     fs.mkdirSync(victim);
     fs.writeFileSync(path.join(victim, "keep.txt"), "keep");
     await assert.rejects(removeWorktree(work, victim));
+    // Windows 上直接删目录的分支同样要拒绝非会话布局。
+    await assert.rejects(removeWorktree(work, victim, undefined, { platform: "win32" }));
     assert.ok(fs.existsSync(path.join(victim, "keep.txt")));
   } finally {
     fs.rmSync(base, { recursive: true, force: true });

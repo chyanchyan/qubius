@@ -905,8 +905,15 @@ function isUnitBranch(ws: UnitWorkspace): boolean {
  * 同项目下其它会话的 worktree）。`git worktree remove --force` 失败时，仅当
  * 路径确实位于单元工作区布局下才直接递归删目录；随后尽量 prune 并删除分支。
  * ws.cwd 与 projectPath 相同，或位于 projectPath 内部时拒绝删除。
+ *
+ * Windows 上 git worktree remove 先删注册项再递归删目录，遇到占用或共享目录
+ * 的 junction 常以 `Directory not empty` 失败，随后还要整棵重删一遍。布局和
+ * 分支归属已经在上面校验过，Windows 直接删目录再 prune 注册项即可，只遍历一次。
  */
-export async function removeUnitWorkspace(ws: UnitWorkspace): Promise<void> {
+export async function removeUnitWorkspace(
+  ws: UnitWorkspace,
+  options: { /** 测试注入；默认 process.platform。 */ platform?: NodeJS.Platform } = {},
+): Promise<void> {
   if (!ws || typeof ws.cwd !== "string" || ws.cwd.length === 0) {
     console.warn("[unit-workspace] 拒绝删除：工作区路径无效");
     return;
@@ -935,33 +942,44 @@ export async function removeUnitWorkspace(ws: UnitWorkspace): Promise<void> {
   }
 
   if (fs.existsSync(target)) {
-    try {
-      await runGitWrite(
-        project,
-        ["worktree", "remove", "--force", target],
-        "git worktree remove 失败",
-        WORKTREE_TIMEOUT_MS,
-        WORKTREE_MAX_BUFFER,
-      );
-    } catch (error) {
-      // runGitWrite 已经格式化过，避免再次加前缀。
-      const failure = error instanceof Error ? error : new Error(errorMessage(error));
-      if (isUnitWorktreeLayout(ws, target)) {
-        // Windows 上 worktree remove 可能已经删掉注册项，只剩目录；直接删。
-        try {
-          await removeDirWithRetry(target);
+    if ((options.platform ?? process.platform) === "win32") {
+      // 布局与分支归属已在上方校验；直接删目录，注册项稍后由 prune 清掉。
+      try {
+        await removeDirWithRetry(target);
+      } catch (removeError) {
+        console.warn(
+          `[unit-workspace] 无法删除单元工作区目录 ${target}：${errorMessage(removeError)}`,
+        );
+      }
+    } else {
+      try {
+        await runGitWrite(
+          project,
+          ["worktree", "remove", "--force", target],
+          "git worktree remove 失败",
+          WORKTREE_TIMEOUT_MS,
+          WORKTREE_MAX_BUFFER,
+        );
+      } catch (error) {
+        // runGitWrite 已经格式化过，避免再次加前缀。
+        const failure = error instanceof Error ? error : new Error(errorMessage(error));
+        if (isUnitWorktreeLayout(ws, target)) {
+          // Windows 上 worktree remove 可能已经删掉注册项，只剩目录；直接删。
+          try {
+            await removeDirWithRetry(target);
+            console.warn(
+              `[unit-workspace] git worktree remove 失败，已直接删除目录 ${target}：${failure.message}`,
+            );
+          } catch (removeError) {
+            console.warn(
+              `[unit-workspace] 无法删除单元工作区目录 ${target}：${errorMessage(removeError)}（git: ${failure.message}）`,
+            );
+          }
+        } else {
           console.warn(
-            `[unit-workspace] git worktree remove 失败，已直接删除目录 ${target}：${failure.message}`,
-          );
-        } catch (removeError) {
-          console.warn(
-            `[unit-workspace] 无法删除单元工作区目录 ${target}：${errorMessage(removeError)}（git: ${failure.message}）`,
+            `[unit-workspace] 拒绝直接删除非单元工作区目录 ${target}：${failure.message}`,
           );
         }
-      } else {
-        console.warn(
-          `[unit-workspace] 拒绝直接删除非单元工作区目录 ${target}：${failure.message}`,
-        );
       }
     }
   }

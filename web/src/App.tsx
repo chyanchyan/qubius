@@ -9,6 +9,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type FormEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
@@ -125,6 +126,7 @@ import {
   readStoredFontPercent,
   stepFontPercent,
 } from "./text-scale";
+import { bulkArchive, type BulkArchiveResult, type BulkArchiveState } from "./bulk-archive";
 import { isStaleChunkError } from "./chunk-error";
 import { setAttentionCount, setBaseTitle } from "./title";
 import { useDraftPersistence } from "./useDraftPersistence";
@@ -158,7 +160,6 @@ import {
   prependHistoryPage,
   PERMISSIONS,
   PHASE_LABEL,
-  recheckArchiveTargets,
   restoreArchivedSession,
   saveMaxConcurrent,
   saveProjectPermission,
@@ -1423,6 +1424,74 @@ function atExactBottom(node: HTMLDivElement): boolean {
   return node.scrollHeight - node.scrollTop - node.clientHeight <= 2;
 }
 
+/* 批量归档任务条：只要任务还活着就显示，跨页面切换后回来仍能看到进度/结果。
+   运行中给「终止」，结束后给「查看归档」和「关闭」。 */
+const BulkArchiveProgress = memo(function BulkArchiveProgress({
+  task,
+  onCancel,
+  onDismiss,
+  onOpenArchive,
+}: {
+  task: BulkArchiveState;
+  onCancel: () => void;
+  onDismiss: () => void;
+  onOpenArchive: () => void;
+}) {
+  const wording = archiveWording(task.archiveEnabled);
+  const busy = task.status === "running" || task.status === "cancelling";
+  const percent = task.total > 0 ? Math.min(100, Math.round((task.processed / task.total) * 100)) : 0;
+  const counts: string[] = [];
+  if (task.archived > 0) counts.push(`成功 ${task.archived}`);
+  if (task.failed.length > 0) counts.push(`失败 ${task.failed.length}`);
+  if (task.skippedRunning.length > 0) counts.push(`运行中跳过 ${task.skippedRunning.length}`);
+  if (task.missing > 0) counts.push(`已不存在 ${task.missing}`);
+  return (
+    <div className={`archive-bar bulk-archive${busy ? "" : " is-done"}`} role="status" aria-live="polite">
+      <span className="bulk-archive-title">
+        {busy
+          ? `${task.status === "cancelling" ? "正在终止" : wording.busy} ${task.processed}/${task.total}`
+          : task.status === "cancelled"
+            ? `已终止：完成 ${task.processed}/${task.total}，${wording.done} ${task.archived} 个`
+            : `${wording.done} ${task.archived}/${task.total} 个对话`}
+      </span>
+      {busy && (
+        <span className="bulk-progress" aria-hidden="true">
+          <span style={{ width: `${percent}%` }} />
+        </span>
+      )}
+      {counts.length > 0 && <span className="archive-path">{counts.join(" · ")}</span>}
+      {busy && task.active.length > 0 && (
+        <span className="archive-path bulk-active">
+          {task.status === "cancelling" ? "等待在途" : "正在处理"}：
+          {task.active.map((item) => item.title || item.id).join("、")}
+        </span>
+      )}
+      {!busy && task.failed.length > 0 && (
+        <span className="archive-path bulk-failed">失败：{task.failed.join("、")}</span>
+      )}
+      {!busy && task.skippedRunning.length > 0 && (
+        <span className="archive-path">运行中跳过：{task.skippedRunning.join("、")}</span>
+      )}
+      {busy ? (
+        <button
+          className="text-btn danger"
+          disabled={task.status === "cancelling"}
+          onClick={onCancel}
+        >
+          {task.status === "cancelling" ? "正在终止…" : "终止"}
+        </button>
+      ) : (
+        <>
+          {task.archiveEnabled && task.archived > 0 && (
+            <button className="text-btn" onClick={onOpenArchive}>查看归档</button>
+          )}
+          <button className="text-btn" onClick={onDismiss}>关闭</button>
+        </>
+      )}
+    </div>
+  );
+});
+
 function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: string) => void; brand: string }) {
   const dialogs = useDialogs();
   const [project, setProject] = useState<Project | null>(null);
@@ -1493,8 +1562,23 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   /* 列表内联回答：按会话记录在途状态，会话之间互不影响；同一会话防连点。 */
   const [answeringIds, setAnsweringIds] = useState<ReadonlySet<string>>(() => new Set());
   const answeringIdsRef = useRef(new Set<string>());
-  const [clearing, setClearing] = useState(false);
-  const clearingRef = useRef(false);
+  /* 批量归档任务放在模块级单例里：离开页面组件会卸载，任务和进度仍要保留；
+     回来时通过订阅拿到当前 processed / total、在途会话和结果。 */
+  const bulkTask = useSyncExternalStore(
+    bulkArchive.subscribe,
+    bulkArchive.getState,
+    bulkArchive.getState,
+  );
+  const bulkTaskForProject = bulkTask && bulkTask.projectId === projectId ? bulkTask : null;
+  const clearing = bulkTask?.status === "running" || bulkTask?.status === "cancelling";
+  /* 卸载后任务仍可能在跑；启动它的组件不再更新本地提示，改由结果条展示。 */
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   /* 分支合入 / 改动状态：列表里用分支标签底色展示（绿=已合入，黄=未合入，
      橙=有未提交改动，浅绿=做过答复且无改动，灰=本轮还没产出提交），「全部归档」跳过
      运行中的会话，默认只归档已合入的。 */
@@ -1513,6 +1597,10 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   /* 所有「归档/删除」文案按服务端是否开启冷归档切换：未开启时实际是永久删除。 */
   const archiveEnabled = archiveStatus?.enabled === true;
   const wording = useMemo(() => archiveWording(archiveEnabled), [archiveEnabled]);
+  /* 本项目的批量任务进行中时，按钮直接带进度；别的项目在跑时只显示「归档中」。 */
+  const bulkBusyLabel = bulkTaskForProject && clearing
+    ? `${wording.busy} ${bulkTaskForProject.processed}/${bulkTaskForProject.total}`
+    : wording.busy;
   const [showArchive, setShowArchive] = useState(false);
   const [archiveQuery, setArchiveQuery] = useState("");
   const visibleArchived = useMemo(
@@ -1798,52 +1886,29 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     }
   }
 
-  /* 依次归档一组会话：单项失败不阻断其余项，成功的立刻从列表和选中集合里移除。
-     每次删除前都按最新列表复查 phase：确认弹窗之后、逐个删除的几十秒里，
-     会话可能已经在别的标签页或手机上重新运行，直接删会停掉这一轮并丢掉
-     worktree/分支里未提交的改动。 */
-  async function archiveSessions(
-    targets: Session[],
-  ): Promise<{ failed: string[]; archived: number; running: string[]; missing: number }> {
-    const failed: string[] = [];
-    const running: string[] = [];
-    let missing = 0;
-    let archived = 0;
-    for (const target of targets) {
-      // 单独删除或已经在别的流程里删除的，不重复处理。
-      if (deletingIdsRef.current.has(target.id) || removedIds.current.has(target.id)) continue;
-      const check = recheckArchiveTargets([target], sessionsRef.current);
-      if (check.running.length > 0) {
-        running.push(check.running[0].title || target.title);
-        continue;
-      }
-      // 最新列表里已经不存在：别的端先归档了，不重复删除。
-      const current = check.ready[0];
-      if (!current) {
-        missing += 1;
-        continue;
-      }
-      try {
-        await deleteSession(current.id);
-        removedIds.current.set(current.id, Date.now());
-        setSessions((list) => list.filter((item) => item.id !== current.id));
-        setSelectedIds((selected) => {
-          if (!selected.has(current.id)) return selected;
-          const next = new Set(selected);
-          next.delete(current.id);
-          return next;
-        });
-        setSwipeOpenId((open) => (open === current.id ? "" : open));
-        archived += 1;
-      } catch {
-        failed.push(current.title || target.title);
-      }
+  /* 启动批量归档任务并等它结束；进度、终止和结果由模块级任务条展示。
+     任务本身不依赖组件挂载，离开页面后仍会继续并保留状态。 */
+  async function startArchiveTask(targets: Session[]): Promise<BulkArchiveResult | null> {
+    setError("");
+    setArchiveNotice("");
+    // 单个删除流程里正在处理的会话不重复提交。
+    const excluded = new Set<string>([
+      ...deletingIdsRef.current,
+      ...removedIds.current.keys(),
+    ]);
+    const task = bulkArchive.start({ projectId, archiveEnabled, targets, excludedIds: excluded });
+    if (!task) return null;
+    const result = await task;
+    if (mountedRef.current) {
+      // SSE 会逐条移除列表；完成后再兜底刷新一次，断线期间也不会留下旧行/旧归档数。
+      void refreshSessions();
+      void refreshArchive();
     }
-    return { failed, archived, running, missing };
+    return result;
   }
 
   async function onClearAll() {
-    if (clearingRef.current) return;
+    if (bulkArchive.busy()) return;
     if (sessions.length === 0) return;
     // project 和会话列表可能先后到达；非 git 项目没有可比较的会话分支。
     const isGitProject = project?.git ?? sessions.some((session) => session.git);
@@ -1902,43 +1967,12 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
       );
       return;
     }
-    clearingRef.current = true;
-    setClearing(true);
-    setError("");
-    setArchiveNotice("");
-    let result: { failed: string[]; archived: number; running: string[]; missing: number } = {
-      failed: [],
-      archived: 0,
-      running: [],
-      missing: 0,
-    };
-    try {
-      result = await archiveSessions(targets);
-    } finally {
-      clearingRef.current = false;
-      setClearing(false);
-    }
-    void refreshArchive();
-    const skipped = result.running.length > 0 ? `，${result.running.length} 个正在运行已跳过` : "";
-    // skipped 只在一处提示：归档成功时跟随成功提示，什么都没归档时才进错误。
-    if (result.archived > 0) setArchiveNotice(`${wording.done} ${result.archived} 个对话${skipped}`);
-    if (result.failed.length > 0) {
-      const tail = result.archived === 0 ? skipped : "";
-      reportActionError(`${result.failed.length} 个对话没有${wording.verb}：${result.failed.join("、")}${tail}`);
-      return;
-    }
-    if (result.archived === 0 && skipped) {
-      reportActionError(`没有${wording.verb}：${result.running.length} 个对话正在运行，已跳过`);
-    } else if (result.archived === 0 && result.missing > 0) {
-      reportActionError(`没有${wording.verb}：对话已不在列表里`);
-    } else if (result.archived === 0) {
-      // 目标都在别的流程里处理中（deletingIds/removedIds 跳过）：至少给个反馈。
-      reportActionError(`没有可${wording.verb}的对话`);
-    }
+    const result = await startArchiveTask(targets);
+    if (!result) reportActionError("已有归档任务在进行");
   }
 
   async function onArchiveSelected() {
-    if (clearingRef.current) return;
+    if (bulkArchive.busy()) return;
     const targets = pickSelected(selectedIds, sessions);
     if (targets.length === 0) return;
     const confirmed = await dialogs.confirm({
@@ -1957,44 +1991,20 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
       setSelectMode(false);
       return;
     }
-    clearingRef.current = true;
-    setClearing(true);
-    setError("");
-    setArchiveNotice("");
-    let result: { failed: string[]; archived: number; running: string[]; missing: number } = {
-      failed: [],
-      archived: 0,
-      running: [],
-      missing: 0,
-    };
-    try {
-      result = await archiveSessions(latestTargets);
-    } finally {
-      clearingRef.current = false;
-      setClearing(false);
-    }
-    void refreshArchive();
-    const skipped = result.running.length > 0 ? `，${result.running.length} 个正在运行已跳过` : "";
-    // skipped 只在一处提示：归档成功时跟随成功提示，什么都没归档时才进错误。
-    if (result.archived > 0) setArchiveNotice(`${wording.done} ${result.archived} 个对话${skipped}`);
-    if (result.failed.length > 0) {
-      // 失败项仍在选中集合里，方便直接重试；保持选择模式。
-      const tail = result.archived === 0 ? skipped : "";
-      reportActionError(`${result.failed.length} 个对话没有${wording.verb}：${result.failed.join("、")}${tail}`);
+    const result = await startArchiveTask(latestTargets);
+    if (!result) {
+      reportActionError("已有归档任务在进行");
       return;
     }
-    if (result.running.length > 0) {
-      // 运行中的目标仍在列表和选中集合里：保留选择模式，等它结束后可以直接重试。
-      if (result.archived === 0) {
-        reportActionError(`没有${wording.verb}：${result.running.length} 个对话正在运行，已跳过`);
-      }
-      return;
+    if (!mountedRef.current) return;
+    // 失败或运行中跳过的目标仍在选中集合里，保留选择模式方便直接重试。
+    if (
+      result.status === "done"
+      && result.failed.length === 0
+      && result.skippedRunning.length === 0
+    ) {
+      setSelectMode(false);
     }
-    if (result.archived === 0) {
-      // 目标都已不存在（别的端先归档）或没有可归档项：反馈一次并退出选择模式。
-      reportActionError(result.missing > 0 ? `没有${wording.verb}：选中的对话已不在列表里` : `没有可${wording.verb}的对话`);
-    }
-    setSelectMode(false);
   }
 
   const onToggleSelect = useCallback((id: string) => {
@@ -2055,7 +2065,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   }, [reportActionError]);
 
   const onDeleteSession = useCallback(async (target: Session) => {
-    if (clearingRef.current || deletingIdsRef.current.has(target.id)) return;
+    if (bulkArchive.busy() || deletingIdsRef.current.has(target.id)) return;
     const confirmed = await dialogs.confirm({
       title: wording.title,
       message: `${wording.verb}「${target.title || "未命名对话"}」？\n\n${deleteDetail(target, wording.enabled)}。${archiveRestoreNote(wording.enabled)}`,
@@ -2149,6 +2159,16 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   useEffect(() => {
     setSelectedIds((current) => pruneSelected(current, sessions));
   }, [sessions]);
+
+  /* 任务结束时兜底刷新列表和归档数：SSE 断线或任务在别的页面跑完时也能对齐。
+     只在落定后触发一次，refresh 函数每次渲染都会重建，不放进依赖。 */
+  const bulkFinished = bulkTaskForProject?.finishedAt;
+  useEffect(() => {
+    if (bulkFinished === undefined) return;
+    void refreshSessions();
+    void refreshArchive();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bulkFinished]);
 
   /* SSE / 整表刷新可能比创建请求先带回真实会话：同一条对话不能同时出现两行。 */
   useEffect(() => {
@@ -2675,7 +2695,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     },
     {
       id: "clear-all",
-      label: clearing ? wording.busy : wording.all,
+      label: clearing ? bulkBusyLabel : wording.all,
       danger: true,
       disabled: clearing || sessions.length === 0,
       onSelect: () => void onClearAll(),
@@ -2803,7 +2823,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
           disabled={clearing || sessions.length === 0}
           onClick={() => void onClearAll()}
         >
-          {clearing ? wording.busy : wording.all}
+          {clearing ? bulkBusyLabel : wording.all}
         </button>
         {archiveStatus?.enabled && (
           <div className="archive-bar chat-archive-wide">
@@ -2991,6 +3011,17 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
           onCreated={onApplyDiffCreated}
         />
       )}
+      {bulkTaskForProject && (
+        <BulkArchiveProgress
+          task={bulkTaskForProject}
+          onCancel={() => bulkArchive.cancel()}
+          onDismiss={() => bulkArchive.dismiss()}
+          onOpenArchive={() => {
+            setShowArchive(true);
+            void refreshArchive();
+          }}
+        />
+      )}
       {selectMode && (
         <div className="archive-bar select-bar">
           <span className="archive-path">已选 {selectedIds.size} 个</span>
@@ -3025,7 +3056,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
             disabled={clearing || selectedIds.size === 0}
             onClick={() => void onArchiveSelected()}
           >
-            {clearing ? wording.busy : `${wording.verb} (${selectedIds.size})`}
+            {clearing ? bulkBusyLabel : `${wording.verb} (${selectedIds.size})`}
           </button>
         </div>
       )}

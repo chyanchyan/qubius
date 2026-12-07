@@ -352,50 +352,89 @@ function isSessionWorktreeDir(cwd: string, sessionId?: string): boolean {
  * 会话就永远卡在“删不掉”状态。所以 git 删除失败时，只要路径确认是会话
  * worktree，就降级为直接递归删目录；下一次重试可以继续收尾。
  *
+ * Windows 上更是经常以 `Directory not empty` 失败（被占用的文件、共享目录
+ * 的 junction），失败后还要把整棵目录重删一遍；批量归档时一半时间花在重复
+ * 遍历上。因此 Windows 对已确认布局的会话 worktree 直接删目录，再 prune
+ * 清注册项，只遍历一次，也不再打印误导性的失败警告。
+ *
  * 删除失败会抛错，调用方应保留会话以便重试。
  */
 export async function removeWorktree(
   projectPath: string,
   cwd: string,
   branch?: string,
-  options: { sessionId?: string } = {},
+  options: { sessionId?: string; /** 测试注入；默认 process.platform。 */ platform?: NodeJS.Platform } = {},
 ): Promise<void> {
   const target = path.resolve(cwd);
   // 防御：配置或数据损坏时 cwd 可能指向项目根，绝不能递归删除。
   if (target === path.resolve(projectPath)) {
     throw new Error(`拒绝删除项目目录本身：${target}`);
   }
+  const platform = options.platform ?? process.platform;
+  const existed = fs.existsSync(target);
+  // 是否绕过了 git worktree remove；绕过时注册项还在，需要 prune。
+  let removedWithoutGit = false;
 
-  if (fs.existsSync(target)) {
-    try {
-      await exec("git", ["-C", projectPath, "worktree", "remove", "--force", cwd], {
-        windowsHide: true,
-        timeout: WORKTREE_TIMEOUT_MS,
-        maxBuffer: WORKTREE_MAX_BUFFER,
-        env: childEnv(process.env),
-      });
-    } catch (error) {
-      const failure = gitError(error, "git worktree remove 失败");
-      if (!isSessionWorktreeDir(target, options.sessionId)) throw failure;
-      // 注册项可能已经被 git 删掉（见函数注释）。直接删目录，删掉了就算成功；
-      // 删不掉时把两边的原因都带给用户，保留会话以便下次重试。
+  if (existed) {
+    // 直接删目录只对确认属于会话布局的路径生效；其它路径仍交给 git 校验。
+    if (platform === "win32" && isSessionWorktreeDir(target, options.sessionId)) {
       try {
         await removeDirWithRetry(target);
-        console.warn(`git worktree remove 失败，已直接删除目录 ${target}：${failure.message}`);
+        removedWithoutGit = true;
       } catch (removeError) {
         const reason = removeError instanceof Error ? removeError.message : String(removeError);
-        throw new Error(`无法删除 worktree 目录 ${target}：${reason}（git: ${failure.message}）`);
+        throw new Error(`无法删除 worktree 目录 ${target}：${reason}`);
+      }
+    } else {
+      let gitFailure: Error | undefined;
+      try {
+        await exec("git", ["-C", projectPath, "worktree", "remove", "--force", cwd], {
+          windowsHide: true,
+          timeout: WORKTREE_TIMEOUT_MS,
+          maxBuffer: WORKTREE_MAX_BUFFER,
+          env: childEnv(process.env),
+        });
+      } catch (error) {
+        gitFailure = gitError(error, "git worktree remove 失败");
+        if (!isSessionWorktreeDir(target, options.sessionId)) throw gitFailure;
+        // 注册项可能已经被 git 删掉（见函数注释）。直接删目录，删掉了就算成功；
+        // 删不掉时把两边的原因都带给用户，保留会话以便下次重试。
+        try {
+          await removeDirWithRetry(target);
+          removedWithoutGit = true;
+          console.warn(`git worktree remove 失败，已直接删除目录 ${target}：${gitFailure.message}`);
+        } catch (removeError) {
+          const reason = removeError instanceof Error ? removeError.message : String(removeError);
+          throw new Error(`无法删除 worktree 目录 ${target}：${reason}（git: ${gitFailure.message}）`);
+        }
+      }
+      // git 报成功但目录仍在（极少见的文件系统/权限场景）：同样兜底直接删。
+      if (!gitFailure && fs.existsSync(target)) {
+        if (!isSessionWorktreeDir(target, options.sessionId)) {
+          throw new Error(`git worktree remove 后目录仍然存在：${target}`);
+        }
+        try {
+          await removeDirWithRetry(target);
+          removedWithoutGit = true;
+          console.warn(`git worktree remove 后目录仍然存在，已直接删除 ${target}`);
+        } catch (removeError) {
+          const reason = removeError instanceof Error ? removeError.message : String(removeError);
+          throw new Error(`无法删除 worktree 目录 ${target}：${reason}`);
+        }
       }
     }
   }
-  // 目录已经不在时顺手清掉可能残留的注册项（旧版本删一半留下的 prunable 条目）。
-  // 尽力而为：仓库本身被移走/改名时这里失败不应阻塞会话删除。
-  await exec("git", ["-C", projectPath, "worktree", "prune"], {
-    windowsHide: true,
-    timeout: WORKTREE_TIMEOUT_MS,
-    maxBuffer: WORKTREE_MAX_BUFFER,
-    env: childEnv(process.env),
-  }).catch(() => undefined);
+  // 目录本来就不在、或绕过了 git worktree remove 时，注册项可能还挂在
+  // .git/worktrees 下（旧版本删一半留下的 prunable 条目），需要 prune。
+  // git worktree remove 成功时注册项已经删掉，跳过这次多余的进程启动。
+  if (!existed || removedWithoutGit) {
+    await exec("git", ["-C", projectPath, "worktree", "prune"], {
+      windowsHide: true,
+      timeout: WORKTREE_TIMEOUT_MS,
+      maxBuffer: WORKTREE_MAX_BUFFER,
+      env: childEnv(process.env),
+    }).catch(() => undefined);
+  }
   // 即使目录/分支清理有异常，也尝试清理分支；失败时由调用方保留可重试状态。
   if (branch) {
     await exec("git", ["-C", projectPath, "branch", "-D", branch], {
