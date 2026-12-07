@@ -254,8 +254,13 @@ export class TerminalController {
     return closed;
   }
 
+  /**
+   * 关闭所有命令行。服务退出、关闭命令行功能时调用，必须连带结束 PTY
+   * 启动的子进程：只杀 shell 的话，Windows 上残留的 dev server 会继续把
+   * 工作目录当作 CWD 持有，下次启动清理会话时删目录仍然 EBUSY。
+   */
   closeAll(): void {
-    for (const id of [...this.entries.keys()]) this.close(id);
+    for (const id of [...this.entries.keys()]) this.close(id, { killTree: true });
   }
 
   private applyBackpressure(entry: Entry): void {

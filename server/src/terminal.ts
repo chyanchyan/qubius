@@ -480,7 +480,9 @@ export class TerminalManager {
   }
 
   closeAll(): void {
-    for (const session of [...this.sessions]) session.close();
+    // 管理器统一关闭（例如服务退出兜底）时同样要收掉 PTY 子进程，避免
+    // Windows 上残留进程继续占用工作目录。
+    for (const session of [...this.sessions]) session.close({ killTree: true });
     this.sessions.clear();
   }
 }

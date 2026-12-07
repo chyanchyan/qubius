@@ -169,13 +169,16 @@ test("并发上限拒绝新连接，退出后释放名额", () => {
   next.close();
 });
 
-test("closeAll 结束所有 PTY", () => {
-  const { manager, ptys } = fakeManager({ maxSessions: 4 });
+test("closeAll 结束所有 PTY，并连同子进程一起结束", () => {
+  const killed: number[] = [];
+  const { manager, ptys } = fakeManager({ maxSessions: 4, killTree: (pid) => killed.push(pid) });
   manager.open();
   manager.open();
   manager.closeAll();
   assert.equal(manager.size, 0);
   assert.deepEqual(ptys.map((pty) => pty.kills.length), [1, 1]);
+  // 服务退出/关闭命令行功能时不能留下 PTY 子进程，否则它们会继续占着工作目录。
+  assert.deepEqual(killed, [4242, 4242]);
 });
 
 test("断开后关闭会话会杀掉 PTY，且重复 close 幂等", () => {

@@ -791,6 +791,30 @@ test("closeUnder 关闭目标目录（含子目录）里的命令行，保留外
   }
 });
 
+test("closeAll 连同 PTY 子进程一起结束", () => {
+  const ptys: FakePty[] = [];
+  const killed: number[] = [];
+  const manager = new TerminalManager({
+    shell: "/bin/sh",
+    env: { SHELL: "/bin/sh" },
+    spawn: () => {
+      const pty = new FakePty();
+      ptys.push(pty);
+      return pty;
+    },
+    killTree: (pid) => killed.push(pid),
+  });
+  const controller = new TerminalController(manager, { createTimeoutMs: 60_000 });
+  controller.create({ cwd: "/work/a" });
+  controller.create({ cwd: "/work/b" });
+
+  controller.closeAll();
+  assert.equal(controller.size, 0);
+  assert.deepEqual(ptys.map((pty) => pty.kills), [1, 1]);
+  // 服务退出时只杀 shell 不够：Windows 上残留的子进程会继续锁住工作目录。
+  assert.deepEqual(killed, [1234, 1234]);
+});
+
 test("删除会话前关闭该工作目录里的命令行", async (t) => {
   const harness = await startHarness();
   t.after(() => harness.close());

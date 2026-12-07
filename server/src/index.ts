@@ -595,7 +595,7 @@ async function shutdown(signal: string, exitCode: number): Promise<void> {
     }
     server.closeAllConnections();
   }
-  // SSE 长连接不在 closeAllConnections 的清理里，显式结束 PTY 子进程。
+  // SSE 长连接不在 closeAllConnections 的清理里，显式结束 PTY 及其子进程。
   terminalController?.closeAll();
   const force = setTimeout(() => {
     console.error("退出清理超过 10 秒，强制结束进程");
