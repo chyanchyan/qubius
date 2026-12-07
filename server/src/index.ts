@@ -42,6 +42,7 @@ import { CursorLoginManager } from "./cursor-login.js";
 import { GeminiBridge } from "./gemini-bridge.js";
 import { findProvider, loadSettings, providerKind } from "./settings.js";
 import type { ProviderKind } from "./types.js";
+import { isLocalModelProviderKind } from "./types.js";
 import { enabledSkillFilter, SkillSettings } from "./skills.js";
 import { McpSettings } from "./mcp-servers.js";
 import { configureLimits, isActivePhase } from "./status.js";
@@ -298,9 +299,12 @@ void geminiBridge.start().catch((error) => {
 const credential = (providerId: string) => {
   const provider = findProvider(settings.current, providerId);
   if (!provider) throw new Error("这个对话的接口配置已删除，请新开一个对话");
-  const apiKey = provider.apiKey.trim();
+  const kind = providerKind(provider);
+  // 本地模型服务可以不带鉴权；SDK 仍需要一个非空 key，这里填占位值。
+  const apiKey = provider.apiKey.trim()
+    || (isLocalModelProviderKind(kind) ? "local" : "");
   if (!apiKey) throw new Error("这个接口配置还没有 API key");
-  const gemini = providerKind(provider) === "gemini";
+  const gemini = kind === "gemini";
   const baseUrl = gemini ? geminiBridge.baseUrl(provider.id) : provider.baseUrl;
   return { apiKey, baseUrl };
 };

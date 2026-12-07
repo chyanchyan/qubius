@@ -814,8 +814,31 @@ test("接口类型缺省按 anthropic 处理，Gemini 类型会保存并对外�
   assert.equal(publicSettings(legacy).providers[0]?.kind, "anthropic");
 });
 
-test("旧版代理字段被忽略，保存时不再写回", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-proxy-drop-"));
+test("本地模型接口允许私网地址且密钥可以为空", () => {
+  // 新建配置：不传 apiKey 也能保存（本地 llama-server 未启用 --api-key 的场景）。
+  const created = applySettingsPatch(sample(), {
+    providers: [{
+      name: "本地 Qwen4",
+      kind: "local",
+      baseUrl: "http://127.0.0.1:8080",
+      models: ["qwen4-35b-a3b"],
+    }],
+  });
+  const provider = created.providers[0];
+  assert.equal(provider?.kind, "local");
+  assert.equal(provider?.baseUrl, "http://127.0.0.1:8080");
+  assert.equal(provider?.apiKey, "");
+
+  // 落盘再读回，类型和空密钥都要保留。
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-provider-local-"));
+  saveSettings(dir, created);
+  const loaded = loadSettings(dir);
+  assert.equal(loaded.providers[0]?.kind, "local");
+  assert.equal(loaded.providers[0]?.apiKey, "");
+  assert.equal(publicSettings(loaded).providers[0]?.kind, "local");
+});
+
+test("旧版代理字段被忽略，保存时不再写回", () => {  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-proxy-drop-"));
   fs.writeFileSync(path.join(dir, "secrets.json"), JSON.stringify({
     effort: "high",
     maxConcurrent: 4,

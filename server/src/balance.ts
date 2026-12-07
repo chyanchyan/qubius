@@ -88,6 +88,9 @@ function unsupportedDetail(kind: ProviderKind): string {
   if (kind === "gemini") {
     return "Gemini 没有余额查询接口；用量和账单请到 Google AI Studio 或 Google Cloud 控制台查看。";
   }
+  if (kind === "local") {
+    return "本地模型服务没有余额查询接口。";
+  }
   return "这套接口没有公开的余额查询接口；请到服务商控制台查看余额。";
 }
 

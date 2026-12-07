@@ -288,6 +288,42 @@ test("显式放行内网时可以测试本机接口", async () => {
   }
 });
 
+test("本地模型类型默认放行本机地址，API key 可以为空", async () => {
+  let headerKey: string | string[] | undefined;
+  const server = await startServer((req, res) => {
+    headerKey = req.headers["x-api-key"];
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("{}");
+  });
+  try {
+    const result = await testProvider({
+      kind: "local",
+      baseUrl: server.url,
+      apiKey: "",
+      model: "qwen4-35b-a3b",
+    });
+    assert.deepEqual(result, { ok: true, status: 200, detail: "连接正常" });
+    assert.equal(headerKey, "");
+  } finally {
+    await server.close();
+  }
+});
+
+test("本地模型类型仍然拒绝云元数据地址", async () => {
+  let called = false;
+  const spyFetch = (async () => {
+    called = true;
+    return new Response("{}", { status: 200 });
+  }) as unknown as typeof fetch;
+  const result = await testProvider(
+    { kind: "local", baseUrl: "http://169.254.169.254", apiKey: "", model: "qwen4-35b-a3b" },
+    { fetch: spyFetch },
+  );
+  assert.equal(result.ok, false);
+  assert.equal(called, false);
+  assert.match(result.detail, /链路本地|本机或内网/);
+});
+
 test("链路本地与云元数据地址即使放行内网也拒绝", async () => {
   let called = false;
   const spyFetch = (async () => {

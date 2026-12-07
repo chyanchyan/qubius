@@ -169,6 +169,7 @@ import {
   isAgentCliProviderKind,
   isEffort,
   isLocalCliProviderKind,
+  isLocalModelProviderKind,
   isReviewLevel,
   isTextOnlyProviderKind,
   type DiscussionParticipant,
@@ -1511,7 +1512,7 @@ export function createAppServer(options: {
         : provider.models[0] || "";
       if (!model) throw new HttpError(400, "这套配置还没有模型");
       if (!provider.models.includes(model)) throw new HttpError(400, "模型不在这套配置里");
-      if (!provider.apiKey.trim()) {
+      if (!provider.apiKey.trim() && !isLocalModelProviderKind(providerKind(provider))) {
         sendJson(res, 200, { ok: false, detail: "这套配置还没有 API key" });
         return;
       }
@@ -1530,7 +1531,7 @@ export function createAppServer(options: {
       const provider = findProvider(ctx.settings.current, providerId);
       if (!provider) throw new HttpError(404, "接口配置不存在");
       const kind = providerKind(provider);
-      if (!provider.apiKey.trim()) {
+      if (!provider.apiKey.trim() && !isLocalModelProviderKind(kind)) {
         sendJson(res, 200, {
           ok: false,
           supported: supportsBalance(kind, provider.baseUrl),
@@ -3212,6 +3213,7 @@ export async function createSession(
     !fake
     && executionProvider !== undefined
     && !isLocalCliProviderKind(providerKind(executionProvider))
+    && !isLocalModelProviderKind(providerKind(executionProvider))
     && !executionProvider.apiKey.trim()
   ) {
     throw new HttpError(400, "这套配置还没有 API key");
@@ -3220,6 +3222,7 @@ export async function createSession(
   if (
     !fake
     && !isLocalCliProviderKind(providerKind(provider))
+    && !isLocalModelProviderKind(providerKind(provider))
     && !isTextOnlyProviderKind(providerKind(provider))
     && !provider.apiKey.trim()
   ) {
@@ -4152,7 +4155,12 @@ function readExecutor(
     throw new HttpError(400, "执行模型必须使用支持工具的接口；agy 只能作为主模型或只读角色");
   }
   // cursor / 通用 CLI 走本机 CLI 登录，API key 可选。
-  if (requireApiKey && !isLocalCliProviderKind(providerKind(provider)) && !provider.apiKey.trim()) {
+  if (
+    requireApiKey
+    && !isLocalCliProviderKind(providerKind(provider))
+    && !isLocalModelProviderKind(providerKind(provider))
+    && !provider.apiKey.trim()
+  ) {
     throw new HttpError(400, "执行接口还没有 API key");
   }
   const model = typeof record.model === "string" ? record.model.trim() : "";

@@ -18,7 +18,7 @@ qubius 是一个自托管的 Claude Agent 网页控制台。它运行在你自�
 - **CLI 与 MCP**：`node tools/qubius.mjs` 可以在脚本里创建对话、发消息、等待结果；`node tools/qubius-mcp.mjs` 把 qubius 作为 MCP server 暴露给其他 agent；页面「MCP」可以合并管理用户级、项目本地和项目 `.mcp.json` 的 MCP 服务器，启停、编辑和测试连通性。
 - **消息回滚与分叉**：每条用户消息的「⋯」菜单可以回滚到它之前（可同时按检查点恢复 agent 用编辑工具改过的文件）、编辑后重新发送，或分叉出一个保留这条消息及之前内容的新对话；git 项目分叉时会新建独立 worktree 和分支。
 - **状态一目了然**：排队、进行中、等待确认、本轮完成、失败、已停止。「总览」页按状态汇总所有项目的对话，等待确认的问题可以直接在列表里回答。
-- **多套模型接口**：在设置页保存多套 Anthropic 兼容、Gemini、Antigravity（agy）、Cursor（cursor-agent）或通用 CLI Agent（内置 Codex 预设）接口，每个对话可以随时切换接口、模型和 effort（`low` 到 `max`）。agy 走本机 Antigravity CLI 无头模式（无需 API key），只做纯文本问答：可以作为普通对话的主模型（此时必须再选一个执行模型），也可以用于 prl-role 只读角色和多模型讨论。cursor 走本机 Cursor CLI（可以在设置页完成浏览器登录，也可以填 API key 或设置 `CURSOR_API_KEY`）：既可以作为普通模型在自己的会话工作区里读写文件、执行命令（主模型、执行模型、定时任务、prl-role 执行角色都能用），也可以做只读角色和讨论发言。通用 CLI 接口可以配置可执行文件、参数模板、工作目录、环境变量和输出格式，走本机已登录的 CLI（如 Codex），可作为普通对话的主模型或执行模型。
+- **多套模型接口**：在设置页保存多套 Anthropic 兼容、本地模型（llama.cpp 等）、Gemini、Antigravity（agy）、Cursor（cursor-agent）或通用 CLI Agent（内置 Codex 预设）接口，每个对话可以随时切换接口、模型和 effort（`low` 到 `max`）。本地模型接口允许回环和局域网地址、API key 可选，需要服务兼容 Anthropic Messages（llama-server 的 `/v1/messages`）。agy 走本机 Antigravity CLI 无头模式（无需 API key），只做纯文本问答：可以作为普通对话的主模型（此时必须再选一个执行模型），也可以用于 prl-role 只读角色和多模型讨论。cursor 走本机 Cursor CLI（可以在设置页完成浏览器登录，也可以填 API key 或设置 `CURSOR_API_KEY`）：既可以作为普通模型在自己的会话工作区里读写文件、执行命令（主模型、执行模型、定时任务、prl-role 执行角色都能用），也可以做只读角色和讨论发言。通用 CLI 接口可以配置可执行文件、参数模板、工作目录、环境变量和输出格式，走本机已登录的 CLI（如 Codex），可作为普通对话的主模型或执行模型。
 - **工作流**：除普通模式外，内置 `prl`（并行开发加评审）、`ser`（串行开发加评审）、`plan`（只出计划）和 `swarm`（动态拆解，每个单元独立 worktree 并行开发，按依赖合并后集成评审，单元数上限按项目配置，默认 8；需要配置执行模型）四种工作流，并显示各单元的进度。
 - **后台任务**：agent 在后台运行的下载、安装等耗时命令会显示进度和输出，可以随时停止。
 - **附件与语音**：可以粘贴图片、附加文本文件；iPhone Safari 上可以按住麦克风说话输入。
@@ -60,7 +60,7 @@ Claude Agent SDK ──► 每个对话一个 git worktree（或独立目录）
 
 - Node.js 22 或更高版本，以及 git。
 - `python3`、`make` 和 C++ 编译器（`g++` 或 `clang++`）：`npm install` 需要用它们编译「命令行」功能使用的原生模块 `node-pty`（Windows 上如果没有预编译包，需要 Visual Studio Build Tools）。
-- 一个 Anthropic API key、兼容 Anthropic API 的接口地址和 key，或者 Gemini API key。
+- 一个 Anthropic API key、兼容 Anthropic API 的接口地址和 key，或者 Gemini API key；也可以只跑本地模型（llama.cpp 等），这时能访问到模型的接口地址即可，API key 可选。
 - 可选：`gh`（GitHub PR）或 `glab`（GitLab MR），并在这台机器上登录。未安装时只影响 PR/MR 面板，其他功能不受影响。
 
 Linux 的部署脚本面向 bash 和 systemd。Windows 不需要 bash/systemd：部署页会用 Node 脚本（`deploy/deploy-job.mjs`）生成配置、构建并重启服务，见 [Windows 图形化部署](#windows-图形化部署)。本地开发用的 `npm run dev:all` 两个平台都能运行。
@@ -219,6 +219,7 @@ projects:
 在页面「设置」里可以保存多套接口，每套包括名称、类型、地址、API key 和若干模型名。类型有两种：
 
 - **Anthropic 兼容**：地址会作为 `ANTHROPIC_BASE_URL` 传给 Agent SDK，所以兼容 Anthropic API 的代理或网关也能使用。
+- **本地模型（local）**：填本机或局域网的 llama.cpp / vLLM 地址（例如 `http://127.0.0.1:8080`）和模型名（llama-server 的 `--alias`）。服务需要兼容 Anthropic Messages（llama-server 原生提供 `/v1/messages`）；API key 可留空，服务启用 `--api-key` 时填同一个值。这个类型默认允许回环和私网地址，不需要 `QUBIUS_UPSTREAM_ALLOW_PRIVATE`。
 - **Gemini**：直接填 Gemini API key 和模型名（例如 `gemini-2.5-pro`、`gemini-2.5-flash`）。qubius 在本机把 Anthropic Messages 请求翻译成 Gemini 原生 `generateContent`，不需要额外的兼容网关；地址一般保持默认的 `https://generativelanguage.googleapis.com` 即可，会自动补 `/v1beta`。
 
 qubius 不维护自己的代理设置：服务端和 Agent SDK 子进程都原样继承服务进程的 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` 等环境变量。Node 22.21+ 下服务端内置 `fetch` 靠 `NODE_USE_ENV_PROXY` 开关生效，qubius 启动时如果没设置会自动补成 `1`（显式设为 `0` 可让服务端请求忽略代理环境变量）。出站路由完全由机器或部署环境决定——需要按目标域名分流时，由本机/内网的代理路由统一处理，qubius 不参与；没有配置代理时直接连接。Gemini 适配层、「测试」和「查询余额」的服务端请求也遵循同一套环境变量。

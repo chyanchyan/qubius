@@ -8,6 +8,7 @@ import {
   type AddressResolver,
 } from "./outbound-url.js";
 import type { ProviderKind } from "./types.js";
+import { isLocalModelProviderKind } from "./types.js";
 import { fetchUpstream, type UpstreamFetch } from "./upstream-fetch.js";
 
 export interface ProviderTestResult {
@@ -56,7 +57,7 @@ export async function testProvider(
   // DeepSeek 等兼容接口需要先规范化 base 和模型名（例如加 [1m]）。
   const connection = claudeConnection(input.baseUrl, input.model);
   const url = `${connection.baseUrl}/v1/messages`;
-  const blocked = await outboundBlockedResult(url, deps);
+  const blocked = await outboundBlockedResult(url, input.kind, deps);
   if (blocked) return blocked;
   const doFetch = deps?.fetch ?? fetchUpstream;
   const timeout = timeoutSignal(TIMEOUT_MS);
@@ -135,9 +136,12 @@ export async function testProvider(
  */
 async function outboundBlockedResult(
   url: string,
+  kind: ProviderKind | undefined,
   deps?: ProviderTestDeps,
 ): Promise<ProviderTestResult | undefined> {
-  const allowPrivate = deps?.allowPrivate ?? allowPrivateUpstream();
+  // 本地模型服务（local）明确允许回环/内网；其它类型仍要求显式设置环境变量。
+  const allowPrivate = deps?.allowPrivate
+    ?? (isLocalModelProviderKind(kind) || allowPrivateUpstream());
   try {
     await assertOutboundUrlAllowed(url, { allowPrivate, resolver: deps?.resolver });
   } catch (error) {
@@ -158,7 +162,7 @@ async function testGeminiProvider(
   deps?: ProviderTestDeps,
 ): Promise<ProviderTestResult> {
   const url = `${geminiApiBase(input.baseUrl)}/models/${encodeURIComponent(geminiModelId(input.model))}:generateContent`;
-  const blocked = await outboundBlockedResult(url, deps);
+  const blocked = await outboundBlockedResult(url, input.kind, deps);
   if (blocked) return blocked;
   const doFetch = deps?.fetch ?? fetchUpstream;
   const timeout = timeoutSignal(TIMEOUT_MS);

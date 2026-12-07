@@ -10,6 +10,7 @@ import {
   isCliPreset,
   isEffort,
   isLocalCliProviderKind,
+  isLocalModelProviderKind,
   isProviderKind,
   isTextOnlyProviderKind,
   type CliOutputFormat,
@@ -750,10 +751,13 @@ function readSavedProvider(value: unknown, tolerantPricing = false): ProviderCon
   if (typeof record.name !== "string" || !record.name.trim()) throw new Error("接口配置缺少名称");
   const kind = readProviderKind(record.kind);
   const localCli = isLocalCliProviderKind(kind);
+  // cursor / cli / 本地模型服务允许没有 apiKey 字段；cursor 和本地模型服务还允许空密钥。
+  const keyMayBeMissing = kind === "cursor" || kind === "cli" || isLocalModelProviderKind(kind);
+  const keyOptional = kind === "cursor" || isLocalModelProviderKind(kind);
   if (typeof record.baseUrl !== "string" || (!record.baseUrl.trim() && !localCli)) {
     throw new Error("接口配置缺少地址");
   }
-  if (typeof record.apiKey !== "string" && kind !== "cursor" && kind !== "cli") {
+  if (typeof record.apiKey !== "string" && !keyMayBeMissing) {
     throw new Error("接口配置缺少密钥");
   }
   if (!Array.isArray(record.models) || record.models.length === 0) throw new Error("接口配置缺少模型");
@@ -782,7 +786,7 @@ function readSavedProvider(value: unknown, tolerantPricing = false): ProviderCon
     baseUrl: localCli ? "" : record.baseUrl.trim(),
     apiKey: kind === "agy" || kind === "cli"
       ? ""
-      : kind === "cursor"
+      : keyOptional
         ? (typeof record.apiKey === "string" ? record.apiKey : "")
         : record.apiKey as string,
     models,
@@ -820,8 +824,8 @@ function readProviderList(value: unknown, current: ProviderConfig[]): ProviderCo
     // 留空表示沿用旧密钥；修改地址或类型时也一样沿用，不需要重新填写。
     let apiKey = kind === "agy" || kind === "cli"
       ? ""
-      : kind === "cursor"
-        ? readCursorApiKey(record.apiKey, existing)
+      : kind === "cursor" || isLocalModelProviderKind(kind)
+        ? readOptionalApiKey(record.apiKey, existing)
         : readApiKey(record.apiKey, existing, name);
     // cursor 允许显式清除：clearApiKey:true 时无视「留空沿用旧值」直接置空。
     // 其它类型忽略该字段，保持原有语义。
@@ -1002,8 +1006,8 @@ export function cleanCliConfig(config: ProviderCliConfig): ProviderCliConfig {
   };
 }
 
-/** Cursor 的 API key 可选：留空沿用旧值；仍为空表示用服务环境里的 CURSOR_API_KEY。 */
-function readCursorApiKey(value: unknown, existing: ProviderConfig | undefined): string {
+/** cursor 和本地模型服务的 API key 可选：留空沿用旧值；仍为空表示不配置密钥。 */
+function readOptionalApiKey(value: unknown, existing: ProviderConfig | undefined): string {
   if (value === undefined) return existing?.apiKey ?? "";
   if (typeof value !== "string") throw new Error("API key 不能为空");
   return value.trim() || existing?.apiKey || "";
