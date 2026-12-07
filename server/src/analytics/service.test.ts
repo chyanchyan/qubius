@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { maskDsn } from "./sanitize.js";
 import { AnalyticsService } from "./service.js";
 import type { AnalyticsServiceOptions, AnalyticsSinkLike } from "./service.js";
 import type { AnalyticsEvent } from "./types.js";
@@ -501,6 +502,49 @@ test("测试连接时把脱敏串的 *** 还原成已保存密码，并按活动
   assert.equal(seen.at(-1), URL_1);
   // 还原后就是当前活动 DSN，测试成功应清除之前的错误。
   assert.equal(service.status.state, "ok");
+  await service.close();
+});
+
+test("testConnection 用 restoreFrom 而非活动连接还原 *** 密码", async () => {
+  const active = "postgres://user:secretA@db1.example.com:5432/qubius";
+  const saved = "postgres://user:secretB@db2.example.com:5432/qubius";
+  const seen: string[] = [];
+  const { service } = makeService({ url: active }, (url) => {
+    seen.push(url);
+    return new FakeSink(url);
+  });
+
+  // 页面回填的是已保存设置 B 的脱敏串；还原必须用 B 的密码而不是活动连接 A。
+  const masked = "postgres://user:***@db2.example.com:5432/qubius";
+  const result = await service.testConnection(masked, saved);
+
+  assert.equal(result.ok, true);
+  assert.equal(seen.at(-1), saved);
+  assert.ok(!seen.at(-1)?.includes("***"));
+  await service.close();
+});
+
+test("测试当前活动 DSN 的脱敏串时忽略 fragment，成功清除 error", async () => {
+  const active = `${URL_1}#frag`;
+  const { service, sinks } = makeService({ url: active });
+  sinks[0].writeImpl = async () => {
+    throw sqlError("ECONNREFUSED", "active down");
+  };
+
+  service.record(event("e1"));
+  await service.flush();
+  assert.equal(service.status.state, "error");
+  assert.match(service.status.lastError ?? "", /active down/);
+
+  // maskDsn 丢弃 fragment 并规范化 URL，文本不再等于活动连接；连接语义仍相同，
+  // 测试成功应清除错误。
+  const masked = maskDsn(active);
+  assert.notEqual(masked, active);
+  const result = await service.testConnection(masked);
+
+  assert.equal(result.ok, true);
+  assert.equal(service.status.state, "ok");
+  assert.equal(service.status.lastError, undefined);
   await service.close();
 });
 

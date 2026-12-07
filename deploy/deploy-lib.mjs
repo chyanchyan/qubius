@@ -239,7 +239,33 @@ function missingRuntimeModules(repo) {
   );
 }
 
-/** node_modules 缺失或 package-lock.json 变化时需要 npm ci。与 build.sh 一致。 */
+/**
+ * 构建工具（typescript / vite）在 node_modules 里是否缺失，返回缺失的工具名。
+ * npm workspaces 可能把它们放在根目录、server/node_modules 或 web/node_modules，
+ * 三处都查。空数组表示齐全。
+ */
+export function missingBuildModules(repo) {
+  const tools = [
+    ["typescript", path.join("typescript", "bin", "tsc")],
+    ["vite", path.join("vite", "bin", "vite.js")],
+  ];
+  const roots = [
+    path.join(repo, "node_modules"),
+    path.join(repo, "server", "node_modules"),
+    path.join(repo, "web", "node_modules"),
+  ];
+  return tools
+    .filter(([, file]) => !roots.some((base) => fs.existsSync(path.join(base, file))))
+    .map(([name]) => name);
+}
+
+/**
+ * node_modules 缺失、lock 变化或构建工具缺失时需要 npm ci。比 build.sh 的
+ * lock 哈希判断多查两项：npm 安装标记和 dev 构建工具。devDependencies 里的
+ * typescript/vite 可能被 `npm install --omit=dev` 或中断的安装删掉，此时
+ * 运行时依赖齐全、lock 哈希也没变，但随后的 tsc/vite 会直接报 ENOENT，
+ * 所以必须补装。
+ */
 export function needsInstall(repo) {
   if (!fs.existsSync(path.join(repo, "node_modules"))) return true;
   // npm 每次安装都会写这个标记；缺少它说明上次安装没完成（或被手工删过），
@@ -252,10 +278,12 @@ export function needsInstall(repo) {
   if (!hash) return true;
   try {
     const stored = fs.readFileSync(path.join(repo, "node_modules", ".qubius-lock-hash"), "utf8").trim();
-    return stored !== hash;
+    if (stored !== hash) return true;
   } catch {
     return true;
   }
+  // lock 没变但 dev 构建工具被删（例如 `npm install --omit=dev`）时也要补装。
+  return missingBuildModules(repo).length > 0;
 }
 
 function git(repo, args) {

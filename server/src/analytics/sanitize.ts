@@ -141,6 +141,51 @@ export function mergeMaskedDsn(nextDsn: string, previousDsn: string | undefined)
   return changed ? next.toString() : nextDsn;
 }
 
+/** PostgreSQL 的默认端口；省略端口与显式 5432 指向同一个服务。 */
+const DEFAULT_POSTGRES_PORT = "5432";
+
+function effectivePort(url: URL): string {
+  if (url.port) return url.port;
+  return url.protocol === "postgres:" || url.protocol === "postgresql:"
+    ? DEFAULT_POSTGRES_PORT
+    : "";
+}
+
+/** 空 pathname 与 `/` 指向同一个默认数据库位置。 */
+function effectivePathname(url: URL): string {
+  return url.pathname === "" ? "/" : url.pathname;
+}
+
+/**
+ * 判断两个 DSN 是否指向同一条连接。
+ *
+ * 不能用字符串全等：`new URL()` 会规范化 URL（空路径可能补成 `/`，端口写法
+ * 也可能不同），`maskDsn` 展示时还会丢弃 fragment，导致同一条连接的展示串与
+ * 已保存串文本不同。这里按真正影响连接的字段逐段比较：忽略 fragment，
+ * host 手动小写（postgres 这类非特殊 scheme 不会自动归一），空路径与 `/`、
+ * 省略端口与默认 5432 视为相同。任一串不可解析返回 false。
+ */
+export function dsnEquivalent(a: string | undefined, b: string | undefined): boolean {
+  if (!a || !b) return false;
+  let left: URL;
+  let right: URL;
+  try {
+    left = new URL(a);
+    right = new URL(b);
+  } catch {
+    return false;
+  }
+  if (left.protocol !== right.protocol) return false;
+  if (left.username !== right.username) return false;
+  if (left.password !== right.password) return false;
+  if (left.hostname.toLowerCase() !== right.hostname.toLowerCase()) return false;
+  if (effectivePort(left) !== effectivePort(right)) return false;
+  if (effectivePathname(left) !== effectivePathname(right)) return false;
+  // query 顺序不同不视为等价；按原文比较，保持简单可预测。
+  if (left.search !== right.search) return false;
+  return true;
+}
+
 /** 从 DSN 中提取 host:port/database，用作状态提示；不含用户名密码。 */
 export function dsnTarget(dsn: string): string | undefined {
   try {

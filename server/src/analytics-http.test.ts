@@ -28,6 +28,8 @@ class FakeAnalytics implements AnalyticsServiceLike {
   };
   reconfigured: Array<string | undefined> = [];
   tested: Array<string | undefined> = [];
+  /** 每次测试的第二个参数：解析 *** 时使用的旧 DSN。 */
+  testedRestoreFrom: Array<string | undefined> = [];
   recorded: AnalyticsEvent[] = [];
 
   constructor(private readonly failures: {
@@ -52,8 +54,9 @@ class FakeAnalytics implements AnalyticsServiceLike {
     // 测试不关心退出。
   }
 
-  async testConnection(url?: string): Promise<PostgresTestResult> {
+  async testConnection(url?: string, restoreFrom?: string): Promise<PostgresTestResult> {
     this.tested.push(url);
+    this.testedRestoreFrom.push(restoreFrom);
     if (this.failures.testConnection) throw this.failures.testConnection;
     return { ok: true, detail: "连接成功", target: "localhost:5432/qubius" };
   }
@@ -226,8 +229,34 @@ test("POST /api/settings/postgres/test 留空时测已保存的 DSN", async () =
     );
     assert.equal(status, 200);
     assert.equal(data.ok, true);
-    // 不传候选时交给服务读取当前已保存的配置。
+    // 不传候选时交给服务读取当前已保存的配置；还原来源仍是已保存值。
     assert.deepEqual(analytics.tested, [undefined]);
+    assert.deepEqual(analytics.testedRestoreFrom, [saved]);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("POST /api/settings/postgres/test 候选脱敏串时把已保存 DSN 作为 restoreFrom", async () => {
+  const analytics = new FakeAnalytics();
+  const saved = "postgres://u:s3cret@saved.example.com:5432/qubius";
+  const harness = await startHarness({
+    analytics,
+    settings: { analytics: { postgresUrl: saved } },
+  });
+  try {
+    const masked = "postgres://u:***@saved.example.com:5432/qubius";
+    const { status, data } = await call<Record<string, unknown>>(
+      harness,
+      "POST",
+      "/api/settings/postgres/test",
+      { postgresUrl: masked },
+    );
+    assert.equal(status, 200);
+    assert.equal(data.ok, true);
+    assert.deepEqual(analytics.tested, [masked]);
+    // 还原 *** 的来源与页面展示同源：已保存设置，而不是可能失同步的活动连接。
+    assert.deepEqual(analytics.testedRestoreFrom, [saved]);
   } finally {
     await harness.close();
   }

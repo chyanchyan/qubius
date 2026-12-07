@@ -1,6 +1,7 @@
 import { PostgresSink, testPostgresConnection } from "./postgres.js";
 import {
   clipText,
+  dsnEquivalent,
   dsnTarget,
   mergeMaskedDsn,
   readPostgresUrl,
@@ -307,7 +308,7 @@ export class AnalyticsService implements AnalyticsServiceLike {
     await timeoutRace(this.closePromise, timeoutMs);
   }
 
-  async testConnection(url?: string): Promise<PostgresTestResult> {
+  async testConnection(url?: string, restoreFrom?: string): Promise<PostgresTestResult> {
     let requested: string | undefined;
     try {
       requested = readPostgresUrl(url);
@@ -315,18 +316,22 @@ export class AnalyticsService implements AnalyticsServiceLike {
       return { ok: false, detail: this.formatError(error) };
     }
 
-    // 设置页输入框回填的是脱敏连接串：密码段为 *** 时先还原已保存的密码，
-    // 直接拿占位符测连接会误报认证失败。
+    // 设置页输入框回填的是脱敏连接串：密码段为 *** 时先还原旧密码，直接拿
+    // 占位符测连接会误报认证失败。还原来源默认当前活动连接；HTTP 层会传入
+    // 已保存的设置，与页面展示的脱敏串同源（保存后 reconfigure 失败等情况下
+    // 活动连接可能与已保存设置不一致）。
+    const previous = restoreFrom ?? this.url;
     const candidate = requested === undefined
       ? this.url
-      : mergeMaskedDsn(requested, this.url);
+      : mergeMaskedDsn(requested, previous);
     if (!candidate) {
       return { ok: false, detail: "尚未配置 PostgreSQL 连接串" };
     }
 
     // 只有测试当前活动 DSN 时，成功才恢复当前连接的状态；测试别的候选
-    // 不能被当成活动连接恢复，否则会出现假绿。
-    const testingActive = candidate === this.url;
+    // 不能被当成活动连接恢复，否则会出现假绿。用连接语义比较而非字符串
+    // 全等：maskDsn 会丢弃 fragment 并规范化 URL，同一条连接的文本可能不同。
+    const testingActive = dsnEquivalent(candidate, this.url);
 
     const result = await this.runConnectionTest(candidate);
     if (result.ok && testingActive) {

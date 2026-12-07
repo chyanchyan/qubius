@@ -154,6 +154,12 @@ function setupRepo(repo, port) {
   fs.writeFileSync(path.join(repo, "node_modules", ".qubius-lock-hash"), `${lockHash}\n`);
   // npm 的安装标记：needsInstall 用它判断上次安装是否完整。
   fs.writeFileSync(path.join(repo, "node_modules", ".package-lock.json"), "{}\n");
+  // 构建工具占位：否则 needsInstall 会判定 devDependencies 缺失，编排测试
+  // 就会去跑真实的 npm ci / tsc / vite。
+  fs.mkdirSync(path.join(repo, "node_modules", "typescript", "bin"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "node_modules", "typescript", "bin", "tsc"), "");
+  fs.mkdirSync(path.join(repo, "node_modules", "vite", "bin"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "node_modules", "vite", "bin", "vite.js"), "");
   fs.writeFileSync(path.join(repo, "server", "dist", "index.js"), FAKE_SERVER_SOURCE);
   fs.writeFileSync(
     path.join(repo, "server", "dist", "build.json"),

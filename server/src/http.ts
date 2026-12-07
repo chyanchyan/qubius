@@ -1442,7 +1442,8 @@ export function createAppServer(options: {
       // 连接失败按 200 + ok:false 返回固定文案，不把可能含 DSN/密码的原始错误外发。
       let result: PostgresTestResult;
       try {
-        result = await ctx.analytics.testConnection(candidate);
+        // 还原 *** 用页面同源的已保存设置，而不是可能未同步的活动连接。
+        result = await ctx.analytics.testConnection(candidate, saved);
       } catch {
         result = { ok: false, detail: "连接失败或权限不足" };
       }

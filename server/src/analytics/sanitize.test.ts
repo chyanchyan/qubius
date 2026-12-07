@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   clipText,
+  dsnEquivalent,
   dsnTarget,
   maskDsn,
   mergeMaskedDsn,
@@ -67,6 +68,68 @@ test("mergeMaskedDsn 用旧密码还原 ***，其它编辑保留", () => {
   );
   // 没有旧值或连接串里没有占位符时原样返回。
   assert.equal(mergeMaskedDsn(edited, undefined), edited);
+});
+
+test("dsnEquivalent 按连接语义比较，忽略 fragment 与等价写法", () => {
+  const base = "postgres://user:pass@db.example.com:5432/qubius?sslmode=require";
+  // fragment 不参与连接，被忽略。
+  assert.equal(dsnEquivalent(`${base}#frag`, base), true);
+  assert.equal(dsnEquivalent(base, `${base}#frag`), true);
+  // 非特殊 scheme 的 host 不会自动小写，手动归一后相等。
+  assert.equal(
+    dsnEquivalent(
+      "postgres://user:pass@DB.Example.COM:5432/qubius?sslmode=require",
+      base,
+    ),
+    true,
+  );
+  // 空 pathname 与 `/` 相同。
+  assert.equal(
+    dsnEquivalent("postgres://user:pass@db.example.com:5432", "postgres://user:pass@db.example.com:5432/"),
+    true,
+  );
+  // 省略端口与显式 5432 相同。
+  assert.equal(
+    dsnEquivalent(
+      "postgres://user:pass@db.example.com/qubius?sslmode=require",
+      base,
+    ),
+    true,
+  );
+  // 密码、路径、端口不同都指向不同连接。
+  assert.equal(
+    dsnEquivalent("postgres://user:other@db.example.com:5432/qubius?sslmode=require", base),
+    false,
+  );
+  assert.equal(
+    dsnEquivalent("postgres://user:pass@db.example.com:5432/other?sslmode=require", base),
+    false,
+  );
+  assert.equal(
+    dsnEquivalent("postgres://user:pass@db.example.com:5433/qubius?sslmode=require", base),
+    false,
+  );
+  // protocol、用户名、主机、query 也必须区分，避免只比较部分字段。
+  assert.equal(
+    dsnEquivalent("postgresql://user:pass@db.example.com:5432/qubius?sslmode=require", base),
+    false,
+  );
+  assert.equal(
+    dsnEquivalent("postgres://other:pass@db.example.com:5432/qubius?sslmode=require", base),
+    false,
+  );
+  assert.equal(
+    dsnEquivalent("postgres://user:pass@other.example.com:5432/qubius?sslmode=require", base),
+    false,
+  );
+  assert.equal(
+    dsnEquivalent("postgres://user:pass@db.example.com:5432/qubius?sslmode=disable", base),
+    false,
+  );
+  // 不可解析或缺失时返回 false。
+  assert.equal(dsnEquivalent("bogus", base), false);
+  assert.equal(dsnEquivalent(undefined, base), false);
+  assert.equal(dsnEquivalent(base, undefined), false);
 });
 
 test("dsnTarget 只保留 host:port/database", () => {

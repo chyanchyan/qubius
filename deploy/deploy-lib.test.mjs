@@ -23,6 +23,7 @@ import {
   isLanIPv4,
   isNodeProcessName,
   lanAddress,
+  missingBuildModules,
   needsInstall,
   parseProcessTable,
   processAncestors,
@@ -46,6 +47,27 @@ import {
 
 function tmp() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "qubius-deploy-lib-"));
+}
+
+/** 在 base 下创建（可能带父目录的）空文件。 */
+function touch(base, ...segments) {
+  const file = path.join(base, ...segments);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, "");
+}
+
+/** node_modules/.package-lock.json 与 lock 哈希都齐全的最小 fixture。 */
+function installedRepo() {
+  const repo = tmp();
+  fs.writeFileSync(path.join(repo, "package-lock.json"), "{}\n");
+  const nodeModules = path.join(repo, "node_modules");
+  fs.mkdirSync(nodeModules);
+  fs.writeFileSync(path.join(nodeModules, ".package-lock.json"), "{}\n");
+  const hash = crypto.createHash("sha256")
+    .update(fs.readFileSync(path.join(repo, "package-lock.json")))
+    .digest("hex");
+  fs.writeFileSync(path.join(nodeModules, ".qubius-lock-hash"), `${hash}\n`);
+  return repo;
 }
 
 test("parseEnvFile 支持注释、引号、$HOME 与 %VAR%", () => {
@@ -199,6 +221,9 @@ test("needsInstall 按 package-lock 哈希判断", () => {
   // npm 的安装标记缺失时仍视为安装不完整。
   assert.equal(needsInstall(repo), true);
   fs.writeFileSync(path.join(nodeModules, ".package-lock.json"), "{}\n");
+  // 构建工具也必须齐全，否则 needsInstall 会认为是 devDependencies 被删掉了。
+  touch(nodeModules, "typescript", "bin", "tsc");
+  touch(nodeModules, "vite", "bin", "vite.js");
   assert.equal(needsInstall(repo), false);
   fs.writeFileSync(path.join(repo, "package-lock.json"), "{}\n\n");
   assert.equal(needsInstall(repo), true);
@@ -225,7 +250,47 @@ test("needsInstall 检测运行时依赖缺失（根目录或 server 下）", ()
   fs.writeFileSync(path.join(nodeModules, "yaml", "package.json"), "{}\n");
   fs.mkdirSync(path.join(repo, "server", "node_modules", "undici"), { recursive: true });
   fs.writeFileSync(path.join(repo, "server", "node_modules", "undici", "package.json"), "{}\n");
+  // 构建工具放在根目录即可。
+  touch(nodeModules, "typescript", "bin", "tsc");
+  touch(nodeModules, "vite", "bin", "vite.js");
   assert.equal(needsInstall(repo), false);
+});
+
+test("needsInstall 检测构建工具缺失（typescript / vite），workspaces 三处都认", () => {
+  const repo = installedRepo();
+  // 运行时依赖齐全、lock 哈希正常，只缺构建工具时仍然需要重装。
+  assert.deepEqual(missingBuildModules(repo), ["typescript", "vite"]);
+  assert.equal(needsInstall(repo), true);
+
+  // 只装好 typescript：仍缺 vite。
+  touch(repo, "node_modules", "typescript", "bin", "tsc");
+  assert.deepEqual(missingBuildModules(repo), ["vite"]);
+  assert.equal(needsInstall(repo), true);
+
+  // vite 放在 server/node_modules 下也算已安装。
+  touch(repo, "server", "node_modules", "vite", "bin", "vite.js");
+  assert.deepEqual(missingBuildModules(repo), []);
+  assert.equal(needsInstall(repo), false);
+
+  // 两个工具都放在 web/node_modules 下同样认。
+  const workspaceRepo = installedRepo();
+  touch(workspaceRepo, "web", "node_modules", "typescript", "bin", "tsc");
+  touch(workspaceRepo, "web", "node_modules", "vite", "bin", "vite.js");
+  assert.deepEqual(missingBuildModules(workspaceRepo), []);
+  assert.equal(needsInstall(workspaceRepo), false);
+
+  // 根目录齐全也为 false。
+  const rootRepo = installedRepo();
+  touch(rootRepo, "node_modules", "typescript", "bin", "tsc");
+  touch(rootRepo, "node_modules", "vite", "bin", "vite.js");
+  assert.deepEqual(missingBuildModules(rootRepo), []);
+  assert.equal(needsInstall(rootRepo), false);
+
+  // 缺 typescript 单独也算缺失。
+  const missingTypescript = installedRepo();
+  touch(missingTypescript, "node_modules", "vite", "bin", "vite.js");
+  assert.deepEqual(missingBuildModules(missingTypescript), ["typescript"]);
+  assert.equal(needsInstall(missingTypescript), true);
 });
 
 test("parseProcessTable 兼容单对象/数组、BOM 和数字字符串", () => {

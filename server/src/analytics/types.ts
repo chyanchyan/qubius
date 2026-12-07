@@ -94,6 +94,9 @@ export interface AnalyticsServiceLike extends AnalyticsRecorder {
   reconfigure(url: string | undefined): Promise<void>;
   flush(timeoutMs?: number): Promise<void>;
   close(timeoutMs?: number): Promise<void>;
-  /** 测试候选 DSN；不传时测试当前已保存的配置。 */
-  testConnection(url?: string): Promise<PostgresTestResult>;
+  /**
+   * 测试候选 DSN；不传时测试当前已保存的配置。
+   * `restoreFrom` 是解析密码占位符 `***` 时使用的旧 DSN，默认当前活动连接。
+   */
+  testConnection(url?: string, restoreFrom?: string): Promise<PostgresTestResult>;
 }

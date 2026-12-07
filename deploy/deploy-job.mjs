@@ -35,6 +35,7 @@ import {
   isNodeProcessName,
   jobTimestamp,
   lanAddress,
+  missingBuildModules,
   needsBuild,
   needsInstall,
   parseEnvFile,
@@ -1069,10 +1070,7 @@ async function prepareBuild(entry) {
       throw buildFailure(`install-${entry.role}`, `${entry.label}安装依赖失败`);
     }
     // 构建工具缺失时给出可读的原因，而不是在 tsc 阶段报一个 ENOENT。
-    const missingTools = [
-      ["typescript", path.join(repo, "node_modules", "typescript", "bin", "tsc")],
-      ["vite", path.join(repo, "node_modules", "vite", "bin", "vite.js")],
-    ].filter(([, file]) => !fs.existsSync(file)).map(([name]) => name);
+    const missingTools = missingBuildModules(repo);
     if (missingTools.length > 0) {
       await restorePreparedEntry(entry);
       throw buildFailure(
