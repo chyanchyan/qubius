@@ -16,6 +16,19 @@ export function isolatedWorkspace(session: SessionCore): string | null {
 }
 
 /**
+ * 删除这个会话时会清掉的目录；会话直接在项目根目录工作时返回 null。
+ * 清理前动作（例如关闭占用该目录的命令行）只应对独立目录生效，否则会把
+ * 项目级命令行也一起关掉。
+ */
+export function sessionWorkspace(session: SessionCore): string | null {
+  const isolated = isolatedWorkspace(session);
+  if (isolated) return isolated;
+  const cwd = path.resolve(session.cwd);
+  if (session.git && cwd !== path.resolve(session.projectPath)) return cwd;
+  return null;
+}
+
+/**
  * 删除一次对话自己的代码目录：
  * - git 会话删除 worktree 和会话自己的分支（qubius/<id>，旧会话是 qoder/<id> 或 remote-coder/<id>）；
  * - 隔离的非 git 会话删除 <项目目录>/<对话 id>。

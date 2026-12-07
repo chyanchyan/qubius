@@ -305,9 +305,10 @@ const SESSION_ID_LAYOUT_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[
 /**
  * 目录删除遇到占用时的退避间隔。Windows 上 `git worktree remove` 会先删注册项、
  * 再递归删目录；目录里的文件还被进程占着时第二步失败，目录会留在原地。
- * 给占用进程一点退出时间，必要时再让调用方看到可重试的错误。
+ * 前几次是给刚被杀掉的进程/命令行收尾的时间；后面几次留给杀毒软件、索引
+ * 服务这类短暂持有目录句柄的场景。全部用完后才把可重试的错误交给调用方。
  */
-const REMOVE_DIR_RETRY_DELAYS_MS = [100, 300, 800, 1_500];
+const REMOVE_DIR_RETRY_DELAYS_MS = [100, 300, 800, 1_500, 3_000, 5_000];
 const RETRYABLE_REMOVE_CODES = new Set(["EACCES", "EBUSY", "EPERM", "ENOTEMPTY", "EMFILE", "ENFILE"]);
 
 function sleepMs(ms: number): Promise<void> {

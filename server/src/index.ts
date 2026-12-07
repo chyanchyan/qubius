@@ -408,6 +408,8 @@ const sweeper = new ArchiveSweeper({
   runtime,
   retentionDays: settings.current.archiveRetentionDays,
   dataDir: config.dataDir,
+  // 在下面的初始化完成前不会真正整理；闭包在首次 sweep 时才读取。
+  closeTerminalsUnder: (dir) => terminalController.closeUnder(dir),
 });
 if (archive.enabled) {
   console.log(`归档目录：${archive.root}（列表保留 ${settings.current.archiveRetentionDays} 天）`);

@@ -1,7 +1,7 @@
 import type { ArchiveStore } from "./archive.js";
 import { removeDiffComments } from "./diff-comments.js";
 import type { Runtime } from "./runtime.js";
-import { removeSessionWorkspace } from "./session-cleanup.js";
+import { removeSessionWorkspace, sessionWorkspace } from "./session-cleanup.js";
 import { sessionSdkIds } from "./sdk-files.js";
 import { isAgentActive } from "./status.js";
 import { tryLockSession, unlockSession } from "./session-lock.js";
@@ -50,6 +50,8 @@ export class ArchiveSweeper {
       retentionDays: number;
       /** 当前实例的 dataDir；用于清理会话的 diff 评论文件。 */
       dataDir?: string;
+      /** 关闭工作目录在该路径内的命令行；删除目录前释放 Windows 上的 CWD 占用。 */
+      closeTerminalsUnder?: (dir: string) => number;
       now?: () => Date;
       log?: (message: string, error?: unknown) => void;
     },
@@ -206,6 +208,11 @@ export class ArchiveSweeper {
           // transcript 先删：失败时会话和 workspace 还在，下一轮可重试。
           // 用异步版本复用本轮 sweep 建好的目录索引。
           await this.deps.archive.removeSdkIdsAsync(sessionSdkIds(session));
+          // 会话里的命令行会把 worktree 当作 CWD 持有；先收掉再删目录，
+          // 否则 Windows 上 rmdir 会一直 EBUSY。直接在项目根目录工作的
+          // 会话没有独立目录要删，不能顺手关掉项目级命令行。
+          const workspace = sessionWorkspace(session);
+          if (workspace) this.deps.closeTerminalsUnder?.(workspace);
           await removeSessionWorkspace(session);
           // 本机副本删除成功后再移除评论文件，避免孤儿文件长期积累。
           // 失败只记日志，不影响本轮清理结果。

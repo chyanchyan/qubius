@@ -68,7 +68,7 @@ class FakePty implements PtyProcess {
   }
 }
 
-function fakeManager(options: { maxSessions?: number } = {}) {
+function fakeManager(options: { maxSessions?: number; killTree?: (pid: number) => void } = {}) {
   const ptys: FakePty[] = [];
   const spawns: PtySpawnOptions[] = [];
   const manager = new TerminalManager({
@@ -109,6 +109,20 @@ test("指定 cwd 时 PTY 在该目录启动", () => {
   assert.equal(spawns[0]?.cwd, "/workspace/repo");
   assert.equal(session.cwd, "/workspace/repo");
   session.close();
+});
+
+test("close({ killTree }) 才结束 PTY 的进程树，普通断开只结束 shell", () => {
+  const killed: number[] = [];
+  const { manager, ptys } = fakeManager({ killTree: (pid) => killed.push(pid) });
+  const plain = manager.open();
+  plain.close();
+  assert.deepEqual(killed, []);
+  assert.equal(ptys[0]!.kills.length, 1);
+
+  const forced = manager.open();
+  forced.close({ killTree: true });
+  assert.deepEqual(killed, [4242]);
+  assert.equal(ptys[1]!.kills.length, 1);
 });
 
 test("输入、输出、尺寸和退出事件在会话中透传", () => {

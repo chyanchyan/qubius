@@ -761,3 +761,89 @@ test("设置页关闭命令行后立即生效，并结束正在运行的终端",
   await createTerminal(harness.port);
   assert.equal(harness.ptys.length, 2);
 });
+
+test("closeUnder 关闭目标目录（含子目录）里的命令行，保留外部终端", () => {
+  const ptys: FakePty[] = [];
+  const manager = new TerminalManager({
+    shell: "/bin/sh",
+    cwd: "/tmp",
+    spawn: () => {
+      const pty = new FakePty();
+      ptys.push(pty);
+      return pty;
+    },
+  });
+  const controller = new TerminalController(manager, { createTimeoutMs: 60_000 });
+  try {
+    const root = path.join(os.tmpdir(), "qubius-close-under");
+    controller.create({ cwd: root });
+    controller.create({ cwd: path.join(root, "sub", "dir") });
+    // 名字前缀相同但不在目录内：不能误关。
+    controller.create({ cwd: `${root}-other` });
+
+    assert.equal(controller.closeUnder(root), 2);
+    assert.equal(controller.size, 1);
+    assert.equal(ptys[0]!.kills, 1);
+    assert.equal(ptys[1]!.kills, 1);
+    assert.equal(ptys[2]!.kills, 0);
+  } finally {
+    controller.closeAll();
+  }
+});
+
+test("删除会话前关闭该工作目录里的命令行", async (t) => {
+  const harness = await startHarness();
+  t.after(() => harness.close());
+  const id = "00000000-0000-4000-8000-000000000003";
+  const cwd = path.join(harness.projectPath, id);
+  fs.mkdirSync(cwd, { recursive: true });
+  fs.writeFileSync(path.join(cwd, "work.txt"), "work");
+  harness.store.create({
+    id,
+    projectId: "repo",
+    projectPath: harness.projectPath,
+    title: "会话",
+    providerId: "provider",
+    providerName: "接口",
+    model: "model",
+    effort: "high",
+    cwd,
+    git: false,
+    prompt: "开始",
+  });
+  const created = await request(harness.port, "POST", "/api/terminal", {
+    body: { cols: 80, rows: 24, session: id },
+  });
+  assert.equal(created.status, 201);
+  assert.equal(harness.ptys.length, 1);
+
+  const deleted = await request(harness.port, "DELETE", `/api/sessions/${id}`, { body: {} });
+  assert.equal(deleted.status, 200);
+  // 命令行先被结束，目录才能顺利删掉（Windows 上的 EBUSY 由它引起）。
+  assert.equal(harness.ptys[0]!.kills, 1);
+  assert.equal(fs.existsSync(cwd), false);
+  assert.equal(harness.store.get(id), undefined);
+
+  // 直接在项目根目录工作的会话没有独立目录要删，不能顺手关掉项目级命令行。
+  const rootId = "00000000-0000-4000-8000-000000000004";
+  harness.store.create({
+    id: rootId,
+    projectId: "repo",
+    projectPath: harness.projectPath,
+    title: "仓库会话",
+    providerId: "provider",
+    providerName: "接口",
+    model: "model",
+    effort: "high",
+    cwd: harness.projectPath,
+    git: false,
+    prompt: "开始",
+  });
+  const rootTerminal = await request(harness.port, "POST", "/api/terminal", {
+    body: { cols: 80, rows: 24, session: rootId },
+  });
+  assert.equal(rootTerminal.status, 201);
+  const removedRoot = await request(harness.port, "DELETE", `/api/sessions/${rootId}`, { body: {} });
+  assert.equal(removedRoot.status, 200);
+  assert.equal(harness.ptys[1]!.kills, 0);
+});

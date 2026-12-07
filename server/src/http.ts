@@ -123,7 +123,7 @@ import {
   SUBAGENT_TASK_ID_RE,
 } from "./sdk-files.js";
 import { removeDiffComments } from "./diff-comments.js";
-import { removeSessionWorkspace } from "./session-cleanup.js";
+import { removeSessionWorkspace, sessionWorkspace } from "./session-cleanup.js";
 import {
   createSkill,
   findSkillDomain,
@@ -3386,7 +3386,14 @@ function archiveHttpError(error: unknown, fallback: string): HttpError {
 
 async function deleteSession(
   id: string,
-  ctx: { config: AppConfig; store: Store; runtime: Runtime; archive?: ArchiveStore },
+  ctx: {
+    config: AppConfig;
+    store: Store;
+    runtime: Runtime;
+    archive?: ArchiveStore;
+    /** 关闭占用会话目录的命令行，避免 Windows 上删目录 EBUSY。 */
+    terminal?: TerminalController;
+  },
 ): Promise<void> {
   const session = requireSession(ctx.store, id);
   if (!tryLockSession(id)) throw new HttpError(409, "对话正在归档或清理，请稍后再试");
@@ -3420,6 +3427,14 @@ async function deleteSession(
     } else {
       removeSdkSessionFilesForIds(sessionSdkIds(latest));
     }
+    // Windows 上只要还有进程把会话目录当作 CWD，递归删目录就会 EBUSY。
+    // 浏览器断开才会回收 PTY，用户把命令行页留在别的标签页、或在里面跑着
+    // 后台进程时目录会一直被占用；这里先把它自己的命令行连同子进程收掉。
+    const workspace = sessionWorkspace(latest);
+    const closedTerminals = workspace ? ctx.terminal?.closeUnder(workspace) ?? 0 : 0;
+    if (closedTerminals > 0) {
+      console.log(`[archive] 已关闭 ${closedTerminals} 个占用会话目录的命令行：${workspace}`);
+    }
     try {
       await removeSessionWorkspace(latest);
     } catch (error) {
@@ -3429,7 +3444,8 @@ async function deleteSession(
       throw new HttpError(
         500,
         `无法清理对话目录 ${latest.cwd}：${reason}。`
-        + "目录可能被终端或后台进程占用，请先结束它们，再在归档面板点「重试清理」",
+        + "已尝试关闭本实例在该目录下打开的命令行；如果仍失败，请结束在该目录中运行的外部终端、"
+        + "编辑器或后台进程，再在归档面板点「重试清理」",
       );
     }
     // 评论文件不属于会话 JSON；本机副本删除成功后直接移除文件，避免孤儿

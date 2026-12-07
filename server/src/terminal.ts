@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -223,6 +224,55 @@ export const spawnWithNodePty: PtySpawner = (options) => nodePty().spawn(options
 
 export class TerminalLimitError extends Error {}
 
+/** SIGTERM 之后多久还没退出就补一次 SIGKILL；只用来保证目录能被释放。 */
+const TREE_KILL_GRACE_MS = 1_500;
+
+/**
+ * 结束 PTY 所在的整个进程树。
+ *
+ * `pty.kill()` 只结束 shell 本身；shell 里启动的 `npm run dev`、`vite` 之类
+ * 子进程会继续活着，并且在 Windows 上继续把工作目录当作 CWD 持有。删除会话
+ * worktree 时这会表现为 `EBUSY: resource busy or locked, rmdir`，重试多久
+ * 都没用。归档前关闭终端时用它把子进程一并收掉。
+ */
+export function killProcessTree(pid: number): void {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  if (process.platform === "win32") {
+    try {
+      const child = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+      child.on("error", () => undefined);
+      child.unref();
+    } catch {
+      // taskkill 不可用时 pty.kill() 至少能结束 shell。
+    }
+    return;
+  }
+  // forkpty 的子进程是会话首进程，进程组 id 就是 pid；不是进程组时降到 pty.kill()。
+  try {
+    process.kill(-pid, "SIGTERM");
+  } catch {
+    return;
+  }
+  const timer = setTimeout(() => {
+    try {
+      // 先确认进程组还在，避免极端情况下 pid 已复用。
+      process.kill(-pid, 0);
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      // 已经退出。
+    }
+  }, TREE_KILL_GRACE_MS);
+  timer.unref();
+}
+
+export interface TerminalCloseOptions {
+  /** 连同 PTY 启动的子进程一起结束；删除会话目录前使用。 */
+  killTree?: boolean;
+}
+
 /** 一个已启动的 PTY 会话；数据/退出事件可以注册多个监听者。 */
 export class TerminalSession {
   private readonly dataListeners = new Set<(data: string) => void>();
@@ -237,6 +287,8 @@ export class TerminalSession {
     readonly cwd: string,
     private readonly pty: PtyProcess,
     private readonly onFinished: () => void,
+    /** 结束整个进程树的实现；只在确有真实子进程时由管理器注入。 */
+    private readonly killTree?: () => void,
   ) {
     this.subscriptions = [
       pty.onData((data) => {
@@ -313,9 +365,16 @@ export class TerminalSession {
   }
 
   /** 主动结束（浏览器断开、服务退出）。幂等。 */
-  close(): void {
+  close(options: TerminalCloseOptions = {}): void {
     if (this.finished) return;
     this.finished = true;
+    if (options.killTree) {
+      try {
+        this.killTree?.();
+      } catch {
+        // 尽力而为；下面的 pty.kill() 仍会结束 shell。
+      }
+    }
     this.disposeSubscriptions();
     this.dataListeners.clear();
     this.exitListeners.clear();
@@ -361,6 +420,8 @@ export interface TerminalManagerOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   spawn?: PtySpawner;
+  /** 结束整个进程树的实现；默认只在用真实 node-pty 时启用。 */
+  killTree?: (pid: number) => void;
 }
 
 export interface TerminalOpenInput {
@@ -394,6 +455,9 @@ export class TerminalManager {
     const shell = this.options.shell ?? resolveShell(this.options.env);
     const cwd = input.cwd ?? this.options.cwd ?? resolveHome(this.options.env);
     const spawn = this.options.spawn ?? spawnWithNodePty;
+    // 测试注入的假 spawner 没有真实子进程；只有真实 PTY 才需要清理进程树。
+    const killTree = this.options.killTree
+      ?? (this.options.spawn ? undefined : killProcessTree);
     const pty = spawn({
       shell,
       cwd,
@@ -409,6 +473,7 @@ export class TerminalManager {
       () => {
         this.sessions.delete(session);
       },
+      killTree ? () => killTree(pty.pid) : undefined,
     );
     this.sessions.add(session);
     return session;

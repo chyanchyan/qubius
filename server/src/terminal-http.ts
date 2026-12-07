@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import path from "node:path";
 import {
   clampCols,
   clampRows,
   MAX_INPUT_CHARS,
   type PtyExit,
+  type TerminalCloseOptions,
   type TerminalManager,
   type TerminalOpenInput,
   type TerminalServerMessage,
@@ -58,6 +60,18 @@ interface Entry {
   attachTimer?: NodeJS.Timeout;
   /** 因背压暂停时记下等待 drain 的流，换流或关闭时据此恢复/解绑。 */
   pausedOn?: ServerResponse;
+}
+
+/**
+ * cwd 是否等于目标目录或落在它下面。Windows 路径大小写不敏感，比较前统一
+ * 折叠；resolve 会去掉末尾分隔符，避免 `/a/b/` 判成不在 `/a/b` 下。
+ */
+export function pathWithin(cwd: string, dir: string): boolean {
+  const fold = (value: string) => (process.platform === "win32" ? value.toLowerCase() : value);
+  const target = fold(path.resolve(dir));
+  const candidate = fold(path.resolve(cwd));
+  if (candidate === target) return true;
+  return candidate.startsWith(target.endsWith(path.sep) ? target : `${target}${path.sep}`);
 }
 
 export interface TerminalControllerOptions {
@@ -212,7 +226,7 @@ export class TerminalController {
   }
 
   /** 结束一个终端；返回它是否存在。 */
-  close(id: string): boolean {
+  close(id: string, options: TerminalCloseOptions = {}): boolean {
     const entry = this.entries.get(id);
     if (!entry) return false;
     this.entries.delete(id);
@@ -221,8 +235,23 @@ export class TerminalController {
     const stream = entry.stream;
     entry.stream = undefined;
     if (stream && !stream.writableEnded) stream.end();
-    entry.session.close();
+    entry.session.close(options);
     return true;
+  }
+
+  /**
+   * 关闭工作目录在该目录内（含子目录）的所有命令行，并连同子进程一起结束。
+   * 删除/归档会话前调用：浏览器只有断开才会回收 PTY，用户把命令行页留在
+   * 别的标签页、或在里面跑着 dev server 时，Windows 会一直把 worktree
+   * 当作 CWD 持有，递归删目录只会得到 EBUSY。返回关闭的数量。
+   */
+  closeUnder(dir: string): number {
+    let closed = 0;
+    for (const [id, entry] of [...this.entries]) {
+      if (!pathWithin(entry.session.cwd, dir)) continue;
+      if (this.close(id, { killTree: true })) closed += 1;
+    }
+    return closed;
   }
 
   closeAll(): void {

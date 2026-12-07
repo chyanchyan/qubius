@@ -18,6 +18,7 @@ import {
   normalizeReviewPaths,
   projectHeadStatus,
   redactGitCredentials,
+  removeDirWithRetry,
   removeWorktree,
   sessionLandingStatus,
   untrackedText,
@@ -1120,5 +1121,33 @@ test("非会话 worktree 路径删除失败时不会递归误删目录", async (
     assert.ok(fs.existsSync(path.join(victim, "keep.txt")));
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("删除目录遇到 EBUSY 时退避重试，其它错误立即失败", async () => {
+  const original = fs.promises.rm;
+  const stubRm = (impl: () => Promise<void>) => {
+    (fs.promises as unknown as { rm: unknown }).rm = impl;
+  };
+  try {
+    // 模拟 Windows 上命令行的 CWD 刚释放：前两次 EBUSY，第三次成功。
+    let calls = 0;
+    stubRm(async () => {
+      calls += 1;
+      if (calls < 3) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    });
+    await removeDirWithRetry(path.join(os.tmpdir(), "qubius-remove-retry-unused"));
+    assert.equal(calls, 3);
+
+    // 不是占用类错误时不要无谓地等退避窗口。
+    let failedCalls = 0;
+    stubRm(async () => {
+      failedCalls += 1;
+      throw Object.assign(new Error("not a directory"), { code: "ENOTDIR" });
+    });
+    await assert.rejects(removeDirWithRetry(path.join(os.tmpdir(), "qubius-remove-retry-unused")), /not a directory/);
+    assert.equal(failedCalls, 1);
+  } finally {
+    (fs.promises as unknown as { rm: unknown }).rm = original;
   }
 });
