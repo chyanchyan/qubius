@@ -248,8 +248,8 @@ Windows 没有 bash/systemd/flock，部署页改走 Node 任务 `deploy/deploy-j
 1. 读取 `<configDir>/env` 和 `projects.yaml`，为每个启用的角色渲染 `config.yaml` / `config-secondary.yaml`（旧文件内容不同时备份 `*.bak.<时间戳>`）。
 2. 副实例目录缺失且启用了 `clonePeer` 时 `git clone`。
 3. 勾选「部署前从远端拉取最新代码」或走一键「更新并部署」时，从各 checkout 的远端快进拉取当前分支：默认 `origin`，一键更新优先 GitHub 远端，没有时使用部署页配置的 GitHub 仓库（与 Linux 的 `deploy/pull-latest.sh` 语义一致）。
-4. 与 Linux 一样用 staging 构建：需要安装依赖时先停旧进程并把 `node_modules` 备份为 `node_modules.prev`，再 `npm ci`；随后 server 用 `tsc --outDir dist.next`、web 先 `tsc --noEmit` 再 `vite build --outDir dist.next`，写 `server/dist.next/build.json`。不需要安装依赖时旧服务继续运行，live 完全不动。
-5. 停止前再检查一次会话；停掉旧的服务进程（当前服务根据 server 传入的 PID 和 `process.argv[1]` 判断，其它实例按 `<dataDir>/qubius.pid`）。Windows 上 `process.kill` 是硬杀，所以 server 启动时会在 `<dataDir>/shutdown-token` 写一个随机令牌；部署任务先请求 `POST /api/internal/shutdown` 让它 flush 会话并优雅退出，15 秒未退出才强制结束。等端口释放后把 `dist.next` 原子切换为 live（旧产物留作 `.prev`），再启动 `node server/dist/index.js`。
+4. 与 Linux 一样用 staging 构建：需要安装依赖时先停旧进程并把 `node_modules` 备份为 `node_modules.prev`，再 `npm ci --include=dev`（显式安装 devDependencies，避免生产机的 `NODE_ENV=production` 或 npm `omit=dev` 配置导致 `tsc`/`vite` 缺失）；随后 server 用 `tsc --outDir dist.next`、web 先 `tsc --noEmit` 再 `vite build --outDir dist.next`，写 `server/dist.next/build.json`。不需要安装依赖时旧服务继续运行，live 完全不动。`node_modules` 缺少 npm 的安装标记（`.package-lock.json`）时也视为安装不完整，会重新安装。
+5. 停止前再检查一次会话；停掉旧的服务进程（当前服务根据 server 传入的 PID 和 `process.argv[1]` 判断，其它实例按 `<dataDir>/qubius.pid`）。Windows 上 `process.kill` 是硬杀，所以 server 启动时会在 `<dataDir>/shutdown-token` 写一个随机令牌；部署任务先请求 `POST /api/internal/shutdown` 让它 flush 会话并优雅退出，15 秒未退出才强制结束。强制结束时会按进程表清理该 server 留下的 node 子进程（agent、MCP、PTY 宿主等），并跳过部署任务自己的“进程 + 祖先”链，避免把部署任务一起杀掉；如果端口上还挂着没有 pidfile 的孤儿 qubius，也会先按端口找到并结束它。等端口释放后把 `dist.next` 原子切换为 live（旧产物留作 `.prev`），再启动 `node server/dist/index.js`。
 6. 用 `/api/health` 校验端口、pid 和 `head`；失败时停止新进程、用 `.prev` 回滚、恢复 `node_modules.prev`，再启动旧版本。只有成功后才写部署 stamp。`QUBIUS_START_LAN=1` 且配置目录里有 `lan-proxy.credentials` 时顺带重启 `deploy/lan-proxy.mjs`。部署页勾选登录入口会自动写入凭据，并在部署响应里一次性返回自动生成的登录密码。
 7. 终端模式（页面部署）下，成功后任务不退出，而是等前台的服务进程结束；窗口里能看到服务日志，关闭窗口即停止服务。回滚时旧版本也在该窗口前台拉起，失败信息会留在窗口里。
 

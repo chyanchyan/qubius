@@ -13,14 +13,19 @@ import {
   busyDecision,
   choosePullSource,
   classifyIPv4,
+  commandLineRefersToRepo,
   githubRepoPullUrl,
   cleanupNodeModulesPrev,
   deployDecision,
   deployPorts,
+  descendantProcesses,
   discardStaging,
   isLanIPv4,
+  isNodeProcessName,
   lanAddress,
   needsInstall,
+  parseProcessTable,
+  processAncestors,
   proxyChildEnv,
   proxyPlan,
   parseEnvFile,
@@ -191,9 +196,93 @@ test("needsInstall 按 package-lock 哈希判断", () => {
     .update(fs.readFileSync(path.join(repo, "package-lock.json")))
     .digest("hex");
   fs.writeFileSync(path.join(nodeModules, ".qubius-lock-hash"), `${hash}\n`);
+  // npm 的安装标记缺失时仍视为安装不完整。
+  assert.equal(needsInstall(repo), true);
+  fs.writeFileSync(path.join(nodeModules, ".package-lock.json"), "{}\n");
   assert.equal(needsInstall(repo), false);
   fs.writeFileSync(path.join(repo, "package-lock.json"), "{}\n\n");
   assert.equal(needsInstall(repo), true);
+});
+
+test("needsInstall 检测运行时依赖缺失（根目录或 server 下）", () => {
+  const repo = tmp();
+  fs.writeFileSync(path.join(repo, "package-lock.json"), "{}\n");
+  fs.mkdirSync(path.join(repo, "server"), { recursive: true });
+  fs.writeFileSync(
+    path.join(repo, "server", "package.json"),
+    JSON.stringify({ dependencies: { yaml: "^2.8.0", undici: "^7.30.2" } }),
+  );
+  const nodeModules = path.join(repo, "node_modules");
+  fs.mkdirSync(nodeModules);
+  fs.writeFileSync(path.join(nodeModules, ".package-lock.json"), "{}\n");
+  const hash = crypto.createHash("sha256")
+    .update(fs.readFileSync(path.join(repo, "package-lock.json")))
+    .digest("hex");
+  fs.writeFileSync(path.join(nodeModules, ".qubius-lock-hash"), `${hash}\n`);
+  assert.equal(needsInstall(repo), true);
+  // npm workspaces：一部分在根，一部分在 server 下。
+  fs.mkdirSync(path.join(nodeModules, "yaml"));
+  fs.writeFileSync(path.join(nodeModules, "yaml", "package.json"), "{}\n");
+  fs.mkdirSync(path.join(repo, "server", "node_modules", "undici"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "server", "node_modules", "undici", "package.json"), "{}\n");
+  assert.equal(needsInstall(repo), false);
+});
+
+test("parseProcessTable 兼容单对象/数组、BOM 和数字字符串", () => {
+  assert.deepEqual(parseProcessTable(""), []);
+  assert.deepEqual(parseProcessTable("not json"), []);
+  assert.deepEqual(
+    parseProcessTable('\uFEFF{"ProcessId":"42","ParentProcessId":"1","Name":"node.exe","CommandLine":"node x.js"}'),
+    [{ pid: 42, ppid: 1, name: "node.exe", command: "node x.js" }],
+  );
+  assert.deepEqual(
+    parseProcessTable(JSON.stringify([
+      { ProcessId: 10, ParentProcessId: 1, Name: "node.exe", CommandLine: "node a.js" },
+      { ProcessId: 11, ParentProcessId: 10, Name: "cmd.exe" },
+      { ProcessId: 0, ParentProcessId: 1, Name: "ignored" },
+    ])),
+    [
+      { pid: 10, ppid: 1, name: "node.exe", command: "node a.js" },
+      { pid: 11, ppid: 10, name: "cmd.exe", command: "" },
+    ],
+  );
+});
+
+test("processAncestors / descendantProcesses 按父子关系遍历", () => {
+  const table = parseProcessTable(JSON.stringify([
+    { ProcessId: 1, ParentProcessId: 0, Name: "root" },
+    { ProcessId: 10, ParentProcessId: 1, Name: "node.exe" },
+    { ProcessId: 11, ParentProcessId: 10, Name: "cmd.exe" },
+    { ProcessId: 12, ParentProcessId: 11, Name: "node.exe" },
+    { ProcessId: 20, ParentProcessId: 10, Name: "node.exe" },
+    { ProcessId: 30, ParentProcessId: 1, Name: "other" },
+  ]));
+  assert.deepEqual([...processAncestors(table, 12)].sort((a, b) => a - b), [1, 10, 11, 12]);
+  assert.deepEqual(
+    descendantProcesses(table, [10]).map((item) => item.pid).sort((a, b) => a - b),
+    [11, 12, 20],
+  );
+  assert.deepEqual(descendantProcesses(table, [999]), []);
+});
+
+test("isNodeProcessName 只认 node / node.exe", () => {
+  assert.equal(isNodeProcessName("node.exe"), true);
+  assert.equal(isNodeProcessName("NODE.EXE"), true);
+  assert.equal(isNodeProcessName("node"), true);
+  assert.equal(isNodeProcessName("nodemon.exe"), false);
+  assert.equal(isNodeProcessName(""), false);
+});
+
+test("commandLineRefersToRepo 识别本 checkout 的 server / 局域网入口", () => {
+  const repo = "D:\\projects\\qubius";
+  assert.equal(
+    commandLineRefersToRepo('"C:\\Program Files\\nodejs\\node.exe" "D:\\projects\\qubius\\server\\dist\\index.js"', repo),
+    true,
+  );
+  assert.equal(commandLineRefersToRepo('node "D:/projects/qubius/deploy/lan-proxy.mjs"', repo), true);
+  assert.equal(commandLineRefersToRepo('node "D:\\projects\\qubius2\\server\\dist\\index.js"', repo), false);
+  assert.equal(commandLineRefersToRepo('node "D:\\other\\server\\dist\\index.js"', repo), false);
+  assert.equal(commandLineRefersToRepo("", repo), false);
 });
 
 test("repoRootFromServerScript 只接受生产 server 的入口", () => {

@@ -24,17 +24,22 @@ import {
   busyDecision,
   choosePullSource,
   cleanupNodeModulesPrev,
+  commandLineRefersToRepo,
   deployDecision,
   deployPorts,
+  descendantProcesses,
   discardStaging,
   expandHome,
   gitDirty,
   gitHead,
+  isNodeProcessName,
   jobTimestamp,
   lanAddress,
   needsBuild,
   needsInstall,
   parseEnvFile,
+  parseProcessTable,
+  processAncestors,
   proxyChildEnv,
   proxyPlan,
   readDeployStamp,
@@ -264,36 +269,144 @@ async function requestGracefulShutdown(pid, port, dataDir) {
   }
 }
 
+/**
+ * 读取整张 Windows 进程表（PID / 父 PID / 名称）。部署任务在 `npm ci` 前
+ * 运行，不能依赖 wmic 之类的可选组件；PowerShell 在 Windows 10/11 一定存在。
+ * 失败时返回 null，调用方退回“只结束主进程”。
+ */
+function readProcessTable() {
+  if (!isWindows) return null;
+  const result = spawnSync(
+    "powershell",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      "$OutputEncoding=[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+        + "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress",
+    ],
+    { encoding: "utf8", windowsHide: true, timeout: 15_000, maxBuffer: 16 * 1024 * 1024 },
+  );
+  if (result.error || result.status !== 0 || !result.stdout) {
+    if (result.error) say(`读取进程表失败，跳过子进程清理：${result.error.message}`);
+    return null;
+  }
+  const table = parseProcessTable(result.stdout);
+  return table.length > 0 ? table : null;
+}
+
+/**
+ * 清理快照里没跟着 server 一起退出的 node 子进程。
+ *
+ * 部署任务本身是旧 server 的子进程（页面部署还多一层 cmd），所以不能对旧
+ * server 直接 `taskkill /T`：那会把部署任务自己一起杀掉。这里按快照跳过
+ * “自己 + 祖先”链，只结束剩下的 node 子进程（agent、MCP、PTY 宿主等）。
+ */
+async function cleanupLeftoverNodes(table, targetPid, label) {
+  if (!table) return;
+  const keep = processAncestors(table, process.pid);
+  const leftovers = descendantProcesses(table, [targetPid]).filter(
+    (item) => !keep.has(item.pid) && isNodeProcessName(item.name) && isAlive(item.pid),
+  );
+  for (const child of leftovers) {
+    say(`清理 ${label} 遗留的 node 子进程 pid=${child.pid}`);
+    spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 15_000,
+    });
+  }
+}
+
+/**
+ * 强制结束一个进程及其子进程，返回是否已结束。
+ * Windows 上目标若是部署任务的祖先（当前 server），只结束目标主进程，
+ * 子进程按快照逐个清理；否则可以安全地 `taskkill /T`。
+ */
+async function forceStopTree(pid, label) {
+  if (!isAlive(pid)) return true;
+  if (!isWindows) {
+    // macOS 等平台先 SIGTERM 让进程自己收尾，10 秒后再 SIGKILL。
+    try {
+      process.kill(pid);
+    } catch {
+      // 已经退出或没有权限。
+    }
+    const gracefulDeadline = Date.now() + 10_000;
+    while (Date.now() < gracefulDeadline) {
+      if (!isAlive(pid)) return true;
+      await sleep(200);
+    }
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // 已经退出或没有权限。
+    }
+  } else {
+    const table = readProcessTable();
+    if (table && !processAncestors(table, process.pid).has(pid)) {
+      spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 15_000,
+      });
+    } else {
+      // 目标是自己的祖先：先记下 node 子进程，再只结束主进程，避免连坐部署任务。
+      const keep = table ? processAncestors(table, process.pid) : new Set();
+      const leftovers = table
+        ? descendantProcesses(table, [pid]).filter(
+          (item) => !keep.has(item.pid) && isNodeProcessName(item.name) && isAlive(item.pid),
+        )
+        : [];
+      try {
+        process.kill(pid);
+      } catch {
+        // 已经退出或没有权限。
+      }
+      for (const child of leftovers) {
+        if (!isAlive(child.pid)) continue;
+        say(`结束 ${label} 的 node 子进程 pid=${child.pid}`);
+        spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+          encoding: "utf8",
+          windowsHide: true,
+          timeout: 15_000,
+        });
+      }
+    }
+  }
+  const deadline = Date.now() + 8_000;
+  while (Date.now() < deadline) {
+    if (!isAlive(pid)) return true;
+    await sleep(200);
+  }
+  say(`${label} 强制结束后仍在运行：pid=${pid}`);
+  return false;
+}
+
 async function stopPid(pid, label, options = {}) {
   if (!isAlive(pid)) return false;
   say(`停止 ${label}（pid=${pid}）`);
+  // 优雅退出期间 server 仍可能派生 node 子进程；先拍快照，退出后把没跟着
+  // 结束的清理掉，避免任务管理器里的 node 进程越积越多。
+  const snapshot = options.cleanTree && isWindows ? readProcessTable() : null;
   const graceful = options.port && options.dataDir
     ? await requestGracefulShutdown(pid, options.port, options.dataDir)
     : false;
   if (graceful) {
     say(`${label} 已请求优雅退出，等待收尾`);
-  } else {
-    try {
-      process.kill(pid);
-    } catch (error) {
-      say(`无法停止 ${label}：${error instanceof Error ? error.message : String(error)}`);
-      return false;
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      if (!isAlive(pid)) {
+        await cleanupLeftoverNodes(snapshot, pid, label);
+        return true;
+      }
+      await sleep(200);
     }
+    say(`${label} 未在 15 秒内退出，强制结束进程树`);
   }
-  // 优雅退出要等 server 的 shutdown() 完成（最多 10 秒后强制 exit）。
-  const waitMs = graceful ? 15_000 : 10_000;
-  const deadline = Date.now() + waitMs;
-  while (Date.now() < deadline) {
-    if (!isAlive(pid)) return true;
-    await sleep(200);
-  }
-  say(`${label} 未在 ${waitMs / 1000} 秒内退出，强制结束 pid=${pid}`);
-  try {
-    process.kill(pid, "SIGKILL");
-  } catch {
-    // 已经退出或没有权限。
-  }
-  return true;
+  const stopped = await forceStopTree(pid, label);
+  if (stopped) await cleanupLeftoverNodes(snapshot, pid, label);
+  return stopped;
 }
 
 function readPid(file) {
@@ -675,6 +788,7 @@ async function stopRole(entry, options = {}) {
       await stopPid(PARENT_PID, "当前服务进程", {
         port: PARENT_PORT,
         dataDir: PARENT_DATA_DIR || entry.dataDir,
+        cleanTree: true,
       });
     } else {
       say(`父进程不是本次部署的 server（${PARENT_SCRIPT || "未知"}），不停止`);
@@ -684,7 +798,11 @@ async function stopRole(entry, options = {}) {
   const pid = readPid(pidfile);
   if (pid && pid !== PARENT_PID) {
     if (isAlive(pid) && isNodeProcess(pid)) {
-      await stopPid(pid, `${entry.label}旧进程`, { port: entry.port, dataDir: entry.dataDir });
+      await stopPid(pid, `${entry.label}旧进程`, {
+        port: entry.port,
+        dataDir: entry.dataDir,
+        cleanTree: true,
+      });
     } else if (isAlive(pid)) {
       say(`${entry.label} pidfile 指向的不是 node 进程（pid=${pid}），按陈旧 pidfile 处理`);
     }
@@ -693,6 +811,38 @@ async function stopRole(entry, options = {}) {
     fs.unlinkSync(pidfile);
   } catch {
     // 文件本来就不存在。
+  }
+  // pidfile 丢失、旧版本没有父 PID 信息、或上次部署中途失败时，端口上可能
+  // 还挂着孤儿 qubius。等在这里清理掉，后续 waitPortFree 才能通过。
+  await stopStalePortListeners(entry);
+}
+
+/** 结束端口上残留的 node 监听进程（只认本 checkout 的 node，避免误杀其它应用）。 */
+async function stopStalePortListeners(entry) {
+  if (!isWindows) return;
+  if (!(await isPortListening("127.0.0.1", entry.port))) return;
+  const { pids } = listenerPids(entry.port);
+  if (pids.length === 0) return;
+  const table = readProcessTable();
+  for (const pid of pids) {
+    if (pid === process.pid || !isAlive(pid)) continue;
+    if (!isNodeProcess(pid)) {
+      say(`端口 ${entry.port} 仍被非 node 进程占用（pid=${pid}），无法自动清理`);
+      continue;
+    }
+    const command = table?.find((item) => item.pid === pid)?.command ?? "";
+    if (!commandLineRefersToRepo(command, entry.repo)) {
+      // 无法确认是本次 checkout 的进程（可能是另一个 checkout 或手工启动的
+      // npm start）：不主动杀，交给 waitPortFree 报错并恢复旧版本。
+      say(`端口 ${entry.port} 上的 node 进程 pid=${pid} 无法确认属于本次部署，跳过清理`);
+      continue;
+    }
+    say(`发现端口 ${entry.port} 上的残留 node 进程 pid=${pid}，清理进程树`);
+    await stopPid(pid, `${entry.label}端口 ${entry.port} 残留进程`, {
+      port: entry.port,
+      dataDir: entry.dataDir,
+      cleanTree: true,
+    });
   }
 }
 
@@ -906,7 +1056,9 @@ async function prepareBuild(entry) {
       await restorePreparedEntry(entry);
       throw buildFailure(`install-${entry.role}`, `${entry.label}备份 node_modules 失败：${error.message}`);
     }
-    const { ok } = runTry("安装依赖", "npm", ["ci", "--no-audit", "--no-fund"], {
+    // --include=dev 必须显式给：生产机的 NODE_ENV=production 或 npm 的
+    // omit=dev 配置会让 npm ci 跳过 devDependencies，随后 tsc/vite 构建失败。
+    const { ok } = runTry("安装依赖", "npm", ["ci", "--include=dev", "--no-audit", "--no-fund"], {
       cwd: repo,
       step: `install-${entry.role}`,
       shell: isWindows,
@@ -915,6 +1067,18 @@ async function prepareBuild(entry) {
     if (!ok) {
       await restorePreparedEntry(entry);
       throw buildFailure(`install-${entry.role}`, `${entry.label}安装依赖失败`);
+    }
+    // 构建工具缺失时给出可读的原因，而不是在 tsc 阶段报一个 ENOENT。
+    const missingTools = [
+      ["typescript", path.join(repo, "node_modules", "typescript", "bin", "tsc")],
+      ["vite", path.join(repo, "node_modules", "vite", "bin", "vite.js")],
+    ].filter(([, file]) => !fs.existsSync(file)).map(([name]) => name);
+    if (missingTools.length > 0) {
+      await restorePreparedEntry(entry);
+      throw buildFailure(
+        `install-${entry.role}`,
+        `${entry.label}安装后缺少构建工具 ${missingTools.join("、")}，请检查 npm 配置是否跳过了 devDependencies`,
+      );
     }
     const hash = sha256File(path.join(repo, "package-lock.json"));
     if (hash) {
@@ -1024,7 +1188,8 @@ async function startRole(entry, options = {}) {
   else child.unref();
   fs.writeFileSync(pidfile, `${child.pid ?? ""}\n`);
 
-  const deadline = Date.now() + 60_000;
+  // Windows 上首次启动（尤其刚做完 npm ci）可能明显更慢，给 90 秒。
+  const deadline = Date.now() + (isWindows ? 90_000 : 60_000);
   let health = null;
   while (Date.now() < deadline) {
     health = await fetchHealth(entry.port);
@@ -1033,7 +1198,12 @@ async function startRole(entry, options = {}) {
     await sleep(500);
   }
   if (!health) {
-    throw new Error(`${entry.label}启动后 /api/health 未就绪，查看 ${logFile}`);
+    const exitDetail = child.exitCode !== null
+      ? `（进程已退出，退出码 ${child.exitCode}）`
+      : child.signalCode !== null
+        ? `（进程被信号 ${child.signalCode} 结束）`
+        : "";
+    throw new Error(`${entry.label}启动后 /api/health 未就绪${exitDetail}，查看 ${logFile}`);
   }
   if (health.pid && child.pid && health.pid !== child.pid) {
     throw new Error(`${entry.label}端口 ${entry.port} 被其他进程占用（pid=${health.pid}）`);
@@ -1473,13 +1643,26 @@ async function main() {
       process.exit(130);
     });
     const codes = await Promise.all(consoleServers.map((child) => waitForExit(child)));
-    /* 主服务退出后 LAN 入口没有上游，一并停掉，避免留下后台 node 进程。 */
+    /* 主服务退出后 LAN 入口没有上游，一并停掉，避免留下后台 node 进程。
+       但如果是后续部署停掉了本实例，端口上很快会有新实例，且 pidfile 可能
+       已经指向新部署的代理；这时不能再停，否则会把新局域网入口杀掉。 */
     if (startLan) {
+      let successor = false;
       for (const entry of entries) {
-        try {
-          await stopProxy(entry);
-        } catch {
-          // 停不掉就留给 make stop / 下次部署处理。
+        if (await fetchHealth(entry.port)) {
+          successor = true;
+          break;
+        }
+      }
+      if (successor) {
+        say("端口上已有新的实例，保留局域网入口");
+      } else {
+        for (const entry of entries) {
+          try {
+            await stopProxy(entry);
+          } catch {
+            // 停不掉就留给 make stop / 下次部署处理。
+          }
         }
       }
     }

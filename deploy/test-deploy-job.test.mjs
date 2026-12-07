@@ -152,6 +152,8 @@ function setupRepo(repo, port) {
 
   const lockHash = sha256File(path.join(repo, "package-lock.json"));
   fs.writeFileSync(path.join(repo, "node_modules", ".qubius-lock-hash"), `${lockHash}\n`);
+  // npm 的安装标记：needsInstall 用它判断上次安装是否完整。
+  fs.writeFileSync(path.join(repo, "node_modules", ".package-lock.json"), "{}\n");
   fs.writeFileSync(path.join(repo, "server", "dist", "index.js"), FAKE_SERVER_SOURCE);
   fs.writeFileSync(
     path.join(repo, "server", "dist", "build.json"),

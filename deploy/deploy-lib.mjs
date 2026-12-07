@@ -218,9 +218,35 @@ export function sha256File(file) {
   }
 }
 
+/**
+ * server/package.json 里的运行时依赖是否都能在 node_modules 里找到。
+ * npm workspaces 会把大部分依赖提到根目录，少数版本冲突的留在 server 下，
+ * 所以两处都查。package.json 读不到时不做判断（返回空，避免误触发安装）。
+ */
+function missingRuntimeModules(repo) {
+  let dependencies;
+  try {
+    dependencies = JSON.parse(fs.readFileSync(path.join(repo, "server", "package.json"), "utf8")).dependencies ?? {};
+  } catch {
+    return [];
+  }
+  const roots = [
+    path.join(repo, "node_modules"),
+    path.join(repo, "server", "node_modules"),
+  ];
+  return Object.keys(dependencies).filter(
+    (name) => !roots.some((base) => fs.existsSync(path.join(base, ...name.split("/"), "package.json"))),
+  );
+}
+
 /** node_modules 缺失或 package-lock.json 变化时需要 npm ci。与 build.sh 一致。 */
 export function needsInstall(repo) {
   if (!fs.existsSync(path.join(repo, "node_modules"))) return true;
+  // npm 每次安装都会写这个标记；缺少它说明上次安装没完成（或被手工删过），
+  // 即使 lock 哈希碰巧还在也要重装。
+  if (!fs.existsSync(path.join(repo, "node_modules", ".package-lock.json"))) return true;
+  // 依赖树被部分删除（杀毒软件、手工清理、上次安装中断）时补装。
+  if (missingRuntimeModules(repo).length > 0) return true;
   const lock = path.join(repo, "package-lock.json");
   const hash = sha256File(lock);
   if (!hash) return true;
@@ -292,7 +318,32 @@ function pathExists(target) {
 }
 
 function removePath(target) {
-  fs.rmSync(target, { recursive: true, force: true });
+  // Windows 上刚结束的进程可能还短暂持有文件句柄；rmSync 在递归删除时会对
+  // EBUSY/EPERM/ENOTEMPTY 按 maxRetries 自动重试。
+  fs.rmSync(target, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+}
+
+const RETRYABLE_FS_CODES = new Set(["EPERM", "EACCES", "EBUSY", "ENOTEMPTY"]);
+
+/** 同步等待（Node 主线程允许 Atomics.wait），用于文件系统操作之间的短暂退避。 */
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Windows 上杀进程后，目录/文件句柄可能还有几十到几百毫秒才释放，
+ * rename 会偶发 EPERM/EBUSY。对可恢复错误做有限重试，其它错误立即抛出。
+ */
+function renameWithRetry(from, to, { attempts = 10, delayMs = 200 } = {}) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (error) {
+      if (attempt >= attempts || !RETRYABLE_FS_CODES.has(error?.code)) throw error;
+      sleepSync(delayMs);
+    }
+  }
 }
 
 /** 一个 checkout 的 live/staging/回滚目录。 */
@@ -347,29 +398,29 @@ export function swapDist(repo) {
   let webLive = false;
   try {
     if (pathExists(paths.server.live)) {
-      fs.renameSync(paths.server.live, paths.server.prev);
+      renameWithRetry(paths.server.live, paths.server.prev);
       serverPrev = true;
     }
     if (pathExists(paths.web.live)) {
-      fs.renameSync(paths.web.live, paths.web.prev);
+      renameWithRetry(paths.web.live, paths.web.prev);
       webPrev = true;
     }
-    fs.renameSync(paths.server.next, paths.server.live);
+    renameWithRetry(paths.server.next, paths.server.live);
     serverLive = true;
-    fs.renameSync(paths.web.next, paths.web.live);
+    renameWithRetry(paths.web.next, paths.web.live);
     webLive = true;
   } catch (error) {
     if (webLive) {
-      try { fs.renameSync(paths.web.live, paths.web.next); } catch {}
+      try { renameWithRetry(paths.web.live, paths.web.next); } catch {}
     }
     if (serverLive) {
-      try { fs.renameSync(paths.server.live, paths.server.next); } catch {}
+      try { renameWithRetry(paths.server.live, paths.server.next); } catch {}
     }
     if (webPrev) {
-      try { fs.renameSync(paths.web.prev, paths.web.live); } catch {}
+      try { renameWithRetry(paths.web.prev, paths.web.live); } catch {}
     }
     if (serverPrev) {
-      try { fs.renameSync(paths.server.prev, paths.server.live); } catch {}
+      try { renameWithRetry(paths.server.prev, paths.server.live); } catch {}
     }
     throw new Error(`切换失败（已尽量恢复原状）：${error instanceof Error ? error.message : error}`);
   }
@@ -398,29 +449,29 @@ export function rollbackDist(repo) {
   let webRestored = false;
   try {
     if (pathExists(paths.server.live)) {
-      fs.renameSync(paths.server.live, serverTmp);
+      renameWithRetry(paths.server.live, serverTmp);
       serverMoved = true;
     }
     if (pathExists(paths.web.live)) {
-      fs.renameSync(paths.web.live, webTmp);
+      renameWithRetry(paths.web.live, webTmp);
       webMoved = true;
     }
-    fs.renameSync(paths.server.prev, paths.server.live);
+    renameWithRetry(paths.server.prev, paths.server.live);
     serverRestored = true;
-    fs.renameSync(paths.web.prev, paths.web.live);
+    renameWithRetry(paths.web.prev, paths.web.live);
     webRestored = true;
   } catch (error) {
     if (webRestored) {
-      try { fs.renameSync(paths.web.live, paths.web.prev); } catch {}
+      try { renameWithRetry(paths.web.live, paths.web.prev); } catch {}
     }
     if (serverRestored) {
-      try { fs.renameSync(paths.server.live, paths.server.prev); } catch {}
+      try { renameWithRetry(paths.server.live, paths.server.prev); } catch {}
     }
     if (webMoved) {
-      try { fs.renameSync(webTmp, paths.web.live); } catch {}
+      try { renameWithRetry(webTmp, paths.web.live); } catch {}
     }
     if (serverMoved) {
-      try { fs.renameSync(serverTmp, paths.server.live); } catch {}
+      try { renameWithRetry(serverTmp, paths.server.live); } catch {}
     }
     throw new Error(`回滚失败（已尽量恢复原状）：${error instanceof Error ? error.message : error}`);
   }
@@ -442,7 +493,7 @@ export function backupNodeModules(repo) {
   // node_modules 缺失时保留旧 .prev（可能是上次失败留下的可用依赖）。
   if (!pathExists(nodeModules)) return false;
   removePath(prev);
-  fs.renameSync(nodeModules, prev);
+  renameWithRetry(nodeModules, prev);
   return true;
 }
 
@@ -452,7 +503,7 @@ export function restoreNodeModules(repo) {
   const prev = path.join(repo, "node_modules.prev");
   if (!pathExists(prev)) return false;
   removePath(nodeModules);
-  fs.renameSync(prev, nodeModules);
+  renameWithRetry(prev, nodeModules);
   return true;
 }
 
@@ -500,6 +551,89 @@ export function samePath(a, b, platform = process.platform) {
   const left = path.resolve(a);
   const right = path.resolve(b);
   return platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
+// ── Windows 进程树清理 ─────────────────────────────────────────────────────
+// 部署任务本身是旧 server 的子进程（Windows 的 detached 只建新进程组，不改
+// 父子关系），所以清理残留进程时必须能区分“自己 + 祖先”和普通子进程。
+
+/**
+ * 解析 `Get-CimInstance Win32_Process | Select ProcessId,ParentProcessId,Name,
+ * CommandLine | ConvertTo-Json -Compress` 的输出。单个进程时 PowerShell 返回
+ * 对象而不是数组；兼容 BOM、数字字符串和字段大小写。
+ */
+export function parseProcessTable(json) {
+  const text = String(json ?? "").replace(/^\uFEFF/, "").trim();
+  if (!text) return [];
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  const list = Array.isArray(data) ? data : [data];
+  return list
+    .map((item) => ({
+      pid: Number(item?.ProcessId ?? item?.pid),
+      ppid: Number(item?.ParentProcessId ?? item?.ppid ?? 0),
+      name: String(item?.Name ?? item?.name ?? ""),
+      command: String(item?.CommandLine ?? item?.command ?? ""),
+    }))
+    .filter((item) => Number.isInteger(item.pid) && item.pid > 0);
+}
+
+/** 从 pid 沿 ParentProcessId 向上走到根；返回包含 pid 自身的集合。 */
+export function processAncestors(table, pid) {
+  const parents = new Map(table.map((item) => [item.pid, item.ppid]));
+  const result = new Set();
+  let current = Number(pid);
+  while (Number.isInteger(current) && current > 0 && !result.has(current)) {
+    result.add(current);
+    current = Number(parents.get(current) ?? 0);
+  }
+  return result;
+}
+
+/** 进程表里某个进程的全部后代（不含自身），深度优先、去重。 */
+export function descendantProcesses(table, rootPids) {
+  const children = new Map();
+  for (const item of table) {
+    if (!children.has(item.ppid)) children.set(item.ppid, []);
+    children.get(item.ppid).push(item);
+  }
+  const result = [];
+  const seen = new Set();
+  const stack = [...rootPids]
+    .map((pid) => Number(pid))
+    .filter((pid) => Number.isInteger(pid) && pid > 0);
+  while (stack.length > 0) {
+    const pid = stack.pop();
+    for (const child of children.get(pid) ?? []) {
+      if (seen.has(child.pid)) continue;
+      seen.add(child.pid);
+      result.push(child);
+      stack.push(child.pid);
+    }
+  }
+  return result;
+}
+
+/** 进程名是否为 node（Windows 是 node.exe，大小写不敏感）。 */
+export function isNodeProcessName(name) {
+  return /^node(\.exe)?$/i.test(String(name ?? "").trim());
+}
+
+/**
+ * Windows 命令行是否指向这个 checkout 的 server 或局域网入口。
+ * 用于按端口清理孤儿进程时确认归属，避免误杀另一个 checkout 的服务。
+ */
+export function commandLineRefersToRepo(commandLine, repo) {
+  if (!commandLine || !repo) return false;
+  const text = String(commandLine).replace(/\\/g, "/").toLowerCase();
+  // 调用方传入的是绝对路径（部署任务里的 repo 已经过 path.resolve/abs）；
+  // 这里只做分隔符与大小写归一，避免在非 Windows 平台用 path.resolve 误加 cwd。
+  const root = String(repo).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  return text.includes(`${root}/server/dist/index.js`) || text.includes(`${root}/deploy/lan-proxy.mjs`);
 }
 
 /** 工作区是否有未提交改动（只看构建输入）。 */
