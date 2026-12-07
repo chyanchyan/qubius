@@ -1854,10 +1854,14 @@ export function startDeployJob(options: StartDeployOptions): { jobId: string } |
           fs.closeSync(logFd);
         }
       } else {
-        if (process.platform === "linux" && process.env.INVOCATION_ID && !escapeAvailable) {
+        if (platform === "linux" && process.env.INVOCATION_ID) {
+          // escapeAvailable 为真但 escapedDeployJob 仍为空时，通常是某个环境
+          // 变量含换行、无法写进 EnvironmentFile；两种情况都要提示会退回旧行为。
           appendDeployLog(
             logFile,
-            "警告：systemd-run 不可用，部署任务无法脱离 qubius.service 的 cgroup；停服务时可能被一起结束\n",
+            "警告：无法用 systemd-run 让部署任务脱离 qubius.service 的 cgroup"
+              + "（systemd-run 不可用或环境变量无法写入 EnvironmentFile）；"
+              + "停服务时部署任务可能被一起结束\n",
           );
         }
         child = spawn(spec.command, spec.args, {
