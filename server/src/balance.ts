@@ -91,6 +91,9 @@ function unsupportedDetail(kind: ProviderKind): string {
   if (kind === "local") {
     return "本地模型服务没有余额查询接口。";
   }
+  if (kind === "local-pool") {
+    return "本地模型池没有余额查询接口。";
+  }
   return "这套接口没有公开的余额查询接口；请到服务商控制台查看余额。";
 }
 

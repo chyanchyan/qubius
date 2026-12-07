@@ -395,6 +395,21 @@ export class Store {
   }
 
   /**
+   * 按接口统计进行中的会话数；主模型和执行模型都算，同一会话同一个接口只算一次。
+   * 直接遍历内存 map，避免 listAll() 的排序和摘要开销。
+   */
+  activeCountsByProvider(): Map<string, number> {
+    const counts = new Map<string, number>();
+    for (const session of this.sessions.values()) {
+      if (!isActivePhase(session.phase)) continue;
+      const ids = new Set<string>([session.providerId]);
+      if (session.executor?.providerId) ids.add(session.executor.providerId);
+      for (const id of ids) counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+    return counts;
+  }
+
+  /**
    * 跨项目搜索会话：大小写不敏感的子串匹配标题、摘要和对话正文。
    * 空 query（或纯空白）等价 listAll。
    */

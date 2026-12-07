@@ -739,12 +739,13 @@ export interface ArchiveStatus {
 /**
  * anthropic：兼容 Anthropic Messages 的地址；local：本机/局域网的模型服务
  * （llama.cpp 等），同样走 Anthropic Messages，但允许私网且 API key 可选；
- * gemini：走服务端内置适配层；agy：本机 Antigravity CLI 无头模式；
+ * local-pool：一组 local 接口的自动调度池，由服务端回环代理按对话前缀
+ * 粘性分配；gemini：走服务端内置适配层；agy：本机 Antigravity CLI 无头模式；
  * cursor：本机 Cursor CLI 无头模式；cli：用户配置的通用本机 CLI agent
  * （内置 Codex 预设）。agy 只能做纯文本调用，不能作为执行模型；
  * cursor / cli 可以作为普通模型在会话里执行任务，也可以做纯文本角色。
  */
-export type ProviderKind = "anthropic" | "local" | "gemini" | "agy" | "cursor" | "cli";
+export type ProviderKind = "anthropic" | "local" | "local-pool" | "gemini" | "agy" | "cursor" | "cli";
 
 export function isTextOnlyProviderKind(kind: ProviderKind | undefined): boolean {
   return kind === "agy";
@@ -753,6 +754,16 @@ export function isTextOnlyProviderKind(kind: ProviderKind | undefined): boolean 
 /** 本地模型服务：地址必填，允许回环/局域网，API key 可选。 */
 export function isLocalModelProviderKind(kind: ProviderKind | undefined): boolean {
   return kind === "local";
+}
+
+/** 本地模型池：没有固定地址，由服务端在池内 local 接口之间自动调度。 */
+export function isLocalPoolProviderKind(kind: ProviderKind | undefined): boolean {
+  return kind === "local-pool";
+}
+
+/** local 或 local-pool：本地模型来源，地址/密钥按本地接口处理。 */
+export function isLocalProviderKind(kind: ProviderKind | undefined): boolean {
+  return isLocalModelProviderKind(kind) || isLocalPoolProviderKind(kind);
 }
 
 /** 走本机 CLI、不需要地址的接口类型（agy / cursor / cli）。 */

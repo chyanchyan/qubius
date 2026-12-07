@@ -8,14 +8,16 @@ export type Effort = (typeof EFFORTS)[number];
 /**
  * 接口配置的协议类型：anthropic 是兼容 Anthropic Messages 的地址，
  * local 是本机/局域网的模型服务（llama.cpp 的 /v1/messages 等），同样按
- * Anthropic Messages 调用但允许私网地址、API key 可选；gemini 走服务内置的
- * Gemini 适配层，agy 走本机 Antigravity CLI 的无头模式，cursor 走本机 Cursor
- * CLI 的无头模式，cli 走用户配置的任意本机 CLI agent（内置 Codex 预设）。
- * agy 只能做纯文本调用（prl-role 只读角色、多模型讨论、普通对话主模型规划）；
- * cursor / cli 既能在这些只读场景做纯文本调用，也能作为普通模型在会话工作区里
- * 以 agent 模式读写文件和执行命令。老设置文件没有这个字段，按 anthropic 处理。
+ * Anthropic Messages 调用但允许私网地址、API key 可选；local-pool 是一组
+ * local 接口的自动调度池，由本机回环代理按对话前缀粘性分配到具体实例；
+ * gemini 走服务内置的 Gemini 适配层，agy 走本机 Antigravity CLI 的无头模式，
+ * cursor 走本机 Cursor CLI 的无头模式，cli 走用户配置的任意本机 CLI agent
+ * （内置 Codex 预设）。agy 只能做纯文本调用（prl-role 只读角色、多模型讨论、
+ * 普通对话主模型规划）；cursor / cli 既能在这些只读场景做纯文本调用，也能作为
+ * 普通模型在会话工作区里以 agent 模式读写文件和执行命令。老设置文件没有这个
+ * 字段，按 anthropic 处理。
  */
-export const PROVIDER_KINDS = ["anthropic", "local", "gemini", "agy", "cursor", "cli"] as const;
+export const PROVIDER_KINDS = ["anthropic", "local", "local-pool", "gemini", "agy", "cursor", "cli"] as const;
 
 export type ProviderKind = (typeof PROVIDER_KINDS)[number];
 
@@ -42,6 +44,19 @@ export function isLocalCliProviderKind(kind: ProviderKind | undefined): boolean 
  */
 export function isLocalModelProviderKind(kind: ProviderKind | undefined): boolean {
   return kind === "local";
+}
+
+/**
+ * 本地模型池：不对应单个地址，由回环代理在池内的 local 接口之间按对话做
+ * 粘性调度；API key 可选，不需要地址。
+ */
+export function isLocalPoolProviderKind(kind: ProviderKind | undefined): boolean {
+  return kind === "local-pool";
+}
+
+/** local 或 local-pool：本地模型来源，地址/密钥校验按本地接口处理。 */
+export function isLocalProviderKind(kind: ProviderKind | undefined): boolean {
+  return isLocalModelProviderKind(kind) || isLocalPoolProviderKind(kind);
 }
 
 /**

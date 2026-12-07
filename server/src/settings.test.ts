@@ -838,7 +838,37 @@ test("本地模型接口允许私网地址且密钥可以为空", () => {
   assert.equal(publicSettings(loaded).providers[0]?.kind, "local");
 });
 
-test("旧版代理字段被忽略，保存时不再写回", () => {  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-proxy-drop-"));
+test("本地模型池允许没有地址和密钥", () => {
+  const created = applySettingsPatch(sample(), {
+    providers: [
+      {
+        name: "Qwen4 A",
+        kind: "local",
+        baseUrl: "http://127.0.0.1:8095",
+        models: ["qwen4-35b-a3b"],
+      },
+      {
+        name: "Qwen4 Pool",
+        kind: "local-pool",
+        models: ["qwen4-35b-a3b"],
+      },
+    ],
+  });
+  const pool = created.providers[1];
+  assert.equal(pool?.kind, "local-pool");
+  assert.equal(pool?.baseUrl, "");
+  assert.equal(pool?.apiKey, "");
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-provider-pool-"));
+  saveSettings(dir, created);
+  const loaded = loadSettings(dir);
+  assert.equal(loaded.providers[1]?.kind, "local-pool");
+  assert.equal(loaded.providers[1]?.baseUrl, "");
+  assert.equal(publicSettings(loaded).providers[1]?.kind, "local-pool");
+});
+
+test("旧版代理字段被忽略，保存时不再写回", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-proxy-drop-"));
   fs.writeFileSync(path.join(dir, "secrets.json"), JSON.stringify({
     effort: "high",
     maxConcurrent: 4,

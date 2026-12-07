@@ -498,6 +498,29 @@ test("activeCount 只统计仍在推进的会话", async () => {
   }
 });
 
+test("activeCountsByProvider 统计主模型和执行模型，并按接口去重", async () => {
+  const dataDir = tempDir();
+  const store = new Store(dataDir);
+  try {
+    store.create(createInput("run", "跑任务"));
+    store.beginTurn("run");
+    store.updateExecutor("run", { providerId: "prov1", providerName: "服务商", model: "model-x" });
+    store.create(createInput("run2", "另一个任务"));
+    store.beginTurn("run2");
+    store.updateExecutor("run2", { providerId: "prov2", providerName: "执行", model: "model-y" });
+    store.create(createInput("stopped", "停止"));
+    store.stop("stopped", "已停止");
+
+    const counts = store.activeCountsByProvider();
+    assert.equal(counts.get("prov1"), 2);
+    assert.equal(counts.get("prov2"), 1);
+    assert.equal(counts.get("prov3"), undefined);
+  } finally {
+    await store.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("运行时间：启动恢复时补结束时间，运行中的会话收成失败", async () => {
   const dataDir = tempDir();
   try {

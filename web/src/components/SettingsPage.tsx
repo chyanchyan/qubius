@@ -17,6 +17,8 @@ import {
   getSettings,
   isLocalCliProviderKind,
   isLocalModelProviderKind,
+  isLocalPoolProviderKind,
+  isLocalProviderKind,
   isTextOnlyProviderKind,
   LIMIT_RANGES,
   MAX_CONCURRENT_MAX,
@@ -207,6 +209,7 @@ function isSecretEnvName(name: string): boolean {
 const DEFAULT_BASE_URL: Record<ProviderKind, string> = {
   anthropic: "https://api.anthropic.com",
   local: "http://127.0.0.1:8080",
+  "local-pool": "",
   gemini: "https://generativelanguage.googleapis.com",
   agy: "",
   cursor: "",
@@ -965,7 +968,7 @@ export function SettingsPage() {
     // 浏览器无法聚焦隐藏控件，只会静默中止提交。这里显式校验并展开卡片。
     const invalidIndex = providers.findIndex(
       (provider) => !provider.name.trim()
-        || (!isLocalCliProviderKind(provider.kind) && !provider.baseUrl.trim())
+        || (!isLocalCliProviderKind(provider.kind) && !isLocalPoolProviderKind(provider.kind) && !provider.baseUrl.trim())
         || (provider.kind === "cli" && !provider.cli.command.trim()),
     );
     if (invalidIndex !== -1) {
@@ -1410,7 +1413,7 @@ export function SettingsPage() {
           aria-labelledby="settings-tab-models"
           hidden={tab !== "models"}
         >
-        <p className="muted">每套配置选择协议类型（Anthropic 兼容、本地模型或 Gemini），填地址、密钥和多个模型名。本地模型可以填 127.0.0.1 或局域网地址，API key 可留空。密钥只保存在这台开发机上；已保存的密钥默认只显示前 4 位和后 4 位，点右侧眼睛可查看或隐藏完整明文，已配置时留空表示不修改。出站代理由机器或部署环境的 HTTP(S)_PROXY 等环境变量统一决定，这里不单独配置。</p>
+        <p className="muted">每套配置选择协议类型（Anthropic 兼容、本地模型、本地模型池或 Gemini），填地址、密钥和多个模型名。本地模型可以填 127.0.0.1 或局域网地址，API key 可留空；本地模型池会在池内的 local 接口之间自动调度。密钥只保存在这台开发机上；已保存的密钥默认只显示前 4 位和后 4 位，点右侧眼睛可查看或隐藏完整明文，已配置时留空表示不修改。出站代理由机器或部署环境的 HTTP(S)_PROXY 等环境变量统一决定，这里不单独配置。</p>
         {providers.map((provider, index) => {
           const result = testResults[provider.key];
           const balanceResult = balanceResults[provider.key];
@@ -1442,9 +1445,11 @@ export function SettingsPage() {
                   ? "无需密钥"
                   : provider.kind === "cursor"
                     ? (hasKey ? "已配置密钥" : "可选密钥")
-                    : isLocalModelProviderKind(provider.kind)
-                      ? (hasKey ? "已配置密钥" : "可选密钥")
-                      : hasKey ? "已配置密钥" : "未配置密钥"}
+                    : isLocalPoolProviderKind(provider.kind)
+                      ? "自动调度"
+                      : isLocalModelProviderKind(provider.kind)
+                        ? (hasKey ? "已配置密钥" : "可选密钥")
+                        : hasKey ? "已配置密钥" : "未配置密钥"}
               </span>
             </summary>
             <div className="settings-provider-body">
@@ -1477,13 +1482,14 @@ export function SettingsPage() {
               >
                 <option value="anthropic">Anthropic 兼容</option>
                 <option value="local">本地模型（llama.cpp 等）</option>
+                <option value="local-pool">本地模型池（自动调度）</option>
                 <option value="gemini">Gemini</option>
                 <option value="agy">Antigravity（agy）</option>
                 <option value="cursor">Cursor（cursor-agent）</option>
                 <option value="cli">通用 CLI Agent（Codex 等）</option>
               </select>
             </label>
-            {!isLocalCliProviderKind(provider.kind) && (
+            {!isLocalCliProviderKind(provider.kind) && !isLocalPoolProviderKind(provider.kind) && (
               <>
                 <label className="field">
                   地址
@@ -1503,7 +1509,7 @@ export function SettingsPage() {
                 </p>
               </>
             )}
-            {provider.kind !== "agy" && provider.kind !== "cli" && (
+            {provider.kind !== "agy" && provider.kind !== "cli" && !isLocalPoolProviderKind(provider.kind) && (
               <>
                 <div className="field">
                   <label htmlFor={`provider-key-${provider.key}`}>API key</label>
@@ -1806,9 +1812,11 @@ export function SettingsPage() {
                       ? "本机 cursor-agent 的模型 ID。可以在本页顶部「本机 CLI 登录」Tab 的「Cursor 登录」里登录，或填 Cursor API key（这里或服务环境变量 CURSOR_API_KEY）；cursor 可以像普通模型一样作为主模型或执行模型，在自己的会话工作区里读写文件、执行命令，也可用于 prl-role 只读角色和多模型讨论。"
                       : provider.kind === "cli"
                         ? "CLI agent 接受的模型 ID，会替换参数模板里的 {model}。Codex 预设填 Codex 的模型名（例如 gpt-5-codex）；留空或模板里没有 {model} 时不追加 --model。CLI 可作为普通对话的主模型或执行模型；暂时不接多模型讨论和角色团队。"
-                        : isLocalModelProviderKind(provider.kind)
-                          ? "填本地服务暴露的模型名，例如 llama-server 的 --alias（qwen4-35b-a3b）。模型名会原样传给接口。"
-                          : "模型名会原样传给接口。"}
+                        : isLocalPoolProviderKind(provider.kind)
+                          ? "模型名要在至少一套 local 接口里存在。新建对话或子 agent 时自动选当前最空的实例；同一对话保持粘性，以复用 prompt cache。"
+                          : isLocalModelProviderKind(provider.kind)
+                            ? "填本地服务暴露的模型名，例如 llama-server 的 --alias（qwen4-35b-a3b）。模型名会原样传给接口。"
+                            : "模型名会原样传给接口。"}
               </p>
             </div>
             <div className="stack">
@@ -1848,7 +1856,7 @@ export function SettingsPage() {
                   {testingKey === provider.key ? "测试中…" : "测试连接"}
                 </button>
               )}
-              {!isLocalCliProviderKind(provider.kind) && !isLocalModelProviderKind(provider.kind) && (
+              {!isLocalCliProviderKind(provider.kind) && !isLocalProviderKind(provider.kind) && (
                 <button
                   type="button"
                   className="btn"
@@ -1866,7 +1874,7 @@ export function SettingsPage() {
                 删除
               </button>
             </div>
-            {!isLocalCliProviderKind(provider.kind) && !isLocalModelProviderKind(provider.kind) && (
+            {!isLocalCliProviderKind(provider.kind) && !isLocalProviderKind(provider.kind) && (
               <p className="muted">
                 「查询余额」目前支持 DeepSeek，使用的是已保存的密钥；Gemini 没有余额查询接口，账单请到 Google AI Studio 或 Google Cloud 控制台查看。
               </p>

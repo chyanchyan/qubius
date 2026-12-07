@@ -42,7 +42,8 @@ import { CursorLoginManager } from "./cursor-login.js";
 import { GeminiBridge } from "./gemini-bridge.js";
 import { findProvider, loadSettings, providerKind } from "./settings.js";
 import type { ProviderKind } from "./types.js";
-import { isLocalModelProviderKind } from "./types.js";
+import { isLocalPoolProviderKind, isLocalProviderKind } from "./types.js";
+import { LocalPoolBridge } from "./local-pool-bridge.js";
 import { enabledSkillFilter, SkillSettings } from "./skills.js";
 import { McpSettings } from "./mcp-servers.js";
 import { configureLimits, isActivePhase } from "./status.js";
@@ -296,16 +297,43 @@ const geminiBridge = new GeminiBridge({
 void geminiBridge.start().catch((error) => {
   console.error("[gemini] 本地适配服务启动失败，Gemini 接口配置将不可用:", error);
 });
+// 本地模型池：同一个对话（主会话或子 agent）按前缀粘到同一个 local 实例，
+// 新对话优先去空闲实例，兼顾 prompt cache 和并发利用。
+const localPoolBridge = new LocalPoolBridge({
+  pool: (providerId, model) => {
+    const provider = findProvider(settings.current, providerId);
+    if (!provider || providerKind(provider) !== "local-pool") return undefined;
+    if (!provider.models.includes(model)) return undefined;
+    const members = settings.current.providers
+      .filter((item) => providerKind(item) === "local" && item.models.includes(model))
+      .map((item) => ({
+        id: item.id,
+        name: item.name,
+        baseUrl: item.baseUrl,
+        apiKey: item.apiKey.trim(),
+      }));
+    if (members.length === 0) return undefined;
+    return { id: provider.id, name: provider.name, members };
+  },
+  activeCounts: () => store.activeCountsByProvider(),
+});
+void localPoolBridge.start().catch((error) => {
+  console.error("[local-pool] 本地模型池代理启动失败，local-pool 接口将不可用:", error);
+});
 const credential = (providerId: string) => {
   const provider = findProvider(settings.current, providerId);
   if (!provider) throw new Error("这个对话的接口配置已删除，请新开一个对话");
   const kind = providerKind(provider);
-  // 本地模型服务可以不带鉴权；SDK 仍需要一个非空 key，这里填占位值。
-  const apiKey = provider.apiKey.trim()
-    || (isLocalModelProviderKind(kind) ? "local" : "");
+  // local-pool 用代理的内部 token；其它本地接口可以不带鉴权，SDK 仍需要非空 key。
+  const apiKey = isLocalPoolProviderKind(kind)
+    ? localPoolBridge.authToken()
+    : provider.apiKey.trim() || (isLocalProviderKind(kind) ? "local" : "");
   if (!apiKey) throw new Error("这个接口配置还没有 API key");
-  const gemini = kind === "gemini";
-  const baseUrl = gemini ? geminiBridge.baseUrl(provider.id) : provider.baseUrl;
+  const baseUrl = kind === "gemini"
+    ? geminiBridge.baseUrl(provider.id)
+    : isLocalPoolProviderKind(kind)
+      ? localPoolBridge.baseUrl(provider.id)
+      : provider.baseUrl;
   return { apiKey, baseUrl };
 };
 // 角色调用和讨论发言按 provider kind 分派到 SDK 或本机 agy CLI。
@@ -611,6 +639,17 @@ async function shutdown(signal: string, exitCode: number): Promise<void> {
   } catch (error) {
     console.error("退出时清理运行时失败", error);
     cleanupFailed = true;
+  }
+  // 关闭本机适配/池代理，释放端口并中止还在转发的请求。
+  try {
+    await localPoolBridge.close();
+  } catch (error) {
+    console.error("退出时关闭本地模型池代理失败", error);
+  }
+  try {
+    await geminiBridge.close();
+  } catch (error) {
+    console.error("退出时关闭 Gemini 适配服务失败", error);
   }
   // 退出前尽量把分析队列写出去；失败只记录日志，不阻断退出。
   try {

@@ -11,6 +11,8 @@ import {
   isEffort,
   isLocalCliProviderKind,
   isLocalModelProviderKind,
+  isLocalPoolProviderKind,
+  isLocalProviderKind,
   isProviderKind,
   isTextOnlyProviderKind,
   type CliOutputFormat,
@@ -751,10 +753,12 @@ function readSavedProvider(value: unknown, tolerantPricing = false): ProviderCon
   if (typeof record.name !== "string" || !record.name.trim()) throw new Error("接口配置缺少名称");
   const kind = readProviderKind(record.kind);
   const localCli = isLocalCliProviderKind(kind);
-  // cursor / cli / 本地模型服务允许没有 apiKey 字段；cursor 和本地模型服务还允许空密钥。
-  const keyMayBeMissing = kind === "cursor" || kind === "cli" || isLocalModelProviderKind(kind);
-  const keyOptional = kind === "cursor" || isLocalModelProviderKind(kind);
-  if (typeof record.baseUrl !== "string" || (!record.baseUrl.trim() && !localCli)) {
+  // local-pool 没有地址；cursor / cli / 本地模型接口允许没有 apiKey 字段。
+  const addressless = localCli || isLocalPoolProviderKind(kind);
+  const keyMayBeMissing = kind === "cursor" || kind === "cli" || isLocalProviderKind(kind);
+  const keyOptional = kind === "cursor" || isLocalProviderKind(kind);
+  const savedBaseUrl = typeof record.baseUrl === "string" ? record.baseUrl.trim() : "";
+  if (!addressless && !savedBaseUrl) {
     throw new Error("接口配置缺少地址");
   }
   if (typeof record.apiKey !== "string" && !keyMayBeMissing) {
@@ -783,8 +787,8 @@ function readSavedProvider(value: unknown, tolerantPricing = false): ProviderCon
     id: record.id.trim(),
     name: record.name.trim(),
     kind,
-    baseUrl: localCli ? "" : record.baseUrl.trim(),
-    apiKey: kind === "agy" || kind === "cli"
+    baseUrl: addressless ? "" : savedBaseUrl,
+    apiKey: kind === "agy" || kind === "cli" || isLocalPoolProviderKind(kind)
       ? ""
       : keyOptional
         ? (typeof record.apiKey === "string" ? record.apiKey : "")
@@ -815,14 +819,16 @@ function readProviderList(value: unknown, current: ProviderConfig[]): ProviderCo
     names.add(name);
     const kind = readProviderKind(record.kind);
     // agy / cli 不需要地址和密钥；cursor 不需要地址、密钥可选。模型 ID 仍手填。
-    const baseUrl = isLocalCliProviderKind(kind) ? "" : normalizeBaseUrl(record.baseUrl);
+    const baseUrl = isLocalCliProviderKind(kind) || isLocalPoolProviderKind(kind)
+      ? ""
+      : normalizeBaseUrl(record.baseUrl);
     const models = readModels(record.models);
     const requestedId = typeof record.id === "string" ? record.id.trim() : "";
     const existing = requestedId ? current.find((provider) => provider.id === requestedId) : undefined;
     if (requestedId && !existing) throw new Error("接口配置不存在");
     if (requestedId && ids.has(requestedId)) throw new Error("接口配置重复提交");
     // 留空表示沿用旧密钥；修改地址或类型时也一样沿用，不需要重新填写。
-    let apiKey = kind === "agy" || kind === "cli"
+    let apiKey = kind === "agy" || kind === "cli" || isLocalPoolProviderKind(kind)
       ? ""
       : kind === "cursor" || isLocalModelProviderKind(kind)
         ? readOptionalApiKey(record.apiKey, existing)

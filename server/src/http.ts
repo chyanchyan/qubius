@@ -163,13 +163,15 @@ import {
 } from "./settings.js";
 import { SseQueue } from "./sse.js";
 import type { SessionEvent, Store } from "./store.js";
+import { pickPoolMember } from "./local-pool.js";
 import { TerminalLimitError } from "./terminal.js";
 import type { TerminalController } from "./terminal-http.js";
 import {
   isAgentCliProviderKind,
   isEffort,
   isLocalCliProviderKind,
-  isLocalModelProviderKind,
+  isLocalPoolProviderKind,
+  isLocalProviderKind,
   isReviewLevel,
   isTextOnlyProviderKind,
   type DiscussionParticipant,
@@ -1512,17 +1514,41 @@ export function createAppServer(options: {
         : provider.models[0] || "";
       if (!model) throw new HttpError(400, "这套配置还没有模型");
       if (!provider.models.includes(model)) throw new HttpError(400, "模型不在这套配置里");
-      if (!provider.apiKey.trim() && !isLocalModelProviderKind(providerKind(provider))) {
+      // local-pool 没有固定地址：挑一个当前最空的 local 实例做连通性测试。
+      let target = provider;
+      let prefix = "";
+      if (isLocalPoolProviderKind(providerKind(provider))) {
+        const members = ctx.settings.current.providers.filter(
+          (item) => providerKind(item) === "local" && item.models.includes(model),
+        );
+        const member = pickPoolMember(
+          members,
+          new Map(),
+          ctx.store.activeCountsByProvider(),
+          new Map(),
+        );
+        if (!member) {
+          sendJson(res, 200, {
+            ok: false,
+            detail: `本地模型池没有可用的 local 接口支持模型 ${model}`,
+          });
+          return;
+        }
+        target = member;
+        prefix = `已调度到 ${member.name}：`;
+      }
+      if (!target.apiKey.trim() && !isLocalProviderKind(providerKind(target))) {
         sendJson(res, 200, { ok: false, detail: "这套配置还没有 API key" });
         return;
       }
       // 测试结果即使用户的 key/地址有问题也按 200 返回，前端直接展示分类文案。
-      sendJson(res, 200, await testProvider({
-        kind: providerKind(provider),
-        baseUrl: provider.baseUrl,
-        apiKey: provider.apiKey,
+      const result = await testProvider({
+        kind: providerKind(target),
+        baseUrl: target.baseUrl,
+        apiKey: target.apiKey,
         model,
-      }));
+      });
+      sendJson(res, 200, { ...result, detail: prefix + result.detail });
       return;
     }
     if (url.pathname === "/api/settings/balance" && method === "POST") {
@@ -1531,7 +1557,7 @@ export function createAppServer(options: {
       const provider = findProvider(ctx.settings.current, providerId);
       if (!provider) throw new HttpError(404, "接口配置不存在");
       const kind = providerKind(provider);
-      if (!provider.apiKey.trim() && !isLocalModelProviderKind(kind)) {
+      if (!provider.apiKey.trim() && !isLocalProviderKind(kind)) {
         sendJson(res, 200, {
           ok: false,
           supported: supportsBalance(kind, provider.baseUrl),
@@ -3213,7 +3239,7 @@ export async function createSession(
     !fake
     && executionProvider !== undefined
     && !isLocalCliProviderKind(providerKind(executionProvider))
-    && !isLocalModelProviderKind(providerKind(executionProvider))
+    && !isLocalProviderKind(providerKind(executionProvider))
     && !executionProvider.apiKey.trim()
   ) {
     throw new HttpError(400, "这套配置还没有 API key");
@@ -3222,7 +3248,7 @@ export async function createSession(
   if (
     !fake
     && !isLocalCliProviderKind(providerKind(provider))
-    && !isLocalModelProviderKind(providerKind(provider))
+    && !isLocalProviderKind(providerKind(provider))
     && !isTextOnlyProviderKind(providerKind(provider))
     && !provider.apiKey.trim()
   ) {
@@ -4158,7 +4184,7 @@ function readExecutor(
   if (
     requireApiKey
     && !isLocalCliProviderKind(providerKind(provider))
-    && !isLocalModelProviderKind(providerKind(provider))
+    && !isLocalProviderKind(providerKind(provider))
     && !provider.apiKey.trim()
   ) {
     throw new HttpError(400, "执行接口还没有 API key");
