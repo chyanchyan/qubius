@@ -460,8 +460,8 @@ export function settingsCanSave(loadState: SettingsLoadState, saving: boolean): 
 /**
  * 计算保存请求里的 analytics 补丁：
  * - 只有点了「清除配置」才发送 { postgresUrl: null }；
- * - 输入了新 URL → { postgresUrl }；
- * - 没动过、或输入框为空但没有点清除 → undefined（省略字段，保留服务端值）。
+ * - 输入了新 URL → { postgresUrl }（密码段的 *** 由服务端还原成旧密码）；
+ * - 没动过、输入框为空、或改回已保存的脱敏串 → undefined（省略字段，保留服务端值）。
  *
  * 输入框为空时外观相同，语义统一为「不修改」：要有意清除必须点按钮。
  */
@@ -469,10 +469,13 @@ export function analyticsSavePatch(state: {
   touched: boolean;
   cleared: boolean;
   url: string;
+  /** 服务端回发的脱敏连接串；改回原样时按「没改动」处理。 */
+  savedUrl?: string;
 }): { postgresUrl?: string | null } | undefined {
   if (state.cleared) return { postgresUrl: null };
   const url = state.url.trim();
   if (!state.touched || !url) return undefined;
+  if (state.savedUrl && url === state.savedUrl.trim()) return undefined;
   return { postgresUrl: url };
 }
 
@@ -602,9 +605,9 @@ export function SettingsPage() {
   const [cursorLogin, setCursorLogin] = useState<{ id: string; url: string } | null>(null);
   const [cursorLoginBusy, setCursorLoginBusy] = useState(false);
   const [cursorLoginResult, setCursorLoginResult] = useState<AgyLoginResult | null>(null);
-  /** 服务端已保存的 PostgreSQL 分析配置（脱敏）；只用于展示，不能当真实 URL 回写。 */
+  /** 服务端已保存的 PostgreSQL 分析配置（脱敏）；密码段是 ***，用于回填输入框。 */
   const [analyticsSaved, setAnalyticsSaved] = useState<AnalyticsSaved>(EMPTY_ANALYTICS);
-  /** 用户本次输入的连接串；空串表示没有新输入（沿用/清除已保存配置）。 */
+  /** 输入框里的连接串；加载/保存后回填脱敏值，空串表示没有新输入。 */
   const [analyticsUrl, setAnalyticsUrl] = useState("");
   /** 用户本次是否动过分析连接串（输入或清除）；没动过保存时不带 analytics。 */
   const [analyticsTouched, setAnalyticsTouched] = useState(false);
@@ -715,7 +718,8 @@ export function SettingsPage() {
       setRoleEdited(false);
       setRoleError("");
       setAnalyticsSaved(data.analytics ?? EMPTY_ANALYTICS);
-      setAnalyticsUrl("");
+      // 已保存的连接串以明文回填，只有密码段是 ***；没改动时保存不会回写。
+      setAnalyticsUrl(data.analytics?.maskedUrl ?? "");
       setAnalyticsTouched(false);
       setAnalyticsCleared(false);
       setAnalyticsTestResult(null);
@@ -1055,6 +1059,7 @@ export function SettingsPage() {
       touched: analyticsTouched,
       cleared: analyticsCleared,
       url: analyticsUrl,
+      savedUrl: analyticsSaved.maskedUrl,
     });
     // 归档目录变了且旧目录里确实有数据时，先问清楚旧数据怎么处理；
     // 取消/关闭对话框就中止本次保存，不悄悄留下无法访问的旧归档。
@@ -1119,9 +1124,9 @@ export function SettingsPage() {
       setTerminal(saved.terminal !== false);
       setArchiveRetentionDays(saved.archiveRetentionDays ?? DEFAULT_ARCHIVE_RETENTION_DAYS);
       setSessionMemory(saved.sessionMemory === true);
-      // 保存后以服务端回发的脱敏配置为准；输入框清空，绝不把掩码当真实 URL 回写。
+      // 保存后以服务端回发的脱敏配置为准，输入框同步成新的明文（密码段打码）。
       setAnalyticsSaved(saved.analytics ?? EMPTY_ANALYTICS);
-      setAnalyticsUrl("");
+      setAnalyticsUrl(saved.analytics?.maskedUrl ?? "");
       setAnalyticsTouched(false);
       setAnalyticsCleared(false);
       setAnalyticsTestResult(null);
@@ -2279,7 +2284,8 @@ export function SettingsPage() {
           </span>
         </div>
         <p className="muted">
-          配置后会把会话分析数据写入 PostgreSQL；连接串只保存在这台开发机上，服务端不回显明文。
+          配置后会把会话分析数据写入 PostgreSQL；连接串只保存在这台开发机上。
+          已保存的连接串以明文显示，密码段用 *** 隐藏，服务端不回发密码本身。
           顶部数据库图标会显示运行状态（未配置时也常显灰色），点击可回到这里。
         </p>
         {/* 机器标识是启动配置，只读展示；主/副实例共用同一台机器的标识。 */}
@@ -2292,7 +2298,7 @@ export function SettingsPage() {
         <label className="field">
           PostgreSQL 连接串
           <input
-            type="password"
+            type="text"
             autoComplete="off"
             spellCheck={false}
             value={analyticsUrl}
@@ -2302,7 +2308,7 @@ export function SettingsPage() {
         </label>
         {analyticsSaved.configured && !analyticsTouched && (
           <p className="muted">
-            当前已配置：{analyticsSaved.maskedUrl || "（已配置）"}；留空表示不修改。
+            密码段用 *** 隐藏；只修改主机、库名等其它部分时，保存和测试连接都会沿用已保存的密码。
           </p>
         )}
         {analyticsTouched && (
@@ -2310,7 +2316,7 @@ export function SettingsPage() {
             {analyticsCleared
               ? "已标记清除，保存后生效；重新输入连接串可撤销。"
               : analyticsUrl.trim()
-                ? "保存后会更新连接串；测试连接使用输入框里的值。"
+                ? "保存后会更新连接串；*** 表示沿用已保存的密码，测试连接也会套用。"
                 : "输入框为空，保存不会修改已保存的连接串；要清除请点「清除配置」。"}
           </p>
         )}

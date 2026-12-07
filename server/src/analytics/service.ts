@@ -2,6 +2,7 @@ import { PostgresSink, testPostgresConnection } from "./postgres.js";
 import {
   clipText,
   dsnTarget,
+  mergeMaskedDsn,
   readPostgresUrl,
   redactSecrets,
   sanitizeDetail,
@@ -314,14 +315,18 @@ export class AnalyticsService implements AnalyticsServiceLike {
       return { ok: false, detail: this.formatError(error) };
     }
 
-    const candidate = requested ?? this.url;
+    // 设置页输入框回填的是脱敏连接串：密码段为 *** 时先还原已保存的密码，
+    // 直接拿占位符测连接会误报认证失败。
+    const candidate = requested === undefined
+      ? this.url
+      : mergeMaskedDsn(requested, this.url);
     if (!candidate) {
       return { ok: false, detail: "尚未配置 PostgreSQL 连接串" };
     }
 
     // 只有测试当前活动 DSN 时，成功才恢复当前连接的状态；测试别的候选
     // 不能被当成活动连接恢复，否则会出现假绿。
-    const testingActive = requested === undefined || requested === this.url;
+    const testingActive = candidate === this.url;
 
     const result = await this.runConnectionTest(candidate);
     if (result.ok && testingActive) {

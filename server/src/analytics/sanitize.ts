@@ -30,23 +30,115 @@ export function redactSecrets(value: string, secrets: readonly string[]): string
   return result;
 }
 
+/** 展示连接串时替换密码的占位符；保存时按它还原旧密码。 */
+export const DSN_PASSWORD_MASK = "***";
+
+/** query 里承载密码的参数名（pg-connection-string 也接受这些写法）。 */
+function isSecretQueryKey(key: string): boolean {
+  return /^(?:password|passwd|pwd|sslpassword)$/i.test(key);
+}
+
+/** query 的键可能被百分号编码；解码失败按原文判断。 */
+function decodeQueryKey(raw: string): string {
+  try {
+    return decodeURIComponent(raw.replace(/\+/g, " "));
+  } catch {
+    return raw;
+  }
+}
+
+/** 把 query 里密码类参数的值替换成掩码，其它参数原样保留。 */
+function maskQuerySecrets(search: string): string {
+  if (!search || search === "?") return search;
+  const parts = search.slice(1).split("&").map((part) => {
+    const eq = part.indexOf("=");
+    if (eq <= 0) return part;
+    const key = part.slice(0, eq);
+    if (!isSecretQueryKey(decodeQueryKey(key))) return part;
+    // 空值不算密码，不制造一个假密码。
+    return part.slice(eq + 1) ? `${key}=${DSN_PASSWORD_MASK}` : part;
+  });
+  return `?${parts.join("&")}`;
+}
+
 /**
- * 脱敏 PostgreSQL DSN：保留协议、用户名、主机、端口、库名，密码替换为 ***。
+ * 脱敏 PostgreSQL DSN：除密码外原样保留协议、用户名、主机、端口、库名和
+ * query，密码替换为 ***；query 里只打码 password/sslpassword 这类凭据参数，
+ * sslmode 等其它参数照常显示。fragment 没有连接语义，直接丢弃。
  * 解析失败时返回固定文案，绝不回显原始串（可能含密码）。
  */
 export function maskDsn(dsn: string): string {
   try {
     const url = new URL(dsn);
-    if (url.password) url.password = "***";
-    // pg-connection-string 也接受 ?password= / ?sslpassword= 这类凭据；
-    // 展示时直接丢掉 query 和 fragment，避免把密码原样回发给浏览器。
-    url.search = "";
+    if (url.password) url.password = DSN_PASSWORD_MASK;
+    // 用原始 query 字符串替换，避免 searchParams 重新编码其它参数。
+    url.search = maskQuerySecrets(url.search);
+    // fragment 没有连接语义，且可能夹带凭据，展示时继续丢掉。
     url.hash = "";
     // URL.toString() 会把用户名里的特殊字符重新编码；这里只用于展示。
     return url.toString();
   } catch {
     return "(PostgreSQL 连接串)";
   }
+}
+
+/** query 里密码类参数的原始编码值；键统一小写，同名取第一个。 */
+function readQuerySecrets(search: string): Map<string, string> {
+  const secrets = new Map<string, string>();
+  if (!search || search === "?") return secrets;
+  for (const part of search.slice(1).split("&")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const key = decodeQueryKey(part.slice(0, eq)).toLowerCase();
+    if (!isSecretQueryKey(key)) continue;
+    const value = part.slice(eq + 1);
+    if (value && !secrets.has(key)) secrets.set(key, value);
+  }
+  return secrets;
+}
+
+/** 把 query 里仍是 *** 的密码参数换回旧值；其余参数保持用户输入。 */
+function restoreQuerySecrets(nextSearch: string, previousSearch: string): string {
+  const previous = readQuerySecrets(previousSearch);
+  if (previous.size === 0 || !nextSearch || nextSearch === "?") return nextSearch;
+  const parts = nextSearch.slice(1).split("&").map((part) => {
+    const eq = part.indexOf("=");
+    if (eq <= 0) return part;
+    const key = part.slice(0, eq);
+    if (!isSecretQueryKey(decodeQueryKey(key))) return part;
+    if (part.slice(eq + 1) !== DSN_PASSWORD_MASK) return part;
+    const value = previous.get(decodeQueryKey(key).toLowerCase());
+    return value ? `${key}=${value}` : part;
+  });
+  return `?${parts.join("&")}`;
+}
+
+/**
+ * 保存用户编辑过的脱敏连接串时，把 *** 占位符还原成旧连接串里的密码。
+ * 设置页把脱敏后的串回填进输入框，只改主机/库名等其它部分时密码段仍是
+ * ***，不能原样落盘成字面量；没有旧值或不是占位符时保持用户输入。
+ */
+export function mergeMaskedDsn(nextDsn: string, previousDsn: string | undefined): string {
+  if (!previousDsn || !nextDsn.includes(DSN_PASSWORD_MASK)) return nextDsn;
+  let next: URL;
+  let previous: URL;
+  try {
+    next = new URL(nextDsn);
+    previous = new URL(previousDsn);
+  } catch {
+    return nextDsn;
+  }
+  let changed = false;
+  if (next.password === DSN_PASSWORD_MASK && previous.password) {
+    next.password = previous.password;
+    changed = true;
+  }
+  const search = restoreQuerySecrets(next.search, previous.search);
+  if (search !== next.search) {
+    next.search = search;
+    changed = true;
+  }
+  return changed ? next.toString() : nextDsn;
 }
 
 /** 从 DSN 中提取 host:port/database，用作状态提示；不含用户名密码。 */

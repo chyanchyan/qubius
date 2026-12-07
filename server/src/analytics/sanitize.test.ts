@@ -5,6 +5,7 @@ import {
   clipText,
   dsnTarget,
   maskDsn,
+  mergeMaskedDsn,
   readPostgresUrl,
   redactSecrets,
   sanitizeDetail,
@@ -32,13 +33,40 @@ test("redactSecrets 替换密钥并忽略空串", () => {
   assert.equal(redactSecrets("abc", [""]), "abc");
 });
 
-test("maskDsn 保留结构但隐藏密码，解析失败不回显原串", () => {
-  const masked = maskDsn("postgres://alice:p%40ss@db.example.com:5432/qubius");
-  assert.match(masked, /^postgres:\/\/alice:/);
-  assert.match(masked, /db\.example\.com:5432\/qubius$/);
+test("maskDsn 保留明文结构，只给密码和密码类 query 打码", () => {
+  const masked = maskDsn(
+    "postgres://alice:p%40ss@db.example.com:5432/qubius"
+      + "?sslmode=require&password=querysecret&sslpassword=hunter2",
+  );
+  assert.equal(
+    masked,
+    "postgres://alice:***@db.example.com:5432/qubius"
+      + "?sslmode=require&password=***&sslpassword=***",
+  );
   assert.ok(!masked.includes("p%40ss"));
   assert.ok(!masked.includes("p@ss"));
+  assert.ok(!masked.includes("querysecret"));
+  assert.ok(!masked.includes("hunter2"));
   assert.equal(maskDsn("not a url with password=secret"), "(PostgreSQL 连接串)");
+});
+
+test("mergeMaskedDsn 用旧密码还原 ***，其它编辑保留", () => {
+  const previous = "postgres://alice:p%40ss@db.example.com:5432/qubius"
+    + "?sslmode=require&password=querysecret";
+  const edited = "postgres://alice:***@db2.example.com:5432/qubius2"
+    + "?sslmode=require&password=***";
+  assert.equal(
+    mergeMaskedDsn(edited, previous),
+    "postgres://alice:p%40ss@db2.example.com:5432/qubius2"
+      + "?sslmode=require&password=querysecret",
+  );
+  // 用户新输入的密码不能被旧值覆盖。
+  assert.equal(
+    mergeMaskedDsn("postgres://alice:newpass@db2.example.com/db2", previous),
+    "postgres://alice:newpass@db2.example.com/db2",
+  );
+  // 没有旧值或连接串里没有占位符时原样返回。
+  assert.equal(mergeMaskedDsn(edited, undefined), edited);
 });
 
 test("dsnTarget 只保留 host:port/database", () => {

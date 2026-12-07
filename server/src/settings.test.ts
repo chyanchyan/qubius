@@ -983,17 +983,34 @@ test("分析库：对外只回发脱敏地址，未配置时标记为未配置",
   assert.deepEqual(publicSettings(sample()).analytics, { configured: false, maskedUrl: "" });
 });
 
-test("分析库：query 参数里的密码不会出现在对外设置里", () => {
-  // pg-connection-string 也接受 ?password= / ?sslpassword=；脱敏必须丢掉整个 query。
-  const dsn = "postgres://u:secret@h/db?password=querysecret&sslpassword=hunter2";
+test("分析库：query 只给密码类参数打码，其余参数照常回显", () => {
+  // pg-connection-string 也接受 ?password= / ?sslpassword=；这些值必须打码。
+  const dsn = "postgres://u:secret@h/db?password=querysecret&sslpassword=hunter2&sslmode=require";
   const view = publicSettings({ ...sample(), analytics: { postgresUrl: dsn } });
   const json = JSON.stringify(view.analytics);
   assert.equal(view.analytics.configured, true);
+  assert.equal(
+    view.analytics.maskedUrl,
+    "postgres://u:***@h/db?password=***&sslpassword=***&sslmode=require",
+  );
   assert.equal(json.includes("secret"), false);
   assert.equal(json.includes("querysecret"), false);
   assert.equal(json.includes("hunter2"), false);
-  assert.equal(view.analytics.maskedUrl.includes("?"), false);
   assert.match(view.analytics.maskedUrl, /\*\*\*/);
+});
+
+test("分析库补丁：脱敏串里的 *** 沿用已保存密码，其它字段按新值保存", () => {
+  const stored: StoredSettings = {
+    ...sample(),
+    analytics: { postgresUrl: "postgres://u:old-pass@h:5432/db?sslmode=disable" },
+  };
+  const next = applySettingsPatch(stored, {
+    analytics: { postgresUrl: "postgres://u:***@h2:5432/db2?sslmode=require" },
+  });
+  assert.equal(
+    next.analytics?.postgresUrl,
+    "postgres://u:old-pass@h2:5432/db2?sslmode=require",
+  );
 });
 
 test("分析库补丁：undefined 保留，null 或空串清除，合法 URL 保存", () => {

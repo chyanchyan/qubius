@@ -31,6 +31,7 @@ const {
     touched: boolean;
     cleared: boolean;
     url: string;
+    savedUrl?: string;
   }) => { postgresUrl?: string | null } | undefined;
   formatAnalyticsTestResult: (result: {
     ok: boolean;
@@ -111,6 +112,24 @@ test("已配置时输入后清空再保存：不带 analytics，且不清除已�
   assert.equal(
     analyticsSavePatch({ touched: true, cleared: false, url: "   " }),
     undefined,
+  );
+});
+
+test("改回已保存的脱敏连接串时按没改动处理", () => {
+  const savedUrl = "postgres://u:***@h:5432/db";
+  assert.equal(
+    analyticsSavePatch({ touched: true, cleared: false, url: ` ${savedUrl} `, savedUrl }),
+    undefined,
+  );
+  // 有编辑就发送；密码段的 *** 由服务端还原成旧密码。
+  assert.deepEqual(
+    analyticsSavePatch({
+      touched: true,
+      cleared: false,
+      url: "postgres://u:***@h2:5432/db",
+      savedUrl,
+    }),
+    { postgresUrl: "postgres://u:***@h2:5432/db" },
   );
 });
 

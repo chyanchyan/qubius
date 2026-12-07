@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { maskDsn, readPostgresUrl } from "./analytics/sanitize.js";
+import { maskDsn, mergeMaskedDsn, readPostgresUrl } from "./analytics/sanitize.js";
 import { writeFileAtomic } from "./atomic-file.js";
 import { CODEX_DEFAULT_ARGS, GENERIC_DEFAULT_ARGS } from "./cli-agent.js";
 import { DEFAULT_LIMITS, LIMIT_RULES, type LimitsConfig } from "./config.js";
@@ -433,7 +433,12 @@ export function applySettingsPatch(current: StoredSettings, patch: SettingsPatch
     } else if (typeof patch.analytics === "object" && !Array.isArray(patch.analytics)) {
       const record = patch.analytics as Record<string, unknown>;
       if (record.postgresUrl !== undefined) {
-        const postgresUrl = readPostgresUrl(record.postgresUrl);
+        const edited = readPostgresUrl(record.postgresUrl);
+        // 设置页回填的是脱敏连接串：密码段仍是 *** 时沿用已保存的密码，
+        // 不能把占位符当成字面量存下去。
+        const postgresUrl = edited
+          ? readPostgresUrl(mergeMaskedDsn(edited, base.analytics?.postgresUrl))
+          : undefined;
         if (postgresUrl) next.analytics = { postgresUrl };
         else delete next.analytics;
       }

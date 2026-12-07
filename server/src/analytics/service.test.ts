@@ -480,6 +480,30 @@ test("测试非活动候选成功不会清除当前连接的 error，测当前 D
   await service.close();
 });
 
+test("测试连接时把脱敏串的 *** 还原成已保存密码，并按活动连接恢复状态", async () => {
+  const seen: string[] = [];
+  const { service, sinks } = makeService({}, (url) => {
+    seen.push(url);
+    return new FakeSink(url);
+  });
+  sinks[0].writeImpl = async () => {
+    throw sqlError("ECONNREFUSED", "active down");
+  };
+  service.record(event("e1"));
+  await service.flush();
+  assert.equal(service.status.state, "error");
+
+  // 设置页回填的是把密码换成 *** 的明文串。
+  const masked = "postgres://user:***@db1.example.com:5432/qubius";
+  const result = await service.testConnection(masked);
+
+  assert.equal(result.ok, true);
+  assert.equal(seen.at(-1), URL_1);
+  // 还原后就是当前活动 DSN，测试成功应清除之前的错误。
+  assert.equal(service.status.state, "ok");
+  await service.close();
+});
+
 test("close 强制忽略退避窗口，写出队列尾部事件", async () => {
   const { service, sinks } = makeService();
   let failing = true;
