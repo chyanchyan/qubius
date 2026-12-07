@@ -49,11 +49,14 @@ import { effortOptionLabel } from "../format";
 import { localId } from "../local-id";
 import { Dialog, Notice, useDialogs } from "../ui";
 import { pathIsAbsolute } from "../deploy-path";
+import {
+  invalidPricingField,
+  PRICING_FIELDS,
+  PRICING_MAX,
+  type EditablePricing,
+} from "../provider-pricing";
 import { PushSettings } from "./PushSettings";
 import "./SettingsPage.css";
-
-type PricingKey = "input" | "output" | "cacheRead" | "cacheWrite";
-type EditablePricing = Record<PricingKey, string>;
 
 /** 设置页顶部分类标签：模型相关的接口/角色占第一页，登录单独一页，其余本机设置归到「其他」。 */
 export type SettingsTab = "models" | "login" | "other";
@@ -91,13 +94,6 @@ const SETTINGS_TABS: Array<{ id: SettingsTab; label: string }> = [
   { id: "models", label: "模型配置" },
   { id: "login", label: "本机 CLI 登录" },
   { id: "other", label: "其他" },
-];
-
-const PRICING_FIELDS: Array<{ key: PricingKey; label: string }> = [
-  { key: "input", label: "输入" },
-  { key: "output", label: "输出" },
-  { key: "cacheRead", label: "缓存读" },
-  { key: "cacheWrite", label: "缓存写" },
 ];
 
 const LIMIT_FIELDS: Array<{ key: keyof Limits; label: string; hint: string }> = [
@@ -230,15 +226,16 @@ function pricingToDraft(pricing: ProviderPricing | undefined): EditablePricing {
 
 /** 空输入表示不计算该项；0 是合法价格，必须保留。 */
 function pricingFromDraft(draft: EditablePricing): ProviderPricing | undefined {
+  // 保存前已逐项校验并定位；这里保留兜底，避免调用方绕过校验写进非法价格。
+  const invalid = invalidPricingField(draft);
+  if (invalid) {
+    throw new Error(`价格「${invalid.label}」必须是 0 到 ${PRICING_MAX} 之间的数字，留空表示不计价。`);
+  }
   const pricing: ProviderPricing = {};
   for (const field of PRICING_FIELDS) {
     const raw = draft[field.key].trim();
     if (raw === "") continue;
-    const value = Number(raw);
-    if (!Number.isFinite(value) || value < 0 || value > 10_000) {
-      throw new Error("价格必须是非负数");
-    }
-    pricing[field.key] = value;
+    pricing[field.key] = Number(raw);
   }
   return Object.keys(pricing).length > 0 ? pricing : undefined;
 }
@@ -405,32 +402,38 @@ function roleRowsFromTeam(
 }
 
 /** 逐角色校验：接口必须已保存且存在，模型必须属于该接口，effort 合法。 */
-function validateRoleTeam(team: RoleTeam, providers: EditableProvider[]): string {
+function validateRoleTeam(
+  team: RoleTeam,
+  providers: EditableProvider[],
+): { field: (typeof ROLE_TEAM_FIELDS)[number]; message: string } | null {
   for (const field of ROLE_TEAM_FIELDS) {
     const binding = team[field.key];
     const provider = providers.find((item) => item.id === binding.providerId);
     if (!provider) {
-      return `${field.label}的接口为空或已不存在，请重新选择。`;
+      return { field, message: `${field.label}的接口为空或已不存在，请重新选择。` };
     }
     if (provider.kind === "cli") {
-      return `${field.label}暂不支持通用 CLI agent 接口，请换成其它接口。`;
+      return { field, message: `${field.label}暂不支持通用 CLI agent 接口，请换成其它接口。` };
     }
     const models = provider.models.map((item) => item.trim()).filter(Boolean);
     const model = binding.model.trim();
     if (!model) {
-      return `${field.label}没有可用的模型，请重新选择。`;
+      return { field, message: `${field.label}没有可用的模型，请重新选择。` };
     }
     if (!models.includes(model)) {
-      return `${field.label}的模型「${model}」不在「${provider.name.trim() || "未命名配置"}」里，请重新选择。`;
+      return {
+        field,
+        message: `${field.label}的模型「${model}」不在「${provider.name.trim() || "未命名配置"}」里，请重新选择。`,
+      };
     }
     if (field.key === "executor" && isTextOnlyProviderKind(provider.kind)) {
-      return "执行模型暂不支持纯文本接口（agy），请换成其它接口。";
+      return { field, message: "执行模型暂不支持纯文本接口（agy），请换成其它接口。" };
     }
     if (!EFFORTS.includes(binding.effort)) {
-      return `${field.label}的 effort 无效，请重新选择。`;
+      return { field, message: `${field.label}的 effort 无效，请重新选择。` };
     }
   }
-  return "";
+  return null;
 }
 
 /** 忽略接口显示名，只比较真正落盘的三项，用来判断草稿是否与已保存值一致。 */
@@ -533,8 +536,10 @@ export function SettingsPage() {
   const [providers, setProviders] = useState<EditableProvider[]>([]);
   /** 用户手动折叠/展开过的配置；没有记录时按“第一套展开、新增展开”的默认值。 */
   const [openProviders, setOpenProviders] = useState<Record<string, boolean>>({});
-  /** 保存前显式校验时用来定位输入框（原生 required 对折叠内容不可靠）。 */
-  const fieldRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  /** 保存前显式校验时用来定位控件（原生 required 对折叠内容不可靠）。 */
+  const fieldRefs = useRef<Record<string, HTMLElement | null>>({});
+  /** 「高级限制」默认折叠；校验失败定位到里面时要先展开。 */
+  const limitsDetailsRef = useRef<HTMLDetailsElement | null>(null);
   const [effort, setEffort] = useState<Effort>("high");
   const [maxConcurrent, setMaxConcurrent] = useState(DEFAULT_MAX_CONCURRENT);
   const [approvalTimeoutMinutes, setApprovalTimeoutMinutes] = useState(
@@ -609,6 +614,33 @@ export function SettingsPage() {
   const [analyticsTestResult, setAnalyticsTestResult] = useState<PostgresTestResultView | null>(null);
 
   const mounted = useRef(true);
+
+  /**
+   * 保存校验失败时切到对应标签页、展开折叠容器，并滚动、聚焦到出错的控件。
+   * 只显示顶部错误提示时，用户常常找不到到底是哪一套配置、哪一项填错了。
+   */
+  function revealField(
+    tabId: SettingsTab,
+    refKey: string,
+    options: { providerKey?: string; openLimits?: boolean } = {},
+  ): void {
+    setTab(tabId);
+    if (options.providerKey) {
+      setOpenProviders((current) => ({ ...current, [options.providerKey as string]: true }));
+    }
+    if (options.openLimits) {
+      limitsDetailsRef.current?.setAttribute("open", "");
+    }
+    // 等两帧：第一帧提交 tab / 展开状态，第二帧控件可见后再滚动聚焦。
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        const element = fieldRefs.current[refKey];
+        if (!element) return;
+        element.scrollIntoView({ block: "center", behavior: "smooth" });
+        element.focus({ preventScroll: true });
+      });
+    });
+  }
 
   useEffect(() => {
     mounted.current = true;
@@ -786,7 +818,8 @@ export function SettingsPage() {
     const team = roleTeamFromRows(roleRows, providers);
     const invalid = validateRoleTeam(team, providers);
     if (invalid) {
-      setRoleError(invalid);
+      setRoleError(invalid.message);
+      revealField("models", `role:${invalid.field.key}`);
       return;
     }
     setRoleTeamDraft(team);
@@ -938,12 +971,22 @@ export function SettingsPage() {
       const fieldLabel = nameMissing ? "名称" : cliCommandMissing ? "可执行文件" : "地址";
       setError(`配置 ${invalidIndex + 1} 的${fieldLabel}不能为空，请填写后再保存。`);
       // 先切回模型配置标签页，再展开并聚焦出错的输入框。
-      setTab("models");
-      setOpenProviders((current) => ({ ...current, [provider.key]: true }));
-      window.requestAnimationFrame(() => {
-        const input = fieldRefs.current[`${provider.key}:${field}`];
-        input?.scrollIntoView({ block: "center", behavior: "smooth" });
-        input?.focus({ preventScroll: true });
+      revealField("models", `${provider.key}:${field}`, { providerKey: provider.key });
+      return;
+    }
+    // 价格逐项校验：空着表示不计价，0 合法；超出范围说明具体是哪一套的哪一项，
+    // 并展开配置、滚动聚焦到那个输入框，避免只看到顶部报错找不到位置。
+    for (let index = 0; index < providers.length; index += 1) {
+      const provider = providers[index];
+      if (!provider) continue;
+      const invalidField = invalidPricingField(provider.pricing);
+      if (!invalidField) continue;
+      const name = provider.name.trim() || `配置 ${index + 1}`;
+      setError(
+        `${name}的「${invalidField.label}」价格必须是 0 到 ${PRICING_MAX} 之间的数字，留空表示不计价。`,
+      );
+      revealField("models", `${provider.key}:pricing:${invalidField.key}`, {
+        providerKey: provider.key,
       });
       return;
     }
@@ -953,7 +996,7 @@ export function SettingsPage() {
       || maxConcurrent > MAX_CONCURRENT_MAX
     ) {
       setError(`并发上限必须是 ${MAX_CONCURRENT_MIN} 到 ${MAX_CONCURRENT_MAX} 之间的整数。`);
-      setTab("other");
+      revealField("other", "other:maxConcurrent");
       return;
     }
     if (
@@ -964,7 +1007,7 @@ export function SettingsPage() {
       setError(
         `确认超时必须是 ${APPROVAL_TIMEOUT_MIN} 到 ${APPROVAL_TIMEOUT_MAX} 之间的整数（0 表示不自动拒绝）。`,
       );
-      setTab("other");
+      revealField("other", "other:approvalTimeout");
       return;
     }
     if (
@@ -975,13 +1018,13 @@ export function SettingsPage() {
       setError(
         `归档保留天数必须是 ${ARCHIVE_RETENTION_MIN} 到 ${ARCHIVE_RETENTION_MAX} 之间的整数。`,
       );
-      setTab("other");
+      revealField("other", "other:archiveRetention");
       return;
     }
     const nextArchiveDir = archiveDir.trim();
     if (nextArchiveDir && !pathIsAbsolute(nextArchiveDir)) {
       setError("归档目录必须是绝对路径，或留空表示不归档。");
-      setTab("other");
+      revealField("other", "other:archiveDir");
       return;
     }
     for (const range of LIMIT_RANGES) {
@@ -989,7 +1032,7 @@ export function SettingsPage() {
       if (!Number.isInteger(value) || value < range.min || value > range.max) {
         const label = LIMIT_FIELDS.find((field) => field.key === range.key)?.label ?? range.key;
         setError(`${label}必须是 ${range.min} 到 ${range.max} 之间的整数。`);
-        setTab("other");
+        revealField("other", `other:limits:${range.key}`, { openLimits: true });
         return;
       }
     }
@@ -1000,9 +1043,9 @@ export function SettingsPage() {
       roleTeamBody = roleTeamFromRows(roleRows, providers);
       const roleInvalid = validateRoleTeam(roleTeamBody, providers);
       if (roleInvalid) {
-        setRoleError(roleInvalid);
+        setRoleError(roleInvalid.message);
         setError("「prl-role 默认团队」配置不完整，请修正后再保存。");
-        setTab("models");
+        revealField("models", `role:${roleInvalid.field.key}`);
         return;
       }
     }
@@ -1757,10 +1800,14 @@ export function SettingsPage() {
                     <input
                       type="number"
                       min="0"
-                      max="10000"
+                      max={PRICING_MAX}
                       step="any"
                       inputMode="decimal"
                       placeholder="留空"
+                      autoComplete="off"
+                      ref={(element) => {
+                        fieldRefs.current[`${provider.key}:pricing:${field.key}`] = element;
+                      }}
                       value={provider.pricing[field.key]}
                       onChange={(event) => update(provider.key, {
                         pricing: { ...provider.pricing, [field.key]: event.target.value },
@@ -1874,6 +1921,7 @@ export function SettingsPage() {
                   <select
                     className="settings-role-team-select"
                     aria-label={`${field.label}的接口`}
+                    ref={(element) => { fieldRefs.current[`role:${field.key}`] = element; }}
                     value={row.providerId}
                     onChange={(event) => {
                       const providerId = event.target.value;
@@ -2071,6 +2119,7 @@ export function SettingsPage() {
             max={MAX_CONCURRENT_MAX}
             step={1}
             inputMode="numeric"
+            ref={(element) => { fieldRefs.current["other:maxConcurrent"] = element; }}
             value={Number.isFinite(maxConcurrent) ? maxConcurrent : ""}
             onChange={(event) => {
               const next = event.target.value === "" ? Number.NaN : Number(event.target.value);
@@ -2092,6 +2141,7 @@ export function SettingsPage() {
             max={APPROVAL_TIMEOUT_MAX}
             step={1}
             inputMode="numeric"
+            ref={(element) => { fieldRefs.current["other:approvalTimeout"] = element; }}
             value={Number.isFinite(approvalTimeoutMinutes) ? approvalTimeoutMinutes : ""}
             onChange={(event) => {
               const next = event.target.value === "" ? Number.NaN : Number(event.target.value);
@@ -2111,6 +2161,7 @@ export function SettingsPage() {
             type="text"
             spellCheck={false}
             autoComplete="off"
+            ref={(element) => { fieldRefs.current["other:archiveDir"] = element; }}
             value={archiveDir}
             placeholder="留空表示不归档，例如 /archive/qubius"
             onChange={(event) => {
@@ -2132,6 +2183,7 @@ export function SettingsPage() {
             max={ARCHIVE_RETENTION_MAX}
             step={1}
             inputMode="numeric"
+            ref={(element) => { fieldRefs.current["other:archiveRetention"] = element; }}
             value={Number.isFinite(archiveRetentionDays) ? archiveRetentionDays : ""}
             onChange={(event) => {
               const next = event.target.value === "" ? Number.NaN : Number(event.target.value);
@@ -2176,7 +2228,7 @@ export function SettingsPage() {
           打开后是运行服务用户的完整 shell；关闭会立即结束正在运行的命令行会话。
           保存后生效，不需要重新部署；部署环境里的 terminal 只作为首次启动默认值。
         </p>
-        <details className="field">
+        <details className="field" ref={limitsDetailsRef}>
           <summary>高级限制（一般不用改）</summary>
           <div style={PRICING_GRID_STYLE}>
             {LIMIT_FIELDS.map((field) => {
@@ -2192,6 +2244,9 @@ export function SettingsPage() {
                     max={range.max}
                     step={1}
                     inputMode="numeric"
+                    ref={(element) => {
+                      fieldRefs.current[`other:limits:${field.key}`] = element;
+                    }}
                     value={Number.isFinite(value) ? value : ""}
                     onChange={(event) => {
                       const next = event.target.value === "" ? Number.NaN : Number(event.target.value);
