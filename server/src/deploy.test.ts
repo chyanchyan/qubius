@@ -391,6 +391,18 @@ test("systemd-run 部署任务使用独立 transient unit 和 EnvironmentFile", 
   assert.ok(escaped.args.includes("/srv/qubius"));
   assert.ok(escaped.args.includes(`--property=EnvironmentFile=${envFile}`));
   assert.deepEqual(escaped.args.slice(-2), ["bash", "/srv/qubius/deploy/deploy-job.sh"]);
+
+  // systemd 的 unit 属性按空白拆路径、并对 % 做展开；这类环境文件路径无法
+  // 可靠传进去，应退回直接 spawn，而不是让 unit 启动失败。
+  const base = {
+    jobId: "job-2",
+    repoRoot: "/srv/qubius",
+    command: "bash",
+    args: ["/srv/qubius/deploy/deploy-job.sh"],
+    env: { PATH: "/usr/bin" },
+  };
+  assert.equal(escapedDeployJob({ ...base, envFile: "/tmp/a b/deploy.env" }), undefined);
+  assert.equal(escapedDeployJob({ ...base, envFile: "/tmp/100%/deploy.env" }), undefined);
 });
 
 test("只有在 systemd 服务进程里才把部署任务放进独立 unit", () => {

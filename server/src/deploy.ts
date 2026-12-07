@@ -1620,6 +1620,10 @@ export function escapedDeployJob(options: {
   env: NodeJS.ProcessEnv;
   envFile: string;
 }): EscapedDeployJob | undefined {
+  // systemd 的 unit 属性按空白拆分路径列表，并对 % 做说明符展开；这类路径
+  // 无法可靠传给 EnvironmentFile，unit 会直接启动失败。退回直接 spawn，
+  // 行为与引入 systemd-run 之前一致，至少不会让页面部署整体失败。
+  if (/[\s"\\%]/.test(options.envFile)) return undefined;
   const envContent = deployEnvironmentFile(options.env);
   if (!envContent) return undefined;
   const unit = `qubius-deploy-${options.jobId}`;
