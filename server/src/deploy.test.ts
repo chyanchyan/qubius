@@ -14,10 +14,13 @@ import {
   consoleLauncherScript,
   deployBusy,
   deployEnvValues,
+  deployEnvironmentFile,
+  deployJobEscapeAvailable,
   deployJobSpec,
   deployLogFile,
   deriveDeployForm,
   detectRepoUrl,
+  escapedDeployJob,
   readDeployState,
   mergeEnvText,
   readDeployJob,
@@ -338,6 +341,66 @@ test("部署任务按平台选择 deploy-job：Windows / macOS 用 node + mjs", 
   assert.equal(linux.command, "bash");
   assert.deepEqual(linux.args, [path.join(repo, "deploy", "deploy-job.sh")]);
   assert.equal(linux.windowsHide, false);
+});
+
+test("部署环境写成 0600 EnvironmentFile，转义引号和反斜杠", () => {
+  const text = deployEnvironmentFile({
+    PATH: "/usr/bin:/bin",
+    QUBIUS_OPS_TOKEN: "tok",
+    WITH_SPACES: "a b",
+    QUOTED: 'say "hi" and \\ done',
+    EMPTY: "",
+    "BAD-NAME": "x",
+    INVOCATION_ID: "old",
+  });
+  assert.ok(text);
+  assert.match(text, /^PATH="\/usr\/bin:\/bin"$/m);
+  assert.match(text, /^WITH_SPACES="a b"$/m);
+  assert.match(text, /^QUOTED="say \\"hi\\" and \\\\ done"$/m);
+  assert.match(text, /^EMPTY=""$/m);
+  // 非法变量名和 systemd 自己生成的变量不照搬。
+  assert.doesNotMatch(text, /BAD-NAME/);
+  assert.doesNotMatch(text, /INVOCATION_ID/);
+
+  // 带换行的值无法在 EnvironmentFile 里可靠表示，调用方应退回直接 spawn。
+  assert.equal(deployEnvironmentFile({ MULTI: "a\nb" }), undefined);
+});
+
+test("systemd-run 部署任务使用独立 transient unit 和 EnvironmentFile", () => {
+  const envFile = "/tmp/deploy-job.env";
+  const escaped = escapedDeployJob({
+    jobId: "job-1",
+    repoRoot: "/srv/qubius",
+    command: "bash",
+    args: ["/srv/qubius/deploy/deploy-job.sh"],
+    env: { PATH: "/usr/bin", QUBIUS_DEPLOY_JOB_ID: "job-1" },
+    envFile,
+  });
+  assert.ok(escaped);
+  assert.equal(escaped.unit, "qubius-deploy-job-1");
+  assert.equal(escaped.envFile, envFile);
+  assert.equal(escaped.envContent, 'PATH="/usr/bin"\nQUBIUS_DEPLOY_JOB_ID="job-1"\n');
+  assert.equal(escaped.command, "systemd-run");
+  assert.deepEqual(escaped.args.slice(0, 2), ["--user", "--collect"]);
+  assert.deepEqual(escaped.args.slice(2, 7), [
+    "--quiet",
+    "--unit", "qubius-deploy-job-1",
+    "--description", "qubius deploy job-1",
+  ]);
+  assert.ok(escaped.args.includes("--working-directory"));
+  assert.ok(escaped.args.includes("/srv/qubius"));
+  assert.ok(escaped.args.includes(`--property=EnvironmentFile=${envFile}`));
+  assert.deepEqual(escaped.args.slice(-2), ["bash", "/srv/qubius/deploy/deploy-job.sh"]);
+});
+
+test("只有在 systemd 服务进程里才把部署任务放进独立 unit", () => {
+  // 非 Linux 不适用。
+  assert.equal(
+    deployJobEscapeAvailable({ platform: "win32", env: { INVOCATION_ID: "x", XDG_RUNTIME_DIR: "/run/user/1" } }),
+    false,
+  );
+  // 手工启动的进程没有 INVOCATION_ID，停服务不会连带杀任务。
+  assert.equal(deployJobEscapeAvailable({ platform: "linux", env: {} }), false);
 });
 
 test("Windows 终端启动器设置 UTF-8、转义 % 并在退出后暂停", () => {

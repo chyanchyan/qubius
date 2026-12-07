@@ -212,6 +212,8 @@ Windows/macOS 上，`make start`、`make restart`、`make deploy`、`make deploy
 
 无论是向导还是完整表单，服务端都会写入实际生效的 env 文件和 `<configDir>/projects.yaml`（`configDir` 默认是当前 checkout 的 `.qubius/`）。Linux 按角色执行一次 `deploy/install.sh --force-config`，最后执行 `deploy/start-all.sh --restart`；检测到 systemd user unit 已接管时（`systemctl --user is-enabled` / `is-active` 成立），最后一步改为 `deploy/deploy.sh <local|lan>`：同样做 staging 构建、忙碌保护、`systemctl --user stop/restart`、健康校验和失败回滚，与 `make deploy` / `make deploy-lan` 走同一条路径，不再中止部署。局域网入口的 unit 未加载时退化为 `local`，只部署实例。Windows 和 macOS 由纯 Node 任务 `deploy/deploy-job.mjs` 完成等价的配置渲染、构建、停旧进程和启动，不依赖 bash/systemd/flock，见下面的平台章节。部署成功后向导会给出「进入 qubius」和「填写模型 API Key」两个下一步。任务日志在 `<configDir>/deploy.log`，状态在 `deploy.json`。
 
+Linux 且实例由 systemd 管理时，部署任务不会作为服务进程的直接子进程运行，而是用 `systemd-run --user --unit=qubius-deploy-<jobId>` 放进独立的 transient unit（和 `qubius.service` 是兄弟 cgroup）。否则 `deploy.sh` 执行 `systemctl --user stop qubius.service` 时，`KillMode=mixed` 会把仍在 cgroup 里的部署任务一起 SIGKILL，主实例就停在停止状态。任务环境（含 ops token）通过 `<configDir>` 下 0600 的临时 EnvironmentFile 交给 systemd，unit 启动后立即删除，不写进进程命令行；`--collect` 让 unit 在任务结束后自动回收，`deploy-job.sh` 退出前也会结束自己的子进程。`systemd-run` 不可用时退回直接 spawn，并在 `deploy.log` 里记录一条警告。
+
 正常运行后也可回 `/deploy` 改配置并重新部署；部署页顶部的「重新部署」按钮会从向导第一步开始重新确认使用方式、目录和端口，当前配置作为预填值。「从 GitHub 更新并部署」则是不需要逐项确认的一键更新：服务端读取当前已保存的 env/配置，按原样重新部署，并在构建前拉取最新代码（`POST /api/deploy/update`）。拉取优先使用名为 `github` 的远端；没有时如果 `origin` 指向 github.com 就用 `origin`，否则回落到 `origin`。这个强制拉取只作用于本次任务，不会改动 env 里保存的 `QUBIUS_PULL_LATEST`。GitHub 版本比当前新时，按钮会显示目标版本号；进行中的会话会导致更新中止（不会打断会话），工作区有未提交改动或与远端分叉时更新也会失败并保留本地内容。`--force-config` 仅在内容有差异时用页面生成的内容覆盖已有配置，并备份 `*.bak.<时间戳>`；内容一致时保持原文件。
 
 完整表单的「仓库」区块还有「部署前从远端拉取最新代码」选项（写进 `QUBIUS_PULL_LATEST`）。勾选后，部署任务会在构建前对每个启用的 checkout 执行 `deploy/pull-latest.sh`：从该 checkout 的远端 fetch 当前分支并只做 fast-forward 合并。默认远端是 `origin`；设置 `QUBIUS_PULL_PREFER_GITHUB=1`（一键更新会自动带上）时依次尝试：名为 `github` 的远端、指向 github.com 的 `origin`、部署页配置的 `QUBIUS_GITHUB_REPO`（没有则跳过）、最后的 `origin`；也可以用 `QUBIUS_PULL_REMOTE` 显式指定远端名。工作区有未提交改动、当前分支与远端分叉、或处于 detached HEAD 时部署会中止并保留本地内容，不会 `reset --hard`；需要手动合并后再重新部署。该选项拉取的是 checkout 配置的远端，不读取表单里的仓库 URL，也不使用其中的凭据。
@@ -382,7 +384,7 @@ systemctl --user enable --now co-qubius.service co-qubius-proxy.service
 
 - 实例脚本只绑 `127.0.0.1`；只有两个 LAN 入口脚本自带网络重试。用户 unit 下 `network-online.target` 通常不会真正等网络就绪，`After` / `Wants` 只用于尽量延后。
 - 任一 unit 启用后，`start-all.sh` 拒绝手工 kill + setsid，改用 `systemctl --user`；构建请显式传仓库目录给该 checkout 的 `deploy/build.sh`。全部启用才完整接管，只启用一部分时未接管的实例不会自启。
-- 副实例 unit 用 `KillMode=process`：`systemctl stop` 只停 node，不杀正在执行的 sync/rollback；代价是 node 派生的其它长生命周期子进程也不会被清理。
+- 副实例 unit 用 `KillMode=process`：`systemctl stop` 只停 node，不杀正在执行的 sync/rollback；代价是 node 派生的其它长生命周期子进程也不会被清理。主实例 unit 用 `KillMode=mixed`，stop 时会把 agent/终端等派生进程一起收掉；页面部署任务会通过 `systemd-run --user --unit=qubius-deploy-<jobId>` 放进独立的 transient unit，和 `qubius.service` 平级，不受这次 cgroup 清理影响（见「页面部署与冷启动」）。
 - 首次安装或 `--no-build` 且 `node_modules/yaml` 不存在时，YAML 兜底校验会跳过；`QUBIUS_PROJECTS_FILE` 的缩进预检仍执行。
 - 不执行 `loginctl enable-linger` 时，注销或重启后 unit 不自启。
 - 启用 systemd 后实例 stdout 进 journald：`journalctl --user -u <unit>`。

@@ -1561,6 +1561,112 @@ export function deployJobSpec(options: {
   return { script, command: "bash", args: [script], windowsHide: false };
 }
 
+/** systemd 只接受 POSIX 环境变量名。 */
+const SYSTEMD_ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+/** 这些变量由 systemd 为每个 unit 单独生成，不能从旧进程照搬。 */
+const SYSTEMD_UNIT_ENV_DENY = new Set([
+  "INVOCATION_ID",
+  "JOURNAL_STREAM",
+  "SYSTEMD_EXEC_PID",
+  "LISTEN_FDS",
+  "LISTEN_PID",
+  "NOTIFY_SOCKET",
+]);
+
+/**
+ * 把部署任务的环境写成 systemd EnvironmentFile。
+ *
+ * 页面部署任务由服务进程 spawn；systemd 默认的 `KillMode=mixed` 在
+ * `systemctl stop qubius.service` 时会把 unit cgroup 内所有进程一起 SIGKILL，
+ * 包括正在执行 stop 的部署任务自身，主实例就停在停止状态。
+ *
+ * 用 `systemd-run --user --unit=…` 把任务放进独立的 transient unit（与
+ * qubius.service 平级）即可避开这次连带清理。环境变量不能用
+ * `--setenv=K=V` 传：值里有令牌和密码，会出现在进程命令行里；写成 0600 的
+ * EnvironmentFile，systemd-run 启动 unit 时读入后立即删除。
+ *
+ * EnvironmentFile 无法可靠表示带换行的值；遇到时返回 undefined，调用方退回
+ * 原来的直接 spawn（至少不比现在更差）。
+ */
+export function deployEnvironmentFile(env: NodeJS.ProcessEnv): string | undefined {
+  const lines: string[] = [];
+  for (const [name, value] of Object.entries(env)) {
+    if (typeof value !== "string") continue;
+    if (!SYSTEMD_ENV_NAME_RE.test(name) || SYSTEMD_UNIT_ENV_DENY.has(name)) continue;
+    if (/[\r\n]/.test(value)) return undefined;
+    lines.push(`${name}="${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+export interface EscapedDeployJob {
+  command: string;
+  args: string[];
+  unit: string;
+  /** 临时 EnvironmentFile 路径与内容；调用方负责 0600 写入并在启动后删除。 */
+  envFile: string;
+  envContent: string;
+}
+
+/**
+ * 生成 `systemd-run --user` 启动参数，让部署任务脱离当前 unit 的 cgroup。
+ * 只在 Linux + systemd 服务进程上使用；见 deployEnvironmentFile。
+ */
+export function escapedDeployJob(options: {
+  jobId: string;
+  repoRoot: string;
+  command: string;
+  args: string[];
+  env: NodeJS.ProcessEnv;
+  envFile: string;
+}): EscapedDeployJob | undefined {
+  const envContent = deployEnvironmentFile(options.env);
+  if (!envContent) return undefined;
+  const unit = `qubius-deploy-${options.jobId}`;
+  return {
+    command: "systemd-run",
+    args: [
+      "--user",
+      "--collect",
+      "--quiet",
+      "--unit", unit,
+      "--description", `qubius deploy ${options.jobId}`,
+      "--working-directory", options.repoRoot,
+      `--property=EnvironmentFile=${options.envFile}`,
+      options.command,
+      ...options.args,
+    ],
+    unit,
+    envFile: options.envFile,
+    envContent,
+  };
+}
+
+/**
+ * 是否需要把部署任务放进独立 systemd unit。
+ *
+ * 只有 Linux + 由 systemd 拉起的服务进程才需要：手工启动（`make start`、
+ * `npm start`、`make run`）不在 unit 的 cgroup 里，停服务不会连带杀任务。
+ * `INVOCATION_ID` 是 systemd 服务必带的环境变量；再确认 user manager 的
+ * 运行时目录和 systemd-run 都存在。
+ */
+export function deployJobEscapeAvailable(options: {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+} = {}): boolean {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  if (platform !== "linux") return false;
+  if (!env.INVOCATION_ID || !env.XDG_RUNTIME_DIR) return false;
+  if (!fs.existsSync(path.join(env.XDG_RUNTIME_DIR, "systemd"))) return false;
+  try {
+    execFileSync("systemd-run", ["--version"], { stdio: "ignore", timeout: 5_000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Windows 页面部署用的启动器内容：在一个新终端窗口里运行部署任务，跑完暂停，
  * 方便看最后的错误；服务在终端模式下由任务前台拉起，窗口一直保留。
@@ -1646,6 +1752,15 @@ export function startDeployJob(options: StartDeployOptions): { jobId: string } |
   const statusFile = deployStatusFile(configDir);
   const logFile = deployLogFile(configDir);
   fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  // 上一次写 EnvironmentFile 后进程异常退出可能留下临时文件（含令牌），先清掉。
+  for (const name of fs.readdirSync(configDir)) {
+    if (!name.startsWith("deploy-job-") || !name.endsWith(".env")) continue;
+    try {
+      fs.rmSync(path.join(configDir, name), { force: true });
+    } catch {
+      // 清理失败不影响本次部署。
+    }
+  }
   appendDeployLog(logFile, `===== ${startedAt} deploy ${jobId} =====\n`);
 
   // 脚本自己会立刻写 running/prepare；这里只在它还没来得及写时补一条。
@@ -1691,6 +1806,9 @@ export function startDeployJob(options: StartDeployOptions): { jobId: string } |
     : opsJobEnv(configDir, options.token, jobId, baseEnv);
 
   let child;
+  // 通过 systemd-run 放进独立 transient unit 时，spawn 出来的是很快退出的
+  // systemd-run 客户端，不是任务本身；状态里的 pid 不能记它。
+  let escapedJob: EscapedDeployJob | undefined;
   try {
     if (consoleMode) {
       /* 用 cmd 的 start 打开一个新控制台窗口：服务端本身可能已经是无控制台
@@ -1707,15 +1825,52 @@ export function startDeployJob(options: StartDeployOptions): { jobId: string } |
         windowsHide: false,
       });
     } else {
-      child = spawn(spec.command, spec.args, {
-        cwd: repoRoot,
-        detached: true,
-        stdio: "ignore",
-        env: childEnv,
-        windowsHide: spec.windowsHide,
-      });
+      const escapeAvailable = deployJobEscapeAvailable({ platform });
+      if (escapeAvailable) {
+        escapedJob = escapedDeployJob({
+          jobId,
+          repoRoot,
+          command: spec.command,
+          args: spec.args,
+          env: childEnv,
+          envFile: path.join(configDir, `deploy-job-${jobId}.env`),
+        });
+      }
+      if (escapedJob) {
+        fs.writeFileSync(escapedJob.envFile, escapedJob.envContent, { mode: 0o600 });
+        appendDeployLog(logFile, `部署任务在独立 systemd 单元中运行：${escapedJob.unit}\n`);
+        // 环境文件要等 systemd-run 真正把 unit 拉起来后才能删：spawn 只创建
+        // 子进程就返回，此时 systemd 还没读文件。清理放在 exit / error 里。
+        const logFd = fs.openSync(logFile, "a");
+        try {
+          child = spawn(escapedJob.command, escapedJob.args, {
+            cwd: repoRoot,
+            detached: true,
+            stdio: ["ignore", logFd, logFd],
+            env: childEnv,
+            windowsHide: false,
+          });
+        } finally {
+          fs.closeSync(logFd);
+        }
+      } else {
+        if (process.platform === "linux" && process.env.INVOCATION_ID && !escapeAvailable) {
+          appendDeployLog(
+            logFile,
+            "警告：systemd-run 不可用，部署任务无法脱离 qubius.service 的 cgroup；停服务时可能被一起结束\n",
+          );
+        }
+        child = spawn(spec.command, spec.args, {
+          cwd: repoRoot,
+          detached: true,
+          stdio: "ignore",
+          env: childEnv,
+          windowsHide: spec.windowsHide,
+        });
+      }
     }
   } catch (error) {
+    if (escapedJob) fs.rmSync(escapedJob.envFile, { force: true });
     const message = error instanceof Error ? error.message : String(error);
     writeDeployJob(configDir, {
       jobId,
@@ -1730,6 +1885,7 @@ export function startDeployJob(options: StartDeployOptions): { jobId: string } |
   }
   // 没有 error 监听器时 spawn 失败会变成未处理的 error 事件，拖垮服务。
   child.on("error", (error) => {
+    if (escapedJob) fs.rmSync(escapedJob.envFile, { force: true });
     try {
       appendDeployLog(logFile, `部署任务启动失败：${error.message}\n`);
     } catch {
@@ -1757,16 +1913,55 @@ export function startDeployJob(options: StartDeployOptions): { jobId: string } |
       }
     }
   });
+  // systemd-run 在 unit 启动成功后立刻以 0 退出；非 0 表示任务根本没起来
+  //（user manager 不可用、unit 名冲突等），此时不会有脚本去写终态。
+  if (escapedJob) {
+    const escaped = escapedJob;
+    child.on("exit", (code) => {
+      // systemd-run 退出时 unit 已经开始（或启动失败），环境文件不再需要。
+      fs.rmSync(escaped.envFile, { force: true });
+      if (code === 0) return;
+      try {
+        appendDeployLog(logFile, `部署任务启动失败：systemd-run 退出码 ${code ?? "未知"}\n`);
+      } catch {
+        // 日志写不了就只更新状态文件。
+      }
+      try {
+        const current = readDeployJob(configDir);
+        if (current?.jobId === jobId && current.state === "running") {
+          writeDeployJob(configDir, {
+            ...current,
+            state: "failed",
+            step: "spawn",
+            message: "部署任务启动失败（systemd-run 无法创建独立任务），详见部署日志",
+            finishedAt: jobTimestamp(),
+          });
+        }
+      } catch {
+        // 状态也无法写入时只能放弃记录。
+      }
+      if (!usesNodeDeployJob(platform)) {
+        try {
+          clearOpsLock(configDir, options.token);
+        } catch {
+          // 清理失败只能等 pending 宽限期过期。
+        }
+      }
+    });
+  }
   child.unref();
 
   // 补上 running 状态和 pid 供 busy 判断使用；如果脚本已经写了同 jobId 的
   // 进度（甚至已经成功），不要覆盖它。
-  // 控制台模式下 child 是很快退出的 cmd/start，不是任务进程，不能把它的 pid
+  // 控制台模式和 systemd-run 模式下 child 不是任务进程，不能把它的 pid
   // 持久化；任务脚本会补写自己的 pid，期间由启动宽限期兜底。
   try {
     const current = readDeployJob(configDir);
     if (!current || current.jobId !== jobId) {
-      writeDeployJob(configDir, { ...initial, pid: consoleMode ? null : child.pid ?? null });
+      writeDeployJob(configDir, {
+        ...initial,
+        pid: consoleMode || escapedJob ? null : child.pid ?? null,
+      });
     }
   } catch {
     // 状态文件只是展示用途，更新失败不影响任务本身。
