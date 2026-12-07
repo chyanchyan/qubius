@@ -305,10 +305,11 @@ const SESSION_ID_LAYOUT_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[
 /**
  * 目录删除遇到占用时的退避间隔。Windows 上 `git worktree remove` 会先删注册项、
  * 再递归删目录；目录里的文件还被进程占着时第二步失败，目录会留在原地。
- * 前几次是给刚被杀掉的进程/命令行收尾的时间；后面几次留给杀毒软件、索引
- * 服务这类短暂持有目录句柄的场景。全部用完后才把可重试的错误交给调用方。
+ * 前几次是给刚被杀掉的命令行/子进程收尾的时间；后面几次留给杀毒软件、索引
+ * 服务这类可能占用几十秒的场景。全部用完后才把可重试的错误交给调用方；
+ * 批量归档在后台跑，多等一会儿也优于留下删不掉的会话。
  */
-const REMOVE_DIR_RETRY_DELAYS_MS = [100, 300, 800, 1_500, 3_000, 5_000];
+const REMOVE_DIR_RETRY_DELAYS_MS = [100, 300, 800, 1_500, 3_000, 5_000, 8_000, 10_000];
 const RETRYABLE_REMOVE_CODES = new Set(["EACCES", "EBUSY", "EPERM", "ENOTEMPTY", "EMFILE", "ENFILE"]);
 
 function sleepMs(ms: number): Promise<void> {
@@ -320,6 +321,7 @@ function sleepMs(ms: number): Promise<void> {
  * EACCES / EBUSY / EPERM 需要自己退避，否则一次占用就会让会话永久删不掉。
  */
 export async function removeDirWithRetry(dir: string): Promise<void> {
+  let warned = false;
   for (let attempt = 0; ; attempt += 1) {
     try {
       await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 });
@@ -328,7 +330,11 @@ export async function removeDirWithRetry(dir: string): Promise<void> {
       const code = (error as NodeJS.ErrnoException).code;
       const delay = REMOVE_DIR_RETRY_DELAYS_MS[attempt];
       if (delay === undefined || !code || !RETRYABLE_REMOVE_CODES.has(code)) throw error;
-      console.warn(`删除目录失败（${code}），${delay}ms 后重试：${dir}`);
+      // 每个目录只提示一次；总窗口近 30 秒，逐次打印会把服务日志刷满。
+      if (!warned) {
+        warned = true;
+        console.warn(`删除目录失败（${code}），将退避重试最长约 30 秒：${dir}`);
+      }
       await sleepMs(delay);
     }
   }
