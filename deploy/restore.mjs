@@ -303,6 +303,19 @@ export async function applyRestore({
   return { moved, rootsThatDidNotExist };
 }
 
+/** 备份里与当前角色对应的设置文件；两个实例共用配置目录时不能选错角色。 */
+export function selectSnapshotSettingsFile(files, role) {
+  const order = role === "secondary"
+    ? ["config/settings-secondary.json", "config/settings.json"]
+    : ["config/settings.json", "config/settings-secondary.json"];
+  for (const candidate of order) {
+    const found = files.find((file) => file.path === candidate);
+    if (found) return found;
+  }
+  // 旧版备份把设置放在 data/secrets.json，仍作为回退。
+  return files.find((file) => file.path === "data/secrets.json");
+}
+
 export async function runRestore(argv = process.argv.slice(2), env = process.env) {
   let parsed;
   try {
@@ -349,10 +362,8 @@ export async function runRestore(argv = process.argv.slice(2), env = process.env
   const prefixes = new Set(files.map((file) => file.segments[0]));
   // 归档目录以备份里的设置为准：备份中的 settings.json 会随恢复写回，
   // 运行中的服务也会按它归档；用快照里的值恢复归档才能落在同一个位置。
-  // 旧版备份把设置放在 data/secrets.json，仍作为回退。
-  const snapshotSettingsFile = files.find((file) => file.path === "config/settings.json")
-    ?? files.find((file) => file.path === "config/settings-secondary.json")
-    ?? files.find((file) => file.path === "data/secrets.json");
+  // 主/副实例共用配置目录，按当前角色优先选自己的设置文件。
+  const snapshotSettingsFile = selectSnapshotSettingsFile(files, settings.role);
   const snapshotArchiveDir = snapshotSettingsFile
     ? readArchiveDirFromSettingsFile(snapshotSettingsFile.source)
     : undefined;

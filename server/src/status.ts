@@ -735,10 +735,14 @@ function noteSubagentStart(state: SessionCore, message: SdkMessage, runOrigin?: 
  * 派生它的工具调用。思考强度和主会话运行一致，由 runOrigin 给出。
  */
 function noteSubagentModel(state: SessionCore, message: SdkMessage, runOrigin?: RunOrigin): void {
-  const index = state.subagents.findIndex((item) =>
-    message.agent_id !== undefined
-      ? item.taskId === message.agent_id
-      : item.toolUseId === message.parent_tool_use_id);
+  // agent_id 是当前 CLI 的任务 id；匹配不到时（或者旧版 CLI 没有 agent_id）
+  // 退回用 parent_tool_use_id 找派生它的工具调用，避免乱序或字段差异丢模型。
+  let index = message.agent_id !== undefined
+    ? state.subagents.findIndex((item) => item.taskId === message.agent_id)
+    : -1;
+  if (index < 0 && message.parent_tool_use_id) {
+    index = state.subagents.findIndex((item) => item.toolUseId === message.parent_tool_use_id);
+  }
   if (index < 0) return;
   const existing = state.subagents[index];
   const model = typeof message.message?.model === "string" && message.message.model

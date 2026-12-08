@@ -60,6 +60,7 @@ import {
   type TranscriptGroup,
 } from "../transcript-groups";
 import {
+  effortLabel,
   formatMessageFullTime,
   formatRelativeTime,
   formatUsageLabel,
@@ -1574,7 +1575,8 @@ const AssistantRow = memo(function AssistantRow({
   stickRef?: RefObject<boolean>;
 }) {
   const text = useThrottledText(item.text, Boolean(item.partial));
-  const label = modelEffortLabel(item.model, item.effort);
+  // 角色行的 speaker 已经是「执行 · model」，模型不再重复显示；effort 拼进 speaker。
+  const label = item.roleRun ? undefined : modelEffortLabel(item.model, item.effort);
   return (
     <div className="assistant">
       {label && (
@@ -1602,8 +1604,11 @@ const AssistantRow = memo(function AssistantRow({
       )}
       {item.speaker && item.roleRun && (
         <div className="discussion-speaker">
-          {/* 服务端的 speaker 已经是「执行 · model」，不再另加角色标签。 */}
-          <span className="discussion-speaker-name">{item.speaker}</span>
+          {/* 服务端的 speaker 已经是「执行 · model」，不再另加角色标签；这里补上 effort。 */}
+          <span className="discussion-speaker-name">
+            {item.speaker}
+            {item.effort ? ` · ${effortLabel(item.effort)}` : ""}
+          </span>
           {item.roleRun.unit && (
             <span className="discussion-speaker-subtask" title={item.roleRun.unit.title}>
               单元 {item.roleRun.unit.index}

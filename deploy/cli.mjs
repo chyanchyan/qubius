@@ -721,6 +721,9 @@ async function main() {
     case "status":
       await status();
       return;
+    case "config":
+      run(process.execPath, [path.join(scriptDir, "config.mjs")]);
+      return;
     case "install":
       if (isLinux) return run("bash", [path.join(scriptDir, "install.sh")]);
       say("macOS/Windows 不需要 install：用 make quickstart 启动后在 /deploy 完成配置和部署。");
@@ -740,7 +743,7 @@ async function main() {
     }
     default:
       fail(
-        "用法：node deploy/cli.mjs <help|start|stop|restart|status|install|pull|deploy|deploy-lan|deploy-wan>",
+        "用法：node deploy/cli.mjs <help|start|stop|restart|status|config|install|pull|deploy|deploy-lan|deploy-wan>",
       );
   }
 }

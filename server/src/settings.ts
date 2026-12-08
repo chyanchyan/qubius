@@ -187,19 +187,28 @@ export function settingsPath(configDir: string, role: Role = "primary"): string 
  * 读取运行设置。
  *
  * 新布局把文件放在配置目录（settings.json）；旧版本藏在 dataDir/secrets.json。
- * 升级时 index.ts 会先调用 migrateConfigFiles 搬走旧文件；这里仍保留旧文件名
- * 的只读回退，保证手工迁移、备份恢复或测试夹具不会因为改名而丢配置。
+ * 升级时 index.ts 会先调用 migrateConfigFiles 搬走旧文件；这里仍保留旧文件名的
+ * 只读回退（配置目录优先，其次旧 dataDir），保证手工迁移、备份恢复或测试夹具
+ * 不会因为改名或迁移失败而丢配置。
  */
 export function loadSettings(
   configDir: string,
   defaults?: SettingsDefaults,
   role: Role = "primary",
+  dataDir?: string,
 ): ResolvedSettings {
   const fallback = defaultSettings(defaults);
   const canonical = settingsPath(configDir, role);
-  const legacy = path.join(configDir, LEGACY_SETTINGS_FILE);
+  // 旧版把 secrets.json 放在 dataDir；也兼容手工放到配置目录的情况。
+  const legacyCandidates = [
+    path.join(configDir, LEGACY_SETTINGS_FILE),
+    ...(dataDir && path.resolve(dataDir) !== path.resolve(configDir)
+      ? [path.join(dataDir, LEGACY_SETTINGS_FILE)]
+      : []),
+  ];
+  const legacy = legacyCandidates.find((candidate) => fs.existsSync(candidate));
   // 旧文件只在目标不存在时作为回退；两个都存在时以新文件为准。
-  const file = fs.existsSync(canonical) || !fs.existsSync(legacy) ? canonical : legacy;
+  const file = fs.existsSync(canonical) || legacy === undefined ? canonical : legacy;
   const mainExists = fs.existsSync(file);
   const loaded = mainExists ? decodeSettingsFile(file, fallback) : undefined;
   if (loaded) {

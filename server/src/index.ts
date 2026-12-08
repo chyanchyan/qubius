@@ -219,7 +219,7 @@ const settings = {
     archiveDir: config.archive?.dir,
     archiveRetentionDays: config.archive?.retentionDays,
     terminal: config.terminal,
-  }, config.role),
+  }, config.role, config.dataDir),
 };
 // 会话裁剪/截断上限来自设置（首次启动时继承配置）；在加载会话前生效，旧文件也会按新上限收敛。
 configureLimits(settings.current.limits);

@@ -588,6 +588,14 @@ export function executionBinding(
     };
 }
 
+/** 写进对话记录的思考强度：本机 CLI 接口不使用 effort 时省略。 */
+export function recordedEffort(
+  kind: ProviderKind | undefined,
+  effort: Effort,
+): Effort | undefined {
+  return isLocalCliProviderKind(kind) ? undefined : effort;
+}
+
 /** 执行模型配置的稳定键；没有执行模型时为空串。 */
 export function executorKey(executor: SessionCore["executor"]): string {
   return executor ? `${executor.providerId}\u0000${executor.model}` : "";
@@ -806,7 +814,9 @@ function consultPlannerStates(
 ): PlannerState[] {
   return waits.map((wait) => ({
     startedAt: wait.startedAt,
-    ...planner,
+    providerId: planner.providerId,
+    providerName: planner.providerName,
+    model: planner.model,
     ...consultWaitStage(wait),
   }));
 }
@@ -818,7 +828,9 @@ function swarmPlannerStates(
 ): PlannerState[] {
   return waits.map((wait) => ({
     startedAt: wait.startedAt,
-    ...planner,
+    providerId: planner.providerId,
+    providerName: planner.providerName,
+    model: planner.model,
     stage: wait.stage,
     ...(wait.unitIndex !== undefined ? { unitIndex: wait.unitIndex } : {}),
     ...(wait.unitTitle !== undefined ? { unitTitle: wait.unitTitle } : {}),
@@ -1296,7 +1308,7 @@ export class Runtime {
    * 接口不使用 effort，此时省略，避免回答开头显示没有实际生效的档位。
    */
   private recordEffort(providerId: string, effort: Effort): Effort | undefined {
-    return isLocalCliProviderKind(this.deps.providerKindOf?.(providerId)) ? undefined : effort;
+    return recordedEffort(this.deps.providerKindOf?.(providerId), effort);
   }
 
   /** 写进对话记录的主模型来源：接口、名称、模型，以及（必要时）effort。 */

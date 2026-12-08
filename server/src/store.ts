@@ -1378,7 +1378,15 @@ export class Store {
       : {};
     return this.commit({
       ...current,
-      planning: { startedAt: startedAt ?? now, ...planner, ...stageState },
+      // 只取规划状态约定的字段：调用方传入的记录来源类型的对象可能还带 effort
+      // 等记录用字段，不能混进 PlannerState。
+      planning: {
+        startedAt: startedAt ?? now,
+        providerId: planner.providerId,
+        providerName: planner.providerName,
+        model: planner.model,
+        ...stageState,
+      },
       updatedAt: now,
     });
   }

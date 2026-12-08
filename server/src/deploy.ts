@@ -2634,7 +2634,11 @@ export async function readDeployState(options: ReadDeployStateOptions): Promise<
     ),
     ...(process.platform === "linux"
       ? {
-        systemdDir: path.join(homeOf(env), ".config", "systemd", "user"),
+        systemdDir: path.join(
+          env.XDG_CONFIG_HOME || path.join(homeOf(env), ".config"),
+          "systemd",
+          "user",
+        ),
         serviceName: options.role === "secondary" ? "co-qubius" : "qubius",
       }
       : {}),

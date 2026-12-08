@@ -63,10 +63,18 @@ export function backupDir(configDir: string): string {
   return path.join(configDir, BACKUP_DIR_NAME);
 }
 
-/** 配置目录和备份目录不存在时创建；权限交给调用方的 umask（配置目录通常 0700）。 */
+/** 配置目录和备份目录不存在时创建；已存在时也收紧到 0700。 */
 export function ensureConfigDirs(configDir: string): void {
-  fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
-  fs.mkdirSync(backupDir(configDir), { recursive: true, mode: 0o700 });
+  for (const dir of [configDir, backupDir(configDir)]) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try {
+      // mkdir 的 mode 只影响新建目录；旧版本留下的 0755 目录也收紧，
+      // 避免备份目录里的 env.bak（可能含 token）被其他用户列出。
+      fs.chmodSync(dir, 0o700);
+    } catch {
+      // Windows 或只读挂载可能不支持 chmod；继续使用现有权限。
+    }
+  }
 }
 
 export interface ConfigMigrationMove {
@@ -115,10 +123,33 @@ function migrationStamp(): string {
   return new Date().toISOString().replace(/[:.]/g, "-");
 }
 
+/** 独占复制：目标已存在时返回 false，绝不覆盖（rename 会静默替换目标）。 */
+function copyFileExclusive(from: string, to: string): boolean {
+  try {
+    fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw error;
+  }
+}
+
+/** 复制后校验字节数；不一致说明复制中断或磁盘异常。 */
+function sameSize(a: string, b: string): boolean {
+  return fs.statSync(a).size === fs.statSync(b).size;
+}
+
+/** 不支持硬链接的常见错误码：跨盘、权限或文件系统能力限制。 */
+function copyOnlyError(code: string | undefined): boolean {
+  return code === "EXDEV" || code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP";
+}
+
 /**
  * 把 from 搬到 to；to 已存在时不覆盖。
- * 同一文件系统用 rename（原子）；跨文件系统（例如配置在 SSD、数据在 HDD）时
- * 先复制并校验大小，再把旧文件改名进 backups/ 留底。任何一步失败都不删旧文件。
+ *
+ * 同盘用 link + unlink：目标存在时 link 原子失败（rename 会静默替换，主/副
+ * 实例同时启动会互相覆盖）。跨盘或文件系统不支持硬链接时用 O_EXCL 复制，
+ * 校验字节数后再归档源文件；任何一步失败都不删旧文件。
  */
 function moveIfMissing(
   from: string,
@@ -133,42 +164,82 @@ function moveIfMissing(
     return;
   }
   fs.mkdirSync(path.dirname(to), { recursive: true, mode: 0o700 });
+  const sourceMode = fs.statSync(from).mode & 0o777;
+  let copied = false;
   try {
-    fs.renameSync(from, to);
-  } catch (error) {
-    // 主/副实例同时启动时，另一方可能刚把同一个文件搬走；目标已存在就视为完成。
-    if (exists(to)) {
-      report.skipped.push({ path: from, message: `目标已存在，保留 ${to}` });
-      return;
-    }
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code !== "EXDEV") {
-      report.errors.push({ path: from, message: errorText(error) });
-      return;
-    }
-    // 跨盘：复制到目标，校验字节数后再把源文件移进 backups/，避免中途断电丢配置。
     try {
-      fs.copyFileSync(from, to);
-      const sourceSize = fs.statSync(from).size;
-      const targetSize = fs.statSync(to).size;
-      if (sourceSize !== targetSize) {
-        throw new Error(`复制后大小不一致（${sourceSize} -> ${targetSize}）`);
+      fs.linkSync(from, to);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") {
+        report.skipped.push({ path: from, message: `目标已存在，保留 ${to}` });
+        return;
       }
-      const archive = path.join(
-        backupDir(configDir),
-        `${path.basename(from)}.${MIGRATED_SUFFIX}-${migrationStamp()}`,
-      );
-      fs.renameSync(from, archive);
-    } catch (copyError) {
+      if (!copyOnlyError(code)) throw error;
+      if (!copyFileExclusive(from, to)) {
+        report.skipped.push({ path: from, message: `目标已存在，保留 ${to}` });
+        return;
+      }
+      copied = true;
+      if (!sameSize(from, to)) {
+        throw new Error(`复制后大小不一致（${fs.statSync(from).size} -> ${fs.statSync(to).size}）`);
+      }
+    }
+  } catch (error) {
+    // 只清理本次新建的目标；另一方刚写好的目标不能删。
+    if (copied) {
       try {
         fs.rmSync(to, { force: true });
       } catch {
         // 清理失败时保留目标文件，下次迁移会因目标已存在而跳过。
       }
-      report.errors.push({ path: from, message: errorText(copyError) });
+    }
+    report.errors.push({ path: from, message: errorText(error) });
+    return;
+  }
+
+  if (copied) {
+    try {
+      fs.chmodSync(to, sourceMode);
+    } catch {
+      // Windows 等平台可能不支持 chmod；文件已经在配置目录里。
+    }
+    // 跨盘时源文件无法 rename 进配置目录的 backups/：复制一份留底并校验，
+    // 成功后再删除源文件；失败则保留源文件（目标已经可用，不会丢配置）。
+    const archive = path.join(
+      backupDir(configDir),
+      `${path.basename(from)}.${MIGRATED_SUFFIX}-${migrationStamp()}`,
+    );
+    try {
+      if (!copyFileExclusive(from, archive)) {
+        throw new Error(`迁移备份已存在：${archive}`);
+      }
+      if (!sameSize(from, archive)) {
+        throw new Error(`迁移备份大小不一致：${archive}`);
+      }
+      try {
+        fs.chmodSync(archive, sourceMode);
+      } catch {
+        // 同上，权限位不影响迁移结果。
+      }
+      fs.unlinkSync(from);
+    } catch (archiveError) {
+      report.errors.push({
+        path: from,
+        message: `已迁移到 ${to}，但归档旧文件失败：${errorText(archiveError)}`,
+      });
+      return;
+    }
+  } else {
+    try {
+      fs.unlinkSync(from);
+    } catch (error) {
+      // 目标已经就绪；源文件删不掉时保留两份，下次启动会因目标存在而跳过。
+      report.errors.push({ path: from, message: errorText(error) });
       return;
     }
   }
+
   if (mode !== undefined) {
     try {
       fs.chmodSync(to, mode);

@@ -17,6 +17,7 @@ import {
   normalizeTaskOutput,
   pendingExpiresAt,
   PromptQueue,
+  recordedEffort,
   rememberKey,
   runConfigChanged,
   Runtime,
@@ -3499,6 +3500,17 @@ test("executorMounted：接口被删除后不再可用", () => {
   assert.equal(executorMounted(executor, undefined), false);
   assert.equal(executorMounted(executor, () => false), false);
   assert.equal(executorMounted(executor, () => true), true);
+});
+
+test("recordedEffort：本机 CLI 接口不记录未生效的 effort", () => {
+  assert.equal(recordedEffort("anthropic", "high"), "high");
+  assert.equal(recordedEffort("local", "xhigh"), "xhigh");
+  assert.equal(recordedEffort("local-pool", "max"), "max");
+  assert.equal(recordedEffort("gemini", "medium"), "medium");
+  assert.equal(recordedEffort("agy", "high"), undefined);
+  assert.equal(recordedEffort("cursor", "high"), undefined);
+  assert.equal(recordedEffort("cli", "high"), undefined);
+  assert.equal(recordedEffort(undefined, "low"), "low");
 });
 
 test("executionBinding：有执行模型时用执行模型，否则由主模型自己执行", () => {

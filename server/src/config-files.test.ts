@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { mock } from "node:test";
 import {
   SHARED_CONFIG_FILES,
   backupDir,
@@ -167,6 +167,106 @@ test("配置清单覆盖部署配置、运行设置、偏好配置和实例数�
     assert.equal(groups[0]?.title, "部署配置");
     assert.ok(groups.some((group) => group.kind === "preference" && group.entries.length > 0));
     assert.ok(groups.some((group) => group.kind === "data" && group.entries.length > 0));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("迁移不覆盖已存在的目标，旧文件保留", () => {
+  const root = tmp();
+  try {
+    const configDir = path.join(root, "config");
+    const dataDir = path.join(root, "data");
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(path.join(dataDir, "agents.json"), JSON.stringify([{ id: "old" }]));
+    fs.writeFileSync(path.join(configDir, "agents.json"), JSON.stringify([{ id: "keep" }]));
+
+    const report = migrateConfigFiles({ configDir, dataDir, role: "primary" });
+
+    assert.equal(report.errors.length, 0);
+    assert.equal(report.moved.length, 0);
+    assert.ok(report.skipped.some((item) => item.path.endsWith("agents.json")));
+    // 目标内容不变；源文件也还在，便于人工确认。
+    assert.deepEqual(
+      JSON.parse(fs.readFileSync(path.join(configDir, "agents.json"), "utf8")),
+      [{ id: "keep" }],
+    );
+    assert.equal(fs.existsSync(path.join(dataDir, "agents.json")), true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("跨盘迁移（硬链接 EXDEV）复制并归档旧文件，不因 rename 失败丢配置", () => {
+  const root = tmp();
+  try {
+    const configDir = path.join(root, "config");
+    const dataDir = path.join(root, "data");
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(path.join(dataDir, "secrets.json"), JSON.stringify({ maxConcurrent: 3 }));
+
+    const link = mock.method(fs, "linkSync", () => {
+      throw Object.assign(new Error("cross-device link"), { code: "EXDEV" });
+    });
+    try {
+      const report = migrateConfigFiles({ configDir, dataDir, role: "primary" });
+      assert.equal(report.errors.length, 0);
+      assert.equal(report.moved.length, 1);
+      assert.equal(
+        JSON.parse(fs.readFileSync(settingsFile(configDir, "primary"), "utf8")).maxConcurrent,
+        3,
+      );
+      assert.equal(fs.existsSync(path.join(dataDir, "secrets.json")), false);
+      const archives = fs.readdirSync(backupDir(configDir));
+      assert.ok(archives.some((name) => name.startsWith("secrets.json.migrated-")));
+      const mode = fs.statSync(settingsFile(configDir, "primary")).mode & 0o777;
+      assert.equal(mode, 0o600);
+    } finally {
+      link.mock.restore();
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("跨盘迁移在归档失败时保留源文件，目标已经可用", () => {
+  const root = tmp();
+  try {
+    const configDir = path.join(root, "config");
+    const dataDir = path.join(root, "data");
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(path.join(dataDir, "agents.json"), JSON.stringify([{ id: "a" }]));
+
+    const link = mock.method(fs, "linkSync", () => {
+      throw Object.assign(new Error("cross-device link"), { code: "EXDEV" });
+    });
+    const originalCopy = fs.copyFileSync;
+    // 目标复制正常，复制进 backups/ 时失败（例如权限不足）。
+    const copy = mock.method(fs, "copyFileSync", (
+      from: Parameters<typeof fs.copyFileSync>[0],
+      to: Parameters<typeof fs.copyFileSync>[1],
+      flags?: number,
+    ) => {
+      if (String(to).includes(`${path.sep}backups${path.sep}`)) {
+        throw Object.assign(new Error("archive blocked"), { code: "EACCES" });
+      }
+      return originalCopy(from, to, flags);
+    });
+    try {
+      const report = migrateConfigFiles({ configDir, dataDir, role: "primary" });
+      assert.equal(report.moved.length, 0);
+      assert.equal(report.errors.length, 1);
+      // 新目标已写入，旧文件仍在，不会丢配置。
+      assert.deepEqual(
+        JSON.parse(fs.readFileSync(path.join(configDir, "agents.json"), "utf8")),
+        [{ id: "a" }],
+      );
+      assert.equal(fs.existsSync(path.join(dataDir, "agents.json")), true);
+    } finally {
+      copy.mock.restore();
+      link.mock.restore();
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

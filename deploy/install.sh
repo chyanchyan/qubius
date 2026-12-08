@@ -189,6 +189,8 @@ for dir in "$QUBIUS_CONFIG_DIR" "$QUBIUS_DATA_PRIMARY" "$QUBIUS_DATA_SECONDARY" 
   "$QUBIUS_CONFIG_DIR/systemd" "$QUBIUS_CONFIG_DIR/logrotate.d" "$QUBIUS_CONFIG_DIR/backups"; do
   mkdir -p "$dir" || qubius_die "无法创建目录：$dir"
 done
+# 备份目录里的 env.bak 等可能含 token；旧安装留下的 0755 也收紧到 0700。
+chmod 700 "$QUBIUS_CONFIG_DIR" "$QUBIUS_CONFIG_DIR/backups" 2>/dev/null || true
 
 # 在 checkout 根写下配置目录指针（已 gitignore）：以后在这个 checkout 里执行
 # make / deploy 脚本时，即使没有导出 QUBIUS_CONFIG_DIR，也会找到实际在用的配置。

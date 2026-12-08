@@ -10,6 +10,19 @@ data/
 # .qubius/ 已经整目录忽略。
 /config.yaml.bak*
 /config-secondary.yaml.bak*
+# 仓库根 config.yaml 旧布局下，启动迁移会把运行设置和偏好配置写进根目录；
+# settings/secrets 含 API key，必须忽略，避免 git add -A 误提交。
+/settings.json*
+/settings-secondary.json*
+/secrets.json*
+/agents.json*
+/skills.json*
+/mcp-servers.json*
+/multi-model-groups.json*
+/project-context.json*
+/project-permissions.json*
+/project-swarm.json*
+/backups/
 /projects.yaml.bak*
 /env
 /env.bak*

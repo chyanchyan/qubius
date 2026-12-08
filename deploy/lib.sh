@@ -41,6 +41,12 @@ qubius_default_config_dir() {
       line=${line%%#*}
       line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
       [[ -n $line ]] || continue
+      # 与 server 的 expandHomePath 一致：支持 ~ 和 ~/，不做 $HOME 变量展开。
+      if [[ $line == "~" ]]; then
+        line=$HOME
+      elif [[ $line == "~/"* ]]; then
+        line=$HOME/${line#\~/}
+      fi
       if [[ $line == /* ]]; then
         printf '%s\n' "$line"
       else

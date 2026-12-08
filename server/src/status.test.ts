@@ -666,6 +666,50 @@ test("子 agent 记录实际模型和继承的 effort", () => {
   assert.equal(state.messages.length, 0);
 });
 
+test("旧版 CLI 没有 agent_id 时按 parent_tool_use_id 回填子 agent 模型", () => {
+  const origin = { providerId: "p1", providerName: "官方", effort: "high" as const };
+  let state = blank();
+  state = applySdkMessage(state, {
+    type: "system",
+    subtype: "task_started",
+    uuid: "old-1",
+    task_id: "task-old",
+    task_type: "local_agent",
+    tool_use_id: "call-old",
+    description: "旧版子任务",
+  }, undefined, "model-x", origin);
+  state = applySdkMessage(state, {
+    type: "assistant",
+    uuid: "old-2",
+    parent_tool_use_id: "call-old",
+    message: { model: "model-old", content: [{ type: "text", text: "完成。" }] },
+  }, undefined, "model-x", origin);
+  assert.equal(state.subagents[0]?.model, "model-old");
+  assert.equal(state.subagents[0]?.effort, "high");
+});
+
+test("agent_id 匹配不到时退回 parent_tool_use_id", () => {
+  const origin = { providerId: "p1", providerName: "官方", effort: "low" as const };
+  let state = blank();
+  state = applySdkMessage(state, {
+    type: "system",
+    subtype: "task_started",
+    uuid: "mix-1",
+    task_id: "task-real",
+    task_type: "local_agent",
+    tool_use_id: "call-real",
+    description: "子任务",
+  }, undefined, "model-x", origin);
+  state = applySdkMessage(state, {
+    type: "assistant",
+    uuid: "mix-2",
+    agent_id: "unknown-task",
+    parent_tool_use_id: "call-real",
+    message: { model: "model-fallback", content: [{ type: "text", text: "完成。" }] },
+  }, undefined, "model-x", origin);
+  assert.equal(state.subagents[0]?.model, "model-fallback");
+});
+
 test("按轮记录回答接口：完整消息和 result 兜底都带上实际接口", () => {
   let state = blank();
   state = applySdkMessage(state, {

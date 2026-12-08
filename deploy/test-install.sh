@@ -26,17 +26,18 @@ assert_not_grep() {
   if grep -qE "$pattern" "$file"; then fail "文件 $file 不应匹配：$pattern"; fi
 }
 
-# 清掉外部 QUBIUS_*；若仓库里已有 deploy/env，用空 env 文件隔离，避免真实配置影响断言。
+# clean 掉外部 QUBIUS_*，避免真实配置影响断言。
 UNSET_QUBIUS=()
 while IFS= read -r name; do UNSET_QUBIUS+=(-u "$name"); done \
   < <(compgen -e | grep '^QUBIUS_' || true)
-ENV_OVERRIDE=()
-REPO_HAS_ENV=0
-if [[ -f $ROOT/deploy/env ]]; then
-  REPO_HAS_ENV=1
-  : >"$TMP/empty.env"
-  ENV_OVERRIDE=(QUBIUS_ENV="$TMP/empty.env")
-fi
+# install.sh 会把配置目录指针写到它所在的 checkout 根。这里复制一份 deploy/
+# 到临时仓库执行，避免覆盖真实 checkout 的 .qubius-root（会指向已删除的临时目录）。
+INSTALL_REPO=$TMP/repo
+mkdir -p "$INSTALL_REPO"
+cp -R "$HERE" "$INSTALL_REPO/deploy"
+rm -f "$INSTALL_REPO/deploy/env"
+git init -q "$INSTALL_REPO"
+REAL_POINTER_BEFORE=$(cat "$ROOT/.qubius-root" 2>/dev/null || true)
 # 不让外部环境改动日志路径；日志始终落在各角色临时目录里。
 unset INSTALL_LOG
 
@@ -63,7 +64,7 @@ install_role() {
   else
     exec 8>"$log"
   fi
-  if ! env "${UNSET_QUBIUS[@]}" "${ENV_OVERRIDE[@]}" \
+  if ! env "${UNSET_QUBIUS[@]}" \
     HOME="$dir/home" \
     XDG_CONFIG_HOME="$dir/home/.config" \
     XDG_DATA_HOME="$dir/home/.local/share" \
@@ -83,7 +84,7 @@ install_role() {
     QUBIUS_SKIP_CRONTAB=1 \
     OPS_LOCK_PROC_ROOT="$TMP/proc-empty" \
     ${env_extra[@]+"${env_extra[@]}"} \
-    bash "$HERE/install.sh" --no-build --no-restart \
+    bash "$INSTALL_REPO/deploy/install.sh" --no-build --no-restart \
     ${install_extra[@]+"${install_extra[@]}"} >&8 2>&8; then
     exec 8>&-
     cat "$log" >&2
@@ -113,19 +114,15 @@ assert_grep "^    path: '$P/co-qubius'$" "$CFG"
 assert_not_grep '^secondary:' "$CFG"
 assert_file "$P/config/systemd/qubius.service"
 assert_file "$P/config/systemd/qubius-proxy.service"
-assert_grep "^WorkingDirectory=$ROOT$" "$P/config/systemd/qubius.service"
+assert_grep "^WorkingDirectory=$INSTALL_REPO$" "$P/config/systemd/qubius.service"
 assert_grep '^KillMode=mixed$' "$P/config/systemd/qubius.service"
 assert_grep '^KillMode=mixed$' "$P/config/systemd/qubius-proxy.service"
 assert_grep "QUBIUS_SECONDARY=0" "$P/config/systemd/qubius.service"
 assert_grep "QUBIUS_CONFIG_DIR=$P/config" "$P/config/systemd/qubius.service"
 assert_file "$P/config/logrotate.d/qubius"
 assert_grep "$P/data-q/\*\.log" "$P/config/logrotate.d/qubius"
-if (( ! REPO_HAS_ENV )); then
-  [[ $(stat -c %a "$P/config/env") == 600 ]] || fail "env 权限不是 600"
-  assert_grep '^QUBIUS_PRIMARY_REPO_URL=' "$P/config/env"
-else
-  echo "跳过 env 安装断言（$ROOT/deploy/env 已存在）" >&2
-fi
+[[ $(stat -c %a "$P/config/env") == 600 ]] || fail "env 权限不是 600"
+assert_grep '^QUBIUS_PRIMARY_REPO_URL=' "$P/config/env"
 
 # ── --force-config：用新参数覆盖已存在的配置 ──────────────────────────────
 install_role 0 "$P" QUBIUS_PUBLIC_HOST=code-new.test --force-config
@@ -183,8 +180,8 @@ assert_grep "^dataDir: '$S/data-co'$" "$CFG"
 assert_grep '^  - id: qubius$' "$CFG"
 assert_grep "^    path: '$S/qubius'$" "$CFG"
 assert_grep '^secondary:$' "$CFG"
-assert_grep "^  script: '$ROOT/deploy/secondary\.sh'$" "$CFG"
-assert_grep "^  restart: '$ROOT/deploy/run\.sh'$" "$CFG"
+assert_grep "^  script: '$INSTALL_REPO/deploy/secondary\.sh'$" "$CFG"
+assert_grep "^  restart: '$INSTALL_REPO/deploy/run\.sh'$" "$CFG"
 assert_file "$S/config/systemd/co-qubius.service"
 assert_file "$S/config/systemd/co-qubius-proxy.service"
 assert_grep '^KillMode=process$' "$S/config/systemd/co-qubius.service"
@@ -218,5 +215,11 @@ if command -v systemd-analyze >/dev/null 2>&1; then
     fi
   done
 fi
+
+# 指针只写临时 checkout；真实 checkout 的 .qubius-root 必须保持不变。
+[[ $(cat "$INSTALL_REPO/.qubius-root") == "$S/config" ]] \
+  || fail "install.sh 没有在临时 checkout 写入配置目录指针"
+[[ $(cat "$ROOT/.qubius-root" 2>/dev/null || true) == "$REAL_POINTER_BEFORE" ]] \
+  || fail "测试改动了真实 checkout 的 .qubius-root"
 
 echo "deploy/install.sh 冒烟测试通过"

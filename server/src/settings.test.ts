@@ -1261,6 +1261,29 @@ test("旧版 secrets.json 仍可读取，并自动写到 settings.json", () => {
   }
 });
 
+test("旧版设置位于 dataDir/secrets.json 时也能读取并写到配置目录", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rc-settings-legacy-data-"));
+  try {
+    const configDir = path.join(root, "config");
+    const dataDir = path.join(root, "data");
+    fs.mkdirSync(configDir);
+    fs.mkdirSync(dataDir);
+    fs.writeFileSync(path.join(dataDir, "secrets.json"), JSON.stringify({
+      maxConcurrent: 5,
+      effort: "max",
+    }));
+    const loaded = loadSettings(configDir, undefined, "primary", dataDir);
+    assert.equal(loaded.maxConcurrent, 5);
+    assert.equal(loaded.effort, "max");
+    const canonical = JSON.parse(fs.readFileSync(path.join(configDir, "settings.json"), "utf8")) as {
+      maxConcurrent: number;
+    };
+    assert.equal(canonical.maxConcurrent, 5);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("副实例使用 settings-secondary.json，不覆盖主实例设置", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-settings-role-"));
   try {
