@@ -33,6 +33,7 @@ import {
   gitDirty,
   gitHead,
   isNodeProcessName,
+  isRetryableFsError,
   jobTimestamp,
   lanAddress,
   missingBuildModules,
@@ -41,6 +42,7 @@ import {
   parseEnvFile,
   parseProcessTable,
   processAncestors,
+  processesUsingRepo,
   proxyChildEnv,
   proxyPlan,
   readDeployStamp,
@@ -1040,6 +1042,92 @@ async function restorePreparedEntry(entry) {
   }
 }
 
+/** 命令行指向本仓库的进程（排除部署任务自身和祖先，避免结束自己）。 */
+function repoProcessCandidates(repo) {
+  const table = readProcessTable();
+  if (!table) return [];
+  return processesUsingRepo(table, repo, { exclude: processAncestors(table, process.pid) });
+}
+
+/** 结束一个进程及其子进程；调用方负责排除部署任务自身和祖先。 */
+function forceKillPid(pid) {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid || !isAlive(pid)) return false;
+  const result = spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 15_000,
+  });
+  if (result.status === 0) return true;
+  const detail = `${result.stderr || result.stdout || ""}`.trim();
+  say(`无法结束 PID ${pid}${detail ? `：${detail}` : ""}`);
+  return false;
+}
+
+/**
+ * 备份 node_modules。Windows 上目录被其他进程占用时 rename 会持续 EPERM：
+ * 交互部署会列出命令行指向本仓库的进程，经确认后强制结束并重试；
+ * 非交互部署默认不杀进程，设置 QUBIUS_DEPLOY_FORCE_UNLOCK=1 时才自动结束。
+ */
+async function backupNodeModulesInteractive(entry) {
+  const repo = entry.repo;
+  // 比默认重试窗口长：杀毒扫描或刚退出的进程通常几秒内会释放句柄。
+  const renameOptions = { renameAttempts: 25, renameDelayMs: 400 };
+  let lastError;
+  try {
+    return backupNodeModules(repo, renameOptions);
+  } catch (error) {
+    if (!isWindows || !isRetryableFsError(error)) throw error;
+    lastError = error;
+  }
+  say(`${entry.label}备份 node_modules 失败：${lastError.message}`);
+  say("目录被其他进程占用；Windows 需要先释放句柄才能改名。");
+
+  const forceUnlock = envBool("QUBIUS_DEPLOY_FORCE_UNLOCK", false);
+  if (!deployConsole && !forceUnlock) {
+    throw new Error(
+      `${lastError.message}（关闭占用 ${path.join(repo, "node_modules")} 的进程后重试部署，`
+        + "或在部署终端里确认强制结束；也可设置 QUBIUS_DEPLOY_FORCE_UNLOCK=1）",
+    );
+  }
+
+  for (let round = 1; round <= 3; round += 1) {
+    const candidates = repoProcessCandidates(repo);
+    if (candidates.length > 0) {
+      say("以下进程的命令行指向本仓库，可能占用 node_modules：");
+      for (const item of candidates) {
+        say(`  PID ${item.pid} ${item.name || "未知进程"}${item.command ? `  ${item.command}` : ""}`);
+      }
+      const stop = forceUnlock && !deployConsole
+        ? true
+        : await askYesNo("强制结束以上进程并继续部署？[y/N] ", false);
+      if (stop) {
+        for (const item of candidates) {
+          if (forceKillPid(item.pid)) say(`已结束 PID ${item.pid}（${item.name || "未知进程"}）`);
+        }
+        await sleep(1000);
+      }
+    } else {
+      say("没有找到命令行指向本仓库的进程；可能是编辑器、文件监视器或杀毒软件持有句柄。");
+    }
+
+    try {
+      return backupNodeModules(repo, renameOptions);
+    } catch (error) {
+      if (!isRetryableFsError(error)) throw error;
+      lastError = error;
+      say(`重试后仍无法备份：${error.message}`);
+    }
+    if (round >= 3) break;
+    if (forceUnlock && !deployConsole) {
+      await sleep(2000);
+      continue;
+    }
+    const retry = await askYesNo("关闭/结束占用进程后重试？[Y/n] ", true);
+    if (!retry) break;
+  }
+  throw new Error(`${lastError.message}（node_modules 仍被占用，已放弃本次备份）`);
+}
+
 /**
  * 安装依赖（先停旧进程并备份 node_modules）并把产物 stage 到 .next。
  * 失败时恢复本角色的 node_modules/旧版本后抛错，由主流程恢复其它已停角色。
@@ -1055,7 +1143,7 @@ async function prepareBuild(entry) {
     await stopRole(entry);
     stopped = true;
     try {
-      entry.nodeModulesBackedUp = backupNodeModules(repo);
+      entry.nodeModulesBackedUp = await backupNodeModulesInteractive(entry);
     } catch (error) {
       entry.nodeModulesBackedUp = false;
       await restorePreparedEntry(entry);

@@ -188,6 +188,8 @@ cd ~/co-qubius && QUBIUS_SECONDARY=1 ./deploy/install.sh
 
 Windows/macOS 的 Node 部署任务（`deploy/deploy-job.mjs`）使用 `deploy/deploy-lib.mjs` 里同一套 `swapDist` / `rollbackDist` / `node_modules.prev` 逻辑，行为与 shell 一致。Windows 上运行中的 node 进程可能锁住原生模块或文件，因此 Node 路径在安装依赖、重命名 `node_modules`、切换 `dist` 之前都会先停止实例；不要在服务运行时手工替换这些目录。
 
+Windows 上如果停实例后 `node_modules` 仍被其他进程占用（编辑器、文件监视器、杀毒软件、遗留进程），重命名会报 `EPERM`。部署任务会先按更长的重试窗口等待句柄释放；仍然失败时，页面/终端部署会列出命令行指向本仓库的进程，询问 `强制结束以上进程并继续部署？[y/N]`，确认后结束这些进程并重试备份。非交互部署默认不杀进程，可设置 `QUBIUS_DEPLOY_FORCE_UNLOCK=1` 允许自动结束。
+
 ### make 快捷部署
 
 `make` 是统一的启动/部署入口，所有目标都通过 Node 执行，Windows、Linux 和 macOS 都能用。Linux 上内部调用 `deploy/*.sh`（保留 systemd、flock、双实例逻辑），Windows/macOS 由 `deploy/cli.mjs` 用 Node 启动/停止，部署走 `deploy/deploy-job.mjs`。npm 脚本仍然保留。

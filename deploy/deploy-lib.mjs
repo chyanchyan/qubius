@@ -353,6 +353,11 @@ function removePath(target) {
 
 const RETRYABLE_FS_CODES = new Set(["EPERM", "EACCES", "EBUSY", "ENOTEMPTY"]);
 
+/** 是否是“文件被占用”这类可重试错误（Windows 上常见）。 */
+export function isRetryableFsError(error) {
+  return RETRYABLE_FS_CODES.has(String(error?.code ?? ""));
+}
+
 /** 同步等待（Node 主线程允许 Atomics.wait），用于文件系统操作之间的短暂退避。 */
 function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -515,13 +520,14 @@ export function rollbackDist(repo) {
  * 安装依赖前备份 node_modules：先删旧 .prev，再把 node_modules 改名为 .prev。
  * 原来没有 node_modules 时返回 false（没有备份可恢复）。
  */
-export function backupNodeModules(repo) {
+export function backupNodeModules(repo, { renameAttempts = 10, renameDelayMs = 200 } = {}) {
   const nodeModules = path.join(repo, "node_modules");
   const prev = path.join(repo, "node_modules.prev");
   // node_modules 缺失时保留旧 .prev（可能是上次失败留下的可用依赖）。
   if (!pathExists(nodeModules)) return false;
   removePath(prev);
-  renameWithRetry(nodeModules, prev);
+  // 占用句柄释放得慢时（杀毒扫描、进程刚退出），调用方可以延长重试窗口。
+  renameWithRetry(nodeModules, prev, { attempts: renameAttempts, delayMs: renameDelayMs });
   return true;
 }
 
@@ -662,6 +668,47 @@ export function commandLineRefersToRepo(commandLine, repo) {
   // 这里只做分隔符与大小写归一，避免在非 Windows 平台用 path.resolve 误加 cwd。
   const root = String(repo).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
   return text.includes(`${root}/server/dist/index.js`) || text.includes(`${root}/deploy/lan-proxy.mjs`);
+}
+
+function normalizeCommandLinePath(value) {
+  return String(value ?? "").replace(/\\/g, "/").replace(/\/+/g, "/").toLowerCase();
+}
+
+/**
+ * 命令行是否引用了这个 checkout 的目录（按路径边界匹配）。
+ * 与 commandLineRefersToRepo 的“必须指向 server/lan-proxy”不同，这里用于
+ * 找出所有可能占用 node_modules 的进程（vite、tsc、编辑器、npm 等）。
+ */
+export function commandLineMentionsRepo(commandLine, repo) {
+  if (!commandLine || !repo) return false;
+  const text = normalizeCommandLinePath(commandLine);
+  const root = normalizeCommandLinePath(repo).replace(/\/+$/, "");
+  if (!root) return false;
+  for (let index = text.indexOf(root); index >= 0; index = text.indexOf(root, index + 1)) {
+    const next = text[index + root.length];
+    // 必须停在路径边界，避免 D:/projects/qubius 命中 D:/projects/qubius-other。
+    if (next === undefined || /[/\s"']/.test(next)) return true;
+  }
+  return false;
+}
+
+/**
+ * 从进程表里挑出命令行引用了该 checkout 的进程。
+ * exclude 通常放部署任务自身和祖先链，避免在“强制结束占用进程”时结束自己。
+ */
+export function processesUsingRepo(table, repo, { exclude = new Set() } = {}) {
+  const skip = exclude instanceof Set ? exclude : new Set(exclude);
+  const result = [];
+  const seen = new Set();
+  for (const item of table ?? []) {
+    const pid = Number(item?.pid);
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
+    if (skip.has(pid) || seen.has(pid)) continue;
+    if (!commandLineMentionsRepo(item.command, repo)) continue;
+    seen.add(pid);
+    result.push(item);
+  }
+  return result;
 }
 
 /** 工作区是否有未提交改动（只看构建输入）。 */

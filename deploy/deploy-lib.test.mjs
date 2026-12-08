@@ -13,6 +13,7 @@ import {
   busyDecision,
   choosePullSource,
   classifyIPv4,
+  commandLineMentionsRepo,
   commandLineRefersToRepo,
   githubRepoPullUrl,
   cleanupNodeModulesPrev,
@@ -22,11 +23,13 @@ import {
   discardStaging,
   isLanIPv4,
   isNodeProcessName,
+  isRetryableFsError,
   lanAddress,
   missingBuildModules,
   needsInstall,
   parseProcessTable,
   processAncestors,
+  processesUsingRepo,
   proxyChildEnv,
   proxyPlan,
   parseEnvFile,
@@ -816,6 +819,44 @@ test("backupNodeModules / restoreNodeModules / cleanup", () => {
   fs.writeFileSync(path.join(repo2, "node_modules.prev", "keep.txt"), "keep\n");
   assert.equal(backupNodeModules(repo2), false);
   assert.equal(fs.readFileSync(path.join(repo2, "node_modules.prev", "keep.txt"), "utf8"), "keep\n");
+});
+
+test("isRetryableFsError 只认占用类文件系统错误", () => {
+  for (const code of ["EPERM", "EACCES", "EBUSY", "ENOTEMPTY"]) {
+    assert.equal(isRetryableFsError({ code }), true, code);
+  }
+  assert.equal(isRetryableFsError({ code: "ENOENT" }), false);
+  assert.equal(isRetryableFsError(new Error("boom")), false);
+  assert.equal(isRetryableFsError(undefined), false);
+});
+
+test("commandLineMentionsRepo 按路径边界匹配，不误伤同前缀目录", () => {
+  const repo = "D:\\projects\\qubius";
+  assert.equal(commandLineMentionsRepo('node "D:\\projects\\qubius\\node_modules\\vite\\bin\\vite.js"', repo), true);
+  assert.equal(commandLineMentionsRepo('"C:\\Code\\Code.exe" "D:\\projects\\qubius"', repo), true);
+  assert.equal(commandLineMentionsRepo("node D:/projects/qubius/server/dist/index.js", repo), true);
+  assert.equal(commandLineMentionsRepo("node D:/projects/qubius-other/server/dist/index.js", repo), false);
+  assert.equal(commandLineMentionsRepo("node D:/projects/qubius2/x.js", repo), false);
+  assert.equal(commandLineMentionsRepo("", repo), false);
+});
+
+test("processesUsingRepo 排除任务自身、祖先和命令行无关的进程", () => {
+  const repo = "D:\\projects\\qubius";
+  const table = [
+    { pid: 100, ppid: 1, name: "node.exe", command: 'node D:\\projects\\qubius\\node_modules\\vite\\bin\\vite.js' },
+    { pid: 101, ppid: 1, name: "Code.exe", command: '"C:\\Code\\Code.exe" D:\\projects\\qubius' },
+    { pid: 102, ppid: 1, name: "node.exe", command: "node D:\\projects\\qubius-other\\server\\dist\\index.js" },
+    { pid: 103, ppid: 1, name: "chrome.exe", command: '"C:\\Chrome\\chrome.exe" --no-startup-window' },
+    { pid: 104, ppid: 1, name: "node.exe", command: "node D:\\projects\\qubius\\deploy\\deploy-job.mjs" },
+  ];
+  assert.deepEqual(
+    processesUsingRepo(table, repo).map((item) => item.pid),
+    [100, 101, 104],
+  );
+  assert.deepEqual(
+    processesUsingRepo(table, repo, { exclude: new Set([101, 104]) }).map((item) => item.pid),
+    [100],
+  );
 });
 
 test("choosePullSource：显式 > github 远端 > github.com 的 origin > 配置地址 > origin", () => {
