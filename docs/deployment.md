@@ -28,7 +28,7 @@
 - 版本号和更新说明只在收尾工作流（`tt` / `ttb` / `ttbm`）触发时更新，且发生在合入 main 之后、推送 main 之前；普通开发不提前递增，也不在 `CHANGELOG.md` 里写未发布条目。每个版本在 `CHANGELOG.md` 记录一句摘要和改动列表。
 - `qubius-land.sh` 的 `*-finish` 步骤会校验本地版本严格高于 `origin/main`，多会话同时收尾时漏递增版本会直接失败。
 - 页面位置：顶栏品牌名下方用很小的字显示版本号（手机上同样显示）；部署页的「当前环境」展示当前版本与 GitHub 镜像版本的对照，配置了 GitHub 连接（`QUBIUS_GITHUB_REPO` 或可识别的 GitHub remote）时会额外显示解析出的 `owner/repo`，每个实例卡片也显示各自版本和 HEAD，便于确认主/副实例是否一致。
-- GitHub 对照读取镜像仓库 `main` 分支的 `package.json`。镜像仓库优先用 `QUBIUS_GITHUB_REPO`（接受 `owner/repo` 或完整 GitHub URL），其次名为 `github` 的 remote，最后扫描所有 remote（优先 `origin`）里的第一个 github.com 地址。部署页「GitHub 仓库」可以直接修改这个值，保存后立即生效、不触发重新部署；一键「更新并部署」在找不到 github 远端时也会用它作为拉取地址。拉取失败只在部署页显示原因，不影响部署。
+- GitHub 对照读取镜像仓库 `main` 分支的 `package.json`。镜像仓库优先用 `QUBIUS_GITHUB_REPO`（接受 `owner/repo` 或完整 GitHub URL），其次名为 `github` 的 remote，最后扫描所有 remote（优先 `origin`）里的第一个 github.com 地址。部署页「GitHub 仓库」可以直接修改这个值，保存后立即生效、不触发重新部署；输入框会以完整 HTTPS 地址常驻显示当前生效的镜像地址（自动识别出的也显示），清空并保存表示改回自动识别。一键「更新并部署」在找不到 github 远端时也会用它作为拉取地址。拉取失败只在部署页显示原因，不影响部署。
 - 同一版本号可能对应多次提交，用提交短 sha 区分具体构建。开发环境（tsx 直接跑 `server/src`）没有 `build.json`，版本号回退到当前 checkout 的 `package.json`。
 
 ## 配置模型
@@ -65,7 +65,7 @@
 | `QUBIUS_PROJECTS_FILE` | 额外项目白名单 YAML；内置会加入另一实例的 checkout。主页的「管理项目」添加或删除仓库时写这里，文件变化会热加载 | 空 |
 | `QUBIUS_NODE_BIN` | Node.js 22+ 可执行文件；留空依次找 PATH 和 `~/.nvm` | 空 |
 | `QUBIUS_CLONE_PEER` | `install.sh` 是否自动克隆另一实例的 checkout（等同 `--clone-peer`） | `0` |
-| `QUBIUS_GITHUB_REPO` | GitHub 镜像（`owner/repo` 或完整地址），用于版本对照和一键更新的拉取回落；部署页「GitHub 仓库」可直接修改 | 空（自动识别） |
+| `QUBIUS_GITHUB_REPO` | GitHub 镜像（`owner/repo` 或完整地址），用于版本对照和一键更新的拉取回落；部署页「GitHub 仓库」可直接修改，输入框常驻显示完整 HTTPS 地址 | 空（自动识别） |
 | `QUBIUS_PULL_LATEST` | 部署任务构建前是否从各 checkout 的远端快进拉取当前分支（对应部署页「部署前从远端拉取最新代码」；一键「更新并部署」只在本次任务强制打开） | `0` |
 | `QUBIUS_START_PRIMARY` / `QUBIUS_START_SECONDARY` | `start-all.sh` 是否启动对应实例 | `1` |
 | `QUBIUS_START_LAN` | `start-all.sh` 是否启动/重启局域网入口；`0` 只做本机部署（不停止已在运行的代理） | `1` |

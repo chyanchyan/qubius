@@ -227,6 +227,18 @@ export function saveGithubRepo(
   );
 }
 
+/**
+ * 把 GitHub 镜像地址统一成完整 HTTPS 地址，供部署页输入框常驻显示。
+ * 服务端保存的是归一化后的 owner/repo，这里也接受完整的 GitHub URL 和 ssh 形式；
+ * 识别不了的其它地址原样返回。
+ */
+export function githubRepoAddress(repo: string): string {
+  const value = repo.trim();
+  if (!value) return "";
+  const match = /^(?:https?:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)?([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(value);
+  return match ? `https://github.com/${match[1]}/${match[2]}` : value;
+}
+
 /** 局域网入口一次性信息：只在部署响应里出现，后续 GET 不含密码。 */
 export interface DeployLanInfo {
   password: string;

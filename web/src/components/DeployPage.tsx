@@ -12,6 +12,7 @@ import {
   getDeployState,
   getDeployStatus,
   getGithubVersion,
+  githubRepoAddress,
   isDataDirChangeError,
   isDeployBusyError,
   isDeployResidualError,
@@ -532,8 +533,10 @@ export function DeployPage() {
   const [deployState, setDeployState] = useState<DeployState | null>(null);
   /** GitHub 镜像版本与当前版本对照；拉取失败也保留对象，显示失败原因。 */
   const [githubVersion, setGithubVersion] = useState<GithubVersionState | null>(null);
-  /** 部署页可直接保存的 GitHub 镜像地址（owner/repo；空串自动识别）。 */
+  /** GitHub 仓库输入框里用户正在编辑的内容；未编辑时由解析出的完整地址填充。 */
   const [githubRepoInput, setGithubRepoInput] = useState("");
+  /** 用户是否正在编辑 GitHub 仓库输入框；未编辑时显示解析出的完整地址。 */
+  const [githubRepoDirty, setGithubRepoDirty] = useState(false);
   const [savingGithubRepo, setSavingGithubRepo] = useState(false);
   const [githubRepoError, setGithubRepoError] = useState("");
   const [githubRepoNotice, setGithubRepoNotice] = useState("");
@@ -789,6 +792,7 @@ export function DeployPage() {
         if (!mounted.current || controller.signal.aborted) return;
         setDeployState(data);
         setGithubRepoInput(data.githubRepo ?? "");
+        setGithubRepoDirty(false);
         setGithubRepoError("");
         setGithubRepoNotice("");
         // 首次部署默认使用当前运行的 checkout，并尽量从 origin 补上仓库地址。
@@ -1228,10 +1232,19 @@ export function DeployPage() {
     setGithubRepoError("");
     setGithubRepoNotice("");
     try {
-      const result = await saveGithubRepo(githubRepoInput.trim());
+      // 未编辑时输入框里是解析出的完整地址，直接按它保存。
+      const result = await saveGithubRepo(githubRepoFieldValue.trim());
       if (!mounted.current) return;
-      setGithubRepoInput(result.repo);
+      setGithubRepoInput(result.repo ? githubRepoAddress(result.repo) : "");
+      setGithubRepoDirty(false);
       setDeployState((current) => (current ? { ...current, githubRepo: result.repo } : current));
+      // 先用保存结果更新对照里的仓库，避免外网检查失败时输入框还显示旧地址。
+      setGithubVersion((current) => {
+        if (!result.repo) return current ? { ...current, repo: undefined } : current;
+        return current
+          ? { ...current, repo: result.repo }
+          : { status: "unknown", checkedAt: new Date().toISOString(), repo: result.repo };
+      });
       setGithubRepoNotice(result.repo ? "已保存，并重新检查了 GitHub 版本。" : "已清除，改为自动从远端识别。");
       try {
         const info = await getGithubVersion();
@@ -1362,6 +1375,10 @@ export function DeployPage() {
   const isWindows = deployState.platform === "win32";
   /** 已配置或自动识别出的 GitHub 仓库；没有配置 GitHub 连接时为空串。 */
   const resolvedGithubRepo = githubVersion?.repo || deployState.githubRepo || "";
+  /** 输入框未编辑时以完整 HTTPS 地址常驻显示当前生效的仓库；编辑时显示输入内容。 */
+  const githubRepoFieldValue = githubRepoDirty
+    ? githubRepoInput
+    : githubRepoAddress(resolvedGithubRepo);
   // Windows 与 Linux 的默认目录习惯不同，占位符跟着平台走。
   const placeholders = {
     primaryDir: isWindows ? String.raw`C:\src\qubius` : "/srv/qubius",
@@ -1561,9 +1578,9 @@ export function DeployPage() {
         <div className="deploy-github-repo">
           <TextField
             label="GitHub 仓库"
-            value={githubRepoInput}
+            value={githubRepoFieldValue}
             placeholder="owner/repo 或 https://github.com/owner/repo"
-            hint="用于 GitHub 版本对照；一键更新在本地没有 github 远端时会从这个地址拉取。留空自动从 remote 识别。"
+            hint="用于 GitHub 版本对照；一键更新在本地没有 github 远端时会从这个地址拉取。当前生效地址会以完整 HTTPS 形式常驻显示；清空并保存表示改回自动识别。"
             disabled={savingGithubRepo}
             action={(
               <button
@@ -1576,6 +1593,7 @@ export function DeployPage() {
               </button>
             )}
             onChange={(value) => {
+              setGithubRepoDirty(true);
               setGithubRepoInput(value);
               setGithubRepoError("");
               setGithubRepoNotice("");
