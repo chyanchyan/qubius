@@ -79,7 +79,12 @@ import {
   type PeekPlacement,
 } from "../user-peek";
 import { pinnedPushOffset } from "../sticky-push";
-import { canOfferMessageActions, canSubmitMessageEdit, rewindCheckboxState } from "../message-actions";
+import {
+  canOfferMessageActions,
+  canSubmitMessageEdit,
+  messageActionPreparation,
+  rewindCheckboxState,
+} from "../message-actions";
 import { Lightbox, Menu, type LightboxImage } from "../ui";
 import { DiffReview } from "./DiffReview";
 import { LandingPills } from "./LandingPills";
@@ -316,6 +321,7 @@ export function Thread({
      （key 用 group.key），所以 tail 移入历史时 React 能按 key/type 复用 fiber，
      展开状态、Lightbox 和焦点都不会因跨父节点重挂而丢失。 */
   const rowCache = useRef<RowCache | null>(null);
+  const actionPreparation = messageActionPreparation(session);
   const rowContext: RowContext = {
     sessionId: session.id,
     now,
@@ -323,7 +329,8 @@ export function Thread({
     stickRef,
     cwd: session.cwd,
     density,
-    phase: session.phase,
+    stopBeforeAction: actionPreparation === "stop",
+    queuedBusy: actionPreparation === "queue-blocked",
     canRewindFiles: session.canRewindFiles === true,
     messageBusy,
     sending,
@@ -342,7 +349,8 @@ export function Thread({
     && cached.stickRef === stickRef
     && cached.cwd === session.cwd
     && cached.density === density
-    && cached.phase === session.phase
+    && cached.stopBeforeAction === (actionPreparation === "stop")
+    && cached.queuedBusy === (actionPreparation === "queue-blocked")
     && cached.canRewindFiles === (session.canRewindFiles === true)
     && cached.messageBusy === messageBusy
     && cached.sending === sending
@@ -364,7 +372,8 @@ export function Thread({
       stickRef,
       cwd: session.cwd,
       density,
-      phase: session.phase,
+      stopBeforeAction: actionPreparation === "stop",
+      queuedBusy: actionPreparation === "queue-blocked",
       canRewindFiles: session.canRewindFiles === true,
       messageBusy,
       sending,
@@ -577,8 +586,10 @@ interface RowContext {
   /** 工具输入里的绝对路径按它换成相对路径（摘要用）；变化会一并让缓存失效。 */
   cwd: string;
   density: Density;
-  /** 会话是否仍在跑决定用户消息的操作菜单；phase 变化要让缓存失效。 */
-  phase: Session["phase"];
+  /** 执行消息操作前会不会先停止当前轮；面板据此提示并禁用代码回滚。 */
+  stopBeforeAction: boolean;
+  /** 还有排队消息：停止会丢弃它们，先不提供消息操作。 */
+  queuedBusy: boolean;
   /** 当前能否回滚文件，决定操作面板里的勾选项是否可用。 */
   canRewindFiles: boolean;
   messageBusy: boolean;
@@ -597,7 +608,8 @@ interface RowCache {
   stickRef?: RefObject<boolean>;
   cwd: string;
   density: Density;
-  phase: Session["phase"];
+  stopBeforeAction: boolean;
+  queuedBusy: boolean;
   canRewindFiles: boolean;
   messageBusy: boolean;
   sending: boolean;
@@ -905,16 +917,17 @@ function renderUserRow(item: Transcript, key: string, ctx: RowContext): ReactEle
       item={item}
       sessionId={ctx.sessionId}
       canOffer={canOfferMessageActions(
-        { phase: ctx.phase },
         item,
         {
           busy: ctx.messageBusy || ctx.sending || ctx.continuing,
           backgroundBusy: ctx.backgroundBusy,
+          queuedBusy: ctx.queuedBusy,
         },
       )}
       busy={ctx.messageBusy}
       composerSending={ctx.sending}
       continuing={ctx.continuing}
+      willStop={ctx.stopBeforeAction}
       canRewindFiles={ctx.canRewindFiles}
       onRewind={ctx.onRewindMessage}
       onEdit={ctx.onEditMessage}
@@ -982,6 +995,7 @@ const UserRow = memo(function UserRow({
   busy,
   composerSending,
   continuing,
+  willStop,
   canRewindFiles,
   onRewind,
   onEdit,
@@ -993,6 +1007,8 @@ const UserRow = memo(function UserRow({
   busy: boolean;
   composerSending: boolean;
   continuing: boolean;
+  /** 确认操作后会先停止当前轮；面板提示并禁用代码回滚。 */
+  willStop: boolean;
   canRewindFiles: boolean;
   onRewind: (item: Transcript, files: boolean) => Promise<void>;
   onEdit: (item: Transcript, text: string, options: EditSendOptions) => Promise<boolean>;
@@ -1039,8 +1055,9 @@ const UserRow = memo(function UserRow({
     () => views.map((view) => ({ src: view.src, alt: view.label, href: view.src })),
     [views],
   );
-  /* 勾选项文案和禁用状态由服务端算出的 canRewindFiles 决定。 */
-  const rewindState = rewindCheckboxState(canRewindFiles);
+  /* 勾选项文案和禁用状态由服务端算出的 canRewindFiles 决定；运行中的消息
+     会先停止当前轮，停止后文件检查点关闭，因此不能同时回滚代码。 */
+  const rewindState = rewindCheckboxState(canRewindFiles, willStop);
 
   /* 进入编辑时把光标放到末尾，长消息也能直接继续输入。 */
   useEffect(() => {
@@ -1073,6 +1090,12 @@ const UserRow = memo(function UserRow({
   useEffect(() => {
     if (!canOffer) setPrompt(null);
   }, [canOffer]);
+
+  /* 当前轮重新跑起来后文件检查点会在停止时关闭：清掉勾选，避免带着失效的
+     files 提交，服务端回滚失败。 */
+  useEffect(() => {
+    if (willStop) setRewindFiles(false);
+  }, [willStop]);
 
   /* 内联操作面板不阻塞页面：点面板外或按 Escape 收起，其他区域照常可用。 */
   useEffect(() => {
@@ -1276,7 +1299,8 @@ const UserRow = memo(function UserRow({
     if (submitting) return;
     setSubmitting(true);
     try {
-      await onRewind(item, rewindFiles);
+      /* 运行中的消息会先停止当前轮，停止后文件检查点已关闭，只能回滚对话。 */
+      await onRewind(item, rewindFiles && !willStop);
       setPrompt(null);
     } finally {
       setSubmitting(false);
@@ -1445,6 +1469,9 @@ const UserRow = memo(function UserRow({
           {prompt === "fork" && (
             <>
               <span className="msg-prompt-text">分叉新对话？保留这条及之前的内容，父对话不变。</span>
+              {willStop && (
+                <span className="msg-prompt-hint">当前轮还在运行，确认后会先停止它。</span>
+              )}
               <div className="msg-prompt-actions">
                 <button
                   type="button"
@@ -1463,6 +1490,11 @@ const UserRow = memo(function UserRow({
                 编辑后重新发送：前两项会回滚这条消息及之后的记录再发送（原消息里的图片会保留），
                 第二项同时恢复文件改动；分叉会新建独立对话、原对话不变。
               </span>
+              {willStop && (
+                <span className="msg-prompt-hint">
+                  当前轮还在运行，确认后会先停止它；停止后文件检查点关闭，只能回滚对话。
+                </span>
+              )}
               <div className="msg-prompt-actions">
                 <button
                   type="button"

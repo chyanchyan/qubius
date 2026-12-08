@@ -191,6 +191,7 @@ import { forkSession, rewindSession } from "./api-rewind";
 import {
   canSubmitMessageEdit,
   hasRunningBackgroundTasks,
+  messageActionPreparation,
   rewindComposerRefill,
 } from "./message-actions";
 
@@ -3943,10 +3944,33 @@ function DetailPage({ sessionId, go, brand, terminal }: {
     setMessageBusy(false);
   }, []);
 
+  /* 回滚/分叉要求会话完全落定。用户想第一时间改刚发出去的消息时，当前轮可能
+     还在跑：先停止它（停止响应里运行时会按 transcript 补齐回滚截断点），再
+     执行原操作。排队消息会被停止一起丢弃，所以先让用户处理它们。 */
+  const prepareMessageAction = useCallback(async (): Promise<boolean> => {
+    const current = sessionRef.current;
+    if (!current) return false;
+    const preparation = messageActionPreparation(current);
+    if (preparation === "queue-blocked") {
+      setError("还有排队中的消息，先等它们执行完或删除后再操作");
+      return false;
+    }
+    if (preparation === "proceed") return true;
+    try {
+      const data = await stopSession(sessionId);
+      applySnapshot(data.session);
+      return true;
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "停止当前轮失败");
+      return false;
+    }
+  }, [applySnapshot, sessionId]);
+
   /* 回滚/分叉的前置选择已经由气泡旁的内联面板完成，这里直接执行请求。 */
   const onRewindMessage = useCallback(async (item: Transcript, files: boolean) => {
     if (!sessionRef.current || !beginMessageAction()) return;
     try {
+      if (!await prepareMessageAction()) return;
       const result = await rewindSession(sessionId, item.id, files);
       applySnapshot(result.session);
       /* 不覆盖用户已经输入的草稿；纯回滚只回填文本，不挂载服务端图片。 */
@@ -3957,7 +3981,7 @@ function DetailPage({ sessionId, go, brand, terminal }: {
     } finally {
       endMessageAction();
     }
-  }, [applySnapshot, beginMessageAction, endMessageAction, sessionId, setPrompt]);
+  }, [applySnapshot, beginMessageAction, endMessageAction, prepareMessageAction, sessionId, setPrompt]);
 
   const onEditMessage = useCallback(async (
     item: Transcript,
@@ -3971,6 +3995,7 @@ function DetailPage({ sessionId, go, brand, terminal }: {
       || !beginMessageAction()
     ) return false;
     try {
+      if (!await prepareMessageAction()) return false;
       const options = {
         prompt: text,
         /* 图片按原消息的 ref 交给服务端复用，输入框不会再上传一遍。 */
@@ -4001,11 +4026,12 @@ function DetailPage({ sessionId, go, brand, terminal }: {
     } finally {
       endMessageAction();
     }
-  }, [applySnapshot, beginMessageAction, endMessageAction, go, sessionId]);
+  }, [applySnapshot, beginMessageAction, endMessageAction, go, prepareMessageAction, sessionId]);
 
   const onForkMessage = useCallback(async (item: Transcript) => {
     if (!beginMessageAction()) return;
     try {
+      if (!await prepareMessageAction()) return;
       const result = await forkSession(sessionId, item.id);
       go("/sessions/" + result.session.id);
     } catch (reason) {
@@ -4013,7 +4039,7 @@ function DetailPage({ sessionId, go, brand, terminal }: {
     } finally {
       endMessageAction();
     }
-  }, [beginMessageAction, endMessageAction, go, sessionId]);
+  }, [beginMessageAction, endMessageAction, go, prepareMessageAction, sessionId]);
 
   /* 「继续上次」也是发送路径：和 Composer/消息操作共用同一个同步 guard，
      成功时仍由 useSessionActions 更新会话，不改变原有行为。 */

@@ -466,6 +466,17 @@ test("运行中、assistant、旧消息和已结束进程的回滚都被拒绝",
     });
     assert.equal(stopped.status, 409);
     assert.match(String(stopped.data.error), /文件检查点/);
+
+    // 前端在消息仍在跑时会先停止当前轮再回滚：只回滚对话依然成功，
+    // 停止时运行时会按 transcript 补齐截断点。
+    const conversationOnly = await call<{ session: SessionView }>(
+      harness,
+      "POST",
+      `/api/sessions/${filesSession.id}/rewind`,
+      { messageId: filesUser.id },
+    );
+    assert.equal(conversationOnly.status, 200);
+    assert.deepEqual(userMessages(conversationOnly.data.session), []);
   } finally {
     await harness.close();
   }
