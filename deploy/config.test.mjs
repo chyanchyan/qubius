@@ -89,3 +89,41 @@ test("副实例使用 settings-secondary.json 和 QUBIUS_DATA_SECONDARY", async 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("QUBIUS_PROJECTS_FILE 与部署页一致：env 文件优先，其次进程环境", async () => {
+  const { root, configDir, env } = fixture();
+  try {
+    fs.appendFileSync(path.join(configDir, "env"), "QUBIUS_PROJECTS_FILE=from-env.yaml\n");
+    // 两者都有时以 env 文件为准（服务实际读取的也是它）。
+    let { entries } = await buildInventory({ ...env, QUBIUS_PROJECTS_FILE: "custom.yaml" });
+    assert.equal(
+      entries.find((item) => item.key === "projects")?.path,
+      path.join(configDir, "from-env.yaml"),
+    );
+    // env 文件没写时回落到进程环境；相对路径按配置目录解析。
+    fs.writeFileSync(path.join(configDir, "env"), "QUBIUS_PRIMARY_PORT=8787\n");
+    ({ entries } = await buildInventory({ ...env, QUBIUS_PROJECTS_FILE: "custom.yaml" }));
+    assert.equal(
+      entries.find((item) => item.key === "projects")?.path,
+      path.join(configDir, "custom.yaml"),
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("env 文件尚不存在时也显示将要写入的路径", async () => {
+  const { root, configDir, dataDir, env } = fixture();
+  try {
+    fs.rmSync(path.join(configDir, "env"));
+    const { entries } = await buildInventory(env);
+    assert.equal(
+      entries.find((item) => item.key === "env")?.path,
+      path.join(configDir, "env"),
+    );
+    assert.equal(entries.find((item) => item.key === "env")?.exists, false);
+    assert.ok(entries.some((item) => item.key === "data:inbox" && item.path.startsWith(dataDir)));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

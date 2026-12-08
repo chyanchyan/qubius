@@ -200,15 +200,19 @@ export function loadSettings(
   const fallback = defaultSettings(defaults);
   const canonical = settingsPath(configDir, role);
   // 旧版把 secrets.json 放在 dataDir；也兼容手工放到配置目录的情况。
+  // 主/副实例共用配置目录时，必须优先读本实例自己的 dataDir/secrets.json，
+  // 否则副实例首次启动会误把主实例手工放进共享目录的旧文件当成自己的设置。
   const legacyCandidates = [
-    path.join(configDir, LEGACY_SETTINGS_FILE),
     ...(dataDir && path.resolve(dataDir) !== path.resolve(configDir)
       ? [path.join(dataDir, LEGACY_SETTINGS_FILE)]
       : []),
+    path.join(configDir, LEGACY_SETTINGS_FILE),
   ];
   const legacy = legacyCandidates.find((candidate) => fs.existsSync(candidate));
-  // 旧文件只在目标不存在时作为回退；两个都存在时以新文件为准。
-  const file = fs.existsSync(canonical) || legacy === undefined ? canonical : legacy;
+  // 旧文件只在目标（新文件或其 backup）不存在时作为回退；两个都存在时以新文件为准。
+  // 新文件丢失但 settings.json.bak 仍在时，仍然走新文件的备份恢复，不能回退到可能过期的旧文件。
+  const canonicalAvailable = fs.existsSync(canonical) || fs.existsSync(`${canonical}.bak`);
+  const file = canonicalAvailable || legacy === undefined ? canonical : legacy;
   const mainExists = fs.existsSync(file);
   const loaded = mainExists ? decodeSettingsFile(file, fallback) : undefined;
   if (loaded) {
@@ -236,7 +240,7 @@ export function loadSettings(
         + (mainExists && !quarantined && restored ? "，损坏文件无法改名，已用备份覆盖" : "")
         + (mainExists && !quarantined && !restored ? "，损坏文件无法隔离也无法覆盖，请手动检查" : ""),
     );
-    if (backup.migrated || file !== canonical) saveSettings(configDir, backup.settings, role);
+    if (backup.migrated || file !== canonical || !mainExists) saveSettings(configDir, backup.settings, role);
     return backup.settings;
   }
 

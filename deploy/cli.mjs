@@ -14,6 +14,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { parseEnvFile } from "./deploy-lib.mjs";
+import { readConfigPointer } from "./config-pointer.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, "..");
@@ -79,16 +80,7 @@ function expandHome(value) {
 
 /** checkout 根的 .qubius-root 指针（install.sh 写入，已 gitignore）。 */
 function configPointer(root) {
-  try {
-    for (const line of fs.readFileSync(path.join(root, ".qubius-root"), "utf8").split(/\r?\n/)) {
-      const value = line.split("#")[0].trim();
-      if (!value) continue;
-      return path.resolve(root, expandHome(value));
-    }
-  } catch {
-    // 没有指针文件：使用默认目录。
-  }
-  return "";
+  return readConfigPointer(root, process.env);
 }
 const defaultConfigDir = configPointer(repoRoot) || path.join(repoRoot, ".qubius");
 const configDir = path.resolve(
@@ -722,8 +714,8 @@ async function main() {
       await status();
       return;
     case "config":
-      run(process.execPath, [path.join(scriptDir, "config.mjs")]);
-      return;
+      // 透传参数（--json / --help）；return 让子进程失败时走统一的退出码透传。
+      return run(process.execPath, [path.join(scriptDir, "config.mjs"), ...process.argv.slice(3)]);
     case "install":
       if (isLinux) return run("bash", [path.join(scriptDir, "install.sh")]);
       say("macOS/Windows 不需要 install：用 make quickstart 启动后在 /deploy 完成配置和部署。");

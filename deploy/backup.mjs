@@ -16,6 +16,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { expandHome, parseEnvFile } from "./deploy-lib.mjs";
+import { readConfigPointer } from "./config-pointer.mjs";
 
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const MANIFEST_NAME = "manifest.json";
@@ -194,17 +195,7 @@ export function readArchiveDirFromSettings(configDir, dataDir, role = "primary")
 
 /** 默认配置目录：checkout 根的 .qubius-root 指针优先，否则 <repo>/.qubius。 */
 export function defaultConfigDir(root, env = process.env) {
-  const pointer = path.join(root, ".qubius-root");
-  try {
-    for (const line of fs.readFileSync(pointer, "utf8").split(/\r?\n/)) {
-      const value = line.split("#")[0].trim();
-      if (!value) continue;
-      return resolvePath(value, env, root);
-    }
-  } catch {
-    // 没有指针文件：使用默认目录。
-  }
-  return path.join(root, ".qubius");
+  return readConfigPointer(root, env) || path.join(root, ".qubius");
 }
 
 /**
@@ -218,7 +209,7 @@ export function defaultConfigDir(root, env = process.env) {
  */
 export async function resolveSettings(env = process.env, { envFileOverride } = {}) {
   const root = repoRoot(env);
-  const configDir = env.QUBIUS_CONFIG_DIR
+  const configDir = String(env.QUBIUS_CONFIG_DIR ?? "").trim()
     ? resolvePath(env.QUBIUS_CONFIG_DIR, env, root)
     : defaultConfigDir(root, env);
 
@@ -428,7 +419,19 @@ export function collectSources(settings, { withWorktrees = false, withoutArchive
       // env 走下面实际生效的 envFile，避免 QUBIUS_ENV / deploy/env 布局漏备份。
       if (name === "env") continue;
       const abs = path.join(configDir, name);
-      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+      let stat;
+      try {
+        // 与 data/ 遍历和 server 的 config-files 一致：不跟随符号链接，
+        // 避免把链接目标（可能在配置目录之外）的内容打进备份。
+        stat = fs.lstatSync(abs);
+      } catch {
+        continue;
+      }
+      if (stat.isSymbolicLink()) {
+        warnings.push(`跳过符号链接：${abs}`);
+        continue;
+      }
+      if (stat.isFile()) {
         sources.push({ backupPath: `config/${name}`, sourcePath: abs });
       }
     }

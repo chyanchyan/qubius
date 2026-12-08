@@ -74,4 +74,14 @@ if command -v make >/dev/null 2>&1; then
     || fail "make help 失败"
 fi
 
+# config 子命令透传 --json，且只输出路径/元数据，不泄露密钥原文。
+printf '{"providers":[{"id":"p1","apiKey":"sk-config-secret-value"}]}\n' >"$TMP/config/settings.json"
+printf 'QUBIUS_GITEA_TOKEN=glpat-config-secret-token\n' >"$TMP/config/env"
+QUBIUS_CONFIG_DIR="$TMP/config" QUBIUS_REPO_DIR="$HERE/.." \
+  node "$HERE/cli.mjs" config --json >"$TMP/config.json" 2>"$TMP/config.err" \
+  || fail "cli.mjs config --json 应成功：$(cat "$TMP/config.err")"
+grep -q '"files"' "$TMP/config.json" || fail "config --json 应输出配置清单"
+if grep -q 'sk-config-secret-value' "$TMP/config.json"; then fail "config --json 泄露了 API key"; fi
+if grep -q 'glpat-config-secret-token' "$TMP/config.json"; then fail "config --json 泄露了 env token"; fi
+
 echo "deploy/cli.mjs 退出码透传测试通过"

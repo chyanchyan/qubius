@@ -15,6 +15,14 @@ qubius_info() { printf '%s\n' "$*" >&2; }
 
 # env 文件里的相对路径不解析，所有路径都应写绝对路径或使用 $HOME。
 
+# 去掉首尾空白（含 env 文件里误加的空白）。
+qubius_trim() {
+  local value=${1-}
+  value=${value#"${value%%[![:space:]]*}"}
+  value=${value%"${value##*[![:space:]]}"}
+  printf '%s' "$value"
+}
+
 qubius_repo_root() {
   if [[ -n ${QUBIUS_REPO_DIR:-} ]]; then
     # 目录不存在时保留原路径，让调用方报出具体路径，而不是空串加一串 cd 噪音。
@@ -32,26 +40,40 @@ qubius_repo_root() {
 # 可以在 checkout 根放一个 .qubius-root（一行绝对路径或相对 checkout 的路径）作为指针。
 # install.sh 也会在安装时写入；显式 QUBIUS_CONFIG_DIR / QUBIUS_ENV 仍然优先。
 qubius_default_config_dir() {
-  local root pointer line
+  local root pointer line target normalized
   root=$(qubius_repo_root)
   pointer=$root/.qubius-root
-  if [[ -f $pointer ]]; then
+  # 只读普通文件：符号链接可能指向别处，不跟随（与 deploy/config-pointer.mjs 一致）。
+  if [[ -f $pointer && ! -L $pointer ]]; then
     while IFS= read -r line || [[ -n $line ]]; do
-      # 去掉行尾注释和首尾空白；空行和纯注释跳过。
-      line=${line%%#*}
-      line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+      # 只有行首或空白后的 # 才是注释；路径里的 # 保留。
+      line=$(printf '%s' "$line" | sed -E 's/(^|[[:space:]])#.*$//')
+      line=$(qubius_trim "$line")
       [[ -n $line ]] || continue
       # 与 server 的 expandHomePath 一致：支持 ~ 和 ~/，不做 $HOME 变量展开。
       if [[ $line == "~" ]]; then
+        [[ -n ${HOME:-} ]] || continue
         line=$HOME
       elif [[ $line == "~/"* ]]; then
+        [[ -n ${HOME:-} ]] || continue
         line=$HOME/${line#\~/}
+      elif [[ $line == "~"* ]]; then
+        # ~user 没有可靠的用户目录来源，跳过该行。
+        continue
       fi
       if [[ $line == /* ]]; then
-        printf '%s\n' "$line"
+        target=$line
       else
-        printf '%s/%s\n' "$root" "$line"
+        target=$root/$line
       fi
+      # 与 Node 的 path.resolve 对齐：尽量消掉 . / .. 和重复斜杠；没有 realpath
+      # （例如部分 macOS 环境）时保持原样，不影响常规的绝对路径指针。
+      if command -v realpath >/dev/null 2>&1; then
+        if normalized=$(realpath -m -- "$target" 2>/dev/null); then
+          target=$normalized
+        fi
+      fi
+      printf '%s\n' "$target"
       return 0
     done < "$pointer"
   fi
@@ -70,7 +92,8 @@ qubius_env_file() {
     return 0
   fi
   local cfg
-  cfg=${QUBIUS_CONFIG_DIR:-$(qubius_default_config_dir)}
+  cfg=$(qubius_trim "${QUBIUS_CONFIG_DIR:-}")
+  [[ -n $cfg ]] || cfg=$(qubius_default_config_dir)
   if [[ -f $cfg/env ]]; then
     printf '%s\n' "$cfg/env"
     return 0
@@ -127,7 +150,8 @@ qubius_apply_defaults() {
   # 默认全部落在代码目录：当前 checkout 是主实例，数据在 <checkout>/.qubius/data。
   # 副实例默认是 $HOME/co-qubius 这份 checkout，数据同样放在它自己的 .qubius/data。
   QUBIUS_REPO_DIR=$(qubius_repo_root)
-  QUBIUS_CONFIG_DIR=${QUBIUS_CONFIG_DIR:-$(qubius_default_config_dir)}
+  QUBIUS_CONFIG_DIR=$(qubius_trim "${QUBIUS_CONFIG_DIR:-}")
+  [[ -n $QUBIUS_CONFIG_DIR ]] || QUBIUS_CONFIG_DIR=$(qubius_default_config_dir)
   QUBIUS_PRIMARY_DIR=${QUBIUS_PRIMARY_DIR:-$QUBIUS_REPO_DIR}
   QUBIUS_SECONDARY_DIR=${QUBIUS_SECONDARY_DIR:-$QUBIUS_HOME/co-qubius}
   QUBIUS_DATA_PRIMARY=${QUBIUS_DATA_PRIMARY:-$QUBIUS_PRIMARY_DIR/.qubius/data}
@@ -566,7 +590,8 @@ qubius_ops_claim() {
   local script root epoch job token
   script=$(qubius_ops_script)
   [[ -f $script ]] || qubius_die "缺少 ops lock 脚本：$script"
-  root=${QUBIUS_CONFIG_DIR:-$(qubius_default_config_dir)}
+  root=$(qubius_trim "${QUBIUS_CONFIG_DIR:-}")
+  [[ -n $root ]] || root=$(qubius_default_config_dir)
   epoch=$(date +%s)
   job="manual-$kind-$$-$epoch"
   token="manual-$kind-$epoch-$$-$RANDOM-$RANDOM"
@@ -611,7 +636,8 @@ qubius_ops_release() {
   [[ ${QUBIUS_OPS_CLAIMED:-0} == 1 ]] || return 0
   QUBIUS_OPS_CLAIMED=0
   local script root token
-  root=${QUBIUS_OPS_ROOT:-${QUBIUS_CONFIG_DIR:-$(qubius_default_config_dir)}}
+  root=$(qubius_trim "${QUBIUS_OPS_ROOT:-${QUBIUS_CONFIG_DIR:-}}")
+  [[ -n $root ]] || root=$(qubius_default_config_dir)
   token=${QUBIUS_OPS_TOKEN:-}
   # 必须先关闭自己的 flock，clear 才能拿到锁；关闭失败也不能让脚本失败。
   exec 6>&- 2>/dev/null || true

@@ -83,7 +83,30 @@ out=$(env "${unset_args[@]}" HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/config" XDG_
     printf "%s\n" "$QUBIUS_CONFIG_DIR"
   ' _ "$TMP/repo/deploy/lib.sh")
 assert_eq "$out" "$TMP/repo/rel-config" pointer-relative
-rm -f "$TMP/repo/.qubius-root"
+
+# 1c. 注释只在行首或空白后开始；路径里的 # 保留；~ 展开；符号链接不跟随。
+pointer_probe() {
+  env "${unset_args[@]}" HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/config" XDG_DATA_HOME="$TMP/data" \
+    QUBIUS_ENV="$TMP/empty.env" bash -c '
+      source "$1"
+      qubius_load
+      printf "%s\n" "$QUBIUS_CONFIG_DIR"
+    ' _ "$TMP/repo/deploy/lib.sh"
+}
+printf '%s\n' "/srv/cfg # 说明" >"$TMP/repo/.qubius-root"
+assert_eq "$(pointer_probe)" "/srv/cfg" pointer-comment
+printf '%s\n' "/srv/c#cfg" >"$TMP/repo/.qubius-root"
+assert_eq "$(pointer_probe)" "/srv/c#cfg" pointer-hash-path
+printf '%s\n' "# 先注释" "/srv/after-comment" >"$TMP/repo/.qubius-root"
+assert_eq "$(pointer_probe)" "/srv/after-comment" pointer-comment-line
+printf '%s\n' "~/cfg" >"$TMP/repo/.qubius-root"
+assert_eq "$(pointer_probe)" "$TMP/home/cfg" pointer-tilde
+printf '%s\n' "/srv/real" >"$TMP/repo/real-pointer"
+ln -sf real-pointer "$TMP/repo/.qubius-root"
+assert_eq "$(pointer_probe)" "$REPO/.qubius" pointer-symlink
+rm -f "$TMP/repo/.qubius-root" "$TMP/repo/real-pointer"
+# 纯空白的 QUBIUS_CONFIG_DIR 视为未设置，回落到默认目录。
+assert_eq "$(probe '' QUBIUS_CONFIG_DIR='   ' | cut -d'|' -f3)" "$REPO/.qubius" config-dir-blank
 
 # 2. 开关：QUBIUS_SECONDARY=1 切到副实例。
 out=$(probe '' QUBIUS_SECONDARY=1)

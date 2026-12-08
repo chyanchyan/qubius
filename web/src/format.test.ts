@@ -166,3 +166,8 @@ test("回答标签：模型名后追加 effort，缺一项时只显示另一项"
   assert.equal(modelEffortLabel(undefined, undefined), undefined);
   assert.equal(modelEffortLabel("  ", "  "), undefined);
 });
+
+test("非字符串的旧数据按缺失处理，不抛错", () => {
+  assert.equal(modelEffortLabel(1 as unknown as string, { a: 1 } as unknown as string), undefined);
+  assert.equal(effortLabel(undefined as unknown as string), "");
+});

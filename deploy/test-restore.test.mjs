@@ -20,10 +20,18 @@ test("主实例恢复优先选 settings.json", () => {
   assert.equal(selectSnapshotSettingsFile(files, "primary")?.path, "config/settings.json");
 });
 
-test("缺少对应角色时回退到另一份，再回退旧版 data/secrets.json", () => {
+test("缺少对应角色时先回退旧版 data/secrets.json，再回退另一份", () => {
   assert.equal(
     selectSnapshotSettingsFile([files[0]], "secondary")?.path,
     "config/settings.json",
+  );
+  // 同时存在旧版自身设置和另一角色的设置时，必须选自己那份。
+  assert.equal(
+    selectSnapshotSettingsFile(
+      [files[0], { path: "data/secrets.json", source: "/old" }],
+      "secondary",
+    )?.path,
+    "data/secrets.json",
   );
   assert.equal(
     selectSnapshotSettingsFile([{ path: "data/secrets.json", source: "/old" }], "primary")?.path,

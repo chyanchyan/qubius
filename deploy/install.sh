@@ -194,11 +194,32 @@ chmod 700 "$QUBIUS_CONFIG_DIR" "$QUBIUS_CONFIG_DIR/backups" 2>/dev/null || true
 
 # 在 checkout 根写下配置目录指针（已 gitignore）：以后在这个 checkout 里执行
 # make / deploy 脚本时，即使没有导出 QUBIUS_CONFIG_DIR，也会找到实际在用的配置。
+# 配置目录就是默认的 <checkout>/.qubius 时不写指针（默认值本身已经能找到，写死
+# 绝对路径反而会在整目录移动 checkout 后失效）；已有过期指针一并清掉。
 POINTER_FILE=$QUBIUS_REPO_DIR/.qubius-root
-if [[ $(cat "$POINTER_FILE" 2>/dev/null) != "$QUBIUS_CONFIG_DIR" ]]; then
-  printf '%s\n' "$QUBIUS_CONFIG_DIR" > "$POINTER_FILE" \
-    || qubius_warn "无法写入配置目录指针：$POINTER_FILE（仍然可以显式导出 QUBIUS_CONFIG_DIR）"
-  qubius_info "配置目录指针：$POINTER_FILE -> $QUBIUS_CONFIG_DIR"
+POINTER_VALUE=$QUBIUS_CONFIG_DIR
+if [[ $POINTER_VALUE != /* ]]; then
+  # 指针必须是绝对路径，否则换个 cwd 就指向别处。
+  if ! POINTER_VALUE=$(cd "$QUBIUS_CONFIG_DIR" 2>/dev/null && pwd); then
+    POINTER_VALUE=''
+  fi
+fi
+if [[ -n $POINTER_VALUE && $POINTER_VALUE == "$QUBIUS_REPO_DIR/.qubius" ]]; then
+  POINTER_VALUE=''
+fi
+if [[ -n $POINTER_VALUE ]]; then
+  if [[ $(cat "$POINTER_FILE" 2>/dev/null) != "$POINTER_VALUE" ]]; then
+    POINTER_TMP=$POINTER_FILE.tmp.$$
+    if printf '%s\n' "$POINTER_VALUE" > "$POINTER_TMP" && mv -f "$POINTER_TMP" "$POINTER_FILE"; then
+      qubius_info "配置目录指针：$POINTER_FILE -> $POINTER_VALUE"
+    else
+      rm -f "$POINTER_TMP"
+      qubius_warn "无法写入配置目录指针：$POINTER_FILE（仍然可以显式导出 QUBIUS_CONFIG_DIR）"
+    fi
+  fi
+elif [[ -e $POINTER_FILE ]]; then
+  rm -f "$POINTER_FILE" 2>/dev/null \
+    && qubius_info "已移除过期的配置目录指针：$POINTER_FILE"
 fi
 
 # 与 start-all.sh 共用同一把锁。clone 和 build 都会改 checkout，必须和

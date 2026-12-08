@@ -1296,3 +1296,48 @@ test("副实例使用 settings-secondary.json，不覆盖主实例设置", () =>
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("settings.json 丢失但 .bak 仍在时从备份恢复，不回退到过期旧文件", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-settings-bak-legacy-"));
+  try {
+    saveSettings(dir, { ...sample(), maxConcurrent: 6 });
+    // 模拟新文件丢失、备份仍完好，同时旧布局还残留一份更老的 secrets.json。
+    fs.renameSync(path.join(dir, "settings.json"), path.join(dir, "settings.json.bak"));
+    fs.writeFileSync(path.join(dir, "secrets.json"), JSON.stringify({
+      maxConcurrent: 2,
+      effort: "max",
+    }));
+    const loaded = loadSettings(dir);
+    assert.equal(loaded.maxConcurrent, 6);
+    // 恢复后写回新文件名，下一次启动不再依赖 .bak。
+    const canonical = JSON.parse(fs.readFileSync(path.join(dir, "settings.json"), "utf8")) as {
+      maxConcurrent: number;
+    };
+    assert.equal(canonical.maxConcurrent, 6);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("副实例优先读自己的 dataDir/secrets.json，不读共享配置目录里的旧文件", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rc-settings-role-legacy-"));
+  try {
+    const configDir = path.join(root, "config");
+    const dataDir = path.join(root, "secondary-data");
+    fs.mkdirSync(configDir);
+    fs.mkdirSync(dataDir);
+    fs.writeFileSync(path.join(configDir, "secrets.json"), JSON.stringify({
+      maxConcurrent: 1,
+      effort: "low",
+    }));
+    fs.writeFileSync(path.join(dataDir, "secrets.json"), JSON.stringify({
+      maxConcurrent: 9,
+      effort: "max",
+    }));
+    const loaded = loadSettings(configDir, undefined, "secondary", dataDir);
+    assert.equal(loaded.maxConcurrent, 9);
+    assert.equal(loaded.effort, "max");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

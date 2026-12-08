@@ -144,12 +144,71 @@ function copyOnlyError(code: string | undefined): boolean {
   return code === "EXDEV" || code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP";
 }
 
+/** 目标同目录下的唯一临时名；复制完成后用 link 原子发布，避免别人读到半截文件。 */
+function tempSibling(to: string): string {
+  return `${to}.tmp.${process.pid}.${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+}
+
+/** 把已经写完、权限也设好的临时文件原子发布到 to；目标已存在时返回 false。 */
+function publishTemp(tmp: string, to: string): boolean {
+  try {
+    fs.linkSync(tmp, to);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EEXIST") return false;
+    if (code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "EPERM" || code === "EXDEV") {
+      // 不支持硬链接（FAT/exFAT、部分网络盘）时退回 rename；rename 前再确认一次，
+      // 尽最大努力不覆盖并发启动的另一实例刚写好的目标。
+      if (exists(to)) return false;
+      fs.renameSync(tmp, to);
+      return true;
+    }
+    throw error;
+  } finally {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // rename 成功后 tmp 已不存在；清理失败不影响迁移结果。
+    }
+  }
+}
+
+/**
+ * 跨盘/不支持硬链接时：先复制到同目录临时文件并校验大小，权限也紧收到目标值，
+ * 再用 link 原子发布。这样并发启动的另一实例要么看到完整文件，要么看到目标
+ * 已存在而跳过，不会读到半截配置，也不会出现短暂宽权限窗口。
+ */
+function copyPublish(from: string, to: string, targetMode: number): boolean {
+  const tmp = tempSibling(to);
+  try {
+    fs.copyFileSync(from, tmp, fs.constants.COPYFILE_EXCL);
+    if (!sameSize(from, tmp)) {
+      throw new Error(`复制后大小不一致（${fs.statSync(from).size} -> ${fs.statSync(tmp).size}）`);
+    }
+    try {
+      fs.chmodSync(tmp, targetMode);
+    } catch {
+      // Windows 等平台可能不支持 chmod；文件已经按 umask 创建。
+    }
+    return publishTemp(tmp, to);
+  } catch (error) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // 清理失败时保留临时文件，不影响报告的错误信息。
+    }
+    throw error;
+  }
+}
+
 /**
  * 把 from 搬到 to；to 已存在时不覆盖。
  *
  * 同盘用 link + unlink：目标存在时 link 原子失败（rename 会静默替换，主/副
- * 实例同时启动会互相覆盖）。跨盘或文件系统不支持硬链接时用 O_EXCL 复制，
- * 校验字节数后再归档源文件；任何一步失败都不删旧文件。
+ * 实例同时启动会互相覆盖）。跨盘或文件系统不支持硬链接时先复制到临时文件、
+ * 校验后再原子发布；任何一步失败都不删旧文件。目标权限在发布时就已是最终值，
+ * 后续删源/归档失败也不会留下宽权限的目标文件。
  */
 function moveIfMissing(
   from: string,
@@ -159,12 +218,15 @@ function moveIfMissing(
   report: ConfigMigrationReport,
 ): void {
   if (!isRegularFile(from)) return;
+  // dataDir 与 configDir 相同等极端布局下 from 可能就等于 to：无需迁移。
+  if (path.resolve(from) === path.resolve(to)) return;
   if (exists(to)) {
     report.skipped.push({ path: from, message: `目标已存在，保留 ${to}` });
     return;
   }
   fs.mkdirSync(path.dirname(to), { recursive: true, mode: 0o700 });
   const sourceMode = fs.statSync(from).mode & 0o777;
+  const targetMode = mode ?? sourceMode;
   let copied = false;
   try {
     try {
@@ -176,14 +238,11 @@ function moveIfMissing(
         return;
       }
       if (!copyOnlyError(code)) throw error;
-      if (!copyFileExclusive(from, to)) {
+      if (!copyPublish(from, to, targetMode)) {
         report.skipped.push({ path: from, message: `目标已存在，保留 ${to}` });
         return;
       }
       copied = true;
-      if (!sameSize(from, to)) {
-        throw new Error(`复制后大小不一致（${fs.statSync(from).size} -> ${fs.statSync(to).size}）`);
-      }
     }
   } catch (error) {
     // 只清理本次新建的目标；另一方刚写好的目标不能删。
@@ -198,30 +257,39 @@ function moveIfMissing(
     return;
   }
 
-  if (copied) {
+  // 目标先收紧到最终权限：后面归档/删源失败时会提前返回，也不能留下 0644 的密钥文件。
+  if (mode !== undefined) {
     try {
-      fs.chmodSync(to, sourceMode);
+      fs.chmodSync(to, mode);
     } catch {
       // Windows 等平台可能不支持 chmod；文件已经在配置目录里。
     }
+  }
+
+  if (copied) {
     // 跨盘时源文件无法 rename 进配置目录的 backups/：复制一份留底并校验，
     // 成功后再删除源文件；失败则保留源文件（目标已经可用，不会丢配置）。
-    const archive = path.join(
+    const archiveBase = path.join(
       backupDir(configDir),
       `${path.basename(from)}.${MIGRATED_SUFFIX}-${migrationStamp()}`,
     );
+    let archive: string | undefined;
     try {
-      if (!copyFileExclusive(from, archive)) {
-        throw new Error(`迁移备份已存在：${archive}`);
+      for (let attempt = 0; attempt < 100 && archive === undefined; attempt += 1) {
+        const candidate = attempt === 0 ? archiveBase : `${archiveBase}-${attempt}`;
+        if (!copyFileExclusive(from, candidate)) continue;
+        try {
+          fs.chmodSync(candidate, mode ?? sourceMode);
+        } catch {
+          // 同上，权限位不影响迁移结果。
+        }
+        if (!sameSize(from, candidate)) {
+          fs.rmSync(candidate, { force: true });
+          throw new Error(`迁移备份大小不一致：${candidate}`);
+        }
+        archive = candidate;
       }
-      if (!sameSize(from, archive)) {
-        throw new Error(`迁移备份大小不一致：${archive}`);
-      }
-      try {
-        fs.chmodSync(archive, sourceMode);
-      } catch {
-        // 同上，权限位不影响迁移结果。
-      }
+      if (!archive) throw new Error(`迁移备份已存在：${archiveBase}`);
       fs.unlinkSync(from);
     } catch (archiveError) {
       report.errors.push({
@@ -240,13 +308,6 @@ function moveIfMissing(
     }
   }
 
-  if (mode !== undefined) {
-    try {
-      fs.chmodSync(to, mode);
-    } catch {
-      // Windows 等平台可能不支持 chmod；文件已经在配置目录里。
-    }
-  }
   report.moved.push({ from, to, ...(mode !== undefined ? { mode } : {}) });
 }
 
@@ -270,9 +331,24 @@ function tidyBackups(configDir: string, report: ConfigMigrationReport): void {
     const from = path.join(configDir, name);
     if (!isRegularFile(from)) continue;
     const to = path.join(dir, name);
-    if (exists(to)) continue;
     try {
-      fs.renameSync(from, to);
+      // 用 link + unlink 而不是「exists 再 rename」：主/副实例同时启动时，
+      // rename 会静默覆盖或因另一实例先搬走而报 ENOENT 假错误。
+      try {
+        fs.linkSync(from, to);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "EEXIST" || code === "ENOENT") continue;
+        if (!copyOnlyError(code)) throw error;
+        // backups/ 与配置目录不在同一文件系统（极少见）：复制发布后再删源。
+        const sourceMode = fs.statSync(from).mode & 0o777;
+        if (!copyPublish(from, to, sourceMode)) continue;
+      }
+      try {
+        fs.unlinkSync(from);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
       report.moved.push({ from, to });
     } catch (error) {
       report.errors.push({ path: from, message: errorText(error) });

@@ -692,8 +692,18 @@ function noteSubagentStart(state: SessionCore, message: SdkMessage, runOrigin?: 
   const index = state.subagents.findIndex((item) => item.taskId === message.task_id);
   if (index >= 0) {
     const existing = state.subagents[index];
-    if (message.run_id && existing.runId === message.run_id) return;
-    // 同一个 taskId 换了新的 run_id 说明被续跑了一次；沿用旧 run_id 不重复计数。
+    if (message.run_id && existing.runId === message.run_id) {
+      // 重复的 task_started：不重置运行状态，只补上后到的 tool_use_id / effort。
+      const toolUseId = message.tool_use_id ?? existing.toolUseId;
+      const nextEffort = effort ?? existing.effort;
+      if (toolUseId === existing.toolUseId && nextEffort === existing.effort) return;
+      state.subagents[index] = {
+        ...existing,
+        ...(toolUseId ? { toolUseId } : {}),
+        ...(nextEffort ? { effort: nextEffort } : {}),
+      };
+      return;
+    }
     const reran = Boolean(message.run_id) && existing.runId !== message.run_id;
     // 数组在 applySdkMessage 里已按写时复制换成本次事件私有；条目仍可能与 prev 共享。
     state.subagents[index] = {
@@ -741,7 +751,14 @@ function noteSubagentModel(state: SessionCore, message: SdkMessage, runOrigin?: 
     ? state.subagents.findIndex((item) => item.taskId === message.agent_id)
     : -1;
   if (index < 0 && message.parent_tool_use_id) {
-    index = state.subagents.findIndex((item) => item.toolUseId === message.parent_tool_use_id);
+    // 与 noteToolResults 一致从后往前找：同一 toolUseId 续跑/嵌套多条时，
+    // 最新启动的那条才是这条 assistant 消息的来源。
+    for (let cursor = state.subagents.length - 1; cursor >= 0; cursor -= 1) {
+      if (state.subagents[cursor].toolUseId === message.parent_tool_use_id) {
+        index = cursor;
+        break;
+      }
+    }
   }
   if (index < 0) return;
   const existing = state.subagents[index];
@@ -749,11 +766,15 @@ function noteSubagentModel(state: SessionCore, message: SdkMessage, runOrigin?: 
     ? message.message.model
     : undefined;
   const effort = runOrigin?.effort;
-  if (model === existing.model && (effort === undefined || effort === existing.effort)) return;
+  // 只在值真的变化时替换条目：消息没带 model 且已有值时不能算“变化”，
+  // 否则每条不含模型字段的子 agent 消息都会白复制一次并触发广播。
+  const modelChanged = model !== undefined && model !== existing.model;
+  const effortChanged = effort !== undefined && effort !== existing.effort;
+  if (!modelChanged && !effortChanged) return;
   state.subagents[index] = {
     ...existing,
-    ...(model ? { model } : {}),
-    ...(effort ? { effort } : {}),
+    ...(modelChanged ? { model } : {}),
+    ...(effortChanged ? { effort } : {}),
   };
 }
 
@@ -1150,6 +1171,16 @@ function noteAssistant(
     !streamingSet.has(item) && !(item.streaming && item.kind !== "thinking"));
   // 写时复制：这些片段仍与 prev.messages 共享，下面的配对会改写正文/标记，先复制一份。
   const ownedStreaming = streaming.map((item) => ({ ...item }));
+  // 流式片段建成时可能还没拿到完整来源（例如 stream_event 不带 runOrigin）：
+  // 完整消息到达时补齐模型、接口和 effort，落定后保持与新建条目一致。
+  for (const item of ownedStreaming) {
+    if (runModel && !item.model) item.model = runModel;
+    if (runOrigin) {
+      item.providerId = item.providerId ?? runOrigin.providerId;
+      item.providerName = item.providerName ?? runOrigin.providerName;
+      if (runOrigin.effort && !item.effort) item.effort = runOrigin.effort;
+    }
+  }
   const thoughts = blocks.flatMap((block, index) => {
     if (block.type !== "thinking" || typeof block.thinking !== "string") return [];
     return block.thinking ? [{ index, text: block.thinking }] : [];
@@ -1467,7 +1498,7 @@ function pushPartial(
   };
   // 正文和思考片段从一开始就带上本轮实际运行的模型和思考强度，流式过程中也能显示在开头。
   if (runModel) item.model = runModel;
-  if (runOrigin?.effort) item.effort = runOrigin.effort;
+  Object.assign(item, originFields(runOrigin));
   state.messages.push(item);
   return item;
 }

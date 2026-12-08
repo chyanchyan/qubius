@@ -268,7 +268,7 @@ export async function applyRestore({
       if (!isOverridden(file) && !isSameOrInside(root, destination)) {
         throw new Error(`目标路径越界：${file.path}`);
       }
-      fs.mkdirSync(path.dirname(destination), { recursive: true });
+      fs.mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 });
       if (isSensitiveSegments(file.segments)) {
         // 敏感文件不能走 copyFile：它会按源文件 mode 覆盖目标，先宽后窄。
         // 用 0600 打开的 fd 直接写入，并在写入前 fchmod，目标文件从出现的第一刻
@@ -305,15 +305,15 @@ export async function applyRestore({
 
 /** 备份里与当前角色对应的设置文件；两个实例共用配置目录时不能选错角色。 */
 export function selectSnapshotSettingsFile(files, role) {
-  const order = role === "secondary"
-    ? ["config/settings-secondary.json", "config/settings.json"]
-    : ["config/settings.json", "config/settings-secondary.json"];
-  for (const candidate of order) {
+  const own = role === "secondary" ? "config/settings-secondary.json" : "config/settings.json";
+  const peer = role === "secondary" ? "config/settings.json" : "config/settings-secondary.json";
+  // 先找本角色自己的设置；旧版备份把设置放在 data/secrets.json，属于被备份实例
+  // 自己，必须排在另一角色的设置之前，否则副实例会读到主实例的归档目录。
+  for (const candidate of [own, "data/secrets.json", peer]) {
     const found = files.find((file) => file.path === candidate);
     if (found) return found;
   }
-  // 旧版备份把设置放在 data/secrets.json，仍作为回退。
-  return files.find((file) => file.path === "data/secrets.json");
+  return undefined;
 }
 
 export async function runRestore(argv = process.argv.slice(2), env = process.env) {
@@ -367,7 +367,8 @@ export async function runRestore(argv = process.argv.slice(2), env = process.env
   const snapshotArchiveDir = snapshotSettingsFile
     ? readArchiveDirFromSettingsFile(snapshotSettingsFile.source)
     : undefined;
-  if (snapshotArchiveDir) settings.archiveDir = snapshotArchiveDir;
+  // 空串表示备份里的设置明确关闭了归档，也必须覆盖当前解析出的 archiveDir。
+  if (snapshotArchiveDir !== undefined) settings.archiveDir = snapshotArchiveDir;
   if (prefixes.has("archive") && !settings.archiveDir) {
     console.error(
       "qubius-restore: 备份包含归档，但当前未配置归档目录（设置、archive.dir 或 QUBIUS_ARCHIVE_DIR）。请先配置归档目录后再恢复。",

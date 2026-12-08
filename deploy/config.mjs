@@ -9,7 +9,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { resolveSettings } from "./backup.mjs";
+import { resolvePath, resolveSettings } from "./backup.mjs";
 
 export const SHARED_CONFIG_FILES = [
   ["agents.json", "Agent 档案", "自定义 agent 的名称、指令和默认模型"],
@@ -58,16 +58,24 @@ function settingsName(role) {
 
 export async function buildInventory(env) {
   const s = await resolveSettings(env);
-  const projectsConfigured = (s.fileEnv?.QUBIUS_PROJECTS_FILE ?? "").trim();
-  const projectsFile = projectsConfigured
-    ? path.resolve(s.configDir, projectsConfigured)
-    : path.join(s.configDir, "projects.yaml");
-  const credentialsConfigured = (
-    env.LAN_PROXY_CREDENTIALS ?? s.fileEnv?.LAN_PROXY_CREDENTIALS ?? ""
-  ).trim();
-  const credentialsFile = credentialsConfigured
-    ? path.resolve(s.configDir, credentialsConfigured)
-    : path.join(s.configDir, "lan-proxy.credentials");
+  // 与部署页一致：项目清单以 env 文件为准（空串视为未设置），凭据以进程环境为准。
+  const configuredValue = (...values) => {
+    for (const value of values) {
+      const text = String(value ?? "").trim();
+      if (text) return text;
+    }
+    return "";
+  };
+  const resolveConfigured = (value) =>
+    value ? resolvePath(value, env, s.configDir) : "";
+  const projectsFile = resolveConfigured(
+    configuredValue(s.fileEnv?.QUBIUS_PROJECTS_FILE, env.QUBIUS_PROJECTS_FILE),
+  ) || path.join(s.configDir, "projects.yaml");
+  const credentialsFile = resolveConfigured(
+    configuredValue(env.LAN_PROXY_CREDENTIALS, s.fileEnv?.LAN_PROXY_CREDENTIALS),
+  ) || path.join(s.configDir, "lan-proxy.credentials");
+  // 还没有 env 文件时也显示实际会写入的位置，与服务端部署页一致。
+  const envFile = s.envFile || path.join(s.configDir, "env");
   const service = s.secondary ? "co-qubius" : "qubius";
   const home = env.HOME || env.USERPROFILE || "";
   const systemdDir = process.platform === "linux" && home
@@ -78,7 +86,7 @@ export async function buildInventory(env) {
     entry("config", "实例启动配置", "config", s.configFile, {
       note: s.secondary ? "副实例的 yaml 配置" : "主实例的 yaml 配置",
     }),
-    entry("env", "部署变量", "config", s.envFile, {
+    entry("env", "部署变量", "config", envFile, {
       sensitive: true,
       note: "端口、域名、开关；可能含 Gitea token",
     }),

@@ -151,7 +151,7 @@ export const EFFORT_DESCRIPTION: Record<Effort, string> = {
 };
 
 export function effortLabel(effort: string): string {
-  return EFFORT_LABEL[effort as Effort] ?? effort;
+  return typeof effort === "string" ? EFFORT_LABEL[effort as Effort] ?? effort : "";
 }
 
 export function effortOptionLabel(effort: Effort): string {
@@ -163,8 +163,9 @@ export function effortOptionLabel(effort: Effort): string {
  * 缺少其中一项时只显示另一项，两项都没有时返回 undefined（调用方不渲染）。
  */
 export function modelEffortLabel(model?: string | null, effort?: string | null): string | undefined {
-  const name = model?.trim();
-  const level = effort?.trim();
+  // 旧会话或手改数据可能带非字符串值；按缺失处理，避免 .trim() 抛错让整页白屏。
+  const name = typeof model === "string" ? model.trim() : "";
+  const level = typeof effort === "string" ? effort.trim() : "";
   if (name && level) return `${name} · ${effortLabel(level)}`;
   if (name) return name;
   if (level) return effortLabel(level);

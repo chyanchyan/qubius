@@ -710,6 +710,88 @@ test("agent_id 匹配不到时退回 parent_tool_use_id", () => {
   assert.equal(state.subagents[0]?.model, "model-fallback");
 });
 
+test("同一 toolUseId 有多条子任务时，回退匹配最新启动的一条", () => {
+  const origin = { providerId: "p1", providerName: "官方", effort: "low" as const };
+  let state = blank();
+  for (const taskId of ["task-first", "task-second"]) {
+    state = applySdkMessage(state, {
+      type: "system",
+      subtype: "task_started",
+      uuid: `dup-${taskId}`,
+      task_id: taskId,
+      task_type: "local_agent",
+      tool_use_id: "call-shared",
+      description: taskId,
+    }, undefined, "model-x", origin);
+  }
+  state = applySdkMessage(state, {
+    type: "assistant",
+    uuid: "dup-3",
+    parent_tool_use_id: "call-shared",
+    message: { model: "model-newest", content: [{ type: "text", text: "完成。" }] },
+  }, undefined, "model-x", origin);
+  assert.equal(state.subagents[0]?.model, undefined);
+  assert.equal(state.subagents[1]?.model, "model-newest");
+});
+
+test("重复 task_started 不重置运行状态，但补上后到的 tool_use_id", () => {
+  const origin = { providerId: "p1", providerName: "官方", effort: "low" as const };
+  let state = blank();
+  state = applySdkMessage(state, {
+    type: "system",
+    subtype: "task_started",
+    uuid: "late-1",
+    task_id: "task-late",
+    task_type: "local_agent",
+    run_id: "run-1",
+    description: "子任务",
+  }, undefined, "model-x", origin);
+  state = applySdkMessage(state, {
+    type: "system",
+    subtype: "task_started",
+    uuid: "late-3",
+    task_id: "task-late",
+    task_type: "local_agent",
+    run_id: "run-1",
+    tool_use_id: "call-late",
+    description: "子任务",
+  }, undefined, "model-x", origin);
+  assert.equal(state.subagents[0]?.status, "running");
+  assert.equal(state.subagents[0]?.runs, 1);
+  assert.equal(state.subagents[0]?.toolUseId, "call-late");
+});
+
+test("流式思考先落定来源，完整消息不带 runOrigin 时仍保留接口和 effort", () => {
+  const origin = { providerId: "p1", providerName: "官方", effort: "medium" as const };
+  let state = blank();
+  state = applySdkMessage(state, {
+    type: "stream_event",
+    uuid: "th-1",
+    parent_tool_use_id: null,
+    event: {
+      type: "content_block_delta",
+      delta: { type: "thinking_delta", thinking: "想一想" },
+    },
+  }, undefined, "model-a", origin);
+  const streaming = state.messages.find((item) => item.kind === "thinking");
+  assert.equal(streaming?.providerId, "p1");
+  assert.equal(streaming?.providerName, "官方");
+  assert.equal(streaming?.effort, "medium");
+
+  state = applySdkMessage(state, {
+    type: "assistant",
+    uuid: "th-2",
+    parent_tool_use_id: null,
+    message: {
+      model: "model-a",
+      content: [{ type: "thinking", thinking: "想一想" }, { type: "text", text: "回答。" }],
+    },
+  }, undefined, "model-a");
+  const thinking = state.messages.find((item) => item.kind === "thinking");
+  assert.equal(thinking?.effort, "medium");
+  assert.equal(thinking?.providerId, "p1");
+});
+
 test("按轮记录回答接口：完整消息和 result 兜底都带上实际接口", () => {
   let state = blank();
   state = applySdkMessage(state, {

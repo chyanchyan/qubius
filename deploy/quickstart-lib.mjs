@@ -5,6 +5,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { readConfigPointer } from "./config-pointer.mjs";
 
 export const REGISTRIES = [
   { id: "official", label: "npm 官方源", url: "https://registry.npmjs.org/" },
@@ -271,18 +272,8 @@ export function defaultRepoRoot(env = process.env) {
  */
 export function defaultConfigDir(env = process.env, platform = process.platform, repoRoot = defaultRepoRoot(env)) {
   const join = platform === "win32" ? path.win32.join : path.posix.join;
-  try {
-    const pointer = path.join(repoRoot, ".qubius-root");
-    for (const line of fs.readFileSync(pointer, "utf8").split(/\r?\n/)) {
-      const value = line.split("#")[0].trim();
-      if (!value) continue;
-      const expanded = expandHome(value, env, platform);
-      return isAbsolutePath(expanded, platform) ? expanded : join(repoRoot, expanded);
-    }
-  } catch {
-    // 没有指针文件：使用默认目录。
-  }
-  return join(repoRoot, ".qubius");
+  // 与 backup / cli / server 共用同一套指针规则（~、注释、符号链接、相对路径）。
+  return readConfigPointer(repoRoot, env, platform) || join(repoRoot, ".qubius");
 }
 
 /** 配置目录必须是绝对路径；返回规范化后的路径或抛错。 */

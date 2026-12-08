@@ -6,7 +6,14 @@ import test, { mock } from "node:test";
 import { ROOT_FORK_POINT } from "./session-rewind.js";
 import { PROVISIONAL_TITLE } from "./session-title.js";
 import { Store, type CreateSessionInput, type SessionEvent } from "./store.js";
-import type { BackgroundTask, Effort, RoleTeam, SessionCore } from "./types.js";
+import type {
+  BackgroundTask,
+  Effort,
+  RoleTeam,
+  SessionCore,
+  Subagent,
+  TranscriptItem,
+} from "./types.js";
 
 /**
  * 只测落盘的离散行为（flush / 删除 / 启动清理），不触碰 1 秒防抖和
@@ -2456,6 +2463,56 @@ test("recover 归一化损坏的回滚字段并回写", async () => {
     assert.deepEqual(reloaded.get("mixed")?.forkedSdkIds, ["keep"]);
     assert.equal(reloaded.get("not-array")?.forkedSdkIds, undefined);
     await reloaded.flush();
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("recover 丢弃非法的 effort / model，避免前端渲染崩溃", async () => {
+  const dataDir = tempDir();
+  try {
+    const broken = minimalSession("broken") as SessionCore & Record<string, unknown>;
+    broken.messages = [
+      { id: "m1", role: "assistant", text: "正常", at: "2026-01-01T00:00:01.000Z", effort: "high" },
+      {
+        id: "m2",
+        role: "assistant",
+        text: "脏数据",
+        at: "2026-01-01T00:00:02.000Z",
+        effort: 1,
+        model: { name: "x" },
+        providerId: 42,
+        providerName: ["x"],
+      },
+    ] as unknown as TranscriptItem[];
+    broken.subagents = [
+      { taskId: "t1", description: "正常", status: "completed", effort: "medium", model: "m" },
+      {
+        taskId: "t2",
+        description: "脏数据",
+        status: "completed",
+        effort: "custom",
+        model: 7,
+        toolUseId: 9,
+      },
+    ] as unknown as Subagent[];
+    writeSessionFile(dataDir, broken as SessionCore);
+
+    const store = new Store(dataDir);
+    const loaded = store.get("broken")!;
+    assert.equal(loaded.messages[0]?.effort, "high");
+    assert.equal(loaded.messages[0]?.model, undefined);
+    const dirty = loaded.messages[1]!;
+    assert.equal(dirty.effort, undefined);
+    assert.equal(dirty.model, undefined);
+    assert.equal(dirty.providerId, undefined);
+    assert.equal(dirty.providerName, undefined);
+    assert.equal(loaded.subagents[0]?.effort, "medium");
+    assert.equal(loaded.subagents[0]?.model, "m");
+    assert.equal(loaded.subagents[1]?.effort, undefined);
+    assert.equal(loaded.subagents[1]?.model, undefined);
+    assert.equal(loaded.subagents[1]?.toolUseId, undefined);
+    await store.flush();
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }

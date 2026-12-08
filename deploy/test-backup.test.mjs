@@ -10,7 +10,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveSettings } from "./backup.mjs";
+import { collectSources, resolveSettings } from "./backup.mjs";
 import { applyRestore, readManifest, verifyBackupFiles } from "./restore.mjs";
 
 const DEPLOY_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -716,6 +716,17 @@ test("健康探测：无服务时直接通过；服务运行中需要 --online /
   }
 });
 
+test("配置目录里的符号链接不进入备份，避免跟随时带上链接目标", async () => {
+  const fixture = await makeFixture();
+  const outside = path.join(fixture.base, "outside-agents.json");
+  writeFile(outside, '[{"id":"outside"}]\n');
+  fs.symlinkSync(outside, path.join(fixture.configDir, "agents.json"));
+  const settings = await resolveSettings(envFor(fixture));
+  const { sources, warnings } = collectSources(settings);
+  assert.equal(sources.some((source) => source.backupPath === "config/agents.json"), false);
+  assert.ok(warnings.some((warning) => warning.includes("符号链接")));
+});
+
 test("restore 收到空字符串参数时按缺少备份目录处理，不把 cwd 当备份目录", async () => {
   const fixture = await makeFixture();
   const result = runSync(RESTORE_SCRIPT, [""], envFor(fixture), fixture.base);
@@ -729,7 +740,7 @@ test("--help 在缺少 node_modules 时也能运行（yaml 懒加载）", () => 
   tempDirs.add(base);
   const deployDir = path.join(base, "deploy");
   fs.mkdirSync(deployDir, { recursive: true });
-  for (const name of ["backup.mjs", "restore.mjs", "deploy-lib.mjs"]) {
+  for (const name of ["backup.mjs", "restore.mjs", "deploy-lib.mjs", "config-pointer.mjs"]) {
     fs.copyFileSync(path.join(DEPLOY_DIR, name), path.join(deployDir, name));
   }
   const env = cleanEnv({ HOME: base });

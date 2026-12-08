@@ -1140,12 +1140,18 @@ button.chat-sub-cwd:hover:not(:disabled) {
   user-select: none;
 }
 
-/* 思考行右侧的模型名：说明这段思考由哪个模型产出。 */
+/* 思考行右侧的模型名：说明这段思考由哪个模型产出。窄屏下允许收缩省略，
+   长模型名 + effort 不会把整行挤出容器。 */
 .tool-model {
   margin-left: auto;
   color: var(--muted);
   font-size: var(--fs-11);
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   user-select: none;
 }
 
@@ -1406,10 +1412,15 @@ button.chat-sub-cwd:hover:not(:disabled) {
 .rail-body .rail-toggle { align-self: flex-start; margin-left: 0; }
 .rail-toggle { margin-left: auto; }
 
-/* 子任务行：折叠时右侧显示模型/思考强度、token 量和运行时间，展开后给出完整记录。 */
+/* 子任务行：折叠时右侧显示模型/思考强度、token 量和运行时间，展开后给出完整记录。
+   模型标签在窄屏下允许收缩省略，指标保持可见。 */
 .subagent-model {
   margin-left: auto;
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--muted);
   font-size: 0.78em;
   white-space: nowrap;

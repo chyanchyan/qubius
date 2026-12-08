@@ -3502,11 +3502,12 @@ test("executorMounted：接口被删除后不再可用", () => {
   assert.equal(executorMounted(executor, () => true), true);
 });
 
-test("recordedEffort：本机 CLI 接口不记录未生效的 effort", () => {
+test("recordedEffort：不使用 effort 的接口不记录未生效的档位", () => {
   assert.equal(recordedEffort("anthropic", "high"), "high");
   assert.equal(recordedEffort("local", "xhigh"), "xhigh");
   assert.equal(recordedEffort("local-pool", "max"), "max");
-  assert.equal(recordedEffort("gemini", "medium"), "medium");
+  // Gemini 适配层没有把 thinking / effort 翻译成 thinkingConfig，不能显示档位。
+  assert.equal(recordedEffort("gemini", "medium"), undefined);
   assert.equal(recordedEffort("agy", "high"), undefined);
   assert.equal(recordedEffort("cursor", "high"), undefined);
   assert.equal(recordedEffort("cli", "high"), undefined);

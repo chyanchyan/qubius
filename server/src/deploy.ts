@@ -310,11 +310,16 @@ export function defaultConfigDir(
   // checkout 根的 .qubius-root 指针（install.sh 写入，已 gitignore）指向实际配置目录，
   // 让没有导出 QUBIUS_CONFIG_DIR 的 make / npm start 也能找到 systemd 正在用的目录。
   // 指针只认第一行有效内容；相对路径按 checkout 根解析，空文件视为没有指针。
+  // 规则与 deploy/config-pointer.mjs + deploy/lib.sh 一致：不跟随符号链接，
+  // 只有行首或空白后的 # 才是注释，`~user` 跳过（没有可靠的用户目录来源）。
   try {
-    const raw = fs.readFileSync(path.join(root, ".qubius-root"), "utf8");
+    const pointer = path.join(root, ".qubius-root");
+    if (!fs.lstatSync(pointer).isFile()) return path.join(root, ".qubius");
+    const raw = fs.readFileSync(pointer, "utf8");
     for (const line of raw.split(/\r?\n/)) {
-      const value = line.split("#")[0]?.trim();
-      if (!value) continue;
+      const comment = /(?:^|\s)#/.exec(line);
+      const value = (comment ? line.slice(0, comment.index) : line).trim();
+      if (!value || isTildeUserPath(value)) continue;
       return path.resolve(root, expandHomePath(value, env));
     }
   } catch {

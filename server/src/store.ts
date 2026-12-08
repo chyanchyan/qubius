@@ -51,6 +51,7 @@ import {
   type RunOrigin,
   type SessionCore,
   type SessionSummary,
+  type Subagent,
   type SwarmWorkflowState,
   type TokenUsage,
   type TranscriptItem,
@@ -2728,7 +2729,7 @@ export class Store {
       ...(session.workflow ? { workflow: session.workflow.skill } : {}),
       ...analyticsOrigin(runOrigin),
       model,
-      effort: session.effort,
+      effort: runOrigin ? runOrigin.effort : session.effort,
       role,
       inputTokens: usage.input,
       outputTokens: usage.output,
@@ -2795,7 +2796,7 @@ export class Store {
       ...(session.workflow ? { workflow: session.workflow.skill } : {}),
       ...analyticsOrigin(runOrigin),
       model: runModel ?? session.model,
-      effort: session.effort,
+      effort: runOrigin ? runOrigin.effort : session.effort,
       role,
       inputTokens: usage.input,
       outputTokens: usage.output,
@@ -2881,7 +2882,7 @@ export class Store {
       ...(session.workflow ? { workflow: session.workflow.skill } : {}),
       ...analyticsOrigin(runOrigin),
       model: runModel ?? session.model,
-      effort: session.effort,
+      effort: runOrigin ? runOrigin.effort : session.effort,
       status: failed ? "error" : "ok",
       ...(durationMs !== undefined ? { durationMs } : {}),
       detail: {
@@ -2905,7 +2906,7 @@ export class Store {
         ...(session.workflow ? { workflow: session.workflow.skill } : {}),
         ...analyticsOrigin(runOrigin),
         model: runModel ?? session.model,
-        effort: session.effort,
+        effort: runOrigin ? runOrigin.effort : session.effort,
         // 本轮由执行模型运行时兜底也标 executor（同时比对接口）。
         role: this.isExecutorModel(session, runModel, runOrigin) ? "executor" : "primary",
         inputTokens: usage.input,
@@ -3152,17 +3153,38 @@ function recover(session: SessionCore): SessionCore {
     messages: limitTranscript(
       (Array.isArray(session.messages) ? session.messages : [])
         .filter((item) => Boolean(item) && typeof item === "object")
-        .map((item) => ({
-          ...item,
-          partial: undefined,
-          streaming: undefined,
-          // 排队标记只属于上一个进程的运行时队列；重启后这些消息不会再被执行，
-          // 留着会让后续输出一直插到它们前面。
-          queued: undefined,
-          text: typeof item.text === "string" ? item.text : "",
-        })),
+        .map((item) => {
+          const next: TranscriptItem = {
+            ...item,
+            partial: undefined,
+            streaming: undefined,
+            // 排队标记只属于上一个进程的运行时队列；重启后这些消息不会再被执行，
+            // 留着会让后续输出一直插到它们前面。
+            queued: undefined,
+            text: typeof item.text === "string" ? item.text : "",
+          };
+          // 旧文件或手改数据可能把 effort / model 写成非字符串；留着会让前端
+          // 渲染标签时调用 .trim() 崩溃，这里直接丢弃无效值。
+          if (!isEffort(next.effort)) delete next.effort;
+          if (typeof next.model !== "string") delete next.model;
+          if (typeof next.providerId !== "string") delete next.providerId;
+          if (typeof next.providerName !== "string") delete next.providerName;
+          return next;
+        }),
     ),
-    subagents: Array.isArray(session.subagents) ? session.subagents : [],
+    subagents: Array.isArray(session.subagents)
+      ? session.subagents
+        .filter((item) => Boolean(item) && typeof item === "object")
+        .map((item) => {
+          const next: Subagent = { ...item };
+          if (!isEffort(next.effort)) delete next.effort;
+          if (typeof next.model !== "string") delete next.model;
+          if (next.toolUseId !== undefined && typeof next.toolUseId !== "string") {
+            delete next.toolUseId;
+          }
+          return next;
+        })
+      : [],
     // 旧数据没有 backgroundTasks；running 的任务在重启后不可能还在跑，启动时收成 stopped。
     backgroundTasks: recoverBackgroundTasks(session.backgroundTasks, session.updatedAt || session.createdAt),
     seen: (Array.isArray(session.seen) ? session.seen : []).slice(-2_000),

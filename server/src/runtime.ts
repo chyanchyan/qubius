@@ -146,6 +146,7 @@ import {
   type QueueEntry,
   type RoleBinding,
   type RoleTeam,
+  type RunOrigin,
   type SessionCore,
   type SwarmWorkflowState,
   type TokenUsage,
@@ -548,6 +549,14 @@ export type QueuedPrompt = RuntimePrompt & {
   transcriptId?: string;
 };
 
+/** 主模型辅助调用发起时的来源快照；结果晚到时仍按发起时的配置标注。 */
+export interface PlannerRecord {
+  providerId: string;
+  providerName: string;
+  model: string;
+  effort?: Effort;
+}
+
 /** 一轮 query 启动时读到的运行配置；用于检测中途改了 provider/model/effort。 */
 export interface RunConfig {
   providerId: string;
@@ -588,12 +597,16 @@ export function executionBinding(
     };
 }
 
-/** 写进对话记录的思考强度：本机 CLI 接口不使用 effort 时省略。 */
+/**
+ * 写进对话记录的思考强度：本机 CLI 接口不使用 effort，Gemini 适配层目前也没有
+ * 把 thinking / effort 翻译成 Gemini 的 thinkingConfig；这些路径省略档位，
+ * 避免界面显示实际没有生效的值。
+ */
 export function recordedEffort(
   kind: ProviderKind | undefined,
   effort: Effort,
 ): Effort | undefined {
-  return isLocalCliProviderKind(kind) ? undefined : effort;
+  return isLocalCliProviderKind(kind) || kind === "gemini" ? undefined : effort;
 }
 
 /** 执行模型配置的稳定键；没有执行模型时为空串。 */
@@ -1121,6 +1134,8 @@ export class Runtime {
       skill: ConsultWorkflowSkill;
       /** 令牌来自 decompose 还是 plan 调用；plan 轮次预留按 kind 统计在途调用。 */
       kind: "decompose" | "plan";
+      /** 发起调用时的主模型与 effort；运行中改配置不影响本次结果的标注。 */
+      planner: PlannerRecord;
     }
   >();
   /**
@@ -1131,17 +1146,23 @@ export class Runtime {
    */
   private prlReviewTokens = new Map<
     string,
-    { sessionId: string; startedAt: string; key: string; skill: ConsultWorkflowSkill }
+    {
+      sessionId: string;
+      startedAt: string;
+      key: string;
+      skill: ConsultWorkflowSkill;
+      planner: PlannerRecord;
+    }
   >();
   /** swarm 拆解令牌 → 发起时的会话、startedAt；晚到/重叠的拆解按令牌丢弃。 */
   private swarmPlanTokens = new Map<
     string,
-    { sessionId: string; startedAt: string; kind: "decompose" }
+    { sessionId: string; startedAt: string; kind: "decompose"; planner: PlannerRecord }
   >();
   /** swarm 评审令牌 → 发起时的会话、startedAt、轮次键；record 时按令牌校验。 */
   private swarmReviewTokens = new Map<
     string,
-    { sessionId: string; startedAt: string; key: string }
+    { sessionId: string; startedAt: string; key: string; planner: PlannerRecord }
   >();
   /** 每个会话的单元 worktree：sessionId → (unitIndex → UnitWorkspace)。 */
   private swarmWorkspaces = new Map<string, Map<number, UnitWorkspace>>();
@@ -1304,8 +1325,8 @@ export class Runtime {
   }
 
   /**
-   * 主模型辅助调用写进对话记录的 effort：agy / cursor / cli 这些本机 CLI
-   * 接口不使用 effort，此时省略，避免回答开头显示没有实际生效的档位。
+   * 主模型辅助调用写进对话记录的 effort：agy / cursor / cli / gemini 这些
+   * 实际不使用 effort 的接口省略，避免回答开头显示没有生效的档位。
    */
   private recordEffort(providerId: string, effort: Effort): Effort | undefined {
     return recordedEffort(this.deps.providerKindOf?.(providerId), effort);
@@ -1314,7 +1335,7 @@ export class Runtime {
   /** 写进对话记录的主模型来源：接口、名称、模型，以及（必要时）effort。 */
   private plannerRecord(
     session: Pick<SessionCore, "providerId" | "providerName" | "model" | "effort">,
-  ): { providerId: string; providerName: string; model: string; effort?: Effort } {
+  ): PlannerRecord {
     const effort = this.recordEffort(session.providerId, session.effort);
     return {
       providerId: session.providerId,
@@ -3707,12 +3728,17 @@ export class Runtime {
     id: string,
     token: string | undefined,
     consume: boolean,
-  ): { valid: boolean; startedAt?: string; skill?: ConsultWorkflowSkill } {
+  ): { valid: boolean; startedAt?: string; skill?: ConsultWorkflowSkill; planner?: PlannerRecord } {
     if (token === undefined) return { valid: true };
     const snapshot = this.prlPlanTokens.get(token);
     if (consume) this.prlPlanTokens.delete(token);
     if (!snapshot || snapshot.sessionId !== id) return { valid: false };
-    return { valid: true, startedAt: snapshot.startedAt, skill: snapshot.skill };
+    return {
+      valid: true,
+      startedAt: snapshot.startedAt,
+      skill: snapshot.skill,
+      planner: snapshot.planner,
+    };
   }
 
   /**
@@ -4061,6 +4087,7 @@ export class Runtime {
           startedAt: workflow.startedAt,
           skill: consult.skill,
           kind,
+          planner: this.plannerRecord(current),
         });
         return token;
       },
@@ -4724,6 +4751,7 @@ export class Runtime {
           startedAt: current.workflow.startedAt,
           key,
           skill: consult.skill,
+          planner: this.plannerRecord(current),
         });
         return { round: next, token, limit };
       },
@@ -4908,10 +4936,7 @@ export class Runtime {
         }
         this.store.appendPlanMessage(id, {
           text,
-          providerId: current.providerId,
-          providerName: current.providerName || current.providerId,
-          model: current.model,
-          effort: this.recordEffort(current.providerId, current.effort),
+          ...(plan.planner ?? this.plannerRecord(current)),
           ...(usage ? { usage } : {}),
         });
       },
@@ -4926,6 +4951,7 @@ export class Runtime {
         // 晚到或跨 skill 的结果整条丢弃，不写状态、不追加消息。没有令牌的旧
         // 调用方（单测/内部调用）保持原行为。
         let startedAt: string | undefined;
+        let planner: PlannerRecord | undefined;
         if (token !== undefined) {
           const snapshot = this.prlReviewTokens.get(token);
           this.prlReviewTokens.delete(token);
@@ -4939,6 +4965,7 @@ export class Runtime {
             return;
           }
           startedAt = snapshot.startedAt;
+          planner = snapshot.planner;
         } else if (isConsultReview) {
           startedAt = current.workflow?.startedAt;
         }
@@ -4950,10 +4977,7 @@ export class Runtime {
           ...(integration ? { integration: true } : {}),
           ...(round !== undefined ? { round } : {}),
           verdict,
-          providerId: current.providerId,
-          providerName: current.providerName || current.providerId,
-          model: current.model,
-          effort: this.recordEffort(current.providerId, current.effort),
+          ...(planner ?? this.plannerRecord(current)),
           ...(usage ? { usage } : {}),
         });
         // 同步服务端门禁状态：评审轮次、单元结论、集成退回后的待复审单元。
@@ -5043,6 +5067,7 @@ export class Runtime {
         const consult = consultStateOf(current.workflow);
         // decompose / plan 都走计划失败记录，其余按评审失败处理。
         const planFailure = kind === "decompose" || kind === "plan";
+        let planner: PlannerRecord | undefined;
         if (planFailure) {
           // 计划失败同样按发起令牌校验：跨轮、跨 skill 晚到的旧结果不能写进新工作流。
           if (token !== undefined) {
@@ -5056,6 +5081,7 @@ export class Runtime {
             ) {
               return;
             }
+            planner = plan.planner;
           }
         } else if (token !== undefined) {
           // 评审失败的记录同样按令牌校验：旧工作流 / 其它 skill 的失败不能写进
@@ -5070,19 +5096,20 @@ export class Runtime {
           ) {
             return;
           }
+          planner = snapshot.planner;
         }
-        const planner = this.plannerRecord(current);
+        const record = planner ?? this.plannerRecord(current);
         if (kind === "decompose") {
           // decompose 只在 prl / ser 允许；失败时按当前 skill 注明退回的原流程。
           const fallback = consult?.skill === "ser" ? "ser" : "prl";
           this.store.appendPlanMessage(id, {
             text: `（主模型拆解失败：${text}）\n\n执行模型将退回原 ${fallback} 流程。`,
-            ...planner,
+            ...record,
           });
         } else if (kind === "plan") {
           this.store.appendPlanMessage(id, {
             text: `（主模型计划失败：${text}）\n\n执行模型将退回原 plan 流程。`,
-            ...planner,
+            ...record,
           });
         } else {
           const prefix =
@@ -5096,7 +5123,7 @@ export class Runtime {
             ...(kind === "review_integration" ? { integration: true } : {}),
             ...(kind === "review_unit" && unit ? { unit } : {}),
             ...(round !== undefined ? { round } : {}),
-            ...planner,
+            ...record,
           });
         }
       },
@@ -5190,6 +5217,8 @@ export class Runtime {
       state: stateOf,
       patchState: (patch) => this.patchSwarmState(id, patch),
       beginPlan: (kind) => {
+        const current = this.store.get(id);
+        if (!current) return undefined;
         const workflow = this.swarmWorkflowOf(id);
         if (!workflow) return undefined;
         const token = randomUUID();
@@ -5197,6 +5226,7 @@ export class Runtime {
           sessionId: id,
           startedAt: workflow.startedAt,
           kind,
+          planner: this.plannerRecord(current),
         });
         return token;
       },
@@ -5218,6 +5248,8 @@ export class Runtime {
         return { count, limit: MAX_SWARM_PLAN_CALLS };
       },
       nextReviewRound: (input) => {
+        const current = this.store.get(id);
+        if (!current) return 1;
         const workflow = this.swarmWorkflowOf(id);
         if (!workflow) return 1;
         const key = input.kind === "review_unit"
@@ -5247,6 +5279,7 @@ export class Runtime {
           sessionId: id,
           startedAt: workflow.startedAt,
           key,
+          planner: this.plannerRecord(current),
         });
         return { round: next, token, limit };
       },
@@ -5463,12 +5496,14 @@ export class Runtime {
       recordPlan: ({ text, usage, token }) => {
         const current = this.store.get(id);
         if (!current) return false;
+        let planner: PlannerRecord | undefined;
         if (token !== undefined) {
           const snapshot = this.swarmPlanTokens.get(token);
           this.swarmPlanTokens.delete(token);
           if (!snapshot || snapshot.sessionId !== id) return false;
           const workflow = this.swarmWorkflowOf(id);
           if (!workflow || workflow.startedAt !== snapshot.startedAt) return false;
+          planner = snapshot.planner;
         } else if (!this.swarmWorkflowOf(id)) {
           return false;
         }
@@ -5476,10 +5511,7 @@ export class Runtime {
         if (!latest) return false;
         this.store.appendPlanMessage(id, {
           text,
-          providerId: latest.providerId,
-          providerName: latest.providerName || latest.providerId,
-          model: latest.model,
-          effort: this.recordEffort(latest.providerId, latest.effort),
+          ...(planner ?? this.plannerRecord(latest)),
           ...(usage ? { usage } : {}),
         });
         return true;
@@ -5488,12 +5520,14 @@ export class Runtime {
         const current = this.store.get(id);
         if (!current) return false;
         // 带令牌的评审必须仍属于发起时的工作流；晚到或停止后的结果整条丢弃。
+        let planner: PlannerRecord | undefined;
         if (token !== undefined) {
           const snapshot = this.swarmReviewTokens.get(token);
           this.swarmReviewTokens.delete(token);
           if (!snapshot || snapshot.sessionId !== id) return false;
           const workflow = this.swarmWorkflowOf(id);
           if (!workflow || workflow.startedAt !== snapshot.startedAt) return false;
+          planner = snapshot.planner;
         } else if (!this.swarmWorkflowOf(id)) {
           return false;
         }
@@ -5507,10 +5541,7 @@ export class Runtime {
           ...(integration ? { integration: true } : {}),
           ...(round !== undefined ? { round } : {}),
           verdict,
-          providerId: latest.providerId,
-          providerName: latest.providerName || latest.providerId,
-          model: latest.model,
-          effort: this.recordEffort(latest.providerId, latest.effort),
+          ...(planner ?? this.plannerRecord(latest)),
           ...(usage ? { usage } : {}),
         });
         // 轮次与单元结论只在记录成功时提交；nextReviewRound 只预留不落盘。
@@ -5540,6 +5571,7 @@ export class Runtime {
       recordFailure: ({ kind, text, unit, round, token }) => {
         const current = this.store.get(id);
         if (!current) return;
+        let planner: PlannerRecord | undefined;
         if (kind === "decompose") {
           if (token !== undefined) {
             const snapshot = this.swarmPlanTokens.get(token);
@@ -5547,6 +5579,7 @@ export class Runtime {
             if (!snapshot || snapshot.sessionId !== id) return;
             const workflow = this.swarmWorkflowOf(id);
             if (!workflow || workflow.startedAt !== snapshot.startedAt) return;
+            planner = snapshot.planner;
           } else if (!this.swarmWorkflowOf(id)) {
             return;
           }
@@ -5556,14 +5589,15 @@ export class Runtime {
           if (!snapshot || snapshot.sessionId !== id) return;
           const workflow = this.swarmWorkflowOf(id);
           if (!workflow || workflow.startedAt !== snapshot.startedAt) return;
+          planner = snapshot.planner;
         } else if (!this.swarmWorkflowOf(id)) {
           return;
         }
-        const planner = this.plannerRecord(current);
+        const record = planner ?? this.plannerRecord(current);
         if (kind === "decompose") {
           this.store.appendPlanMessage(id, {
             text: `（主模型 swarm 拆解失败：${text}）\n\n执行模型应补充探索简报后重试，或向用户说明无法拆解。`,
-            ...planner,
+            ...record,
           });
           return;
         }
@@ -5576,7 +5610,7 @@ export class Runtime {
           ...(kind === "review_integration" ? { integration: true } : {}),
           ...(unit ? { unit } : {}),
           ...(round !== undefined ? { round } : {}),
-          ...planner,
+          ...record,
         });
       },
       noteOutput: (text, startedAt) => {
@@ -6085,6 +6119,12 @@ export class Runtime {
     // 这一轮实际运行工具循环的模型在启动时绑定；中途改会话配置只影响下一轮。
     const execution = executionBinding(session, (providerId) => this.executorUsable(providerId));
     const runModel = execution.model;
+    // 对话记录里的 effort 按实际执行接口的种类决定是否展示（cursor/cli/gemini 省略）。
+    const runOrigin: RunOrigin = {
+      providerId: execution.providerId,
+      providerName: execution.providerName,
+      effort: this.recordEffort(execution.providerId, execution.effort),
+    };
     const permission = this.deps.permission(session.projectId);
     const abortController = new AbortController();
     const sessionMemory = this.deps.sessionMemory?.enabled(session)
@@ -6184,7 +6224,7 @@ export class Runtime {
       this.checkpointed.add(id);
       for await (const message of stream) {
         if (this.releasing.has(id)) break;
-        const applied = this.store.apply(id, message as SdkMessage, runModel, execution);
+        const applied = this.store.apply(id, message as SdkMessage, runModel, runOrigin);
         const finished = applied && (message as SdkMessage).type === "result";
         // 首个成功轮次结束时给会话生成标题；放在放行排队消息之前，
         // 避免 beginTurn 把这一轮的成功状态带进下一轮。

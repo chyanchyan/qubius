@@ -230,6 +230,60 @@ test("跨盘迁移（硬链接 EXDEV）复制并归档旧文件，不因 rename 
   }
 });
 
+test("跨盘归档失败时目标仍收紧到 0600", () => {
+  const root = tmp();
+  try {
+    const configDir = path.join(root, "config");
+    const dataDir = path.join(root, "data");
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(path.join(dataDir, "secrets.json"), JSON.stringify({ maxConcurrent: 3 }));
+    fs.chmodSync(path.join(dataDir, "secrets.json"), 0o644);
+
+    const link = mock.method(fs, "linkSync", () => {
+      throw Object.assign(new Error("cross-device link"), { code: "EXDEV" });
+    });
+    const originalCopy = fs.copyFileSync;
+    const copy = mock.method(fs, "copyFileSync", (
+      from: Parameters<typeof fs.copyFileSync>[0],
+      to: Parameters<typeof fs.copyFileSync>[1],
+      flags?: number,
+    ) => {
+      if (String(to).includes(`${path.sep}backups${path.sep}`)) {
+        throw Object.assign(new Error("archive blocked"), { code: "EACCES" });
+      }
+      return originalCopy(from, to, flags);
+    });
+    try {
+      const report = migrateConfigFiles({ configDir, dataDir, role: "primary" });
+      assert.equal(report.errors.length, 1);
+      const target = settingsFile(configDir, "primary");
+      assert.equal(fs.existsSync(target), true);
+      // 归档失败提前返回也不能留下 0644 的密钥文件。
+      assert.equal(fs.statSync(target).mode & 0o777, 0o600);
+    } finally {
+      copy.mock.restore();
+      link.mock.restore();
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("dataDir 与 configDir 相同时不产生多余的 skipped 记录", () => {
+  const root = tmp();
+  try {
+    const configDir = path.join(root, "config");
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.writeFileSync(path.join(configDir, "agents.json"), JSON.stringify([{ id: "a" }]));
+    const report = migrateConfigFiles({ configDir, dataDir: configDir, role: "primary" });
+    assert.equal(report.skipped.length, 0);
+    assert.equal(report.errors.length, 0);
+    assert.equal(report.moved.length, 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("跨盘迁移在归档失败时保留源文件，目标已经可用", () => {
   const root = tmp();
   try {
