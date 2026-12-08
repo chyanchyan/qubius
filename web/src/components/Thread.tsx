@@ -1086,7 +1086,7 @@ const UserRow = memo(function UserRow({
     return () => document.removeEventListener("pointerdown", onPointerDown);
   }, [editing, submitting, composerSending, continuing, item.text]);
 
-  /* 对话重新变成运行中/有后台任务时收起面板，避免展示一个服务端会拒绝的操作。 */
+  /* 有排队消息、后台任务或操作在途时收起面板，避免展示一个不会被接受的操作。 */
   useEffect(() => {
     if (!canOffer) setPrompt(null);
   }, [canOffer]);
@@ -1522,7 +1522,9 @@ const UserRow = memo(function UserRow({
                   {pendingEdit === "fork" ? "处理中…" : "分叉新会话"}
                 </button>
               </div>
-              {rewindState.disabled && <span className="msg-prompt-hint">{rewindState.description}</span>}
+              {rewindState.disabled && !willStop && (
+                <span className="msg-prompt-hint">{rewindState.description}</span>
+              )}
             </>
           )}
         </div>

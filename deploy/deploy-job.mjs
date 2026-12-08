@@ -1042,10 +1042,13 @@ async function restorePreparedEntry(entry) {
   }
 }
 
-/** 命令行指向本仓库的进程（排除部署任务自身和祖先，避免结束自己）。 */
+/**
+ * 命令行指向本仓库的进程（排除部署任务自身和祖先，避免结束自己）。
+ * 读不到进程表时返回 null；调用方要把它和“确实没有匹配进程”区分开。
+ */
 function repoProcessCandidates(repo) {
   const table = readProcessTable();
-  if (!table) return [];
+  if (!table) return null;
   return processesUsingRepo(table, repo, { exclude: processAncestors(table, process.pid) });
 }
 
@@ -1092,7 +1095,9 @@ async function backupNodeModulesInteractive(entry) {
 
   for (let round = 1; round <= 3; round += 1) {
     const candidates = repoProcessCandidates(repo);
-    if (candidates.length > 0) {
+    if (candidates === null) {
+      say("无法读取进程表（PowerShell 不可用或权限不足），不能自动列出占用 node_modules 的进程。");
+    } else if (candidates.length > 0) {
       say("以下进程的命令行指向本仓库，可能占用 node_modules：");
       for (const item of candidates) {
         say(`  PID ${item.pid} ${item.name || "未知进程"}${item.command ? `  ${item.command}` : ""}`);
@@ -1101,8 +1106,18 @@ async function backupNodeModulesInteractive(entry) {
         ? true
         : await askYesNo("强制结束以上进程并继续部署？[y/N] ", false);
       if (stop) {
-        for (const item of candidates) {
-          if (forceKillPid(item.pid)) say(`已结束 PID ${item.pid}（${item.name || "未知进程"}）`);
+        /* 询问可能停留很久。结束前重读进程表，只处理仍在运行、PID 和命令行
+           都与刚才列出的完全一致的进程：Windows 会复用 PID，不能拿旧表硬杀。 */
+        const confirmed = new Map(candidates.map((item) => [item.pid, item.command]));
+        const current = repoProcessCandidates(repo);
+        if (current === null) {
+          say("无法重新读取进程表，跳过本次强制结束。");
+        } else {
+          const targets = current.filter((item) => confirmed.get(item.pid) === item.command);
+          if (targets.length === 0) say("列出的进程已经退出，继续重试备份。");
+          for (const item of targets) {
+            if (forceKillPid(item.pid)) say(`已结束 PID ${item.pid}（${item.name || "未知进程"}）`);
+          }
         }
         await sleep(1000);
       }

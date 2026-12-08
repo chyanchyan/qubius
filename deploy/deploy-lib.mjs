@@ -685,9 +685,15 @@ export function commandLineMentionsRepo(commandLine, repo) {
   const root = normalizeCommandLinePath(repo).replace(/\/+$/, "");
   if (!root) return false;
   for (let index = text.indexOf(root); index >= 0; index = text.indexOf(root, index + 1)) {
-    const next = text[index + root.length];
-    // 必须停在路径边界，避免 D:/projects/qubius 命中 D:/projects/qubius-other。
-    if (next === undefined || /[/\s"']/.test(next)) return true;
+    // 前面必须是参数起点/空白/引号/=/( 等，避免 CD:/projects/qubius 这类
+    // 只是字符串里碰巧包含同样后缀的路径。
+    const before = index === 0 ? "" : text[index - 1];
+    if (before && !/[\s"'=/(,;]/.test(before)) continue;
+    // 后面必须真的是路径结束：分隔符、闭合引号/括号或行尾。空白不能当边界：
+    // Windows 的「qubius - Copy」也是合法目录名，按空白截断会误伤另一个
+    // checkout 的进程。
+    const after = text[index + root.length];
+    if (after === undefined || /[/"')\]},;]/.test(after)) return true;
   }
   return false;
 }

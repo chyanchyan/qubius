@@ -835,9 +835,28 @@ test("commandLineMentionsRepo 按路径边界匹配，不误伤同前缀目录",
   assert.equal(commandLineMentionsRepo('node "D:\\projects\\qubius\\node_modules\\vite\\bin\\vite.js"', repo), true);
   assert.equal(commandLineMentionsRepo('"C:\\Code\\Code.exe" "D:\\projects\\qubius"', repo), true);
   assert.equal(commandLineMentionsRepo("node D:/projects/qubius/server/dist/index.js", repo), true);
+  assert.equal(commandLineMentionsRepo("node --root=D:/projects/qubius", repo), true);
+  assert.equal(commandLineMentionsRepo("node D:/projects/qubius", repo), true);
   assert.equal(commandLineMentionsRepo("node D:/projects/qubius-other/server/dist/index.js", repo), false);
   assert.equal(commandLineMentionsRepo("node D:/projects/qubius2/x.js", repo), false);
+  // 空白不能当作边界：`qubius - Copy` 是 Windows 复制目录的默认名字。
+  assert.equal(commandLineMentionsRepo('node "D:/projects/qubius - Copy/server/x.js"', repo), false);
+  assert.equal(commandLineMentionsRepo("node D:/projects/qubius backup/server/x.js", repo), false);
+  // 前面的字符也要是参数边界，不能只命中路径后缀。
+  assert.equal(commandLineMentionsRepo("node CD:/projects/qubius/x.js", repo), false);
   assert.equal(commandLineMentionsRepo("", repo), false);
+});
+
+test("processesUsingRepo 跳过部署任务自身", () => {
+  const repo = "D:\\projects\\qubius";
+  const table = [
+    { pid: process.pid, ppid: 1, name: "node.exe", command: "node D:\\projects\\qubius\\deploy\\deploy-job.mjs" },
+    { pid: 123456, ppid: 1, name: "node.exe", command: "node D:\\projects\\qubius\\node_modules\\vite\\bin\\vite.js" },
+  ];
+  assert.deepEqual(
+    processesUsingRepo(table, repo).map((item) => item.pid),
+    [123456],
+  );
 });
 
 test("processesUsingRepo 排除任务自身、祖先和命令行无关的进程", () => {
