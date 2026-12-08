@@ -1406,7 +1406,16 @@ button.chat-sub-cwd:hover:not(:disabled) {
 .rail-body .rail-toggle { align-self: flex-start; margin-left: 0; }
 .rail-toggle { margin-left: auto; }
 
-/* 子任务行：折叠时右侧显示 token 量和运行时间，展开后给出完整记录。 */
+/* 子任务行：折叠时右侧显示模型/思考强度、token 量和运行时间，展开后给出完整记录。 */
+.subagent-model {
+  margin-left: auto;
+  flex: none;
+  color: var(--muted);
+  font-size: 0.78em;
+  white-space: nowrap;
+}
+/* 有模型标签时让两者一起靠右，避免中间空出一大段。 */
+.subagent-model + .subagent-metrics { margin-left: calc(6px * var(--control-scale)); }
 .subagent-metrics {
   margin-left: auto;
   flex: none;

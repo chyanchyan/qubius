@@ -17,6 +17,7 @@ import {
   groupDigits,
   hasTokenUsage,
   inputTokenTotal,
+  modelEffortLabel,
   safeTokenCount,
 } from "./format";
 import type { TokenUsage } from "./api";
@@ -156,4 +157,12 @@ test("effort 使用中文标签并保留原始值", () => {
   assert.equal(effortLabel("unknown"), "unknown");
   assert.equal(effortOptionLabel("xhigh"), "很高 (xhigh)");
   assert.ok(EFFORT_DESCRIPTION.max.length > 0);
+});
+
+test("回答标签：模型名后追加 effort，缺一项时只显示另一项", () => {
+  assert.equal(modelEffortLabel("claude-opus-5-5", "high"), "claude-opus-5-5 · 高");
+  assert.equal(modelEffortLabel("claude-opus-5-5", null), "claude-opus-5-5");
+  assert.equal(modelEffortLabel("", "max"), "最大");
+  assert.equal(modelEffortLabel(undefined, undefined), undefined);
+  assert.equal(modelEffortLabel("  ", "  "), undefined);
 });

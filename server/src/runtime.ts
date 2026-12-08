@@ -570,18 +570,22 @@ export interface RunConfig {
  * 执行。传入 providerExists 时，已被删除的执行接口会退回主模型。
  */
 export function executionBinding(
-  session: Pick<SessionCore, "providerId" | "providerName" | "model" | "executor">,
+  session: Pick<SessionCore, "providerId" | "providerName" | "model" | "effort" | "executor">,
   providerExists?: (providerId: string) => boolean,
-): { providerId: string; providerName: string; model: string } {
+): { providerId: string; providerName: string; model: string; effort: Effort } {
   const executor = session.executor
     && (!providerExists || providerExists(session.executor.providerId))
     ? session.executor
     : undefined;
-  return executor ?? {
-    providerId: session.providerId,
-    providerName: session.providerName,
-    model: session.model,
-  };
+  // 执行模型没有单独的 effort 配置：SDK 跑工具循环时统一用会话的 effort。
+  return executor
+    ? { ...executor, effort: session.effort }
+    : {
+      providerId: session.providerId,
+      providerName: session.providerName,
+      model: session.model,
+      effort: session.effort,
+    };
 }
 
 /** 执行模型配置的稳定键；没有执行模型时为空串。 */
@@ -1287,6 +1291,27 @@ export class Runtime {
     return !isTextOnlyProviderKind(this.deps.providerKindOf?.(providerId));
   }
 
+  /**
+   * 主模型辅助调用写进对话记录的 effort：agy / cursor / cli 这些本机 CLI
+   * 接口不使用 effort，此时省略，避免回答开头显示没有实际生效的档位。
+   */
+  private recordEffort(providerId: string, effort: Effort): Effort | undefined {
+    return isLocalCliProviderKind(this.deps.providerKindOf?.(providerId)) ? undefined : effort;
+  }
+
+  /** 写进对话记录的主模型来源：接口、名称、模型，以及（必要时）effort。 */
+  private plannerRecord(
+    session: Pick<SessionCore, "providerId" | "providerName" | "model" | "effort">,
+  ): { providerId: string; providerName: string; model: string; effort?: Effort } {
+    const effort = this.recordEffort(session.providerId, session.effort);
+    return {
+      providerId: session.providerId,
+      providerName: session.providerName || session.providerId,
+      model: session.model,
+      ...(effort ? { effort } : {}),
+    };
+  }
+
   /** 这一轮实际执行工具循环的接口类型；cursor / cli 需要单独的执行后端。 */
   private executionKind(session: SessionCore): ProviderKind | undefined {
     const execution = executionBinding(session, (providerId) => this.executorUsable(providerId));
@@ -1683,6 +1708,7 @@ export class Runtime {
       providerId: executorBinding.providerId,
       providerName: executorBinding.providerName,
       model: executorBinding.model,
+      effort: this.recordEffort(executorBinding.providerId, executorBinding.effort),
     });
     const summary = clip(developedText, 2_000);
     this.store.settleRoleUnit(id, unit.index, {
@@ -1778,6 +1804,7 @@ export class Runtime {
       providerId: subReviewerBinding.providerId,
       providerName: subReviewerBinding.providerName,
       model: subReviewerBinding.model,
+      effort: this.recordEffort(subReviewerBinding.providerId, subReviewerBinding.effort),
     });
     const verdict = parseRoleVerdict(reviewedText);
     if (verdict.pass) {
@@ -1885,6 +1912,7 @@ export class Runtime {
             providerId: executorBinding.providerId,
             providerName: executorBinding.providerName,
             model: executorBinding.model,
+            effort: this.recordEffort(executorBinding.providerId, executorBinding.effort),
           });
         }
       } catch (error) {
@@ -1901,6 +1929,7 @@ export class Runtime {
           providerId: executorBinding.providerId,
           providerName: executorBinding.providerName,
           model: executorBinding.model,
+          effort: this.recordEffort(executorBinding.providerId, executorBinding.effort),
         });
       }
 
@@ -1960,6 +1989,7 @@ export class Runtime {
         providerId: orchestratorBinding.providerId,
         providerName: orchestratorBinding.providerName,
         model: orchestratorBinding.model,
+        effort: this.recordEffort(orchestratorBinding.providerId, orchestratorBinding.effort),
       });
       // 编排结果可能是旧格式字符串数组，也可能是带 files/契约/验收的结构化对象。
       const parsedUnits = parseRoleUnits(decomposedText);
@@ -2117,6 +2147,7 @@ export class Runtime {
           providerId: integrationBinding.providerId,
           providerName: integrationBinding.providerName,
           model: integrationBinding.model,
+          effort: this.recordEffort(integrationBinding.providerId, integrationBinding.effort),
         });
         const verdict = parseRoleVerdict(integratedText);
         if (verdict.pass) {
@@ -2318,6 +2349,7 @@ export class Runtime {
       providerId: participant.providerId,
       providerName: participant.providerName,
       model: participant.model,
+      effort: this.recordEffort(participant.providerId, participant.effort),
       ...(usage ? { usage } : {}),
       ...(scope.subtask ? { subtask: scope.subtask } : {}),
       ...(scope.integrating ? { integration: true } : {}),
@@ -3337,11 +3369,7 @@ export class Runtime {
   ): Promise<string | undefined> {
     const session = this.store.get(id);
     if (!session || !this.executorUsable(session.executor?.providerId)) return undefined;
-    const planner = {
-      providerId: session.providerId,
-      providerName: session.providerName || session.providerId,
-      model: session.model,
-    };
+    const planner = this.plannerRecord(session);
     // swarm 同样不走盲规划：执行模型先只读探索，再通过 swarm MCP 工具完成拆解、
     // 单元评审、合并和集成评审。只有当前 workflow 仍是未结束的 swarm、且本轮没有
     // 显式切到别的工作流时才注入协作说明，与工具内部 active() 口径一致。
@@ -3534,11 +3562,7 @@ export class Runtime {
       return undefined;
     }
     if (!shouldReviewAction(session.reviewLevel ?? "off", info.toolName)) return undefined;
-    const planner = {
-      providerId: session.providerId,
-      providerName: session.providerName || session.providerId,
-      model: session.model,
-    };
+    const planner = this.plannerRecord(session);
     const request = latestUserRequest(session.messages);
     const plan = latestPlan(session.messages);
     const context = recentProcess(session.messages, info.toolUseId);
@@ -4751,11 +4775,7 @@ export class Runtime {
         };
         const current = this.store.get(id);
         if (!current) return wait;
-        const planner = {
-          providerId: current.providerId,
-          providerName: current.providerName || current.providerId,
-          model: current.model,
-        };
+        const planner = this.plannerRecord(current);
         // 并行 consult 用栈保存等待状态，并把整段栈下发给前端：每个活跃调用
         // 各占一条 planning，前端据此同时显示多个单元「评审中」。栈顶同时写进
         // planning（最近一次等待），兼容只认单项的旧前端。
@@ -4781,11 +4801,7 @@ export class Runtime {
         }
         const current = this.store.get(id);
         if (!current) return;
-        const planner = {
-          providerId: current.providerId,
-          providerName: current.providerName || current.providerId,
-          model: current.model,
-        };
+        const planner = this.plannerRecord(current);
         // 出栈后在列表里恢复剩余调用，每个条目都保留自己的原始 startedAt，
         // 界面上的已等待时长不会被重置。
         this.store.setPlannings(
@@ -4801,11 +4817,7 @@ export class Runtime {
         // 在任何开发写操作之前，重复调用不会覆盖已经记下的 HEAD。plan 不需要。
         await this.ensurePrlBaseCommit(id, input.kind);
         let result: { text: string; usage?: TokenUsage };
-        const planner = {
-          providerId: current.providerId,
-          providerName: current.providerName || current.providerId,
-          model: current.model,
-        };
+        const planner = this.plannerRecord(current);
         try {
           result = await instrumentAuxModelCall(
             this.store.analyticsRecorder,
@@ -4887,6 +4899,7 @@ export class Runtime {
           providerId: current.providerId,
           providerName: current.providerName || current.providerId,
           model: current.model,
+          effort: this.recordEffort(current.providerId, current.effort),
           ...(usage ? { usage } : {}),
         });
       },
@@ -4928,6 +4941,7 @@ export class Runtime {
           providerId: current.providerId,
           providerName: current.providerName || current.providerId,
           model: current.model,
+          effort: this.recordEffort(current.providerId, current.effort),
           ...(usage ? { usage } : {}),
         });
         // 同步服务端门禁状态：评审轮次、单元结论、集成退回后的待复审单元。
@@ -5045,11 +5059,7 @@ export class Runtime {
             return;
           }
         }
-        const planner = {
-          providerId: current.providerId,
-          providerName: current.providerName || current.providerId,
-          model: current.model,
-        };
+        const planner = this.plannerRecord(current);
         if (kind === "decompose") {
           // decompose 只在 prl / ser 允许；失败时按当前 skill 注明退回的原流程。
           const fallback = consult?.skill === "ser" ? "ser" : "prl";
@@ -5235,11 +5245,7 @@ export class Runtime {
         const wait: SwarmWait = { ...input, startedAt: new Date().toISOString() };
         const current = this.store.get(id);
         if (!current) return wait;
-        const planner = {
-          providerId: current.providerId,
-          providerName: current.providerName || current.providerId,
-          model: current.model,
-        };
+        const planner = this.plannerRecord(current);
         const stack = this.swarmPlanning.get(id) ?? [];
         stack.push(wait);
         this.swarmPlanning.set(id, stack);
@@ -5258,11 +5264,7 @@ export class Runtime {
         }
         const current = this.store.get(id);
         if (!current) return;
-        const planner = {
-          providerId: current.providerId,
-          providerName: current.providerName || current.providerId,
-          model: current.model,
-        };
+        const planner = this.plannerRecord(current);
         this.store.setPlannings(id, swarmPlannerStates(entries, planner), SWARM_PLANNING_OWNER);
       },
       baseCommit: () => this.ensureSwarmBaseCommit(id),
@@ -5404,11 +5406,7 @@ export class Runtime {
       consult: async (input) => {
         const current = this.store.get(id);
         if (!current) throw new Error("会话已结束");
-        const planner = {
-          providerId: current.providerId,
-          providerName: current.providerName || current.providerId,
-          model: current.model,
-        };
+        const planner = this.plannerRecord(current);
         return instrumentAuxModelCall(
           this.store.analyticsRecorder,
           {
@@ -5469,6 +5467,7 @@ export class Runtime {
           providerId: latest.providerId,
           providerName: latest.providerName || latest.providerId,
           model: latest.model,
+          effort: this.recordEffort(latest.providerId, latest.effort),
           ...(usage ? { usage } : {}),
         });
         return true;
@@ -5499,6 +5498,7 @@ export class Runtime {
           providerId: latest.providerId,
           providerName: latest.providerName || latest.providerId,
           model: latest.model,
+          effort: this.recordEffort(latest.providerId, latest.effort),
           ...(usage ? { usage } : {}),
         });
         // 轮次与单元结论只在记录成功时提交；nextReviewRound 只预留不落盘。
@@ -5547,11 +5547,7 @@ export class Runtime {
         } else if (!this.swarmWorkflowOf(id)) {
           return;
         }
-        const planner = {
-          providerId: current.providerId,
-          providerName: current.providerName || current.providerId,
-          model: current.model,
-        };
+        const planner = this.plannerRecord(current);
         if (kind === "decompose") {
           this.store.appendPlanMessage(id, {
             text: `（主模型 swarm 拆解失败：${text}）\n\n执行模型应补充探索简报后重试，或向用户说明无法拆解。`,
@@ -5702,6 +5698,8 @@ export class Runtime {
     // 这一轮实际运行工具循环的模型在启动时绑定；中途改会话配置只影响下一轮。
     const execution = executionBinding(session, (providerId) => this.executorUsable(providerId));
     const runModel = execution.model;
+    // cursor-agent 不接受 effort：记录来源时不带它，避免回答开头显示未实际使用的档位。
+    const origin = { providerId: execution.providerId, providerName: execution.providerName };
     const permission = this.deps.permission(session.projectId);
     const apiKey = this.deps.providerApiKey?.(execution.providerId);
     const abort = new AbortController();
@@ -5710,7 +5708,7 @@ export class Runtime {
     if (signal.aborted) onAbort();
     const stamp = (): string => new Date().toISOString();
     const apply = (message: SdkMessage): void => {
-      if (this.store.get(id)) this.store.apply(id, message, runModel, execution);
+      if (this.store.get(id)) this.store.apply(id, message, runModel, origin);
     };
     try {
       for await (const message of queue.messages()) {
@@ -5873,7 +5871,7 @@ export class Runtime {
           timestamp: stamp(),
           parent_tool_use_id: null,
         };
-        const applied = this.store.apply(id, resultMessage, runModel, execution);
+        const applied = this.store.apply(id, resultMessage, runModel, origin);
         const finished = applied && resultMessage.type === "result";
         if (finished) this.maybeSummarizeTitle(id);
         if (finished && queue.releaseNext() && this.store.get(id)) this.store.beginTurn(id);
@@ -5897,6 +5895,8 @@ export class Runtime {
     const session = this.store.require(id);
     const execution = executionBinding(session, (providerId) => this.executorUsable(providerId));
     const runModel = execution.model;
+    // 通用 CLI 接口不接受 effort：记录来源时不带它，避免回答开头显示未实际使用的档位。
+    const origin = { providerId: execution.providerId, providerName: execution.providerName };
     const config = this.deps.providerCli?.(execution.providerId);
     if (!config) {
       throw new Error("CLI 接口缺少执行配置，请在设置页填写可执行文件和参数");
@@ -5908,7 +5908,7 @@ export class Runtime {
     if (signal.aborted) onAbort();
     const stamp = (): string => new Date().toISOString();
     const apply = (message: SdkMessage): void => {
-      if (this.store.get(id)) this.store.apply(id, message, runModel, execution);
+      if (this.store.get(id)) this.store.apply(id, message, runModel, origin);
     };
     try {
       for await (const message of queue.messages()) {
@@ -6057,7 +6057,7 @@ export class Runtime {
           timestamp: stamp(),
           parent_tool_use_id: null,
         };
-        const applied = this.store.apply(id, resultMessage, runModel, execution);
+        const applied = this.store.apply(id, resultMessage, runModel, origin);
         const finished = applied && resultMessage.type === "result";
         if (finished) this.maybeSummarizeTitle(id);
         if (finished && queue.releaseNext() && this.store.get(id)) this.store.beginTurn(id);

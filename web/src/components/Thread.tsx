@@ -65,6 +65,7 @@ import {
   formatUsageLabel,
   formatUsageTitle,
   hasTokenUsage,
+  modelEffortLabel,
 } from "../format";
 import { splitTextAttachments } from "../text-attachments";
 import {
@@ -696,6 +697,7 @@ function renderRow(item: Transcript, ctx: RowContext): ReactElement | null {
         text={item.text}
         meta={item.review}
         model={item.model}
+        effort={item.effort}
         scrollRef={ctx.scrollRef}
         stickRef={ctx.stickRef}
       />
@@ -707,6 +709,7 @@ function renderRow(item: Transcript, ctx: RowContext): ReactElement | null {
         key={item.id}
         text={item.text}
         model={item.model}
+        effort={item.effort}
         partial={item.partial}
         durationMs={item.durationMs}
         variant={variant}
@@ -1571,10 +1574,11 @@ const AssistantRow = memo(function AssistantRow({
   stickRef?: RefObject<boolean>;
 }) {
   const text = useThrottledText(item.text, Boolean(item.partial));
+  const label = modelEffortLabel(item.model, item.effort);
   return (
     <div className="assistant">
-      {item.model && (
-        <div className="assistant-model" title="生成这条内容的模型">{item.model}</div>
+      {label && (
+        <div className="assistant-model" title="生成这条内容的模型和思考强度">{label}</div>
       )}
       {item.kind === "plan" && (
         <div className="assistant-plan-label">主模型计划</div>
@@ -1784,6 +1788,7 @@ const ReviewRow = memo(function ReviewRow({
   toolName,
   failed,
   model,
+  effort,
   scrollRef,
   stickRef,
 }: {
@@ -1795,6 +1800,7 @@ const ReviewRow = memo(function ReviewRow({
   toolName?: string;
   failed?: boolean;
   model?: string;
+  effort?: string;
   scrollRef: RefObject<HTMLDivElement | null>;
   stickRef?: RefObject<boolean>;
 }) {
@@ -1806,13 +1812,14 @@ const ReviewRow = memo(function ReviewRow({
   const summary = reviewSummary(resolved);
   const verdict = reviewVerdictLabel(resolved);
   const tone = reviewVerdictTone(resolved);
+  const modelLabel = modelEffortLabel(model, effort);
   return (
     <details className="tool review" data-kind="review" data-tone={resolved.failed ? "bad" : undefined}>
       <summary>
         <span className="tool-name tool-badge">主模型评审</span>
         <span className="tool-extra">{summary}</span>
         {verdict && <span className="review-verdict" data-verdict={tone}>{verdict}</span>}
-        {model && <span className="tool-model" title="产出这条评审的模型">{model}</span>}
+        {modelLabel && <span className="tool-model" title="产出这条评审的模型和思考强度">{modelLabel}</span>}
       </summary>
       <div className="thinking-body" tabIndex={0}>
         <MarkdownBody text={text} scrollRef={scrollRef} stickRef={stickRef} />
@@ -1827,6 +1834,7 @@ const ReviewRow = memo(function ReviewRow({
 const ThinkingRow = memo(function ThinkingRow({
   text,
   model,
+  effort,
   partial,
   durationMs,
   variant,
@@ -1835,6 +1843,7 @@ const ThinkingRow = memo(function ThinkingRow({
 }: {
   text: string;
   model?: string;
+  effort?: string;
   partial?: boolean;
   durationMs?: number;
   variant?: "brief";
@@ -1842,6 +1851,7 @@ const ThinkingRow = memo(function ThinkingRow({
   stickRef?: RefObject<boolean>;
 }) {
   const [open, setOpen] = useState(false);
+  const modelLabel = modelEffortLabel(model, effort);
   const extra = variant === "brief"
     ? partial
       ? `思考中… ${estimateTokens(text)} tokens`
@@ -1860,7 +1870,7 @@ const ThinkingRow = memo(function ThinkingRow({
       <summary>
         <span className="tool-name tool-badge">思考</span>
         <span className="tool-extra">{extra}</span>
-        {model && <span className="tool-model" title="产出这段思考的模型">{model}</span>}
+        {modelLabel && <span className="tool-model" title="产出这段思考的模型和思考强度">{modelLabel}</span>}
       </summary>
       {open && (
         <div className="thinking-body" tabIndex={0}>
@@ -2265,6 +2275,8 @@ function SubagentRow({ agent, now, sessionId }: { agent: Subagent; now: number; 
   const extra = [SUBAGENT_LABEL[agent.status], agent.lastToolName].filter(Boolean).join(" · ");
   /* 工作流子任务的 description 带 `[wf:...]` 进度标签，这里只显示标题。 */
   const name = stripAgentTag(agent.description);
+  /* 子任务实际使用的模型和思考强度：模型从它自己的 assistant 消息回填。 */
+  const modelLabel = modelEffortLabel(agent.model, agent.effort);
   /* 折叠和展开都显示 token 量和运行时间：折叠行放紧凑指标，展开后再给完整明细。 */
   const metrics = subagentMetrics(agent, now);
   const stats = subagentStats(agent, now);
@@ -2280,6 +2292,9 @@ function SubagentRow({ agent, now, sessionId }: { agent: Subagent; now: number; 
       <summary>
         <span className="tool-name tool-badge">{name}</span>
         {extra && <span className="tool-extra">{extra}</span>}
+        {modelLabel && (
+          <span className="subagent-model" title="子任务使用的模型和思考强度">{modelLabel}</span>
+        )}
         {metrics && <span className="subagent-metrics">{metrics}</span>}
       </summary>
       {open && (

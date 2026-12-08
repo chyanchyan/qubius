@@ -3502,15 +3502,16 @@ test("executorMounted：接口被删除后不再可用", () => {
 });
 
 test("executionBinding：有执行模型时用执行模型，否则由主模型自己执行", () => {
-  const base = { providerId: "p1", providerName: "主接口", model: "m1" };
+  const base = { providerId: "p1", providerName: "主接口", model: "m1", effort: "high" as const };
   assert.deepEqual(executionBinding(base), base);
   const withExecutor = {
     ...base,
     executor: { providerId: "p2", providerName: "执行接口", model: "m2" },
   };
+  // 执行模型没有单独的 effort 配置，沿用会话（主模型）的档位。
   assert.deepEqual(
     executionBinding(withExecutor),
-    { providerId: "p2", providerName: "执行接口", model: "m2" },
+    { providerId: "p2", providerName: "执行接口", model: "m2", effort: "high" },
   );
   // 执行接口被删除后退回主模型，避免 SDK 用不存在的接口取凭据。
   assert.deepEqual(executionBinding(withExecutor, () => false), base);

@@ -220,6 +220,47 @@ test("emit 只广播 summary，messages 要显式取 detail", async () => {
   }
 });
 
+test("detail 帧保留回答和子任务的 model/effort", async () => {
+  const dataDir = tempDir();
+  const store = new Store(dataDir);
+  try {
+    store.create(createInput("s1", "第一问"));
+    const origin = { providerId: "prov1", providerName: "服务商", effort: "xhigh" as const };
+    store.appendPlanMessage("s1", {
+      text: "计划",
+      providerId: "prov1",
+      providerName: "服务商",
+      model: "model-x",
+      effort: "xhigh",
+    });
+    store.apply("s1", {
+      type: "system",
+      subtype: "task_started",
+      uuid: "task-start",
+      task_id: "a1",
+      tool_use_id: "call-1",
+      task_type: "local_agent",
+      description: "后台子任务",
+    }, undefined, origin);
+    store.apply("s1", {
+      type: "assistant",
+      uuid: "sub-answer",
+      agent_id: "a1",
+      parent_tool_use_id: "call-1",
+      message: { model: "model-sub", content: [{ type: "text", text: "子任务回答" }] },
+    }, "model-x", origin);
+
+    // strip() 会逐字段挑出下发内容：漏掉 effort 前端就永远看不到。
+    const detail = store.summary("s1", true);
+    assert.equal(detail.messages?.find((item) => item.kind === "plan")?.effort, "xhigh");
+    assert.equal(detail.subagents[0]?.model, "model-sub");
+    assert.equal(detail.subagents[0]?.effort, "xhigh");
+  } finally {
+    await store.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("turnEnd 只在本轮落定时增加，后台子 agent 收尾不算新的一轮", async () => {
   const dataDir = tempDir();
   const store = new Store(dataDir);

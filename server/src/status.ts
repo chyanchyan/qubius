@@ -3,6 +3,7 @@ import type {
   BackgroundTask,
   BackgroundTaskCounts,
   Phase,
+  RunOrigin,
   SessionCore,
   Subagent,
   SubagentStatus,
@@ -414,7 +415,7 @@ export function applySdkMessage(
   message: SdkMessage,
   seenLookup?: Set<string>,
   runModel?: string,
-  runOrigin?: { providerId: string; providerName: string },
+  runOrigin?: RunOrigin,
 ): SessionCore {
   // seen 仍按数组持久化；传入 Set 时用 Set 做 O(1) 去重查询，并在追加时同步裁剪。
   const lookup = seenLookup ?? new Set(prev.seen);
@@ -449,12 +450,14 @@ export function applySdkMessage(
   // task_updated / task_notification 没有 task_type，只能看 taskId 是否已被跟踪。
   const isShellTaskEvent = isBackgroundShellTask(message)
     || hasBackgroundTask(prev, message.task_id);
-  const touchesSubagents = message.type === "system" && (
+  // 子 agent 的 assistant 消息带上它实际使用的模型，需要回填到对应子任务行。
+  const isSubagentAssistant = isSubagentScoped && message.type === "assistant";
+  const touchesSubagents = isSubagentAssistant || (message.type === "system" && (
     message.subtype === "task_started"
     || message.subtype === "task_progress"
     || message.subtype === "task_notification"
     || message.subtype === "task_updated"
-  ) && !isShellTaskEvent;
+  ) && !isShellTaskEvent);
   // shell 任务只在开始和已跟踪任务的更新/通知时归并；background_tasks_changed
   // 是快照，总是可能新增条目。
   const touchesBackgroundTasks = message.type === "system" && (
@@ -530,7 +533,7 @@ export function applySdkMessage(
     noteSessionState(state, message);
   } else if (message.type === "system" && message.subtype === "task_started") {
     if (isBackgroundShellTask(message)) noteBackgroundTaskStart(state, message);
-    else noteSubagentStart(state, message);
+    else noteSubagentStart(state, message, runOrigin);
   } else if (message.type === "system" && message.subtype === "task_progress") {
     noteSubagentProgress(state, message);
   } else if (message.type === "system" && message.subtype === "task_notification") {
@@ -544,9 +547,10 @@ export function applySdkMessage(
   } else if (message.type === "system" && message.subtype === "cursor_usage") {
     noteCursorUsage(state, message);
   } else if (message.type === "stream_event") {
-    noteStream(state, message, runModel);
+    noteStream(state, message, runModel, runOrigin);
   } else if (message.type === "assistant") {
-    noteAssistant(state, message, runModel, runOrigin);
+    if (isSubagentScoped) noteSubagentModel(state, message, runOrigin);
+    else noteAssistant(state, message, runModel, runOrigin);
   } else if (message.type === "user") {
     if (!isSubagentScoped) noteToolResults(state, toolResults, message);
   } else if (message.type === "result") {
@@ -682,8 +686,9 @@ function noteSessionState(state: SessionCore, message: SdkMessage): void {
   }
 }
 
-function noteSubagentStart(state: SessionCore, message: SdkMessage): void {
+function noteSubagentStart(state: SessionCore, message: SdkMessage, runOrigin?: RunOrigin): void {
   if (!message.task_id || !isSubagentTask(message)) return;
+  const effort = runOrigin?.effort;
   const index = state.subagents.findIndex((item) => item.taskId === message.task_id);
   if (index >= 0) {
     const existing = state.subagents[index];
@@ -694,6 +699,7 @@ function noteSubagentStart(state: SessionCore, message: SdkMessage): void {
     state.subagents[index] = {
       ...existing,
       runId: message.run_id ?? existing.runId,
+      toolUseId: message.tool_use_id ?? existing.toolUseId,
       description: nextSubagentDescription(existing.description, message.description),
       status: "running",
       summary: undefined,
@@ -703,6 +709,7 @@ function noteSubagentStart(state: SessionCore, message: SdkMessage): void {
       runStartedAt: messageTime(message, state.updatedAt),
       endedAt: undefined,
       ...(reran ? { runs: (existing.runs ?? 1) + 1 } : {}),
+      ...(effort ? { effort } : {}),
       ...(state.workflow ? { workflowAt: state.workflow.startedAt } : {}),
     };
     return;
@@ -710,14 +717,40 @@ function noteSubagentStart(state: SessionCore, message: SdkMessage): void {
   const subagent: Subagent = {
     taskId: message.task_id,
     runId: message.run_id,
+    ...(message.tool_use_id ? { toolUseId: message.tool_use_id } : {}),
     description: message.description || "子任务",
     status: "running",
     runs: 1,
     startedAt: messageTime(message, state.updatedAt),
     runStartedAt: messageTime(message, state.updatedAt),
+    ...(effort ? { effort } : {}),
   };
   if (state.workflow) subagent.workflowAt = state.workflow.startedAt;
   state.subagents.push(subagent);
+}
+
+/**
+ * 子 agent 的 assistant 消息带上它实际使用的模型（agent_id 就是 task_id），
+ * 回填到对应子任务行；旧版 CLI 没有 agent_id 时退回用 parent_tool_use_id 匹配
+ * 派生它的工具调用。思考强度和主会话运行一致，由 runOrigin 给出。
+ */
+function noteSubagentModel(state: SessionCore, message: SdkMessage, runOrigin?: RunOrigin): void {
+  const index = state.subagents.findIndex((item) =>
+    message.agent_id !== undefined
+      ? item.taskId === message.agent_id
+      : item.toolUseId === message.parent_tool_use_id);
+  if (index < 0) return;
+  const existing = state.subagents[index];
+  const model = typeof message.message?.model === "string" && message.message.model
+    ? message.message.model
+    : undefined;
+  const effort = runOrigin?.effort;
+  if (model === existing.model && (effort === undefined || effort === existing.effort)) return;
+  state.subagents[index] = {
+    ...existing,
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+  };
 }
 
 /**
@@ -979,7 +1012,12 @@ function noteCursorUsage(state: SessionCore, message: SdkMessage): void {
   }
 }
 
-function noteStream(state: SessionCore, message: SdkMessage, runModel?: string): void {
+function noteStream(
+  state: SessionCore,
+  message: SdkMessage,
+  runModel?: string,
+  runOrigin?: RunOrigin,
+): void {
   if (message.parent_tool_use_id || message.agent_id) return;
   const event = message.event;
   if (!event) return;
@@ -1014,7 +1052,7 @@ function noteStream(state: SessionCore, message: SdkMessage, runModel?: string):
       current = { ...state.messages[index] };
       state.messages[index] = current;
     } else {
-      current = pushPartial(state, "text", runModel);
+      current = pushPartial(state, "text", runModel, runOrigin);
     }
     current.text = capMessageText(current.text + event.delta.text);
     state.summary = clip(current.text, 160);
@@ -1029,7 +1067,7 @@ function noteStream(state: SessionCore, message: SdkMessage, runModel?: string):
       current = { ...state.messages[index] };
       state.messages[index] = current;
     } else {
-      current = pushPartial(state, "thinking", runModel);
+      current = pushPartial(state, "thinking", runModel, runOrigin);
     }
     current.text = capMessageText(current.text + event.delta.thinking);
     return;
@@ -1074,12 +1112,16 @@ function parseUsage(raw: RawUsage | undefined): TokenUsage | undefined {
   return { input, output, cacheRead, cacheWrite };
 }
 
-/** 记录产生这条内容的接口；旧版本/假运行没有时保持缺省。 */
+/** 记录产生这条内容的接口和思考强度；旧版本/假运行没有时保持缺省。 */
 function originFields(
-  runOrigin?: { providerId: string; providerName: string },
-): { providerId?: string; providerName?: string } {
+  runOrigin?: RunOrigin,
+): { providerId?: string; providerName?: string; effort?: RunOrigin["effort"] } {
   return runOrigin
-    ? { providerId: runOrigin.providerId, providerName: runOrigin.providerName }
+    ? {
+      providerId: runOrigin.providerId,
+      providerName: runOrigin.providerName,
+      ...(runOrigin.effort ? { effort: runOrigin.effort } : {}),
+    }
     : {};
 }
 
@@ -1087,7 +1129,7 @@ function noteAssistant(
   state: SessionCore,
   message: SdkMessage,
   runModel?: string,
-  runOrigin?: { providerId: string; providerName: string },
+  runOrigin?: RunOrigin,
 ): void {
   if (message.parent_tool_use_id || message.agent_id) return;
   const blocks = contentBlocks(message.message?.content);
@@ -1232,7 +1274,7 @@ function noteResult(
   state: SessionCore,
   message: SdkMessage,
   runModel?: string,
-  runOrigin?: { providerId: string; providerName: string },
+  runOrigin?: RunOrigin,
 ): void {
   state.turnActive = false;
   state.queued = false;
@@ -1403,7 +1445,12 @@ function hoistQueuedMessages(messages: TranscriptItem[]): TranscriptItem[] {
   return [...rest, ...queued];
 }
 
-function pushPartial(state: SessionCore, kind: "text" | "thinking", runModel?: string): TranscriptItem {
+function pushPartial(
+  state: SessionCore,
+  kind: "text" | "thinking",
+  runModel?: string,
+  runOrigin?: RunOrigin,
+): TranscriptItem {
   const item: TranscriptItem = {
     id: randomId(),
     role: "assistant",
@@ -1414,8 +1461,9 @@ function pushPartial(state: SessionCore, kind: "text" | "thinking", runModel?: s
     // 流式片段也可能因失败/停止残留，先记下它的产生时间。
     at: new Date().toISOString(),
   };
-  // 正文和思考片段从一开始就带上本轮实际运行的模型，流式过程中也能显示在开头。
+  // 正文和思考片段从一开始就带上本轮实际运行的模型和思考强度，流式过程中也能显示在开头。
   if (runModel) item.model = runModel;
+  if (runOrigin?.effort) item.effort = runOrigin.effort;
   state.messages.push(item);
   return item;
 }

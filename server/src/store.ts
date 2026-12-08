@@ -48,6 +48,7 @@ import {
   type RoleTeam,
   type RoleUnitPhase,
   type RoleUnitState,
+  type RunOrigin,
   type SessionCore,
   type SessionSummary,
   type SwarmWorkflowState,
@@ -704,6 +705,8 @@ export class Store {
       providerId: string;
       providerName: string;
       model: string;
+      /** 这次评审调用实际使用的思考强度；本机 CLI 接口不使用 effort 时省略。 */
+      effort?: Effort;
       /** 这次评审调用的真实用量；纯文本 CLI 不返回时为 undefined。 */
       usage?: TokenUsage;
     },
@@ -720,6 +723,7 @@ export class Store {
       model: input.model,
       providerId: input.providerId,
       providerName: input.providerName,
+      ...(input.effort ? { effort: input.effort } : {}),
       ...(input.usage ? { usage: input.usage } : {}),
       review: {
         phase: input.phase,
@@ -1267,6 +1271,7 @@ export class Store {
       providerId?: string;
       providerName?: string;
       model?: string;
+      effort?: Effort;
       usage?: TokenUsage;
     },
   ): SessionCore {
@@ -1279,6 +1284,7 @@ export class Store {
       at: now,
       speaker: input.speaker,
       ...(input.model ? { model: input.model } : {}),
+      ...(input.effort ? { effort: input.effort } : {}),
       ...(input.providerId ? { providerId: input.providerId } : {}),
       ...(input.providerName ? { providerName: input.providerName } : {}),
       ...(input.usage ? { usage: input.usage } : {}),
@@ -1307,6 +1313,8 @@ export class Store {
       providerId: string;
       providerName: string;
       model: string;
+      /** 这次规划调用实际使用的思考强度；本机 CLI 接口不使用 effort 时省略。 */
+      effort?: Effort;
       /** 这次规划调用的真实用量；纯文本 CLI 不返回时为 undefined。 */
       usage?: TokenUsage;
     },
@@ -1323,6 +1331,7 @@ export class Store {
       model: input.model,
       providerId: input.providerId,
       providerName: input.providerName,
+      ...(input.effort ? { effort: input.effort } : {}),
       ...(input.usage ? { usage: input.usage } : {}),
     };
     return this.commit({
@@ -1693,6 +1702,7 @@ export class Store {
       providerId?: string;
       providerName?: string;
       model?: string;
+      effort?: Effort;
     },
   ): SessionCore {
     const current = this.require(id);
@@ -1704,6 +1714,7 @@ export class Store {
       at: now,
       speaker: input.speaker,
       ...(input.model ? { model: input.model } : {}),
+      ...(input.effort ? { effort: input.effort } : {}),
       ...(input.providerId ? { providerId: input.providerId } : {}),
       ...(input.providerName ? { providerName: input.providerName } : {}),
       ...(input.usage ? { usage: input.usage } : {}),
@@ -2027,7 +2038,7 @@ export class Store {
     id: string,
     message: SdkMessage,
     runModel?: string,
-    runOrigin?: { providerId: string; providerName: string },
+    runOrigin?: RunOrigin,
   ): boolean {
     const current = this.require(id);
     const next = applySdkMessage(current, message, this.seenSet(id), runModel, runOrigin);
@@ -2655,7 +2666,7 @@ export class Store {
     session: SessionCore,
     message: SdkMessage,
     runModel?: string,
-    runOrigin?: { providerId: string; providerName: string },
+    runOrigin?: RunOrigin,
   ): void {
     try {
       if (message.type === "assistant") {
@@ -2683,7 +2694,7 @@ export class Store {
     session: SessionCore,
     message: SdkMessage,
     runModel?: string,
-    runOrigin?: { providerId: string; providerName: string },
+    runOrigin?: RunOrigin,
   ): void {
     const usage = analyticsUsage(message.message?.usage);
     if (!usage) return;
@@ -2752,7 +2763,7 @@ export class Store {
     session: SessionCore,
     message: SdkMessage,
     runModel?: string,
-    runOrigin?: { providerId: string; providerName: string },
+    runOrigin?: RunOrigin,
   ): void {
     const usage = analyticsUsage(message.usage);
     if (!usage) return;
@@ -2842,7 +2853,7 @@ export class Store {
     session: SessionCore,
     message: SdkMessage,
     runModel?: string,
-    runOrigin?: { providerId: string; providerName: string },
+    runOrigin?: RunOrigin,
   ): void {
     const turnId = this.analyticsTurnIds.get(id);
     const failed = message.subtype !== "success" || message.is_error === true;
@@ -2906,7 +2917,7 @@ export class Store {
   private isExecutorModel(
     session: SessionCore,
     runModel?: string,
-    runOrigin?: { providerId: string; providerName: string },
+    runOrigin?: RunOrigin,
   ): boolean {
     if (!runModel || !session.executor || runModel !== session.executor.model) return false;
     if (runOrigin?.providerId) return runOrigin.providerId === session.executor.providerId;
@@ -3069,7 +3080,7 @@ function assistantUsageStats(message: SdkMessage): {
 
 /** 产生内容的接口字段；旧版本/假运行没有 runOrigin 时省略。 */
 function analyticsOrigin(
-  runOrigin?: { providerId: string; providerName: string },
+  runOrigin?: RunOrigin,
 ): { providerId?: string; providerName?: string } {
   return runOrigin
     ? { providerId: runOrigin.providerId, providerName: runOrigin.providerName }
@@ -4329,6 +4340,7 @@ function strip(item: TranscriptItem): TranscriptItem {
     at: item.at,
     usage: item.usage,
     model: item.model,
+    effort: item.effort,
     speaker: item.speaker,
     discussion: item.discussion,
     roleRun: item.roleRun,

@@ -599,6 +599,73 @@ test("按轮记录回答模型：流式片段、完整消息和 result 兜底都
   assert.equal(state.messages.at(-1)?.model, "model-c");
 });
 
+test("按轮记录 effort：流式、完整消息、思考、评审和 result 兜底都带上本轮强度", () => {
+  const origin = { providerId: "p1", providerName: "官方", effort: "xhigh" as const };
+  let state = blank();
+  state = applySdkMessage(state, {
+    type: "stream_event",
+    uuid: "e1",
+    parent_tool_use_id: null,
+    event: { type: "content_block_delta", delta: { type: "text_delta", text: "流式" } },
+  }, undefined, "model-a", origin);
+  assert.equal(state.messages[0]?.effort, "xhigh");
+
+  state = applySdkMessage(state, {
+    type: "assistant",
+    uuid: "e2",
+    parent_tool_use_id: null,
+    message: {
+      model: "model-a",
+      content: [
+        { type: "thinking", thinking: "想一想" },
+        { type: "text", text: "完整回答。" },
+      ],
+    },
+  }, undefined, "model-a", origin);
+  const thinking = state.messages.find((item) => item.kind === "thinking");
+  assert.equal(thinking?.effort, "xhigh");
+  assert.equal(state.messages.at(-1)?.effort, "xhigh");
+
+  // 下一轮换档位：只标记新条目，旧回答不回溯。
+  state = applySdkMessage(state, {
+    type: "result",
+    subtype: "success",
+    uuid: "e3",
+    result: "兜底回答。",
+    is_error: false,
+  }, undefined, "model-b", { providerId: "p2", providerName: "备用", effort: "low" });
+  assert.equal(state.messages.at(-1)?.effort, "low");
+  assert.equal(state.messages[0]?.effort, "xhigh");
+});
+
+test("子 agent 记录实际模型和继承的 effort", () => {
+  const origin = { providerId: "p1", providerName: "官方", effort: "medium" as const };
+  let state = blank();
+  state = applySdkMessage(state, {
+    type: "system",
+    subtype: "task_started",
+    uuid: "t1",
+    task_id: "task-1",
+    task_type: "local_agent",
+    tool_use_id: "call-1",
+    description: "查日志",
+  }, undefined, "model-x", origin);
+  assert.equal(state.subagents[0]?.effort, "medium");
+  assert.equal(state.subagents[0]?.model, undefined);
+
+  state = applySdkMessage(state, {
+    type: "assistant",
+    uuid: "t2",
+    agent_id: "task-1",
+    parent_tool_use_id: "call-1",
+    message: { model: "model-sub", content: [{ type: "text", text: "查完了。" }] },
+  }, undefined, "model-x", origin);
+  assert.equal(state.subagents[0]?.model, "model-sub");
+  assert.equal(state.subagents[0]?.effort, "medium");
+  // 子 agent 的正文不进入主对话记录。
+  assert.equal(state.messages.length, 0);
+});
+
 test("按轮记录回答接口：完整消息和 result 兜底都带上实际接口", () => {
   let state = blank();
   state = applySdkMessage(state, {

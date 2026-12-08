@@ -248,6 +248,12 @@ export interface TranscriptItem {
    */
   model?: string;
   /**
+   * 产生这条内容的那次调用实际使用的思考强度。只在真正会把 effort 传给模型
+   * 的路径上记录（本机 CLI 接口不使用 effort）；旧消息和
+   * 旧版本没有。
+   */
+  effort?: Effort;
+  /**
    * 产生这条内容的那次调用实际使用的接口；用于跨接口会话按接口统计用量。
    * 旧消息没有，此时回退到 roleRun 或会话的默认接口。
    */
@@ -612,6 +618,8 @@ export interface WorkflowRun {
 export interface Subagent {
   taskId: string;
   runId?: string;
+  /** 派生这个子任务的工具调用 id；子 agent 的消息靠它回填实际模型。 */
+  toolUseId?: string;
   description: string;
   status: SubagentStatus;
   summary?: string;
@@ -634,6 +642,10 @@ export interface Subagent {
   durationMs?: number;
   /** 最近一次用量报告的到达时间；运行中据此把 durationMs 续到当前时刻。 */
   usageAt?: string;
+  /** 子 agent 实际使用的模型；从它的 assistant 消息回填，旧会话没有。 */
+  model?: string;
+  /** 子 agent 使用的思考强度（继承主会话）；本机 CLI 接口不使用 effort 时省略。 */
+  effort?: Effort;
 }
 
 export interface QuestionOption {
@@ -676,6 +688,16 @@ export interface Executor {
   providerId: string;
   providerName: string;
   model: string;
+}
+
+/**
+ * 一轮模型调用的来源：接口和思考强度。模型由调用方另行传入（同一次运行里
+ * 子 agent 可能用不同模型）。本机 CLI 接口不使用 effort，此时 effort 缺省。
+ */
+export interface RunOrigin {
+  providerId: string;
+  providerName: string;
+  effort?: Effort;
 }
 
 /**

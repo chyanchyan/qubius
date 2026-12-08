@@ -244,6 +244,10 @@ export interface Subagent {
   durationMs?: number;
   /** 最近一次用量报告的到达时间；运行中据此续算时长。 */
   usageAt?: string;
+  /** 子 agent 实际使用的模型；旧会话没有。 */
+  model?: string;
+  /** 子 agent 实际使用的思考强度；本机 CLI 接口不使用 effort 时没有。 */
+  effort?: Effort;
 }
 
 /** SDK 后台 shell 任务（Bash 的 run_in_background / 转到后台）。 */
@@ -404,6 +408,8 @@ export interface Transcript {
   usage?: TokenUsage;
   /** 产生这条 assistant 正文的那一轮实际使用的模型；旧消息没有。 */
   model?: string;
+  /** 产生这条内容的那次调用实际使用的思考强度；旧消息和本机 CLI 接口没有。 */
+  effort?: Effort;
   /** 产生这条内容的那次调用实际使用的接口；旧消息没有。 */
   providerId?: string;
   providerName?: string;

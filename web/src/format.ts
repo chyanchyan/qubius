@@ -158,6 +158,19 @@ export function effortOptionLabel(effort: Effort): string {
   return `${EFFORT_LABEL[effort]} (${effort})`;
 }
 
+/**
+ * 回答 / 思考 / 子任务行上的模型标签：模型名后面追加中文 effort。
+ * 缺少其中一项时只显示另一项，两项都没有时返回 undefined（调用方不渲染）。
+ */
+export function modelEffortLabel(model?: string | null, effort?: string | null): string | undefined {
+  const name = model?.trim();
+  const level = effort?.trim();
+  if (name && level) return `${name} · ${effortLabel(level)}`;
+  if (name) return name;
+  if (level) return effortLabel(level);
+  return undefined;
+}
+
 /** 输入总量 = 非缓存输入 + 缓存读取 + 缓存写入。 */
 export function inputTokenTotal(usage: TokenUsage): number {
   return safeTokenCount(usage.input) + safeTokenCount(usage.cacheRead) + safeTokenCount(usage.cacheWrite);
