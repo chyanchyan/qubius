@@ -8,7 +8,7 @@
 # npm 脚本（npm start / npm run quickstart / npm run dev:all）仍然保留。
 
 .PHONY: help run dev quickstart build install start stop restart status pull \
-	deploy deploy-lan deploy-wan test test-deploy backup restore
+	config deploy deploy-lan deploy-wan test test-deploy backup restore
 
 .DEFAULT_GOAL := help
 
@@ -60,6 +60,10 @@ stop:
 
 status:
 	node deploy/cli.mjs status
+
+# 一处列出全部配置文件、运行状态和实例数据路径；含密钥的文件只显示路径。
+config:
+	node deploy/config.mjs
 
 install:
 	node deploy/cli.mjs install

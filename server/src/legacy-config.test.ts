@@ -236,7 +236,8 @@ test("确认覆盖时替换同名文件，覆盖前把当前内容备份为 *.ba
   // 每个被覆盖的文件都有备份，内容正好是覆盖前的版本。
   for (const backup of result.backups) {
     assert.match(backup, /\.bak\./);
-    const original = backup.startsWith("config.yaml")
+    // 备份集中放在 backups/ 下，判断原文件要看文件名而不是整条相对路径。
+    const original = path.basename(backup).startsWith("config.yaml")
       ? "role: secondary\n"
       : "QUBIUS_PRIMARY_PORT=8787\n";
     assert.equal(fs.readFileSync(path.join(target, backup), "utf8"), original);

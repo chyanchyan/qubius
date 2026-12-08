@@ -280,7 +280,7 @@ export function deleteMcpServer(
 }
 
 /**
- * 停用状态存在 `<dataDir>/mcp-servers.json`：
+ * 停用状态存在配置目录的 `mcp-servers.json`：
  * `{ "disabled": ["user/github", "project:qubius/foo"] }`。
  * 运行时按项目取名字转成 `disallowedTools`，因此只影响新启动（或下一轮重启）的
  * query，不会中断正在进行的对话。

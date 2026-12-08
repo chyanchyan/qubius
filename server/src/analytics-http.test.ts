@@ -379,7 +379,7 @@ test("PUT /api/settings 热切换失败仍返回 200 且设置已保存", async 
     assert.equal(data.analytics?.configured, true);
     assert.equal(harness.settings.current.analytics?.postgresUrl, dsn);
     // 内存和磁盘都保留设置，失败只影响热切换。
-    const raw = fs.readFileSync(path.join(harness.dataDir, "secrets.json"), "utf8");
+    const raw = fs.readFileSync(path.join(harness.base, "settings.json"), "utf8");
     assert.equal(raw.includes(dsn), true);
     assert.deepEqual(analytics.reconfigured, [dsn]);
   } finally {

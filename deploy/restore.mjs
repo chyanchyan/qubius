@@ -221,13 +221,18 @@ const SENSITIVE_BASENAMES = new Set([
   "lan-proxy.credentials",
   "secrets.json",
 ]);
+/** 运行设置文件含模型 API key；旧版叫 secrets.json。 */
+function isSettingsBasename(name) {
+  return name === "settings.json" || name === "settings-secondary.json";
+}
 
 /** 恢复后需要收紧到 0600 的文件：配置目录全部（config.yaml 可能含 authToken）、
  *  secrets 目录以及常见的密钥文件。 */
 export function isSensitiveSegments(segments) {
   if (segments[0] === "config") return true;
   if (segments.includes("secrets")) return true;
-  return SENSITIVE_BASENAMES.has(segments[segments.length - 1]);
+  return SENSITIVE_BASENAMES.has(segments[segments.length - 1])
+    || isSettingsBasename(segments[segments.length - 1]);
 }
 
 /**
@@ -342,9 +347,12 @@ export async function runRestore(argv = process.argv.slice(2), env = process.env
   // 导致数据恢复到默认路径、与恢复后的 env 不一致。
   const settings = await resolveSettings(env, { envFileOverride: snapshotEnv?.source });
   const prefixes = new Set(files.map((file) => file.segments[0]));
-  // 归档目录以备份里的设置为准：备份数据中的 secrets.json 会随恢复写回，
+  // 归档目录以备份里的设置为准：备份中的 settings.json 会随恢复写回，
   // 运行中的服务也会按它归档；用快照里的值恢复归档才能落在同一个位置。
-  const snapshotSettingsFile = files.find((file) => file.path === "data/secrets.json");
+  // 旧版备份把设置放在 data/secrets.json，仍作为回退。
+  const snapshotSettingsFile = files.find((file) => file.path === "config/settings.json")
+    ?? files.find((file) => file.path === "config/settings-secondary.json")
+    ?? files.find((file) => file.path === "data/secrets.json");
   const snapshotArchiveDir = snapshotSettingsFile
     ? readArchiveDirFromSettingsFile(snapshotSettingsFile.source)
     : undefined;

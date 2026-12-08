@@ -9,7 +9,7 @@ import {
 /**
  * 项目级 swarm 单元上限的持久化。
  *
- * 单独写在 dataDir 下的 JSON 里，而不是改 config.yaml / projects.yaml：
+ * 单独写在配置目录下的 JSON 里，而不是改 config.yaml / projects.yaml：
  * - 内置「普通对话」和 config.yaml 里的项目也能配置，不需要用户改配置文件；
  * - 与 project-permissions.json 同一模式，读取失败按空映射降级；
  * - 只有 swarm 拆解读取它，不进入 prl / ser / plan 的并发参数。

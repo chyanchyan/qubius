@@ -41,6 +41,37 @@
 
 模板是 `deploy/env.example`。日常不需要手工维护它：首次运行用 `npm run quickstart` 选择 npm 源、配置目录、数据目录和端口，其余参数（访问域名、登录密码、归档、终端、并发/超时、项目）在 `/deploy` 部署向导里填写，两者都会落到当前 checkout 的 `.qubius/`。整个 `.qubius/` 已 gitignore，不再使用 `~/.config/qubius`、`~/.local/share` 或 `%APPDATA%`。`QUBIUS_ENV` 和 `<checkout>/deploy/env` 仍然兼容旧布局；页面的「当前环境」会显示实际读写的 env 文件、数据目录、allowedHosts 和登录入口状态。
 
+### 配置目录布局
+
+所有需要手工查看或修改的配置都在**同一个配置目录**（`QUBIUS_CONFIG_DIR`，默认 `<checkout>/.qubius`）里，和会话数据目录（`dataDir`）分开：
+
+```text
+<配置目录>/
+├── config.yaml / config-secondary.yaml   实例启动配置
+├── env                                   部署变量（端口、域名、开关）
+├── projects.yaml                         项目清单（页面「管理项目」写入）
+├── lan-proxy.credentials                 局域网登录密码（0600）
+├── settings.json / settings-secondary.json  运行设置（并发、超时、归档、接口与 API key，0600）
+├── agents.json / skills.json / mcp-servers.json
+├── multi-model-groups.json / project-context.json
+├── project-permissions.json / project-swarm.json
+├── backups/                              所有自动备份（*.bak.<时间戳>、迁移前备份）
+├── systemd/ · logrotate.d/               install.sh 生成的模板
+├── deploy.json / deploy.log · edge*.json / edge.log · ops.*   运行状态（自动生成）
+└── ...
+```
+
+- 这些偏好配置（`agents.json` 等）和运行设置过去放在各自的 `dataDir`，主/副实例各有一份。现在统一放在配置目录：主实例用 `settings.json`，副实例用 `settings-secondary.json`，其余偏好配置两个实例共享。
+- 服务启动时会**幂等迁移**旧布局：把 `dataDir/secrets.json` 改名为 `settings.json`（副实例 `settings-secondary.json`），把 `dataDir` 里的偏好配置搬到配置目录，并把根目录下带时间戳的旧备份收进 `backups/`。目标已存在时保留目标、不覆盖；迁移失败只告警，不阻止启动。
+- 数据目录只放会话、图片、worktree、收件箱、定时任务等实例数据，不再混入可编辑配置。
+- 如果实际配置目录不是默认的 `<checkout>/.qubius`（例如 systemd 里显式用 `~/.config/qubius`），`install.sh` 会在 checkout 根写一个 `.qubius-root` 指针（一行绝对路径，已 gitignore）。没有导出 `QUBIUS_CONFIG_DIR` 时，`make config`、`make deploy`、backup/restore 和 `npm start` 都按指针找配置，不用每次手工导出。已有安装可以补写一次：
+  ```bash
+  echo "$HOME/.config/qubius" > <checkout>/.qubius-root
+  ```
+  显式设置的 `QUBIUS_CONFIG_DIR` / `QUBIUS_ENV` 仍然优先于指针。
+- `make config`（或 `node deploy/config.mjs`）会按部署、运行设置、偏好配置、凭据、运行状态、实例数据分组列出全部实际路径、是否存在和用途；`--json` 供脚本使用。部署页的「当前环境」下方也有同一份清单。
+- 备份工具会把配置目录里的运行设置和偏好配置一起备份；恢复时写回配置目录。`config/env` 仍按实际生效的 env 路径恢复。
+
 部署页 `/deploy` 使用同一优先级，读取并写回实际生效的 env 文件，并通过 `QUBIUS_ENV` 传给部署任务；`start-all.sh` 启动 server 时也导出该文件，所以页面、脚本和运行中的 server 看到同一份配置。`QUBIUS_ENV` 指向不存在的文件时页面拒绝部署。仓库级 `deploy/env` 的备份 `deploy/env.bak.*` 已被忽略。
 
 关键变量：
@@ -80,7 +111,7 @@
 
 安全约定：
 
-- API key、接口密码、登录密码、Gitea token 都**不要**写进仓库文件。模型密钥保存在 `dataDir/secrets.json`，在页面「设置」里填；登录密码保存在 `lan-proxy.credentials`，在部署页设置。
+- API key、接口密码、登录密码、Gitea token 都**不要**写进仓库文件。模型密钥保存在配置目录的 `settings.json`（权限 `0600`；旧版本在 `dataDir/secrets.json`，启动时自动迁移），在页面「设置」里填；登录密码保存在 `lan-proxy.credentials`，在部署页设置。
 - Host 校验默认只允许回环地址。通过局域网、反向代理或公网域名访问时，必须在 `allowedHosts` 里显式列出实际主机名；只开监听端口而不配置 Host 白名单会得到 403。
 - `acceptEdits` 不是沙箱：它只根据命令文本里的字面路径做启发式判断，`sh script.sh`、`npm run ...`、`make ...`、`curl -d @.env ...` 都会直接执行，下载的脚本和 Makefile 内容不会被检查。处理不可信仓库、网页或依赖时，把项目权限改成 `default`，并用专用系统用户 / 容器运行；不要在该用户下放 SSH key、云凭据和浏览器 cookie。
 - Markdown 里的外部图片默认显示为“点击加载”，不会在页面打开时自动请求；同源、`data:` 和 `blob:` 图片仍直接显示。
@@ -111,7 +142,7 @@ cd ~/co-qubius && QUBIUS_SECONDARY=1 ./deploy/install.sh
 
 - 检查 Node.js 22+ 和 git（npm 由 `build.sh` 在需要构建时检查）。
 - 缺失时从 `deploy/env.example` 复制 `$QUBIUS_CONFIG_DIR/env`（`0600`）。
-- 把 `deploy/templates/config.yaml.in` 渲染成当前角色的配置（主 `config.yaml`，副 `config-secondary.yaml`），写到 `QUBIUS_CONFIG_DIR`（默认 `<checkout>/.qubius`）；已存在的不覆盖，有差异时备份 `*.bak.<时间戳>`（`--force-config` 时覆盖）。
+- 把 `deploy/templates/config.yaml.in` 渲染成当前角色的配置（主 `config.yaml`，副 `config-secondary.yaml`），写到 `QUBIUS_CONFIG_DIR`（默认 `<checkout>/.qubius`）；已存在的不覆盖，有差异时备份到 `<配置目录>/backups/*.bak.<时间戳>`（`--force-config` 时覆盖）。
 - 生成 systemd unit 到 `$QUBIUS_CONFIG_DIR/systemd/`、logrotate 配置到 `$QUBIUS_CONFIG_DIR/logrotate.d/qubius`（只生成，不安装）。
 - 主实例维护 `@reboot <主 checkout>/deploy/start-all.sh` crontab（systemd unit 已启用或 `QUBIUS_SKIP_CRONTAB=1` 时跳过）；副实例不维护。
 - 缺 `node_modules`/构建产物或代码变化时执行 `<checkout>/deploy/build.sh`（默认先 staging 构建再原子切换，见下面的「构建 staging、原子切换与回滚」；`--no-build` 跳过；实例在跑且没加 `--restart` 时也跳过，避免前后端版本错配）。
@@ -346,7 +377,7 @@ git -C "$QUBIUS_SECONDARY_DIR" push -u origin main
 - 迁移目标就是当前部署页使用的配置目录；正在使用的配置目录本身不会被当成迁移来源，所以要把旧布局切到新默认目录，需要先按新路径启动一次（运行中的服务不能改配置目录）。
 - `config.yaml` 缺省的 `dataDir` 和相对路径（`dataDir`、`archive.dir`、`secondary.*`、`projects[].path`、`projects.yaml`）会改写成基于旧目录的绝对路径，避免换基准目录后会话看起来消失；数据目录和归档不移动。
 - `env` 里的 `QUBIUS_CONFIG_DIR`/`QUBIUS_ENV` 改到新目录，早期的 `QODER_*`/`REMOTE_CODER_*` 变量名统一成 `QUBIUS_*`。
-- 目标目录已有内容不同的同名文件（例如部署时刚自动生成的 `config.yaml`、`env`）时，不覆盖的迁移会被拒绝并列出冲突文件；页面可确认「覆盖并迁移」，接口带 `overwrite: true` 时用旧配置替换同名文件，覆盖前把当前内容备份为 `*.bak.<时间戳>`，需要时可以手工恢复。
+- 目标目录已有内容不同的同名文件（例如部署时刚自动生成的 `config.yaml`、`env`）时，不覆盖的迁移会被拒绝并列出冲突文件；页面可确认「覆盖并迁移」，接口带 `overwrite: true` 时用旧配置替换同名文件，覆盖前把当前内容备份到 `<配置目录>/backups/*.bak.<时间戳>`，需要时可以手工恢复。
 - 「忽略」会把路径记到 `<configDir>/.legacy-config-ignored.json`，卡片底部可以「重新提示」。
 - 迁移完成后重新部署或重启服务才会生效；迁移接口要求 `confirm: true`，页面在删除前还有一次确认。
 

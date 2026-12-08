@@ -132,10 +132,10 @@ install_role 0 "$P" QUBIUS_PUBLIC_HOST=code-new.test --force-config
 assert_grep 'allowedHosts: \[127\.0\.0\.1, localhost, "\[::1\]", .code-new\.test.\]' "$CFG"
 assert_not_grep 'code\.test' "$CFG"
 [[ $(stat -c %a "$CFG") == 644 ]] || fail "覆盖后配置文件权限不是 644"
-compgen -G "$P/config/config.yaml.bak.*" >/dev/null \
+compgen -G "$P/config/backups/config.yaml.bak.*" >/dev/null \
   || fail "--force-config 覆盖后缺少 *.bak.* 备份"
 # 备份内容应是覆盖前的旧配置。
-BAK=$(compgen -G "$P/config/config.yaml.bak.*" | head -n1)
+BAK=$(compgen -G "$P/config/backups/config.yaml.bak.*" | head -n1)
 assert_grep 'code\.test' "$BAK"
 assert_not_grep 'code-new\.test' "$BAK"
 assert_grep '已按 --force-config 覆盖配置' "$P/install.log"
@@ -147,10 +147,10 @@ assert_not_grep 'code-other\.test' "$CFG"
 assert_grep '保留现有配置' "$P/install.log"
 
 # ── 无差异 + --force-config：不覆盖、不新增备份 ───────────────────────────
-BAK_COUNT_BEFORE=$(compgen -G "$P/config/config.yaml.bak.*" | wc -l)
+BAK_COUNT_BEFORE=$(compgen -G "$P/config/backups/config.yaml.bak.*" | wc -l)
 install_role 0 "$P" QUBIUS_PUBLIC_HOST=code-new.test --force-config
 assert_grep '与本次渲染一致' "$P/install.log"
-BAK_COUNT_AFTER=$(compgen -G "$P/config/config.yaml.bak.*" | wc -l)
+BAK_COUNT_AFTER=$(compgen -G "$P/config/backups/config.yaml.bak.*" | wc -l)
 [[ $BAK_COUNT_AFTER == "$BAK_COUNT_BEFORE" ]] \
   || fail "无差异 + --force-config 不应新增备份（$BAK_COUNT_BEFORE -> $BAK_COUNT_AFTER）"
 

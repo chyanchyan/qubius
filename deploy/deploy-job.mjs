@@ -726,10 +726,14 @@ function backupName(file) {
   const pad = (value) => String(value).padStart(2, "0");
   const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`
     + `-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-  let target = `${file}.bak.${stamp}`;
+  // 备份集中放在配置目录的 backups/，根目录只留真正的配置。
+  const backupDir = path.join(configDir, "backups");
+  fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+  const base = path.join(backupDir, `${path.basename(file)}.bak.${stamp}`);
+  let target = base;
   let counter = 1;
   while (fs.existsSync(target)) {
-    target = `${file}.bak.${stamp}-${counter}`;
+    target = `${base}-${counter}`;
     counter += 1;
   }
   return target;

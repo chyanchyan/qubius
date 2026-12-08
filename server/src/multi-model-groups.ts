@@ -8,7 +8,7 @@ import { isEffort, type Effort } from "./types.js";
  * 多模型并行对比的分组记录。
  *
  * 以前这些记录只存在于浏览器 localStorage，换设备或换浏览器就看不到；现在统一
- * 放在 <dataDir>/multi-model-groups.json，按项目读取。路由契约：
+ * 放在配置目录的 multi-model-groups.json，按项目读取。路由契约：
  * - GET    /api/projects/<projectId>/multi-model-groups
  * - POST   /api/projects/<projectId>/multi-model-groups
  * - DELETE /api/projects/<projectId>/multi-model-groups/<groupId>
@@ -345,7 +345,8 @@ export async function handleMultiModelGroupRoutes(
   if (!projectId || !projectExists(ctx, projectId)) {
     return { status: 404, body: { error: "找不到项目" } };
   }
-  const dataDir = ctx.config.dataDir;
+  // 分组属于偏好配置，放在配置目录；旧调用/测试夹具只给 dataDir 时回退。
+  const dataDir = ctx.config.configDir ?? ctx.config.dataDir;
 
   try {
     if (isCollection) {

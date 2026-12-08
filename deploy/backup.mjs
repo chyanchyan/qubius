@@ -29,6 +29,16 @@ export const CONFIG_FILE_NAMES = [
   "env",
   "projects.yaml",
   "lan-proxy.credentials",
+  // 运行设置和偏好配置现在也放在配置目录（旧版在 dataDir）；两个实例的设置文件都备份。
+  "settings.json",
+  "settings-secondary.json",
+  "agents.json",
+  "skills.json",
+  "mcp-servers.json",
+  "multi-model-groups.json",
+  "project-context.json",
+  "project-permissions.json",
+  "project-swarm.json",
 ];
 
 const EXCLUDED_DIR_NAMES = new Set(["node_modules", "dist", ".git"]);
@@ -171,8 +181,30 @@ export function readArchiveDirFromSettingsFile(file) {
   return path.normalize(text);
 }
 
-export function readArchiveDirFromSettings(dataDir) {
+/**
+ * 设置文件在配置目录：settings.json / settings-secondary.json。
+ * 旧版本的 dataDir/secrets.json 仅作为回退，升级后第一次备份也能读到归档目录。
+ */
+export function readArchiveDirFromSettings(configDir, dataDir, role = "primary") {
+  const name = role === "secondary" ? "settings-secondary.json" : "settings.json";
+  const current = readArchiveDirFromSettingsFile(path.join(configDir, name));
+  if (current !== undefined) return current;
   return readArchiveDirFromSettingsFile(path.join(dataDir, "secrets.json"));
+}
+
+/** 默认配置目录：checkout 根的 .qubius-root 指针优先，否则 <repo>/.qubius。 */
+export function defaultConfigDir(root, env = process.env) {
+  const pointer = path.join(root, ".qubius-root");
+  try {
+    for (const line of fs.readFileSync(pointer, "utf8").split(/\r?\n/)) {
+      const value = line.split("#")[0].trim();
+      if (!value) continue;
+      return resolvePath(value, env, root);
+    }
+  } catch {
+    // 没有指针文件：使用默认目录。
+  }
+  return path.join(root, ".qubius");
 }
 
 /**
@@ -188,7 +220,7 @@ export async function resolveSettings(env = process.env, { envFileOverride } = {
   const root = repoRoot(env);
   const configDir = env.QUBIUS_CONFIG_DIR
     ? resolvePath(env.QUBIUS_CONFIG_DIR, env, root)
-    : path.join(root, ".qubius");
+    : defaultConfigDir(root, env);
 
   const envCandidates = [];
   if (envFileOverride && fs.existsSync(envFileOverride)) {
@@ -242,7 +274,7 @@ export async function resolveSettings(env = process.env, { envFileOverride } = {
   let archiveDir = "";
   let archiveSource = "";
   // 设置页保存的归档目录优先；旧版本没有该字段时继续用 env / config.yaml。
-  const settingsArchiveDir = readArchiveDirFromSettings(dataDir);
+  const settingsArchiveDir = readArchiveDirFromSettings(configDir, dataDir, role);
   const archiveRaw = get("QUBIUS_ARCHIVE_DIR");
   if (settingsArchiveDir !== undefined) {
     archiveDir = settingsArchiveDir;

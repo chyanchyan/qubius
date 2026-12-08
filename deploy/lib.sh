@@ -27,8 +27,29 @@ qubius_repo_root() {
 
 # 默认把配置、env、数据都收敛到 checkout 内的 .qubius/（已 gitignore），
 # 不再依赖 ~/.config、~/.local/share 或 %APPDATA%。
+#
+# 如果实例实际使用别的配置目录（例如 systemd 里显式设置 QUBIUS_CONFIG_DIR=~/.config/qubius），
+# 可以在 checkout 根放一个 .qubius-root（一行绝对路径或相对 checkout 的路径）作为指针。
+# install.sh 也会在安装时写入；显式 QUBIUS_CONFIG_DIR / QUBIUS_ENV 仍然优先。
 qubius_default_config_dir() {
-  printf '%s\n' "$(qubius_repo_root)/.qubius"
+  local root pointer line
+  root=$(qubius_repo_root)
+  pointer=$root/.qubius-root
+  if [[ -f $pointer ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      # 去掉行尾注释和首尾空白；空行和纯注释跳过。
+      line=${line%%#*}
+      line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+      [[ -n $line ]] || continue
+      if [[ $line == /* ]]; then
+        printf '%s\n' "$line"
+      else
+        printf '%s/%s\n' "$root" "$line"
+      fi
+      return 0
+    done < "$pointer"
+  fi
+  printf '%s\n' "$root/.qubius"
 }
 
 qubius_env_file() {

@@ -13,6 +13,7 @@ import {
   consoleLauncherPath,
   consoleLauncherScript,
   deployBusy,
+  deployConfigDir,
   deployEnvValues,
   deployEnvironmentFile,
   deployJobEscapeAvailable,
@@ -1046,7 +1047,7 @@ test("已配置的 projects 文件损坏时 GET 暴露错误、apply 拒绝覆�
   });
   assert.ok("jobId" in healed, `期望启动部署任务，实际：${JSON.stringify(healed)}`);
   assert.equal(fs.existsSync(projectsFile), false);
-  const backups = fs.readdirSync(base).filter((name) => name.startsWith("broken.yaml.bak."));
+  const backups = fs.readdirSync(path.join(configDir, "backups")).filter((name) => name.startsWith("broken.yaml.bak."));
   assert.equal(backups.length, 1);
 });
 
@@ -1186,7 +1187,7 @@ test("写 env 会备份旧文件并设置 0600 权限", () => {
   const content = fs.readFileSync(envFile, "utf8");
   assert.match(content, /QUBIUS_GITEA_TOKEN=keep-me/);
   assert.match(content, /^QUBIUS_PRIMARY_PORT=8787$/m);
-  const backups = fs.readdirSync(dir).filter((name) => name.startsWith("env.bak."));
+  const backups = fs.readdirSync(path.join(dir, "backups")).filter((name) => name.startsWith("env.bak."));
   assert.equal(backups.length, 1);
 });
 
@@ -1334,7 +1335,7 @@ test("projects 备份最多保留 5 份，且不删除其它文件", () => {
     created.push(path.basename(result.backup));
   }
 
-  const remaining = fs.readdirSync(dir)
+  const remaining = fs.readdirSync(path.join(dir, "backups"))
     .filter((name) => name.startsWith("projects.yaml.bak."))
     .sort();
   assert.equal(remaining.length, 5);
@@ -1359,7 +1360,7 @@ test("env 备份同样最多保留 5 份", () => {
     created.push(path.basename(result.backup));
   }
 
-  const remaining = fs.readdirSync(dir)
+  const remaining = fs.readdirSync(path.join(dir, "backups"))
     .filter((name) => name.startsWith("env.bak."))
     .sort();
   assert.equal(remaining.length, 5);
@@ -1784,6 +1785,21 @@ test("detectRepoUrl 只返回 http(s) origin", () => {
   assert.equal(detectRepoUrl(path.join(dir, "missing")), undefined);
 });
 
+test("配置目录指针：没有 QUBIUS_CONFIG_DIR 时读 .qubius-root，显式值优先", () => {
+  const repo = tmp();
+  const pointed = path.join(repo, "actual-config");
+  fs.writeFileSync(path.join(repo, ".qubius-root"), `# 注释\n${pointed}\n`);
+  assert.equal(deployConfigDir({ HOME: repo }, "linux", repo), pointed);
+  // 相对路径按 checkout 根解析。
+  fs.writeFileSync(path.join(repo, ".qubius-root"), "rel-config\n");
+  assert.equal(deployConfigDir({ HOME: repo }, "linux", repo), path.join(repo, "rel-config"));
+  // 显式环境变量仍然优先。
+  assert.equal(
+    deployConfigDir({ HOME: repo, QUBIUS_CONFIG_DIR: path.join(repo, "explicit") }, "linux", repo),
+    path.join(repo, "explicit"),
+  );
+});
+
 test("readDeployState 只在首次部署时附带 detectedRepoUrl", async () => {
   const dir = tmp();
   execFileSync("git", ["init", "-q", dir]);
@@ -1798,6 +1814,12 @@ test("readDeployState 只在首次部署时附带 detectedRepoUrl", async () => 
     env,
   });
   assert.equal(first.detectedRepoUrl, "http://git.example.com/me/qubius.git");
+  // 配置清单随部署状态一起返回：运行设置在配置目录，数据目录只放数据。
+  const settingsEntry = first.configFiles?.find((item) => item.key === "settings");
+  assert.equal(settingsEntry?.path, path.join(env.QUBIUS_CONFIG_DIR, "settings.json"));
+  assert.equal(settingsEntry?.sensitive, true);
+  assert.ok(first.configFiles?.some((item) => item.key === "settings:peer"));
+  assert.ok(first.configFiles?.some((item) => item.key === "data:dir" && item.kind === "data"));
 
   const normal = await readDeployState({
     role: "primary",

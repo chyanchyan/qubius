@@ -862,8 +862,8 @@ test("PUT /api/settings 保存确认超时、限制和归档保留天数，非�
 test("PUT /api/settings 写盘失败时不改内存设置", async () => {
   const harness = await startHarness();
   try {
-    // 用目录占住 secrets.json，让原子写入的 rename 失败。
-    fs.mkdirSync(path.join(harness.dataDir, "secrets.json"));
+    // 用目录占住 settings.json，让原子写入的 rename 失败。
+    fs.mkdirSync(path.join(harness.base, "settings.json"));
     const failed = await call<{ error: string }>(harness, "PUT", "/api/settings", { maxConcurrent: 9 });
     assert.equal(failed.status, 500);
     // 内存和对外视图都必须还是旧值，不能出现“响应失败但设置已生效”。
@@ -1022,7 +1022,7 @@ test("项目级 swarm 单元上限：默认 8，可保存并回显；非法值 4
     assert.equal(after.data.projects.find((project) => project.id === "p2")?.swarmMaxUnits, 8);
 
     const persisted = JSON.parse(
-      fs.readFileSync(path.join(harness.dataDir, "project-swarm.json"), "utf8"),
+      fs.readFileSync(path.join(harness.base, "project-swarm.json"), "utf8"),
     ) as Record<string, number>;
     assert.deepEqual(persisted, { p1: 3 });
 

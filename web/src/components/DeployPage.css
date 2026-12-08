@@ -488,3 +488,93 @@ fieldset.deploy-section { padding: calc(8px * var(--control-scale)) calc(12px * 
   gap: calc(6px * var(--control-scale));
   margin-left: calc(8px * var(--control-scale));
 }
+
+/* 配置文件清单：按用途分组，一行一项；路径单独一行，便于复制和长路径换行。 */
+.deploy-config-files {
+  display: flex;
+  flex-direction: column;
+  gap: calc(10px * var(--control-scale));
+  margin-top: calc(4px * var(--control-scale));
+}
+
+.deploy-config-files-head h3 {
+  margin: 0;
+  font-size: var(--fs-13);
+  font-weight: 600;
+}
+
+.deploy-config-files-head p {
+  margin: calc(2px * var(--control-scale)) 0 0;
+  color: var(--muted);
+  font-size: var(--fs-11);
+}
+
+.deploy-config-group h4 {
+  margin: 0 0 calc(4px * var(--control-scale));
+  color: var(--muted);
+  font-size: var(--fs-11);
+  font-weight: 600;
+}
+
+.deploy-config-group ul {
+  display: flex;
+  flex-direction: column;
+  gap: calc(6px * var(--control-scale));
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.deploy-config-group li {
+  display: flex;
+  flex-direction: column;
+  gap: calc(2px * var(--control-scale));
+  min-width: 0;
+  padding: calc(6px * var(--control-scale)) calc(8px * var(--control-scale));
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--input);
+}
+
+.deploy-config-group li[data-exists="false"] { opacity: 0.66; }
+
+.deploy-config-file-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: calc(6px * var(--control-scale));
+}
+
+.deploy-config-file-label {
+  font-size: var(--fs-12);
+  font-weight: 600;
+}
+
+.deploy-config-tag {
+  padding: 0 calc(4px * var(--control-scale));
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: var(--fs-10, 10px);
+}
+
+.deploy-config-tag[data-kind="secret"] {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.deploy-config-exists {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: var(--fs-11);
+}
+
+.deploy-config-group code {
+  overflow-wrap: anywhere;
+  font-size: var(--fs-11);
+}
+
+.deploy-config-note {
+  color: var(--muted);
+  font-size: var(--fs-11);
+}

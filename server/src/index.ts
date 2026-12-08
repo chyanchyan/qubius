@@ -14,7 +14,9 @@ import {
   type AppConfig,
 } from "./config.js";
 import { envCompat, envFlag } from "./env.js";
+import { migrateConfigFiles } from "./config-files.js";
 import { deployConfigDir, parseEnvFile } from "./deploy.js";
+import { resolveDeployEnvFile } from "./deploy-env.js";
 import { scanLegacyConfigs } from "./legacy-config.js";
 import { createAppServer, createSession } from "./http.js";
 import { loadProjectPermissions, resolvePermission } from "./project-permissions.js";
@@ -122,17 +124,37 @@ if (defaultHosts) {
 // 访问入口统一由 lan-proxy 的密码表单登录保护；服务端实例只监听回环地址，
 // 不再保留 API 访问令牌 / Basic 等第二套校验。
 // 启动时打印一份「实际生效的位置和值」，排查「配置改在哪 / 为什么没生效」时先看这里。
-const envFileForLog = path.join(config.configDir, "env");
+const resolvedEnv = resolveDeployEnvFile(process.env, config.configDir, repoRoot);
+const envFileForLog = resolvedEnv.file;
 console.log(`[config] 配置文件：${configFile}`);
 console.log(
   `[config] 配置目录：${config.configDir}；env：${envFileForLog}`
-    + (fs.existsSync(envFileForLog) ? "" : "（不存在）"),
+    + `（来源：${resolvedEnv.source}${resolvedEnv.exists ? "" : "，不存在"}）`,
 );
 console.log(
   `[config] 数据目录：${config.dataDir}；监听：${config.host}:${config.port}；角色：${config.role}`,
 );
 console.log(`[config] allowedHosts：${effectiveHosts.join("、")}`);
 console.log(`[config] 登录：由局域网入口统一校验；归档：${config.archive ? config.archive.dir : "未启用"}`);
+console.log("[config] 配置总览：make config（或 node deploy/config.mjs）");
+// 配置收敛：旧版把 settings/agents/skills/mcp 等偏好配置藏在 dataDir，和会话数据混在一起。
+// 启动时幂等归拢到配置目录，并把自动备份收进 backups/；失败只告警，不阻止启动。
+const configMigration = migrateConfigFiles({
+  configDir: config.configDir,
+  dataDir: config.dataDir,
+  role: config.role,
+});
+for (const move of configMigration.moved) {
+  console.log(`[config] 已归拢 ${move.from} -> ${move.to}`);
+}
+for (const issue of configMigration.errors) {
+  console.warn(`[config] 配置文件归拢失败：${issue.path}：${issue.message}`);
+}
+if (configMigration.moved.length > 0) {
+  console.log(
+    `[config] 共归拢 ${configMigration.moved.length} 个文件；配置目录现在同时存放运行设置和偏好配置`,
+  );
+}
 // 旧版默认配置目录（%APPDATA%\qubius、~/.config/qubius 等）只提示，不自动迁移：
 // 迁移会删除旧目录里的配置文件，必须由用户在部署页确认。
 for (const legacy of scanLegacyConfigs({
@@ -190,14 +212,14 @@ if (projectsFile) {
 }
 // config.yaml / env 的运行参数只作为设置文件的初始默认；之后以设置页保存的值为准。
 const settings = {
-  current: loadSettings(config.dataDir, {
+  current: loadSettings(config.configDir, {
     maxConcurrent: config.maxConcurrent,
     approvalTimeoutMinutes: config.approvalTimeoutMinutes,
     limits: config.limits,
     archiveDir: config.archive?.dir,
     archiveRetentionDays: config.archive?.retentionDays,
     terminal: config.terminal,
-  }),
+  }, config.role),
 };
 // 会话裁剪/截断上限来自设置（首次启动时继承配置）；在加载会话前生效，旧文件也会按新上限收敛。
 configureLimits(settings.current.limits);
@@ -217,9 +239,9 @@ console.log(
     ? "[analytics] 已启用 PostgreSQL 会话分析"
     : "[analytics] 未配置 PostgreSQL 会话分析",
 );
-const permissions = { current: loadProjectPermissions(config.dataDir) };
+const permissions = { current: loadProjectPermissions(config.configDir) };
 // 项目级 swarm 单元上限；与权限文件同级，独立于全局并发上限。
-const swarmLimits = { current: loadProjectSwarmLimits(config.dataDir) };
+const swarmLimits = { current: loadProjectSwarmLimits(config.configDir) };
 const store = new Store(config.dataDir, analytics);
 // 会话记录的是创建时的项目绝对路径；项目改名/搬移后按当前配置重新对齐，
 // 否则旧会话会在下一轮因为 `--project-config-root` 不存在而启动失败。
@@ -265,23 +287,23 @@ if (fake) {
 // agent 档案文件损坏时不能拖垮整个服务：记录错误并禁用 agent 功能。
 let agentStore: AgentStore | undefined;
 try {
-  agentStore = new AgentStore(config.dataDir);
+  agentStore = new AgentStore(config.configDir);
 } catch (error) {
   console.error("[agents] 初始化 agent 档案失败，agent 功能不可用:", error);
 }
 // 项目上下文文件损坏时同样只禁用这一项功能，不拖垮服务。
 let projectContextStore: ProjectContextStore | undefined;
 try {
-  projectContextStore = new ProjectContextStore(config.dataDir);
+  projectContextStore = new ProjectContextStore(config.configDir);
 } catch (error) {
   console.error("[project-context] 初始化项目上下文失败，项目上下文不可用:", error);
 }
 // 收件箱状态是派生数据（已读/稍后/归档），构造函数内部已对损坏文件降级为空状态。
 const inboxStore = new InboxStore(config.dataDir);
 // 技能开关与来源域发现共用同一个 store；HTTP 改开关，运行时在下一轮 query 里读过滤列表。
-const skillStore = new SkillSettings(config.dataDir);
+const skillStore = new SkillSettings(config.configDir);
 // MCP 管理页的启用/停用状态；运行时在启动 query 时转成 disallowedTools。
-const mcpStore = new McpSettings(config.dataDir);
+const mcpStore = new McpSettings(config.configDir);
 const claudeConfigDir = defaultSdkConfigDir();
 // Gemini 接口不能让 SDK 直连（协议不同），统一指向本机适配服务。
 // 启动失败只影响 Gemini 配置；Anthropic 兼容配置照常可用。

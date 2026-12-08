@@ -23,6 +23,9 @@ data/
 /deploy/env.*.local
 # 默认配置、env、数据和日志都收敛在仓库内的这一个目录，不提交。
 /.qubius/
+# 可选指针：当配置目录不在 <checkout>/.qubius（例如 ~/.config/qubius）时，
+# install.sh 会在这里写下实际目录，让 make / deploy 脚本不用再手工导出环境变量。
+/.qubius-root
 *.log
 .DS_Store
 web/dist/

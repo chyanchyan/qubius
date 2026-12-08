@@ -844,8 +844,8 @@ export function createAppServer(options: {
     windowMs: 60_000,
     lockMs: 60_000,
   });
-  /** 技能开关落在 dataDir；测试也可以注入独立的 store/configDir。 */
-  const skillStore = options.skills?.store ?? new SkillSettings(config.dataDir);
+  /** 技能开关落在配置目录；测试也可以注入独立的 store/configDir。 */
+  const skillStore = options.skills?.store ?? new SkillSettings(config.configDir);
   const skillConfigDir = options.skills?.configDir;
   const skillsOptions = () => ({
     config,
@@ -858,8 +858,8 @@ export function createAppServer(options: {
     skills: skillsOptions(),
     ...(options.skills?.allowLocalGitSources ? { allowLocalGitSources: true } : {}),
   });
-  /** MCP 开关同样落在 dataDir；来源文件由 listMcpServers 按项目路径解析。 */
-  const mcpStore = options.mcpServers?.store ?? new McpSettings(config.dataDir);
+  /** MCP 开关同样落在配置目录；来源文件由 listMcpServers 按项目路径解析。 */
+  const mcpStore = options.mcpServers?.store ?? new McpSettings(config.configDir);
   const mcpOptions = () => ({
     config,
     ...(options.mcpServers?.configDir ? { configDir: options.mcpServers.configDir } : {}),
@@ -1392,7 +1392,7 @@ export function createAppServer(options: {
       // 避免内存里已是新设置、重启后又退回旧文件的不一致状态。
       const previousAnalyticsUrl = ctx.settings.current.analytics?.postgresUrl;
       try {
-        saveSettings(config.dataDir, next);
+        saveSettings(config.configDir, next, config.role);
       } catch (error) {
         // 已经移动过数据时尽力移回去，别让设置文件和归档内容分居两地。
         if (movedFrom && newArchiveRoot) {
@@ -2083,7 +2083,7 @@ export function createAppServer(options: {
         ...(ctx.swarmLimits?.current ?? {}),
         [project.id]: body.swarmMaxUnits,
       };
-      saveProjectSwarmLimits(config.dataDir, limits);
+      saveProjectSwarmLimits(config.configDir, limits);
       if (ctx.swarmLimits) ctx.swarmLimits.current = limits;
       sendJson(res, 200, {
         project: await projectView(
@@ -2104,7 +2104,7 @@ export function createAppServer(options: {
       }
       requireAdminForBypass(req, body.permission);
       ctx.permissions.current = { ...ctx.permissions.current, [project.id]: body.permission };
-      saveProjectPermissions(config.dataDir, ctx.permissions.current);
+      saveProjectPermissions(config.configDir, ctx.permissions.current);
       sendJson(res, 200, {
         project: await projectView(
           project,
@@ -2141,7 +2141,7 @@ export function createAppServer(options: {
         delete next[id];
         ctx.permissions.current = next;
         try {
-          saveProjectPermissions(config.dataDir, next);
+          saveProjectPermissions(config.configDir, next);
         } catch {
           // 权限文件写失败不影响删除；残留的 id 下次保存时会被覆盖。
         }
@@ -2151,7 +2151,7 @@ export function createAppServer(options: {
         delete next[id];
         ctx.swarmLimits.current = next;
         try {
-          saveProjectSwarmLimits(config.dataDir, next);
+          saveProjectSwarmLimits(config.configDir, next);
         } catch {
           // 清理失败不影响删除；下次保存同一 id 时会覆盖。
         }

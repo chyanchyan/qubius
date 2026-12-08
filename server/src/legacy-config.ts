@@ -327,18 +327,21 @@ function migrateMode(name: string): number {
 }
 
 /**
- * 覆盖同名文件前的备份名：`<name>.bak.<时间戳>`，与部署写配置的约定一致。
+ * 覆盖同名文件前的备份名：`backups/<name>.bak.<时间戳>`，与部署写配置的约定一致。
+ * 备份集中放在配置目录的 backups/ 下，避免和真正的配置混在根目录里。
  * 同一毫秒内重复覆盖时追加序号，避免覆盖掉上一次的备份。
  */
 function backupFileName(targetDir: string, name: string): string {
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const base = `${name}.bak.${stamp}`;
+  const dir = path.join(targetDir, "backups");
+  const base = path.join("backups", `${name}.bak.${stamp}`);
   let candidate = base;
   let counter = 1;
   while (fs.existsSync(path.join(targetDir, candidate))) {
-    candidate = `${base}-${counter}`;
+    candidate = path.join("backups", `${name}.bak.${stamp}-${counter}`);
     counter += 1;
   }
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   return candidate;
 }
 

@@ -48,6 +48,7 @@ const HELP_TEXT = [
   "  restart        重启启用的实例（Windows/macOS 前台运行）",
   "  stop           停止实例和局域网入口",
   "  status         显示配置目录、健康状态和局域网密码文件",
+  "  config         列出全部配置文件、运行状态和实例数据路径",
   "  install        Linux：渲染配置/systemd/logrotate 并构建",
   "  pull           从 origin 快进当前 checkout",
   "",
@@ -76,7 +77,20 @@ function expandHome(value) {
     .replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (match, name) => process.env[name] ?? match);
 }
 
-const defaultConfigDir = path.join(repoRoot, ".qubius");
+/** checkout 根的 .qubius-root 指针（install.sh 写入，已 gitignore）。 */
+function configPointer(root) {
+  try {
+    for (const line of fs.readFileSync(path.join(root, ".qubius-root"), "utf8").split(/\r?\n/)) {
+      const value = line.split("#")[0].trim();
+      if (!value) continue;
+      return path.resolve(root, expandHome(value));
+    }
+  } catch {
+    // 没有指针文件：使用默认目录。
+  }
+  return "";
+}
+const defaultConfigDir = configPointer(repoRoot) || path.join(repoRoot, ".qubius");
 const configDir = path.resolve(
   (process.env.QUBIUS_CONFIG_DIR ?? "").trim() || defaultConfigDir,
 );
@@ -502,14 +516,16 @@ async function status() {
   const entries = roleEntries();
   say(`配置目录：${configDir}`);
   say(`env 文件：${envFile}${fs.existsSync(envFile) ? "" : "（不存在）"}`);
+  say("完整配置清单：make config");
   const credentials = lanCredentialsFile();
   say(`局域网密码文件：${credentials}${fs.existsSync(credentials) ? "" : "（未配置）"}`);
   for (const entry of entries) {
     const target = effectiveSettings(entry);
     const info = await health(target.port);
+    const settingsName = entry.flag === "1" ? "settings-secondary.json" : "settings.json";
     say(
       `${target.label}：${info ? "运行中" : "未运行"} http://127.0.0.1:${target.port}`
-        + `，数据目录 ${target.dataDir}`,
+        + `，数据目录 ${target.dataDir}，运行设置 ${path.join(configDir, settingsName)}`,
     );
   }
 }

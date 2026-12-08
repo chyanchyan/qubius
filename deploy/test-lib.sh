@@ -53,6 +53,33 @@ assert_eq "$proxy" qubius-proxy.service proxy-service
 assert_eq "$repo" "$REPO" repo-dir
 assert_eq "$host" code.example.com public-host
 
+# 1b. checkout 根的 .qubius-root 指针：没有 QUBIUS_CONFIG_DIR 时生效。
+mkdir -p "$TMP/repo/deploy"
+cp "$HERE/lib.sh" "$TMP/repo/deploy/lib.sh"
+unset_args=()
+while IFS= read -r name; do unset_args+=(-u "$name"); done \
+  < <(compgen -e | grep '^QUBIUS_' || true)
+printf '%s\n' "/srv/qubius-config" >"$TMP/repo/.qubius-root"
+out=$(env "${unset_args[@]}" HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/config" XDG_DATA_HOME="$TMP/data" \
+  QUBIUS_ENV="$TMP/empty.env" bash -c '
+    source "$1"
+    qubius_load
+    printf "%s|%s\n" "$QUBIUS_CONFIG_DIR" "$QUBIUS_CONFIG_FILE"
+  ' _ "$TMP/repo/deploy/lib.sh")
+IFS='|' read -r pcfg pfile <<<"$out"
+assert_eq "$pcfg" "/srv/qubius-config" pointer-config-dir
+assert_eq "$pfile" "/srv/qubius-config/config.yaml" pointer-config-file
+# 相对路径按 checkout 根解析。
+printf '%s\n' "rel-config" >"$TMP/repo/.qubius-root"
+out=$(env "${unset_args[@]}" HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/config" XDG_DATA_HOME="$TMP/data" \
+  QUBIUS_ENV="$TMP/empty.env" bash -c '
+    source "$1"
+    qubius_load
+    printf "%s\n" "$QUBIUS_CONFIG_DIR"
+  ' _ "$TMP/repo/deploy/lib.sh")
+assert_eq "$out" "$TMP/repo/rel-config" pointer-relative
+rm -f "$TMP/repo/.qubius-root"
+
 # 2. 开关：QUBIUS_SECONDARY=1 切到副实例。
 out=$(probe '' QUBIUS_SECONDARY=1)
 IFS='|' read -r role instance cfgdir datadir port cfgfile service proxy repo host <<<"$out"

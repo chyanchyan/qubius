@@ -316,7 +316,7 @@ export function enabledSkillFilter(options: {
 }
 
 /**
- * 停用状态存在 `dataDir/skills.json`；格式故意保持简单：
+ * 停用状态存在配置目录的 `skills.json`；格式故意保持简单：
  * `{ "disabled": ["user/prl", "project:qubius/foo"] }`。
  * 每次变更递增版本号，运行时据此在下一轮消息前重启 query 让过滤列表生效。
  */

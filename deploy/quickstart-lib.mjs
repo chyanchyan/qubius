@@ -1,6 +1,7 @@
 // deploy/quickstart.mjs 的纯逻辑：npm 源选择、参数解析和配置目录推导。
 // 不依赖第三方模块，克隆后未安装依赖也能运行。
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -265,11 +266,22 @@ export function defaultRepoRoot(env = process.env) {
 }
 
 /**
- * 与 server/src/deploy.ts 一致：配置、env、数据和日志都收敛到 checkout 内的
- * .qubius/（已 gitignore），不再使用 XDG 或 %APPDATA%。
+ * 与 server/src/deploy.ts 一致：优先读 checkout 根的 .qubius-root 指针
+ * （install.sh 写入，已 gitignore），否则收敛到 checkout 内的 .qubius/。
  */
 export function defaultConfigDir(env = process.env, platform = process.platform, repoRoot = defaultRepoRoot(env)) {
   const join = platform === "win32" ? path.win32.join : path.posix.join;
+  try {
+    const pointer = path.join(repoRoot, ".qubius-root");
+    for (const line of fs.readFileSync(pointer, "utf8").split(/\r?\n/)) {
+      const value = line.split("#")[0].trim();
+      if (!value) continue;
+      const expanded = expandHome(value, env, platform);
+      return isAbsolutePath(expanded, platform) ? expanded : join(repoRoot, expanded);
+    }
+  } catch {
+    // 没有指针文件：使用默认目录。
+  }
   return join(repoRoot, ".qubius");
 }
 

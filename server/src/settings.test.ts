@@ -247,7 +247,7 @@ test("重复名称、重复模型和密钥进地址会被拒绝", () => {
 
 test("旧格式没有价格字段时加载为 undefined，也不会凭空写回", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-pricing-"));
-  fs.writeFileSync(path.join(dir, "secrets.json"), JSON.stringify({
+  fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({
     effort: "high",
     providers: [{
       id: "p1",
@@ -263,7 +263,7 @@ test("旧格式没有价格字段时加载为 undefined，也不会凭空写回"
   const view = publicSettings(loaded);
   assert.equal(view.providers[0]?.pricing, undefined);
   saveSettings(dir, loaded);
-  const raw = JSON.parse(fs.readFileSync(path.join(dir, "secrets.json"), "utf8")) as {
+  const raw = JSON.parse(fs.readFileSync(path.join(dir, "settings.json"), "utf8")) as {
     providers: Array<Record<string, unknown>>;
   };
   assert.equal("pricing" in (raw.providers[0] ?? {}), false);
@@ -334,7 +334,7 @@ test("非法价格会被拒绝", () => {
 
 test("单个接口价格非法时只丢弃价格，保留接口和密钥，不隔离整份文件", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-pricing-"));
-  const file = path.join(dir, "secrets.json");
+  const file = path.join(dir, "settings.json");
   fs.writeFileSync(file, JSON.stringify({
     providers: [{
       id: "p1",
@@ -354,12 +354,12 @@ test("单个接口价格非法时只丢弃价格，保留接口和密钥，不�
   assert.equal(loaded.maxConcurrent, 4);
   // 字段级错误不能触发整文件隔离。
   assert.equal(fs.existsSync(file), true);
-  assert.equal(fs.readdirSync(dir).filter((name) => name.startsWith("secrets.json.corrupt.")).length, 0);
+  assert.equal(fs.readdirSync(dir).filter((name) => name.startsWith("settings.json.corrupt.")).length, 0);
 });
 
 test("limits 单个字段非法时只回退该字段，保留接口和密钥", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-limits-tolerant-"));
-  const file = path.join(dir, "secrets.json");
+  const file = path.join(dir, "settings.json");
   fs.writeFileSync(file, JSON.stringify({
     maxConcurrent: 999,
     approvalTimeoutMinutes: "10",
@@ -384,12 +384,12 @@ test("limits 单个字段非法时只回退该字段，保留接口和密钥", (
   assert.equal(loaded.limits.transcriptMessages, 5_000);
   assert.equal(loaded.archiveRetentionDays, 30);
   assert.equal(fs.existsSync(file), true);
-  assert.equal(fs.readdirSync(dir).filter((name) => name.startsWith("secrets.json.corrupt.")).length, 0);
+  assert.equal(fs.readdirSync(dir).filter((name) => name.startsWith("settings.json.corrupt.")).length, 0);
 });
 
 test("未知 kind 的接口被跳过，其它接口和密钥保留", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-provider-tolerant-"));
-  const file = path.join(dir, "secrets.json");
+  const file = path.join(dir, "settings.json");
   fs.writeFileSync(file, JSON.stringify({
     providers: [
       {
@@ -415,14 +415,14 @@ test("未知 kind 的接口被跳过，其它接口和密钥保留", () => {
   assert.deepEqual(loaded.providers.map((provider) => provider.id), ["p1"]);
   assert.equal(loaded.providers[0]?.apiKey, secret);
   assert.equal(fs.existsSync(file), true);
-  assert.equal(fs.readdirSync(dir).filter((name) => name.startsWith("secrets.json.corrupt.")).length, 0);
+  assert.equal(fs.readdirSync(dir).filter((name) => name.startsWith("settings.json.corrupt.")).length, 0);
 });
 
 test("主文件损坏但备份可用时加载备份并隔离损坏文件", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-settings-backup-"));
-  const file = path.join(dir, "secrets.json");
+  const file = path.join(dir, "settings.json");
   saveSettings(dir, { ...sample(), maxConcurrent: 5 });
-  // 第二次保存会把上一版复制到 secrets.json.bak。
+  // 第二次保存会把上一版复制到 settings.json.bak。
   saveSettings(dir, { ...sample(), maxConcurrent: 6 });
   fs.writeFileSync(file, "{ not json");
 
@@ -432,13 +432,13 @@ test("主文件损坏但备份可用时加载备份并隔离损坏文件", () =>
   assert.equal(loaded.providers[0]?.apiKey, secret);
   // 损坏的主文件必须被移走，否则后续保存会用坏数据覆盖 .bak。
   assert.equal(fs.existsSync(file), false);
-  const corrupt = fs.readdirSync(dir).filter((name) => name.startsWith("secrets.json.corrupt."));
+  const corrupt = fs.readdirSync(dir).filter((name) => name.startsWith("settings.json.corrupt."));
   assert.equal(corrupt.length, 1);
 });
 
 test("主坏→读备份→再保存后 .bak 仍是完好的旧备份", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-settings-backup-"));
-  const file = path.join(dir, "secrets.json");
+  const file = path.join(dir, "settings.json");
   saveSettings(dir, { ...sample(), maxConcurrent: 5 });
   saveSettings(dir, { ...sample(), maxConcurrent: 6 });
   fs.writeFileSync(file, "{ not json");
@@ -462,7 +462,7 @@ test("主坏→读备份→再保存后 .bak 仍是完好的旧备份", () => {
 
 test("主文件无法隔离时用备份覆盖，保存后 .bak 仍完好", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-settings-backup-"));
-  const file = path.join(dir, "secrets.json");
+  const file = path.join(dir, "settings.json");
   saveSettings(dir, { ...sample(), maxConcurrent: 5 });
   saveSettings(dir, { ...sample(), maxConcurrent: 6 });
   fs.writeFileSync(file, "{ not json");
@@ -503,7 +503,7 @@ test("主文件无法隔离时用备份覆盖，保存后 .bak 仍完好", (t) =
 
 test("saveSettings 遇到损坏主文件时直接覆盖，不污染现有 .bak", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-settings-backup-"));
-  const file = path.join(dir, "secrets.json");
+  const file = path.join(dir, "settings.json");
   saveSettings(dir, { ...sample(), maxConcurrent: 5 });
   saveSettings(dir, { ...sample(), maxConcurrent: 6 });
   fs.writeFileSync(file, "{ not json");
@@ -520,7 +520,7 @@ test("saveSettings 遇到损坏主文件时直接覆盖，不污染现有 .bak",
 
 test("主文件不存在但备份可用时加载备份，不静默丢配置", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-settings-backup-"));
-  const file = path.join(dir, "secrets.json");
+  const file = path.join(dir, "settings.json");
   saveSettings(dir, { ...sample(), maxConcurrent: 5 });
   saveSettings(dir, { ...sample(), maxConcurrent: 6 });
   fs.rmSync(file);
@@ -532,7 +532,7 @@ test("主文件不存在但备份可用时加载备份，不静默丢配置", ()
 
 test("主文件和备份都损坏时退回调用方默认值", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-settings-corrupt-"));
-  const file = path.join(dir, "secrets.json");
+  const file = path.join(dir, "settings.json");
   fs.writeFileSync(file, "{ not json");
   fs.writeFileSync(`${file}.bak`, "also not json");
 
@@ -546,7 +546,7 @@ test("主文件和备份都损坏时退回调用方默认值", () => {
 
 test("保存设置会生成备份，且备份里是上一版内容", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-settings-backup-"));
-  const file = path.join(dir, "secrets.json");
+  const file = path.join(dir, "settings.json");
   saveSettings(dir, sample());
   saveSettings(dir, {
     ...sample(),
@@ -580,7 +580,7 @@ test("补丁里只改价格时保留密钥和模型", () => {
 
 test("旧文件里的 agentLimit 会被忽略，统一使用并发上限", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-agent-limit-"));
-  fs.writeFileSync(path.join(dir, "secrets.json"), JSON.stringify({
+  fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({
     effort: "high",
     agentLimit: 8,
     maxConcurrent: 6,
@@ -602,7 +602,7 @@ test("并发上限随设置保存、加载并出现在对外设置里", () => {
 
 test("旧文件没有并发上限时使用调用方给的初始默认值", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-max-concurrent-"));
-  fs.writeFileSync(path.join(dir, "secrets.json"), JSON.stringify({
+  fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({
     effort: "high",
     providers: [],
   }));
@@ -633,7 +633,7 @@ test("补丁只改并发上限时保留接口、effort 和密钥", () => {
 
 test("旧的单密钥文件会变成一套接口配置", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-settings-"));
-  fs.writeFileSync(path.join(dir, "secrets.json"), JSON.stringify({
+  fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({
     apiKey: "sk-legacy-secret",
     model: "opus",
     effort: "max",
@@ -647,7 +647,7 @@ test("旧的单密钥文件会变成一套接口配置", () => {
   assert.equal(loaded.effort, "max");
   const again = loadSettings(dir);
   assert.equal(again.providers[0]?.id, loaded.providers[0]?.id);
-  const raw = JSON.parse(fs.readFileSync(path.join(dir, "secrets.json"), "utf8")) as Record<string, unknown>;
+  const raw = JSON.parse(fs.readFileSync(path.join(dir, "settings.json"), "utf8")) as Record<string, unknown>;
   assert.equal("apiKey" in raw, false);
   assert.equal(publicSettings(again).providers[0]?.apiKey, "sk-legacy-secret");
   assert.equal(publicSettings(again).providers[0]?.hasApiKey, true);
@@ -676,7 +676,7 @@ test("确认超时、限制和归档保留天数随设置保存、加载并出�
 
 test("旧文件没有运行参数时使用调用方给的初始默认值", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-runtime-defaults-"));
-  fs.writeFileSync(path.join(dir, "secrets.json"), JSON.stringify({
+  fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({
     effort: "high",
     maxConcurrent: 4,
     providers: [],
@@ -720,7 +720,7 @@ test("归档目录和命令行开关随设置保存、加载并出现在对外�
 
 test("旧设置文件没有归档目录和命令行开关时继承调用方默认值", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-archive-defaults-"));
-  fs.writeFileSync(path.join(dir, "secrets.json"), JSON.stringify({
+  fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({
     effort: "high",
     maxConcurrent: 4,
     providers: [],
@@ -799,7 +799,7 @@ test("接口类型缺省按 anthropic 处理，Gemini 类型会保存并对外�
 
   // 老文件没有 kind 字段时按 Anthropic 兼容接口处理，对外也返回明确类型。
   const legacyDir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-provider-kind-legacy-"));
-  fs.writeFileSync(path.join(legacyDir, "secrets.json"), JSON.stringify({
+  fs.writeFileSync(path.join(legacyDir, "settings.json"), JSON.stringify({
     effort: "high",
     providers: [{
       id: "p1",
@@ -869,7 +869,7 @@ test("本地模型池允许没有地址和密钥", () => {
 
 test("旧版代理字段被忽略，保存时不再写回", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-proxy-drop-"));
-  fs.writeFileSync(path.join(dir, "secrets.json"), JSON.stringify({
+  fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({
     effort: "high",
     maxConcurrent: 4,
     proxy: { domains: ["api.deepseek.com"], url: "http://127.0.0.1:7890" },
@@ -889,7 +889,7 @@ test("旧版代理字段被忽略，保存时不再写回", () => {
   assert.equal("proxy" in loaded, false);
   // 保存后旧字段从文件里消失，代理路由完全交给机器/部署环境。
   saveSettings(dir, loaded);
-  const raw = JSON.parse(fs.readFileSync(path.join(dir, "secrets.json"), "utf8")) as {
+  const raw = JSON.parse(fs.readFileSync(path.join(dir, "settings.json"), "utf8")) as {
     proxy?: unknown;
     providers: Array<Record<string, unknown>>;
   };
@@ -1013,7 +1013,7 @@ test("角色团队：设置文件里的失效默认团队加载时被忽略", ()
     const broken = applySettingsPatch(sample(), { roleTeam: roleTeamInput() });
     saveSettings(dir, broken);
     // 手工把模型改坏，模拟旧文件或手改。
-    const file = path.join(dir, "secrets.json");
+    const file = path.join(dir, "settings.json");
     const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
     raw.roleTeam = { ...roleTeamInput(), executor: { ...roleTeamInput().executor, model: "gone" } };
     fs.writeFileSync(file, JSON.stringify(raw));
@@ -1107,12 +1107,12 @@ test("分析库：保存后重新加载仍可用，旧文件没有 analytics 也
     const loaded = loadSettings(dir);
     assert.equal(loaded.analytics?.postgresUrl, dsn);
     assert.equal(publicSettings(loaded).analytics.configured, true);
-    // 连接串必须落盘到 0600 的 secrets.json（服务端自用），不能只在内存。
-    const raw = fs.readFileSync(path.join(dir, "secrets.json"), "utf8");
+    // 连接串必须落盘到 0600 的 settings.json（服务端自用），不能只在内存。
+    const raw = fs.readFileSync(path.join(dir, "settings.json"), "utf8");
     assert.equal(raw.includes(dsn), true);
 
     // 旧版设置文件完全没有 analytics 字段。
-    fs.writeFileSync(path.join(dir, "secrets.json"), JSON.stringify({
+    fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({
       effort: "high",
       maxConcurrent: 4,
       providers: [],
@@ -1128,7 +1128,7 @@ test("分析库：保存后重新加载仍可用，旧文件没有 analytics 也
 test("分析库：设置文件里的非法 URL 只丢弃该项，其余设置正常加载", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-settings-analytics-bad-"));
   try {
-    fs.writeFileSync(path.join(dir, "secrets.json"), JSON.stringify({
+    fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({
       effort: "high",
       maxConcurrent: 6,
       analytics: { postgresUrl: "mysql://db.example.com/qubius" },
@@ -1232,4 +1232,44 @@ test("通用 CLI 接口：Codex 预设省略参数时补默认 exec --json 参�
   assert.equal(next.providers[0]?.cli?.command, "codex");
   assert.deepEqual(next.providers[0]?.cli?.args.slice(0, 3), ["exec", "--json", "--skip-git-repo-check"]);
   assert.equal(next.providers[0]?.cli?.outputFormat, "jsonl");
+});
+
+test("旧版 secrets.json 仍可读取，并自动写到 settings.json", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-settings-legacy-name-"));
+  try {
+    fs.writeFileSync(path.join(dir, "secrets.json"), JSON.stringify({
+      effort: "max",
+      maxConcurrent: 7,
+      providers: [{
+        id: "p1",
+        name: "官方",
+        baseUrl: "https://api.anthropic.com",
+        apiKey: secret,
+        models: ["sonnet"],
+      }],
+    }));
+    const loaded = loadSettings(dir);
+    assert.equal(loaded.maxConcurrent, 7);
+    assert.equal(loaded.providers[0]?.apiKey, secret);
+    // 读到旧文件后立刻落一份新文件名的副本，下一次启动不再走回退。
+    const canonical = JSON.parse(fs.readFileSync(path.join(dir, "settings.json"), "utf8")) as {
+      maxConcurrent: number;
+    };
+    assert.equal(canonical.maxConcurrent, 7);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("副实例使用 settings-secondary.json，不覆盖主实例设置", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-settings-role-"));
+  try {
+    saveSettings(dir, { ...sample(), maxConcurrent: 4 });
+    saveSettings(dir, { ...sample(), maxConcurrent: 9 }, "secondary");
+    assert.equal(loadSettings(dir).maxConcurrent, 4);
+    assert.equal(loadSettings(dir, undefined, "secondary").maxConcurrent, 9);
+    assert.equal(fs.existsSync(path.join(dir, "settings-secondary.json")), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

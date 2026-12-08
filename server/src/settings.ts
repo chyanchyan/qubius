@@ -4,7 +4,8 @@ import path from "node:path";
 import { maskDsn, mergeMaskedDsn, readPostgresUrl } from "./analytics/sanitize.js";
 import { writeFileAtomic } from "./atomic-file.js";
 import { CODEX_DEFAULT_ARGS, GENERIC_DEFAULT_ARGS } from "./cli-agent.js";
-import { DEFAULT_LIMITS, LIMIT_RULES, type LimitsConfig } from "./config.js";
+import { LEGACY_SETTINGS_FILE, settingsFile } from "./config-files.js";
+import { DEFAULT_LIMITS, LIMIT_RULES, type LimitsConfig, type Role } from "./config.js";
 import {
   isCliOutputFormat,
   isCliPreset,
@@ -174,20 +175,36 @@ function defaultSettings(defaults?: SettingsDefaults): ResolvedSettings {
   };
 }
 
-export function settingsPath(dataDir: string): string {
-  return path.join(dataDir, "secrets.json");
+/**
+ * 运行设置文件：主实例 settings.json，副实例 settings-secondary.json。
+ * 两个实例共用同一个配置目录，各自一份文件，互不覆盖。
+ */
+export function settingsPath(configDir: string, role: Role = "primary"): string {
+  return settingsFile(configDir, role);
 }
 
+/**
+ * 读取运行设置。
+ *
+ * 新布局把文件放在配置目录（settings.json）；旧版本藏在 dataDir/secrets.json。
+ * 升级时 index.ts 会先调用 migrateConfigFiles 搬走旧文件；这里仍保留旧文件名
+ * 的只读回退，保证手工迁移、备份恢复或测试夹具不会因为改名而丢配置。
+ */
 export function loadSettings(
-  dataDir: string,
+  configDir: string,
   defaults?: SettingsDefaults,
+  role: Role = "primary",
 ): ResolvedSettings {
-  const file = settingsPath(dataDir);
   const fallback = defaultSettings(defaults);
+  const canonical = settingsPath(configDir, role);
+  const legacy = path.join(configDir, LEGACY_SETTINGS_FILE);
+  // 旧文件只在目标不存在时作为回退；两个都存在时以新文件为准。
+  const file = fs.existsSync(canonical) || !fs.existsSync(legacy) ? canonical : legacy;
   const mainExists = fs.existsSync(file);
   const loaded = mainExists ? decodeSettingsFile(file, fallback) : undefined;
   if (loaded) {
-    if (loaded.migrated) saveSettings(dataDir, loaded.settings);
+    // 从旧文件读到内容时立刻写到新文件名，下一次启动就走新布局。
+    if (loaded.migrated || file !== canonical) saveSettings(configDir, loaded.settings, role);
     return loaded.settings;
   }
 
@@ -210,7 +227,7 @@ export function loadSettings(
         + (mainExists && !quarantined && restored ? "，损坏文件无法改名，已用备份覆盖" : "")
         + (mainExists && !quarantined && !restored ? "，损坏文件无法隔离也无法覆盖，请手动检查" : ""),
     );
-    if (backup.migrated) saveSettings(dataDir, backup.settings);
+    if (backup.migrated || file !== canonical) saveSettings(configDir, backup.settings, role);
     return backup.settings;
   }
 
@@ -270,8 +287,12 @@ function decodeSettingsFile(
   return parseStored(parsed as Record<string, unknown>, defaults);
 }
 
-export function saveSettings(dataDir: string, stored: StoredSettings): void {
-  const file = settingsPath(dataDir);
+export function saveSettings(
+  configDir: string,
+  stored: StoredSettings,
+  role: Role = "primary",
+): void {
+  const file = settingsPath(configDir, role);
   const settings = resolveSettings(stored);
   const body = JSON.stringify(
     {

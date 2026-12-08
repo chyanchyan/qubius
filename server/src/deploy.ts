@@ -13,6 +13,7 @@ import {
   type Role,
 } from "./config.js";
 import { resolveDeployEnvFile, type DeployEnvSource } from "./deploy-env.js";
+import { buildConfigInventory, backupDir as configBackupDir, type ConfigFileEntry } from "./config-files.js";
 import { normalizeGithubRepo } from "./github-version.js";
 import { expandHomePath, isTildeUserPath } from "./home-path.js";
 import { jobTimestamp } from "./job-state.js";
@@ -187,6 +188,8 @@ export interface DeployState {
   legacyConfigs?: LegacyConfigCandidate[];
   /** 用户选择忽略的旧配置目录（绝对路径）。 */
   legacyConfigsIgnored?: string[];
+  /** 配置文件清单：所有可能需要手工查看/编辑的路径，按用途标注。 */
+  configFiles?: ConfigFileEntry[];
 }
 
 export const DEFAULT_PRIMARY_REPO_URL = "http://gitea.example.com/example/qubius.git";
@@ -303,7 +306,21 @@ export function defaultConfigDir(
   _platform: NodeJS.Platform = process.platform,
   repoRoot?: string,
 ): string {
-  return path.join(path.resolve(repoRoot ?? defaultRepoRoot(env)), ".qubius");
+  const root = path.resolve(repoRoot ?? defaultRepoRoot(env));
+  // checkout 根的 .qubius-root 指针（install.sh 写入，已 gitignore）指向实际配置目录，
+  // 让没有导出 QUBIUS_CONFIG_DIR 的 make / npm start 也能找到 systemd 正在用的目录。
+  // 指针只认第一行有效内容；相对路径按 checkout 根解析，空文件视为没有指针。
+  try {
+    const raw = fs.readFileSync(path.join(root, ".qubius-root"), "utf8");
+    for (const line of raw.split(/\r?\n/)) {
+      const value = line.split("#")[0]?.trim();
+      if (!value) continue;
+      return path.resolve(root, expandHomePath(value, env));
+    }
+  } catch {
+    // 没有指针文件或不可读：使用默认目录。
+  }
+  return path.join(root, ".qubius");
 }
 
 /** 部署配置目录：QUBIUS_CONFIG_DIR，或 <checkout>/.qubius。 */
@@ -1163,16 +1180,15 @@ function timestamp(): string {
 const MAX_BACKUPS_PER_FILE = 5;
 
 /**
- * 只保留同一目录下 `${basename}.bak.` 开头的最近若干份备份。
+ * 只保留备份目录下 `<文件名>.bak.` 开头的最近若干份备份。
  * 时间戳固定宽度、字典序即时间顺序；同一毫秒的冲突后缀 -1/-2 排在基础名之后，
  * 也是字典序更大的“更新”备份。删除失败忽略，下次备份再清理。
  */
-function pruneBackups(file: string): void {
-  const dir = path.dirname(file);
-  const prefix = `${path.basename(file)}.bak.`;
+function pruneBackups(backupDir: string, baseName: string): void {
+  const prefix = `${baseName}.bak.`;
   let names: string[];
   try {
-    names = fs.readdirSync(dir);
+    names = fs.readdirSync(backupDir);
   } catch {
     return;
   }
@@ -1182,7 +1198,7 @@ function pruneBackups(file: string): void {
     .slice(MAX_BACKUPS_PER_FILE);
   for (const name of stale) {
     try {
-      fs.unlinkSync(path.join(dir, name));
+      fs.unlinkSync(path.join(backupDir, name));
     } catch {
       // 备份清理失败不影响本次写入。
     }
@@ -1190,13 +1206,18 @@ function pruneBackups(file: string): void {
 }
 
 /**
- * 备份文件。env 可能含 QUBIUS_GITEA_TOKEN 等密钥，备份必须和主文件一样
- * 以 0600 落盘；copyFileSync 会按 umask 生成 0644，不能用。
+ * 备份文件到 `<配置目录>/backups/`。env 可能含 QUBIUS_GITEA_TOKEN 等密钥，
+ * 备份必须和主文件一样以 0600 落盘；copyFileSync 会按 umask 生成 0644，不能用。
  * 写完新备份后清理旧备份，只保留最近 MAX_BACKUPS_PER_FILE 份。
  */
-function backupFile(file: string, mode: number): string | undefined {
+function backupFile(
+  file: string,
+  mode: number,
+  backupDir = path.join(path.dirname(file), "backups"),
+): string | undefined {
   if (!fs.existsSync(file)) return undefined;
-  const base = `${file}.bak.${timestamp()}`;
+  const baseName = path.basename(file);
+  const base = path.join(backupDir, `${baseName}.bak.${timestamp()}`);
   let target = base;
   let counter = 1;
   while (fs.existsSync(target)) {
@@ -1205,7 +1226,7 @@ function backupFile(file: string, mode: number): string | undefined {
   }
   const content = fs.readFileSync(file);
   writeAtomic(target, content, mode);
-  pruneBackups(file);
+  pruneBackups(backupDir, baseName);
   return target;
 }
 
@@ -1218,7 +1239,12 @@ function writeAtomic(file: string, content: string | Buffer, mode: number): void
 }
 
 /** 写部署 env 文件：先备份旧文件，保留其它行，权限 0600。 */
-export function writeDeployEnv(envFile: string, form: DeployForm, projectsFile: string): { backup?: string } {
+export function writeDeployEnv(
+  envFile: string,
+  form: DeployForm,
+  projectsFile: string,
+  backupDir?: string,
+): { backup?: string } {
   let existing = "";
   try {
     existing = fs.readFileSync(envFile, "utf8");
@@ -1226,21 +1252,25 @@ export function writeDeployEnv(envFile: string, form: DeployForm, projectsFile: 
     existing = "";
   }
   const merged = mergeEnvText(existing, deployEnvValues(form, projectsFile));
-  const backup = backupFile(envFile, 0o600);
+  const backup = backupFile(envFile, 0o600, backupDir);
   writeAtomic(envFile, merged, 0o600);
   return backup ? { backup } : {};
 }
 
-/** 写 projects 文件；旧文件备份为 *.bak.<时间戳>。 */
-export function writeProjectsFile(file: string, projects: DeployProject[]): { backup?: string } {
-  const backup = backupFile(file, 0o644);
+/** 写 projects 文件；旧文件备份到 backups/。 */
+export function writeProjectsFile(
+  file: string,
+  projects: DeployProject[],
+  backupDir?: string,
+): { backup?: string } {
+  const backup = backupFile(file, 0o644, backupDir);
   writeAtomic(file, renderProjectsYaml(projects), 0o644);
   return backup ? { backup } : {};
 }
 
 /** 用户清空项目列表：备份旧文件后删除，避免留下 0 字节或畸形文件。 */
-function removeProjectsFile(file: string): { backup?: string } {
-  const backup = backupFile(file, 0o644);
+function removeProjectsFile(file: string, backupDir?: string): { backup?: string } {
+  const backup = backupFile(file, 0o644, backupDir);
   try {
     fs.unlinkSync(file);
   } catch {
@@ -2356,12 +2386,12 @@ export function applyDeploy(options: ApplyDeployOptions): ApplyDeployResult {
         if (result.error) throw new DeployValidationError(`现有 projects 文件无法读取：${result.error}`);
         existingProjects = result.projects;
       }
-      writeProjectsFile(projectsFile, mergeProjects(existingProjects, form.projects));
+      writeProjectsFile(projectsFile, mergeProjects(existingProjects, form.projects), configBackupDir(configDir));
     } else if (configuredProjects) {
       // 没有额外项目：清空引用，备份并删除旧文件，下一次部署不会读到空文件。
-      removeProjectsFile(projectsFile);
+      removeProjectsFile(projectsFile, configBackupDir(configDir));
     }
-    writeDeployEnv(envFile, form, projectsFile);
+    writeDeployEnv(envFile, form, projectsFile, configBackupDir(configDir));
     // 一次性开关只进本次任务的进程环境：env 文件保持用户保存的配置不变。
     // QUBIUS_PULL_PREFER_GITHUB 不在 MANAGED_KEYS 里，不会被写回。
     const values = deployEnvValues(form, projectsFile);
@@ -2583,6 +2613,33 @@ export async function readDeployState(options: ReadDeployStateOptions): Promise<
     platform: process.platform,
   });
   const legacyConfigsIgnored = ignoredLegacyConfigs(configDir);
+  const env = options.env ?? process.env;
+  const dataDir = options.config?.dataDir
+    ?? (options.role === "secondary" ? form.dataSecondary : form.dataPrimary);
+  const projectsFile = resolveProjectsFile(
+    nonEmpty(stored.QUBIUS_PROJECTS_FILE) ?? nonEmpty(env.QUBIUS_PROJECTS_FILE),
+    configDir,
+  );
+  // 配置清单只做路径计算和 stat；敏感文件只标记，不读取内容。
+  const configFiles = buildConfigInventory({
+    configDir,
+    dataDir,
+    role: options.role,
+    configFile,
+    envFile,
+    projectsFile,
+    credentialsFile: lanCredentialsFile(
+      configDir,
+      deployLanEnv(env, configDir, options.repoRoot),
+    ),
+    ...(process.platform === "linux"
+      ? {
+        systemdDir: path.join(homeOf(env), ".config", "systemd", "user"),
+        serviceName: options.role === "secondary" ? "co-qubius" : "qubius",
+      }
+      : {}),
+    ...(effectiveArchiveDir ? { archiveDir: effectiveArchiveDir } : {}),
+  });
   return {
     setupRequired: options.setupRequired === true,
     repoDir: path.resolve(options.repoRoot),
@@ -2603,5 +2660,6 @@ export async function readDeployState(options: ReadDeployStateOptions): Promise<
     ...(projectsError ? { projectsError } : {}),
     ...(legacyConfigs.length > 0 ? { legacyConfigs } : {}),
     ...(legacyConfigsIgnored.length > 0 ? { legacyConfigsIgnored } : {}),
+    configFiles,
   };
 }

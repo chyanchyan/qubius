@@ -21,6 +21,7 @@ import {
   setLanPassword,
   setLegacyConfigIgnored as setLegacyConfigIgnoredApi,
   updateDeploy,
+  type DeployConfigFile,
   type DeployForm,
   type DeployJob,
   type DeployOneTimeInfo,
@@ -82,6 +83,16 @@ const GITHUB_STATUS_LABEL: Record<GithubVersionState["status"], string> = {
   ahead: "比当前新",
   unknown: "无法对照",
 };
+
+/** 配置文件清单的分组顺序；与服务端 config-files 的 kind 一致。 */
+const CONFIG_FILE_GROUPS: Array<[DeployConfigFile["kind"], string]> = [
+  ["config", "部署配置"],
+  ["settings", "运行设置"],
+  ["preference", "偏好配置"],
+  ["secret", "凭据"],
+  ["runtime", "运行状态 / 服务"],
+  ["data", "实例数据"],
+];
 
 /** GitHub 拉取失败时优先显示原因，成功时显示与当前版本的关系。 */
 function githubVersionLabel(info: GithubVersionState | null): string {
@@ -1800,6 +1811,47 @@ export function DeployPage() {
             </>
           )}
         </dl>
+
+        {deployState.configFiles && deployState.configFiles.length > 0 && (
+          <div className="deploy-config-files">
+            <div className="deploy-config-files-head">
+              <h3>配置文件</h3>
+              <p>
+                配置都在配置目录；<code className="mono">data</code> 目录只放会话数据。
+                含密钥的文件只显示路径，不展示内容。
+              </p>
+            </div>
+            {CONFIG_FILE_GROUPS.map(([kind, title]) => {
+              const items = deployState.configFiles?.filter((item) => item.kind === kind) ?? [];
+              if (items.length === 0) return null;
+              return (
+                <div key={kind} className="deploy-config-group">
+                  <h4>{title}</h4>
+                  <ul>
+                    {items.map((item) => (
+                      <li key={item.key} data-exists={item.exists}>
+                        <div className="deploy-config-file-line">
+                          <span className="deploy-config-file-label">{item.label}</span>
+                          {item.sensitive && (
+                            <span className="deploy-config-tag" data-kind="secret">含密钥</span>
+                          )}
+                          {item.generated && (
+                            <span className="deploy-config-tag">自动生成</span>
+                          )}
+                          <span className="deploy-config-exists">
+                            {item.exists ? "存在" : "未创建"}
+                          </span>
+                        </div>
+                        <code className="mono">{item.path}</code>
+                        {item.note && <span className="deploy-config-note">{item.note}</span>}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              );
+            })}
+          </div>
+        )}
 
         <div className="deploy-cards">
           <article className="deploy-card">

@@ -91,6 +91,20 @@ export interface DeployJob {
   logTail?: string;
 }
 
+/** 配置文件清单里的一项；只含路径和元信息，不含文件内容。 */
+export interface DeployConfigFile {
+  key: string;
+  label: string;
+  kind: "config" | "settings" | "preference" | "secret" | "runtime" | "data";
+  path: string;
+  exists: boolean;
+  sensitive: boolean;
+  generated?: boolean;
+  note?: string;
+  size?: number;
+  mtimeMs?: number;
+}
+
 /** 当前进程实际生效的配置摘要（部署页只读展示）。 */
 export interface DeployCurrentConfig {
   dataDir: string;
@@ -131,6 +145,8 @@ export interface DeployState {
   legacyConfigs?: LegacyConfigCandidate[];
   /** 用户已忽略的旧配置目录（绝对路径）。 */
   legacyConfigsIgnored?: string[];
+  /** 配置文件清单；旧服务端没有这个字段。 */
+  configFiles?: DeployConfigFile[];
 }
 
 /** 旧版默认配置目录里可迁移的一个文件。 */

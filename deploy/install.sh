@@ -186,9 +186,18 @@ fi
 
 # ── 目录 ────────────────────────────────────────────────────────────────────
 for dir in "$QUBIUS_CONFIG_DIR" "$QUBIUS_DATA_PRIMARY" "$QUBIUS_DATA_SECONDARY" \
-  "$QUBIUS_CONFIG_DIR/systemd" "$QUBIUS_CONFIG_DIR/logrotate.d"; do
+  "$QUBIUS_CONFIG_DIR/systemd" "$QUBIUS_CONFIG_DIR/logrotate.d" "$QUBIUS_CONFIG_DIR/backups"; do
   mkdir -p "$dir" || qubius_die "无法创建目录：$dir"
 done
+
+# 在 checkout 根写下配置目录指针（已 gitignore）：以后在这个 checkout 里执行
+# make / deploy 脚本时，即使没有导出 QUBIUS_CONFIG_DIR，也会找到实际在用的配置。
+POINTER_FILE=$QUBIUS_REPO_DIR/.qubius-root
+if [[ $(cat "$POINTER_FILE" 2>/dev/null) != "$QUBIUS_CONFIG_DIR" ]]; then
+  printf '%s\n' "$QUBIUS_CONFIG_DIR" > "$POINTER_FILE" \
+    || qubius_warn "无法写入配置目录指针：$POINTER_FILE（仍然可以显式导出 QUBIUS_CONFIG_DIR）"
+  qubius_info "配置目录指针：$POINTER_FILE -> $QUBIUS_CONFIG_DIR"
+fi
 
 # 与 start-all.sh 共用同一把锁。clone 和 build 都会改 checkout，必须和
 # start-all.sh 串行化；只有真正调用 start-all.sh --restart 前才释放。
@@ -317,14 +326,14 @@ if [[ -e $QUBIUS_CONFIG_FILE ]]; then
   if cmp -s "$TMP_CONFIG" "$QUBIUS_CONFIG_FILE"; then
     qubius_info "保留现有配置 $QUBIUS_CONFIG_FILE（与本次渲染一致）"
   else
-    CONFIG_BAK="$QUBIUS_CONFIG_FILE.bak.$TS"
+    CONFIG_BAK="$QUBIUS_CONFIG_DIR/backups/$(basename "$QUBIUS_CONFIG_FILE").bak.$TS"
     # 同一秒内多次覆盖时避免复用（覆盖）更早的备份。
     if [[ -e $CONFIG_BAK ]]; then
       n=1
-      while [[ -e "$QUBIUS_CONFIG_FILE.bak.$TS-$n" ]]; do
+      while [[ -e "$QUBIUS_CONFIG_DIR/backups/$(basename "$QUBIUS_CONFIG_FILE").bak.$TS-$n" ]]; do
         n=$((n + 1))
       done
-      CONFIG_BAK="$QUBIUS_CONFIG_FILE.bak.$TS-$n"
+      CONFIG_BAK="$QUBIUS_CONFIG_DIR/backups/$(basename "$QUBIUS_CONFIG_FILE").bak.$TS-$n"
     fi
     cp -p "$QUBIUS_CONFIG_FILE" "$CONFIG_BAK" \
       || qubius_die "无法备份配置：$CONFIG_BAK"
