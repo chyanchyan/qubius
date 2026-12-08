@@ -467,8 +467,7 @@ test("运行中、assistant、旧消息和已结束进程的回滚都被拒绝",
     assert.equal(stopped.status, 409);
     assert.match(String(stopped.data.error), /文件检查点/);
 
-    // 前端在消息仍在跑时会先停止当前轮再回滚：只回滚对话依然成功，
-    // 停止时运行时会按 transcript 补齐截断点。
+    // 停止后请求文件回滚仍被拒绝，但只回滚对话依然成功。
     const conversationOnly = await call<{ session: SessionView }>(
       harness,
       "POST",
@@ -477,6 +476,47 @@ test("运行中、assistant、旧消息和已结束进程的回滚都被拒绝",
     );
     assert.equal(conversationOnly.status, 200);
     assert.deepEqual(userMessages(conversationOnly.data.session), []);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("消息操作停止当前轮：有排队消息时拒绝，运行中停止后可以回滚", async () => {
+  const harness = await startHarness();
+  try {
+    // 排队消息可能来自不经过 store 的入口（例如 PR 自动跟进），前端快照
+    // 看不到它；停止接口必须在服务端兜底，避免连同队列一起丢掉。
+    const busy = await createSession(harness, "p2", "慢任务排队");
+    harness.runtime.submit(busy.id, { text: "排队消息", images: [] });
+    await waitFor(
+      async () => harness.runtime.queueSnapshot(busy.id).length,
+      (length) => length === 1,
+    );
+    const refused = await call(harness, "POST", `/api/sessions/${busy.id}/stop?requireEmptyQueue=1`);
+    assert.equal(refused.status, 409);
+    assert.match(String(refused.data.error), /排队/);
+    assert.equal(harness.runtime.queueSnapshot(busy.id).length, 1);
+    await waitSettled(harness, busy.id);
+
+    // 前端流程：消息已回显、当前轮还在跑；带 requireEmptyQueue 停止后回滚成功。
+    const live = await createSession(harness, "p2", "慢任务回滚");
+    const rewindable = await waitFor(
+      () => getSession(harness, live.id),
+      (session) => session.phase === "running"
+        && userMessages(session)[0]?.rewindable === true,
+    );
+    const target = userMessages(rewindable)[0];
+    assert.ok(target);
+    const stopped = await call(harness, "POST", `/api/sessions/${live.id}/stop?requireEmptyQueue=1`);
+    assert.equal(stopped.status, 200);
+    const rewind = await call<{ session: SessionView }>(
+      harness,
+      "POST",
+      `/api/sessions/${live.id}/rewind`,
+      { messageId: target.id },
+    );
+    assert.equal(rewind.status, 200);
+    assert.deepEqual(userMessages(rewind.data.session), []);
   } finally {
     await harness.close();
   }

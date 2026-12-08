@@ -3957,7 +3957,9 @@ function DetailPage({ sessionId, go, brand, terminal }: {
     }
     if (preparation === "proceed") return true;
     try {
-      const data = await stopSession(sessionId);
+      /* 服务端会在真正停止前再核对一次运行时队列：PR 自动跟进等不经过
+         store 的排队消息可能还没出现在当前快照里，停止会把它一起丢掉。 */
+      const data = await stopSession(sessionId, undefined, { requireEmptyQueue: true });
       applySnapshot(data.session);
       return true;
     } catch (reason) {

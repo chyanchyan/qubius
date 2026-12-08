@@ -3143,6 +3143,15 @@ export function createAppServer(options: {
       }
       if (action === "/stop" && method === "POST") {
         requireWritableSession(store, id);
+        /* 消息操作（回滚/编辑重发/分叉）会先停止当前轮。排队消息可能来自
+           不经过 store 的入口（例如 PR 自动跟进），前端快照未必知道；这里
+           在同步阶段最后核对一次运行时队列，避免停止把它一起丢掉。 */
+        if (url.searchParams.get("requireEmptyQueue") === "1") {
+          const queued = typeof runtime.queueSnapshot === "function" ? runtime.queueSnapshot(id) : [];
+          if (queued.length > 0) {
+            throw new HttpError(409, "还有排队中的消息，停止会丢弃它们；先等它们执行完或删除后再操作");
+          }
+        }
         await runtime.stop(id);
         // 停止期间可能被并发 DELETE 移除。
         if (!store.get(id)) throw new HttpError(404, "找不到对话");

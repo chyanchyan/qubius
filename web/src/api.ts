@@ -1614,8 +1614,15 @@ export function answerSession(id: string, body: {
   return request(`/api/sessions/${id}/answer`, { method: "POST", body: JSON.stringify(body) }, signal);
 }
 
-export function stopSession(id: string, signal?: AbortSignal): Promise<{ session: Session }> {
-  return request(`/api/sessions/${id}/stop`, { method: "POST", body: "{}" }, signal, LONG_TIMEOUT_MS);
+export function stopSession(
+  id: string,
+  signal?: AbortSignal,
+  options: { requireEmptyQueue?: boolean } = {},
+): Promise<{ session: Session }> {
+  /* 消息操作前停止当前轮时要求队列为空：排队消息来自不经过 store 的入口
+     （例如 PR 自动跟进）时，前端快照可能还没显示它，服务端要兜底拒绝。 */
+  const query = options.requireEmptyQueue ? "?requireEmptyQueue=1" : "";
+  return request(`/api/sessions/${id}/stop${query}`, { method: "POST", body: "{}" }, signal, LONG_TIMEOUT_MS);
 }
 
 export function deleteSession(id: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
