@@ -21,6 +21,7 @@ import {
   setLanPassword,
   setLegacyConfigIgnored as setLegacyConfigIgnoredApi,
   updateDeploy,
+  type DataDirMigrationResult,
   type DeployConfigFile,
   type DeployForm,
   type DeployJob,
@@ -51,6 +52,9 @@ import "./DeployPage.css";
    Safari: Load failed），统一换成中文后再展示。 */
 const NETWORK_ERROR_PATTERN = /failed to fetch|load failed|networkerror|network error|fetch failed|internet connection appears to be offline/i;
 
+/** 数据目录迁移要复制整个目录，给请求留出足够时间，避免大目录迁移时误报超时。 */
+const DATA_DIR_MIGRATION_TIMEOUT_MS = 10 * 60_000;
+
 function readableError(reason: unknown, fallback: string): string {
   if (!(reason instanceof Error)) return fallback;
   const message = reason.message.trim();
@@ -59,11 +63,24 @@ function readableError(reason: unknown, fallback: string): string {
   return message;
 }
 
-/** 旧配置文件的体积展示；迁移的都是小文件，只分 B/KB/MB。 */
+function migrationNotice(info: DataDirMigrationResult): string {
+  const parts = [
+    `已迁移 ${info.files} 个文件（${formatBytes(info.bytes)}）到 ${info.to}`,
+  ];
+  if (info.updated > 0) parts.push(`更新 ${info.updated} 个较旧的同名文件`);
+  if (info.skipped > 0) parts.push(`跳过 ${info.skipped} 个不比旧目录旧的文件`);
+  if (info.worktrees > 0) parts.push("worktree 仍留在旧目录（可由 git 重建）");
+  parts.push("旧目录原样保留");
+  return `${parts.join("；")}。`;
+}
+
+/** 配置文件和迁移统计的体积展示；只用于提示，不追求精确单位换算。 */
 function formatBytes(size: number): string {
+  if (!Number.isFinite(size) || size <= 0) return "0 B";
   if (size < 1024) return `${size} B`;
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
-  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+  if (size < 1024 * 1024 * 1024) return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(size / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 const ROLE_LABEL: Record<DeployState["role"], string> = {
@@ -564,6 +581,8 @@ export function DeployPage() {
   const [phase, setPhase] = useState<Phase>("idle");
   const [job, setJob] = useState<DeployJob | null>(null);
   const [formError, setFormError] = useState("");
+  /** 数据目录迁移结果提示；部署开始后仍显示，方便确认旧数据去向。 */
+  const [dataDirNotice, setDataDirNotice] = useState("");
   const [reloading, setReloading] = useState(false);
   /** 部署后服务端口与当前页面端口不同：旧地址已无服务，不能自动刷新。 */
   const [portChanged, setPortChanged] = useState(false);
@@ -988,6 +1007,7 @@ export function DeployPage() {
   /** 部署入口共用：清掉上一轮状态、记录本次表单并进入「提交中」。 */
   function startDeployTracking(nextForm: DeployForm): AbortController {
     setFormError("");
+    setDataDirNotice("");
     setJob(null);
     setReloading(false);
     setPortChanged(false);
@@ -1107,15 +1127,37 @@ export function DeployPage() {
         result = await applyDeploy(payload, controller.signal);
       } catch (reason) {
         if (!isDataDirChangeError(reason) || controller.signal.aborted) throw reason;
-        // 数据目录变化且旧目录有会话：二次确认后再带 confirm 重试。
-        const confirmed = await dialogs.confirm({
+        // 数据目录变化且旧目录有会话：让用户选择先迁移旧数据，还是只切换。
+        const choice = await dialogs.confirmChoice({
           title: "切换数据目录？",
-          message: `${reason.message}\n\n仍要切换数据目录并重新部署吗？旧目录会原样保留，不会被删除。`,
-          confirmLabel: "仍要切换",
+          message: (
+            <>
+              <p>{reason.message}</p>
+              <p>
+                推荐先迁移：把旧目录的会话、图片、收件箱等数据复制到新目录，再切换实例。
+                旧目录会原样保留，不会被删除；目标里较新的同名文件不会被覆盖。
+              </p>
+            </>
+          ),
+          confirmLabel: "继续部署",
+          checkbox: {
+            label: "部署前迁移旧目录数据到新目录（推荐）",
+            checked: true,
+            description: "不迁移 worktree（体积大、可由 git 重建）和 pid/日志等运行期文件。",
+          },
           danger: true,
         });
-        if (!confirmed) throw reason;
-        result = await applyDeploy({ ...payload, confirmDataDirChange: true }, controller.signal);
+        if (!choice.confirmed) throw reason;
+        const migrate = choice.checked;
+        // 迁移可能复制大量文件，放宽本次请求的超时；失败时旧目录仍然完整。
+        result = await applyDeploy(
+          { ...payload, dataDirAction: migrate ? "migrate" : "keep" },
+          controller.signal,
+          migrate ? DATA_DIR_MIGRATION_TIMEOUT_MS : undefined,
+        );
+        if (migrate && result.dataDirMigration) {
+          setDataDirNotice(migrationNotice(result.dataDirMigration));
+        }
       }
       if (!mounted.current || controller.signal.aborted) return;
       acceptDeploy(result);
@@ -2391,6 +2433,9 @@ export function DeployPage() {
         <div className="deploy-submit">
           {formError && (
             <Notice tone="error" onDismiss={() => setFormError("")}>{formError}</Notice>
+          )}
+          {dataDirNotice && (
+            <Notice tone="success" onDismiss={() => setDataDirNotice("")}>{dataDirNotice}</Notice>
           )}
           <div className="deploy-submit-row">
             <button

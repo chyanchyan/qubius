@@ -274,6 +274,46 @@ test("启用的实例缺少 deploy/install.sh 时返回 400 且不启动任务",
   }
 });
 
+test("POST /api/deploy/apply 在切换数据目录前把旧数据迁移到新目录", async () => {
+  const harness = await startHarness();
+  try {
+    makeFakeJob(harness.base);
+    const repo = makeRepo(harness.base, "primary");
+    const oldData = path.join(harness.base, "old-data");
+    const target = path.join(harness.base, "data-primary");
+    fs.mkdirSync(path.join(oldData, "sessions"), { recursive: true });
+    fs.writeFileSync(path.join(oldData, "sessions", "s1.json"), "{}\n");
+    fs.writeFileSync(
+      path.join(harness.configDir, "config.yaml"),
+      `role: primary\ndataDir: '${oldData}'\n`,
+    );
+
+    const state = await call<DeployState>(harness, "GET", "/api/deploy");
+    const form: DeployForm = {
+      ...state.data.form,
+      primaryDir: repo,
+      dataPrimary: target,
+      publicHost: "code.example.com",
+      startPrimary: true,
+      dataDirAction: "migrate",
+    };
+    const result = await call<{
+      ok: boolean;
+      jobId: string;
+      dataDirMigration: { files: number; to: string };
+    }>(harness, "POST", "/api/deploy/apply", form);
+    assert.equal(result.status, 202);
+    assert.equal(result.data.ok, true);
+    assert.equal(result.data.dataDirMigration.files, 1);
+    assert.equal(result.data.dataDirMigration.to, path.resolve(target));
+    assert.equal(fs.readFileSync(path.join(target, "sessions", "s1.json"), "utf8"), "{}\n");
+    // 旧目录仍然完整。
+    assert.equal(fs.readFileSync(path.join(oldData, "sessions", "s1.json"), "utf8"), "{}\n");
+  } finally {
+    await harness.close();
+  }
+});
+
 test("POST /api/deploy/update 按当前配置启动拉取部署，且不写回强制开关", async () => {
   const harness = await startHarness();
   try {

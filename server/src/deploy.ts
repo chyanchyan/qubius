@@ -14,6 +14,7 @@ import {
 } from "./config.js";
 import { resolveDeployEnvFile, type DeployEnvSource } from "./deploy-env.js";
 import { buildConfigInventory, backupDir as configBackupDir, type ConfigFileEntry } from "./config-files.js";
+import { migrateDataDir, type DataDirMigrationResult } from "./data-migrate.js";
 import { normalizeGithubRepo } from "./github-version.js";
 import { expandHomePath, isTildeUserPath } from "./home-path.js";
 import { jobTimestamp } from "./job-state.js";
@@ -94,6 +95,12 @@ export interface DeployForm {
   projects: DeployProject[];
   /** 数据目录与当前配置文件不同且旧目录有会话时的二次确认。 */
   confirmDataDirChange?: boolean;
+  /**
+   * 数据目录变化且旧目录有会话时的处理方式：
+   * migrate 表示部署页已把旧数据迁移到新目录，keep 表示显式选择只切换、保留旧目录。
+   * 旧版页面只提交 confirmDataDirChange，仍然兼容。
+   */
+  dataDirAction?: "migrate" | "keep";
   /** 页面已确认部署可以先停止当前实例；Windows 部署任务据此跳过控制台提问。 */
   confirmStopInstance?: boolean;
   /**
@@ -146,7 +153,9 @@ export interface DeployOneTimeInfo {
   lan?: DeployLanInfo;
 }
 
-export type ApplyDeployResult = { jobId: string; oneTime?: DeployOneTimeInfo } | DeployBusy;
+export type ApplyDeployResult =
+  | { jobId: string; oneTime?: DeployOneTimeInfo; dataDirMigration?: DataDirMigrationResult }
+  | DeployBusy;
 
 /** 当前进程实际生效的配置摘要；部署页只读展示，避免再去翻文件和日志。 */
 export interface DeployCurrentConfig {
@@ -262,7 +271,7 @@ export class DeployDataDirChangeError extends DeployValidationError {
   constructor(currentDataDir: string, targetDataDir: string, sessions: number) {
     super(
       `数据目录将从 ${currentDataDir} 切换到 ${targetDataDir}，旧目录里还有 ${sessions} 个会话。`
-        + "直接部署会让这些会话在新实例里看不到；确认要切换请再次提交。",
+        + "直接部署会让这些会话在新实例里看不到；可以先把旧数据迁移到新目录，或仅切换并保留旧目录。",
     );
     this.name = "DeployDataDirChangeError";
     this.currentDataDir = currentDataDir;
@@ -797,6 +806,12 @@ function requireAbsolute(value: string, label: string): void {
   if (!path.isAbsolute(value)) fail(`${label} 必须是绝对路径`);
 }
 
+function parseDataDirAction(value: unknown): "migrate" | "keep" | undefined {
+  if (value === undefined) return undefined;
+  if (value === "migrate" || value === "keep") return value;
+  fail("数据目录处理方式只能是 migrate 或 keep");
+}
+
 /**
  * 解析并校验 POST /api/deploy/apply 的表单。所有错误都是中文，供前端直接展示。
  * 只在服务端做判断；目录存在性检查用 fs，不触碰任何进程。
@@ -873,6 +888,7 @@ export function validateDeployForm(
     nodeBin: requireString(record, "nodeBin", "Node 路径"),
     projects: validateProjects(record.projects),
     confirmDataDirChange: record.confirmDataDirChange === true,
+    dataDirAction: parseDataDirAction(record.dataDirAction),
     confirmStopInstance: record.confirmStopInstance === true,
     forceRestart: record.forceRestart === true,
   };
@@ -2182,6 +2198,46 @@ function countSessions(dataDir: string): number {
   }
 }
 
+export interface MigrateDeployDataOptions {
+  /** 与 POST /api/deploy/apply 相同的表单；只用来确定目标数据目录。 */
+  body: unknown;
+  repoRoot: string;
+  /** 服务实际加载的配置文件；用于读取当前的 dataDir。 */
+  configFile?: string;
+  env?: NodeJS.ProcessEnv;
+  role?: Role;
+  platform?: NodeJS.Platform;
+}
+
+/**
+ * 部署页确认「迁移旧数据」后调用：把当前配置里的数据目录复制到表单目标目录。
+ * 只复制不删除，旧目录原样保留；同名文件不覆盖。
+ */
+export async function migrateDeployData(
+  options: MigrateDeployDataOptions,
+): Promise<DataDirMigrationResult> {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const form = validateDeployForm(options.body, platform);
+  const configDir = deployConfigDir(env, platform, options.repoRoot);
+  if (path.resolve(form.configDir) !== configDir) {
+    throw new DeployValidationError("配置目录由服务端 QUBIUS_CONFIG_DIR 决定，不能在此修改");
+  }
+  const role = options.role ?? "primary";
+  const configFile = options.configFile
+    ? path.resolve(options.configFile)
+    : path.join(configDir, role === "secondary" ? "config-secondary.yaml" : "config.yaml");
+  const currentDataDir = readConfiguredDataDir(configFile, configDir);
+  if (!currentDataDir) {
+    throw new DeployValidationError("当前配置里没有数据目录，无法迁移旧数据");
+  }
+  const targetDataDir = role === "secondary" ? form.dataSecondary : form.dataPrimary;
+  if (path.resolve(currentDataDir) === path.resolve(targetDataDir)) {
+    throw new DeployValidationError("新旧数据目录相同，无需迁移");
+  }
+  return migrateDataDir(currentDataDir, targetDataDir);
+}
+
 /** 写入（或沿用）局域网凭据，返回本次要一次性展示的信息。 */
 function prepareLanInfo(
   form: DeployForm,
@@ -2327,6 +2383,9 @@ export function applyDeploy(options: ApplyDeployOptions): ApplyDeployResult {
   if (
     currentDataDir
     && path.resolve(currentDataDir) !== path.resolve(targetDataDir)
+    // migrate 由 HTTP 层先完成数据复制；keep 和 confirmDataDirChange 都是显式确认。
+    && form.dataDirAction !== "migrate"
+    && form.dataDirAction !== "keep"
     && !form.confirmDataDirChange
   ) {
     const sessions = countSessions(currentDataDir);

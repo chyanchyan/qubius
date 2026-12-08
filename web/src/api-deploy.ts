@@ -60,6 +60,8 @@ export interface DeployForm {
   projects: DeployProject[];
   /** 数据目录变化且旧目录有会话时的二次确认。 */
   confirmDataDirChange?: boolean;
+  /** 数据目录变化时的处理方式：先迁移旧数据，或只切换并保留旧目录。 */
+  dataDirAction?: "migrate" | "keep";
   /** 页面已确认部署可以先停止当前实例（Windows 部署任务据此跳过控制台提问）。 */
   confirmStopInstance?: boolean;
   /**
@@ -265,12 +267,37 @@ export interface DeployOneTimeInfo {
   lan?: DeployLanInfo;
 }
 
-/** 提交部署表单；成功时服务端返回 202、后台任务 id，以及一次性凭据。 */
+/** 数据目录迁移的统计；旧版服务端不返回这个字段。 */
+export interface DataDirMigrationResult {
+  from: string;
+  to: string;
+  files: number;
+  bytes: number;
+  skipped: number;
+  updated: number;
+  excluded: number;
+  worktrees: number;
+  ignored: number;
+}
+
+/**
+ * 提交部署表单；成功时服务端返回 202、后台任务 id，以及一次性凭据。
+ * dataDirAction=migrate 时服务端会先复制旧数据，复制较大的目录可能需要更久，
+ * 调用方可以传 timeoutMs 放宽请求超时。
+ */
 export function applyDeploy(
   form: DeployForm,
   signal?: AbortSignal,
-): Promise<{ ok: true; jobId: string; oneTime?: DeployOneTimeInfo }> {
-  return request("/api/deploy/apply", { method: "POST", body: JSON.stringify(form) }, signal);
+  timeoutMs?: number,
+): Promise<{
+  ok: true;
+  jobId: string;
+  oneTime?: DeployOneTimeInfo;
+  dataDirMigration?: DataDirMigrationResult;
+}> {
+  return timeoutMs === undefined
+    ? request("/api/deploy/apply", { method: "POST", body: JSON.stringify(form) }, signal)
+    : request("/api/deploy/apply", { method: "POST", body: JSON.stringify(form) }, signal, timeoutMs);
 }
 
 export function getDeployStatus(signal?: AbortSignal): Promise<{ job: DeployJob | null }> {

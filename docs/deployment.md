@@ -474,4 +474,4 @@ curl -s http://127.0.0.1:8788/api/health
 
 ## legacy
 
-旧的 `remote-code` / `remote-code-bak` 实例、`remote-coder` 名称的配置和数据目录已停用，不再由当前脚本维护。历史 checkout、`~/.config/remote-coder/`、`~/.local/share/remote-coder{,-bak}/` 和旧 systemd unit 不会被自动删除；确认新实例正常后可手工清理。旧会话若需保留，停服务后把旧 `dataDir` 复制到新的 `QUBIUS_DATA_PRIMARY` / `QUBIUS_DATA_SECONDARY`，并检查 `secrets.json`、`push/vapid.json` 和 worktree 路径。
+旧的 `remote-code` / `remote-code-bak` 实例、`remote-coder` 名称的配置和数据目录已停用，不再由当前脚本维护。历史 checkout、`~/.config/remote-coder/`、`~/.local/share/remote-coder{,-bak}/` 和旧 systemd unit 不会被自动删除；确认新实例正常后可手工清理。旧会话若需保留，部署页切换数据目录时会询问是否先迁移：迁移只复制不删除，旧目录保留，会话、图片、收件箱等会复制到新目录（worktree 和运行期文件除外）。也可以停服务后手工把旧 `dataDir` 复制到新的 `QUBIUS_DATA_PRIMARY` / `QUBIUS_DATA_SECONDARY`，并检查 `secrets.json`、`push/vapid.json` 和 worktree 路径。

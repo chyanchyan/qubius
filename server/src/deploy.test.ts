@@ -24,6 +24,7 @@ import {
   escapedDeployJob,
   readDeployState,
   mergeEnvText,
+  migrateDeployData,
   readDeployJob,
   redeployWithPull,
   renderProjectsYaml,
@@ -782,6 +783,36 @@ test("数据目录变化且旧目录有会话时要求显式确认", () => {
       return true;
     },
   );
+});
+
+test("数据目录切换可以要求先迁移旧数据", async () => {
+  const base = tmp();
+  const form = validForm(base);
+  const env = { HOME: base, QUBIUS_CONFIG_DIR: form.configDir };
+  const oldData = path.join(base, "old-data");
+  fs.mkdirSync(path.join(oldData, "sessions"), { recursive: true });
+  fs.writeFileSync(path.join(oldData, "sessions", "session.json"), "{}\n");
+  fs.mkdirSync(form.configDir, { recursive: true });
+  fs.writeFileSync(path.join(form.configDir, "config.yaml"), `dataDir: '${oldData}'\n`);
+
+  assert.equal(validateDeployForm({ ...form, dataDirAction: "migrate" }).dataDirAction, "migrate");
+  assert.equal(validateDeployForm({ ...form, dataDirAction: "keep" }).dataDirAction, "keep");
+  assert.equal(validateDeployForm(form).dataDirAction, undefined);
+  assert.throws(() => validateDeployForm({ ...form, dataDirAction: "delete" }), /migrate 或 keep/);
+
+  const result = await migrateDeployData({ body: { ...form, dataDirAction: "migrate" }, repoRoot: base, env });
+  assert.equal(result.from, path.resolve(oldData));
+  assert.equal(result.to, path.resolve(form.dataPrimary));
+  assert.equal(result.files, 1);
+  assert.equal(fs.readFileSync(path.join(form.dataPrimary, "sessions", "session.json"), "utf8"), "{}\n");
+
+  // keep 和 migrate 都视为显式确认：不会再被数据目录检查拦下（后续失败是缺少部署脚本）。
+  for (const dataDirAction of ["keep", "migrate"] as const) {
+    assert.throws(
+      () => applyDeploy({ body: { ...form, dataDirAction }, repoRoot: base, env, platform: "linux" }),
+      (error: unknown) => !(error instanceof DeployDataDirChangeError),
+    );
+  }
 });
 
 test("pullLatest 写入 env、从 env 读回；旧表单缺字段按 false 处理", () => {

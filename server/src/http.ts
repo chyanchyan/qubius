@@ -31,6 +31,7 @@ import {
   type AppConfig,
   type ProjectConfig,
 } from "./config.js";
+import { DataDirMigrationError, type DataDirMigrationResult } from "./data-migrate.js";
 import { expandHomePath, isTildeUserPath } from "./home-path.js";
 import {
   DeployDataDirChangeError,
@@ -38,6 +39,7 @@ import {
   applyDeploy,
   deployBusy,
   deployConfigDir,
+  migrateDeployData,
   readDeployEnvValue,
   readDeployJob,
   readDeployState,
@@ -263,6 +265,8 @@ function sendDeployResult(res: ServerResponse, result: ApplyDeployResult): void 
       jobId: result.jobId,
       // 首次启用局域网入口时自动生成的登录密码只在这条响应里出现一次。
       ...(result.oneTime ? { oneTime: result.oneTime } : {}),
+      // 数据目录切换时顺手迁移的统计；旧页面不读这个字段也不影响部署。
+      ...(result.dataDirMigration ? { dataDirMigration: result.dataDirMigration } : {}),
     });
     return;
   }
@@ -1152,6 +1156,26 @@ export function createAppServer(options: {
       const body = await readJson(req);
       let result;
       try {
+        // 数据目录切换：部署页确认迁移后先复制旧数据，再按同一份表单提交部署。
+        // 复制只增不删、同名不覆盖，失败时直接中止，不留下改了一半的部署配置。
+        let dataDirMigration: DataDirMigrationResult | undefined;
+        if (bodyRecord(body).dataDirAction === "migrate") {
+          try {
+            dataDirMigration = await migrateDeployData({
+              body,
+              repoRoot,
+              ...(options.configFile ? { configFile: options.configFile } : {}),
+              role: config.role,
+            });
+          } catch (error) {
+            if (error instanceof DeployValidationError) throw error;
+            if (error instanceof DataDirMigrationError) throw new HttpError(400, error.message);
+            throw new HttpError(
+              500,
+              `迁移旧数据失败：${error instanceof Error ? error.message : "未知错误"}`,
+            );
+          }
+        }
         result = applyDeploy({
           body,
           repoRoot,
@@ -1163,6 +1187,9 @@ export function createAppServer(options: {
           // 否则等于允许远程指定任意可执行文件参与部署。
           remote: !isDirectLocalRequest(req),
         });
+        if (dataDirMigration && "jobId" in result) {
+          result = { ...result, dataDirMigration };
+        }
       } catch (error) {
         if (error instanceof DeployDataDirChangeError) {
           sendDataDirConflict(res, error);
