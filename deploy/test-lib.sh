@@ -33,15 +33,20 @@ probe() {
         "$QUBIUS_ROLE" "$QUBIUS_INSTANCE" "$QUBIUS_CONFIG_DIR" "$QUBIUS_DATA_DIR" \
         "$QUBIUS_PORT" "$QUBIUS_CONFIG_FILE" "$QUBIUS_SERVICE" "$QUBIUS_PROXY_SERVICE" \
         "$QUBIUS_REPO_DIR" "$QUBIUS_PUBLIC_HOST_ACTIVE"
-    ' _ "$HERE/lib.sh"
+    ' _ "$PROBE_REPO/deploy/lib.sh"
 }
 
 mkdir -p "$TMP/home" "$TMP/config" "$TMP/data"
+# 用一个全新的 checkout 副本探测默认值：已部署的真实 checkout 可能带 .qubius-root
+# 指针（install.sh 写入、已 gitignore），那会把默认配置目录改到别处。
+mkdir -p "$TMP/repo/deploy"
+cp "$HERE/lib.sh" "$TMP/repo/deploy/lib.sh"
+PROBE_REPO=$TMP/repo
 
 # 1. 默认值：主实例。
 out=$(probe)
 IFS='|' read -r role instance cfgdir datadir port cfgfile service proxy repo host <<<"$out"
-REPO=$(cd "$HERE/.." && pwd)
+REPO=$(cd "$PROBE_REPO" && pwd)
 assert_eq "$role" primary role
 assert_eq "$instance" qubius instance
 assert_eq "$cfgdir" "$REPO/.qubius" config-dir
