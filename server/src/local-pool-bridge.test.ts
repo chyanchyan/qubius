@@ -17,6 +17,12 @@ interface UpstreamOptions {
   stream?: boolean;
   /** 流式响应的第二块延迟，用来模拟慢速生成。 */
   streamDelayMs?: number;
+  /** 前 N 个请求返回 502，之后恢复正常；用来模拟实例短暂故障。 */
+  failCount?: number;
+  /** 收到请求后一直不响应，用来测试上游超时。 */
+  hang?: boolean;
+  /** 写出首块后直接断开，用来模拟上游流中途崩溃。 */
+  breakMidStream?: boolean;
 }
 
 async function startUpstream(name: string, options: UpstreamOptions = {}): Promise<Upstream> {
@@ -31,6 +37,21 @@ async function startUpstream(name: string, options: UpstreamOptions = {}): Promi
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
     requests.push({ path: req.url ?? "", apiKey: req.headers["x-api-key"] as string | undefined, body });
     res.once("close", resolveClosed);
+    if (options.failCount !== undefined && requests.length <= options.failCount) {
+      const payload = JSON.stringify({ type: "error", error: { type: "api_error", message: "upstream failed" } });
+      res.writeHead(502, { "content-type": "application/json", "content-length": Buffer.byteLength(payload) });
+      res.end(payload);
+      return;
+    }
+    if (options.hang) return;
+    if (options.breakMidStream) {
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+      res.write(`event: message_start\ndata: {"name":"${name}"}\n\n`);
+      await new Promise((resolve) => setTimeout(resolve, options.streamDelayMs ?? 20));
+      // 不写终止块直接断开，模拟 llama.cpp 生成中途崩溃。
+      res.destroy();
+      return;
+    }
     if (options.apiKey && req.headers["x-api-key"] !== options.apiKey) {
       res.writeHead(401, { "content-type": "application/json" });
       res.end(JSON.stringify({ type: "error", error: { type: "authentication_error", message: "bad key" } }));
@@ -320,6 +341,177 @@ test("上游 502 后清除粘性并换到健康实例", async () => {
     await bridge.close();
     await a.close();
     await b.close();
+  }
+});
+
+test("上游 500 后清除粘性并换到健康实例", async () => {
+  // llama.cpp 的 500 几乎都是确定性模板错误；不冷却会让 SDK 卡死在同一实例。
+  const a = await startUpstream("a", { status: 500 });
+  const b = await startUpstream("b");
+  const members: LocalPoolMember[] = [
+    { id: "a", name: "A", baseUrl: a.url, apiKey: "" },
+    { id: "b", name: "B", baseUrl: b.url, apiKey: "" },
+  ];
+  const bridge = new LocalPoolBridge({
+    pool: () => ({ id: "pool", name: "Pool", members }),
+  });
+  await bridge.start();
+  try {
+    const base = bridge.baseUrl("pool");
+    const token = bridge.authToken();
+    const first = await post(base, "/v1/messages", conversation("sys", "任务"), token);
+    assert.equal(first.status, 500);
+    assert.equal(a.requests.length, 1);
+    // 第二次同一个对话：a 在冷却，应该换到 b。
+    const second = await post(base, "/v1/messages", conversation("sys", "任务"), token);
+    assert.equal(second.status, 200);
+    assert.equal(second.json.name, "b");
+    assert.equal(b.requests.length, 1);
+  } finally {
+    await bridge.close();
+    await a.close();
+    await b.close();
+  }
+});
+
+test("全部成员都在冷却时回退到全部成员仍能服务", async () => {
+  const a = await startUpstream("a", { failCount: 1 });
+  const b = await startUpstream("b", { failCount: 1 });
+  const members: LocalPoolMember[] = [
+    { id: "a", name: "A", baseUrl: a.url, apiKey: "" },
+    { id: "b", name: "B", baseUrl: b.url, apiKey: "" },
+  ];
+  const bridge = new LocalPoolBridge({
+    pool: () => ({ id: "pool", name: "Pool", members }),
+  });
+  await bridge.start();
+  try {
+    const base = bridge.baseUrl("pool");
+    const token = bridge.authToken();
+    const c1 = conversation("sys", "任务");
+    // 第一次去 a，502 后 a 冷却；第二次换 b，b 也 502 冷却。
+    assert.equal((await post(base, "/v1/messages", c1, token)).status, 502);
+    assert.equal((await post(base, "/v1/messages", c1, token)).status, 502);
+    // 第三次：全部成员都在冷却，回退到全部成员，a 已恢复，仍能服务而不是 503。
+    const third = await post(base, "/v1/messages", c1, token);
+    assert.equal(third.status, 200);
+    assert.equal(third.json.name, "a");
+  } finally {
+    await bridge.close();
+    await a.close();
+    await b.close();
+  }
+});
+
+test("provider 段带非法百分号转义时返回 400", async () => {
+  const a = await startUpstream("a");
+  const bridge = new LocalPoolBridge({
+    pool: () => ({
+      id: "pool",
+      name: "Pool",
+      members: [{ id: "a", name: "A", baseUrl: a.url, apiKey: "" }],
+    }),
+  });
+  await bridge.start();
+  try {
+    const origin = new URL(bridge.baseUrl("pool")).origin;
+    const result = await post(origin, "/pool/%zz/v1/messages", conversation("sys", "任务"), bridge.authToken());
+    assert.equal(result.status, 400);
+    assert.equal(a.requests.length, 0);
+  } finally {
+    await bridge.close();
+    await a.close();
+  }
+});
+
+test("上游超时返回 504 并冷却该成员，下一次换实例", async () => {
+  const hanging = await startUpstream("hang", { hang: true });
+  const b = await startUpstream("b");
+  const members: LocalPoolMember[] = [
+    { id: "a", name: "A", baseUrl: hanging.url, apiKey: "" },
+    { id: "b", name: "B", baseUrl: b.url, apiKey: "" },
+  ];
+  const bridge = new LocalPoolBridge({
+    pool: () => ({ id: "pool", name: "Pool", members }),
+    upstreamTimeoutMs: 100,
+  });
+  await bridge.start();
+  try {
+    const base = bridge.baseUrl("pool");
+    const token = bridge.authToken();
+    const first = await post(base, "/v1/messages", conversation("sys", "任务"), token);
+    assert.equal(first.status, 504);
+    // a 进入冷却，同一个对话的第二次请求换到 b。
+    const second = await post(base, "/v1/messages", conversation("sys", "任务"), token);
+    assert.equal(second.status, 200);
+    assert.equal(second.json.name, "b");
+  } finally {
+    await bridge.close();
+    await hanging.close();
+    await b.close();
+  }
+});
+
+test("上游流中途断开时冷却实例并以连接中断告知客户端", async () => {
+  const a = await startUpstream("a", { breakMidStream: true });
+  const b = await startUpstream("b");
+  const members: LocalPoolMember[] = [
+    { id: "a", name: "A", baseUrl: a.url, apiKey: "" },
+    { id: "b", name: "B", baseUrl: b.url, apiKey: "" },
+  ];
+  const bridge = new LocalPoolBridge({
+    pool: () => ({ id: "pool", name: "Pool", members }),
+  });
+  await bridge.start();
+  try {
+    const base = bridge.baseUrl("pool");
+    const token = bridge.authToken();
+    const response = await fetch(`${base}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": token },
+      body: JSON.stringify(conversation("sys", "任务")),
+    });
+    assert.equal(response.status, 200);
+    // 上游中途断开：客户端读 body 必须报错，而不是拿到「正常结束」的截断响应。
+    await assert.rejects(async () => {
+      await response.arrayBuffer();
+    });
+    // a 已冷却，同一对话重试换到 b。
+    const second = await post(base, "/v1/messages", conversation("sys", "任务"), token);
+    assert.equal(second.status, 200);
+    assert.equal(second.json.name, "b");
+  } finally {
+    await bridge.close();
+    await a.close();
+    await b.close();
+  }
+});
+
+test("连续 5xx 达到上限后返回 400 停止自动重试", async () => {
+  const a = await startUpstream("a", { status: 500 });
+  const bridge = new LocalPoolBridge({
+    pool: () => ({
+      id: "pool",
+      name: "Pool",
+      members: [{ id: "a", name: "A", baseUrl: a.url, apiKey: "" }],
+    }),
+  });
+  await bridge.start();
+  try {
+    const base = bridge.baseUrl("pool");
+    const token = bridge.authToken();
+    // 单成员：上限是 max(3, 1 + 2) = 3 次连续失败。
+    assert.equal((await post(base, "/v1/messages", conversation("sys", "任务"), token)).status, 500);
+    assert.equal((await post(base, "/v1/messages", conversation("sys", "任务"), token)).status, 500);
+    const capped = await post(base, "/v1/messages", conversation("sys", "任务"), token);
+    assert.equal(capped.status, 400);
+    assert.match(JSON.stringify(capped.json), /停止自动重试/);
+    assert.equal(a.requests.length, 3);
+    // 达到上限后计数清零：手动重发会重新拿到上游的 500，而不是一直 400。
+    assert.equal((await post(base, "/v1/messages", conversation("sys", "任务"), token)).status, 500);
+  } finally {
+    await bridge.close();
+    await a.close();
   }
 });
 

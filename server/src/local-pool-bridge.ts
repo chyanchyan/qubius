@@ -6,6 +6,7 @@ import { fetchUpstream, type UpstreamFetch } from "./upstream-fetch.js";
 import {
   assignmentCounts,
   pickPoolMember,
+  POOL_ASSIGNMENT_TTL_MS,
   poolConversationKey,
   prunePoolAssignments,
   type PoolAssignment,
@@ -35,12 +36,16 @@ export interface LocalPoolBridgeDeps {
   fetch?: UpstreamFetch;
   resolver?: AddressResolver;
   allowPrivate?: boolean;
+  /** 上游请求超时（含流式生成整体）；超时后清粘性、冷却成员并返回 504。默认 10 分钟。 */
+  upstreamTimeoutMs?: number;
 }
 
 /** 请求体上限；与服务器的主请求体限制同量级。 */
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 /** 上游失败后的冷却时间；期间新对话/重试会避开这个实例。 */
 const FAILURE_COOLDOWN_MS = 30_000;
+/** 上游请求默认超时；llama.cpp 卡死时不能一直挂着。 */
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 600_000;
 /** 只允许 Anthropic Messages 和它的 count_tokens，避免借代理访问上游其它端点。 */
 const PATH_PATTERN = /^\/pool\/([^/]+)\/v1\/messages(\/count_tokens)?\/?$/;
 
@@ -59,7 +64,7 @@ class BridgeHttpError extends Error {
 /**
  * 本地模型池 / 直连 local 接口的回环代理。
  *
- * 每个请求按「模型 + system + 第一条 user 消息」计算粘性键：
+ * 每个请求按「接口 + 模型 + system + 第一条 user 消息」计算粘性键：
  * 同一对话（主会话或某个子 agent）的所有轮次都落到同一个 local 实例，
  * 因此 prompt cache 不会因为调度而丢失；新的对话优先去空闲实例。
  * 直连 local 接口也走这里，统一做 tool_reference 清理和内部 token 鉴权。
@@ -75,6 +80,8 @@ export class LocalPoolBridge {
   private readonly inflight = new Map<string, number>();
   /** 最近失败过的实例；冷却期内不再分配新对话。 */
   private readonly cooling = new Map<string, number>();
+  /** 按对话键累计的连续失败次数；到上限后改成 4xx，避免 SDK 对 5xx 无限重试。 */
+  private readonly failures = new Map<string, { count: number; lastAt: number }>();
   private port: number | undefined;
 
   constructor(deps: LocalPoolBridgeDeps) {
@@ -144,7 +151,12 @@ export class LocalPoolBridge {
         sendError(res, 401, "authentication_error", "API key 无效");
         return;
       }
-      const providerId = decodeURIComponent(match[1] ?? "");
+      let providerId: string;
+      try {
+        providerId = decodeURIComponent(match[1] ?? "");
+      } catch {
+        throw new BridgeHttpError(400, "invalid_request_error", "provider 段的百分号转义不合法");
+      }
       const rest = match[2] ? `/v1/messages${match[2]}` : "/v1/messages";
       const isCountTokens = Boolean(match[2]);
       const raw = await readBody(req);
@@ -157,10 +169,6 @@ export class LocalPoolBridge {
       if (!body || typeof body !== "object" || Array.isArray(body)) {
         throw new BridgeHttpError(400, "invalid_request_error", "请求体必须是对象");
       }
-      // Qwen4 的 llama.cpp 模板不认识 Anthropic 的 tool_reference，
-      // 转发前换成文本，避免上游 500 后被 SDK 无限重试。
-      sanitizeToolReferences(body);
-      const bodyText = JSON.stringify(body);
       const model = typeof body.model === "string" ? body.model.trim() : "";
       if (!model) throw new BridgeHttpError(400, "invalid_request_error", "缺少模型名");
       const pool = this.deps.pool(providerId, model);
@@ -173,9 +181,11 @@ export class LocalPoolBridge {
       }
 
       // 同一对话的 system + 第一条 user 消息是稳定的；工具结果追加在后面不影响。
+      // 用原始请求体算键：每轮请求都在清理前计算，同一对话的键保持稳定。
       const now = Date.now();
       prunePoolAssignments(this.assignments, now);
-      const key = poolConversationKey(model, body.system, body.messages);
+      this.pruneFailures(now);
+      const key = poolConversationKey(providerId, model, body.system, body.messages);
       let member = this.assignedMember(pool, key, now);
       if (!member) {
         const active = this.deps.activeCounts?.() ?? new Map<string, number>();
@@ -192,7 +202,13 @@ export class LocalPoolBridge {
         }
       }
 
-      await this.forward(req, res, member, rest, url.search, bodyText, key);
+      // Qwen4 的 llama.cpp 模板不认识 Anthropic 的 tool_reference，
+      // 转发前换成文本，避免上游 500 后被 SDK 无限重试。
+      sanitizeToolReferences(body);
+      const bodyText = JSON.stringify(body);
+      // 允许池里每张卡各失败一次再回退一轮；之后连续失败改成 4xx 停止重试。
+      const failureLimit = Math.max(3, pool.members.length + 2);
+      await this.forward(req, res, member, rest, url.search, bodyText, key, failureLimit);
     } catch (error) {
       if (res.destroyed || res.writableEnded) return;
       if (res.headersSent) {
@@ -225,6 +241,29 @@ export class LocalPoolBridge {
     return member;
   }
 
+  /** 清理长时间不再变化的失败计数。 */
+  private pruneFailures(now: number): void {
+    for (const [key, entry] of this.failures) {
+      if (now - entry.lastAt > POOL_ASSIGNMENT_TTL_MS) this.failures.delete(key);
+    }
+  }
+
+  /**
+   * 记录一次连续失败，返回是否到达上限。
+   * 到达上限时删除计数：用户手动重发可以得到一轮新的尝试预算，而不是永久 4xx。
+   */
+  private recordFailure(key: string, limit: number, now: number): boolean {
+    const entry = this.failures.get(key) ?? { count: 0, lastAt: now };
+    entry.count += 1;
+    entry.lastAt = now;
+    if (entry.count >= limit) {
+      this.failures.delete(key);
+      return true;
+    }
+    this.failures.set(key, entry);
+    return false;
+  }
+
   private async forward(
     req: IncomingMessage,
     res: ServerResponse,
@@ -233,6 +272,7 @@ export class LocalPoolBridge {
     search: string,
     bodyText: string,
     key: string,
+    failureLimit: number,
   ): Promise<void> {
     const upstreamUrl = `${member.baseUrl.replace(/\/$/, "")}${rest}${search}`;
     // local 接口允许回环/私网；链路本地和云元数据仍然拒绝。
@@ -262,12 +302,25 @@ export class LocalPoolBridge {
 
     this.inflight.set(member.id, (this.inflight.get(member.id) ?? 0) + 1);
     const controller = new AbortController();
+    let clientAborted = false;
     const onClose = (): void => {
-      if (!res.writableEnded) controller.abort();
+      if (res.writableEnded) return;
+      clientAborted = true;
+      controller.abort();
     };
-    const onError = (): void => controller.abort();
+    const onError = (): void => {
+      clientAborted = true;
+      controller.abort();
+    };
     res.once("close", onClose);
     res.once("error", onError);
+    // 上游超时单独计时：和客户端断开的 abort 共用 controller，但用标志区分，
+    // 超时要清粘性、冷却成员并回 504；客户端断开则静默返回。
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, this.deps.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS);
     try {
       const doFetch = this.deps.fetch ?? fetchUpstream;
       let upstream: Response;
@@ -279,13 +332,26 @@ export class LocalPoolBridge {
           redirect: "manual",
           signal: controller.signal,
         });
-      } catch (error) {
-        // 客户端自己断开时不要清掉粘性；实例不可达时清掉并冷却，下一次重试换实例。
-        if (!controller.signal.aborted) {
-          this.assignments.delete(key);
-          this.cooling.set(member.id, Date.now() + FAILURE_COOLDOWN_MS);
+      } catch {
+        if (clientAborted) return;
+        // 超时 / 实例不可达：清掉粘性并冷却，下一次重试换实例。
+        this.assignments.delete(key);
+        this.cooling.set(member.id, Date.now() + FAILURE_COOLDOWN_MS);
+        const exhausted = this.recordFailure(key, failureLimit, Date.now());
+        if (exhausted) {
+          throw new BridgeHttpError(
+            400,
+            "invalid_request_error",
+            `本地模型实例「${member.name}」连续失败 ${failureLimit} 次，已停止自动重试；请检查实例日志后重新发送`,
+          );
         }
-        if (controller.signal.aborted) return;
+        if (timedOut) {
+          throw new BridgeHttpError(
+            504,
+            "api_error",
+            `本地模型实例「${member.name}」响应超时，已将其暂时冷却`,
+          );
+        }
         throw new BridgeHttpError(
           502,
           "api_error",
@@ -293,12 +359,22 @@ export class LocalPoolBridge {
         );
       }
 
-      // 上游实例临时不可用：清掉粘性并冷却，让 SDK 重试时换一个健康实例。
-      if (upstream.status === 502 || upstream.status === 503 || upstream.status === 504) {
+      // 上游 5xx：清掉粘性并冷却，让 SDK 重试时换一个健康实例。
+      // 连续失败到上限后改成 4xx，避免 SDK 对 5xx 无限重试把会话挂死。
+      if (upstream.status >= 500) {
         this.assignments.delete(key);
         this.cooling.set(member.id, Date.now() + FAILURE_COOLDOWN_MS);
+        if (this.recordFailure(key, failureLimit, Date.now())) {
+          if (upstream.body) await upstream.body.cancel().catch(() => undefined);
+          throw new BridgeHttpError(
+            400,
+            "invalid_request_error",
+            `本地模型实例「${member.name}」连续失败 ${failureLimit} 次，已停止自动重试；请检查实例日志后重新发送`,
+          );
+        }
       } else {
         this.cooling.delete(member.id);
+        this.failures.delete(key);
       }
 
       const responseHeaders: Record<string, string> = {};
@@ -326,12 +402,22 @@ export class LocalPoolBridge {
             return;
           }
         }
+      } catch {
+        // 流中途失败：客户端断开就不动粘性；上游超时或异常则冷却并明确中断连接，
+        // 不能用 res.end() 伪装成正常结束（截断的响应会被当成完整结果）。
+        if (clientAborted) return;
+        this.assignments.delete(key);
+        this.cooling.set(member.id, Date.now() + FAILURE_COOLDOWN_MS);
+        this.recordFailure(key, failureLimit, Date.now());
+        if (!res.destroyed) res.destroy();
+        return;
       } finally {
         await reader.cancel().catch(() => undefined);
         reader.releaseLock();
       }
       res.end();
     } finally {
+      clearTimeout(timer);
       res.off("close", onClose);
       res.off("error", onError);
       const next = (this.inflight.get(member.id) ?? 1) - 1;

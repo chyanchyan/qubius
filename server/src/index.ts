@@ -44,6 +44,7 @@ import { findProvider, loadSettings, providerKind } from "./settings.js";
 import type { ProviderKind } from "./types.js";
 import { isLocalProviderKind } from "./types.js";
 import { LocalPoolBridge } from "./local-pool-bridge.js";
+import { resolveLocalPoolInfo } from "./local-pool.js";
 import { enabledSkillFilter, SkillSettings } from "./skills.js";
 import { McpSettings } from "./mcp-servers.js";
 import { configureLimits, isActivePhase } from "./status.js";
@@ -300,36 +301,7 @@ void geminiBridge.start().catch((error) => {
 // 本地模型池：同一个对话（主会话或子 agent）按前缀粘到同一个 local 实例，
 // 新对话优先去空闲实例，兼顾 prompt cache 和并发利用。
 const localPoolBridge = new LocalPoolBridge({
-  pool: (providerId, model) => {
-    const provider = findProvider(settings.current, providerId);
-    if (!provider) return undefined;
-    const kind = providerKind(provider);
-    if (!provider.models.includes(model)) return undefined;
-    // 直连 local 接口也走代理：统一做 tool_reference 清理和内部 token 鉴权。
-    if (kind === "local") {
-      return {
-        id: provider.id,
-        name: provider.name,
-        members: [{
-          id: provider.id,
-          name: provider.name,
-          baseUrl: provider.baseUrl,
-          apiKey: provider.apiKey.trim(),
-        }],
-      };
-    }
-    if (kind !== "local-pool") return undefined;
-    const members = settings.current.providers
-      .filter((item) => providerKind(item) === "local" && item.models.includes(model))
-      .map((item) => ({
-        id: item.id,
-        name: item.name,
-        baseUrl: item.baseUrl,
-        apiKey: item.apiKey.trim(),
-      }));
-    if (members.length === 0) return undefined;
-    return { id: provider.id, name: provider.name, members };
-  },
+  pool: (providerId, model) => resolveLocalPoolInfo(settings.current.providers, providerId, model),
   activeCounts: () => store.activeCountsByProvider(),
 });
 void localPoolBridge.start().catch((error) => {

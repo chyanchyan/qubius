@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { providerKind, type ProviderConfig } from "./settings.js";
+import type { LocalPoolInfo } from "./local-pool-bridge.js";
 
 /** 一个对话（主会话或子 agent）在池里的粘性分配。 */
 export interface PoolAssignment {
@@ -48,13 +50,20 @@ function contentSignature(value: unknown): string {
 }
 
 /**
- * 对话粘性键：模型 + system + 第一条 user 消息。
+ * 对话粘性键：provider + 模型 + system + 第一条 user 消息。
  *
  * Anthropic 的每次请求都会带完整 messages；主会话和每个子 agent 的
  * system/首条任务消息不同，因此同一对话的后续轮次哈希稳定，不同对话
  * 会落到不同键上。工具结果追加在后面，不影响前缀。
+ *
+ * providerId 参与哈希，避免不同池 / 直连接口之间同内容的对话互相抖动
+ * 或误判成同一个对话。
+ *
+ * 已知限制：会话历史被压缩 / 截断后首条 user 消息会变化，从而算出新的
+ * 键、可能换到另一个实例并丢失 prompt cache。这是内容哈希方案的固有限制。
  */
 export function poolConversationKey(
+  providerId: string,
   model: string,
   system: unknown,
   messages: unknown,
@@ -66,6 +75,7 @@ export function poolConversationKey(
   }) as Record<string, unknown> | undefined;
   const firstMessage = firstUser ?? (list[0] as Record<string, unknown> | undefined);
   const seed = [
+    providerId,
     model,
     contentSignature(system),
     firstMessage ? contentSignature(firstMessage.content) : "",
@@ -73,22 +83,16 @@ export function poolConversationKey(
   return createHash("sha256").update(seed).digest("hex");
 }
 
-/**
- * 清理长时间没出现过的对话分配；这些槽位可以交给新对话。
- * 返回被清理的成员 id 列表，便于调用方维护缓存计数。
- */
+/** 清理长时间没出现过的对话分配；这些槽位可以交给新对话。 */
 export function prunePoolAssignments(
   assignments: Map<string, PoolAssignment>,
   now: number,
   ttlMs = POOL_ASSIGNMENT_TTL_MS,
-): string[] {
-  const removed: string[] = [];
+): void {
   for (const [key, value] of assignments) {
     if (now - value.lastSeen <= ttlMs) continue;
     assignments.delete(key);
-    removed.push(value.memberId);
   }
-  return removed;
 }
 
 /** 每个成员已缓存多少对话（同一实例上共享一个 KV 槽位）。 */
@@ -131,4 +135,46 @@ export function pickPoolMember<T extends { id: string }>(
     }
   }
   return best;
+}
+
+/**
+ * 按 providerId + model 解析出代理要用的池子和候选成员。
+ *
+ * - 直连 local 接口：返回只含它自己的单成员池（apiKey 已 trim）。
+ * - local-pool：汇总所有支持该模型的 local 接口；一个都没有时返回 undefined。
+ * - 其它类型 / provider 不存在 / 模型不在该接口里：返回 undefined。
+ */
+export function resolveLocalPoolInfo(
+  providers: ReadonlyArray<ProviderConfig>,
+  providerId: string,
+  model: string,
+): LocalPoolInfo | undefined {
+  const provider = providers.find((item) => item.id === providerId);
+  if (!provider) return undefined;
+  const kind = providerKind(provider);
+  if (!provider.models.includes(model)) return undefined;
+  // 直连 local 接口也走代理：统一做 tool_reference 清理和内部 token 鉴权。
+  if (kind === "local") {
+    return {
+      id: provider.id,
+      name: provider.name,
+      members: [{
+        id: provider.id,
+        name: provider.name,
+        baseUrl: provider.baseUrl,
+        apiKey: provider.apiKey.trim(),
+      }],
+    };
+  }
+  if (kind !== "local-pool") return undefined;
+  const members = providers
+    .filter((item) => providerKind(item) === "local" && item.models.includes(model))
+    .map((item) => ({
+      id: item.id,
+      name: item.name,
+      baseUrl: item.baseUrl,
+      apiKey: item.apiKey.trim(),
+    }));
+  if (members.length === 0) return undefined;
+  return { id: provider.id, name: provider.name, members };
 }

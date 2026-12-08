@@ -8,20 +8,41 @@ function toolReferenceText(block: Record<string, unknown>): string {
   return name ? `[tool reference: ${name}]` : "[tool reference]";
 }
 
-function sanitizeBlock(block: unknown): unknown {
-  if (!block || typeof block !== "object" || Array.isArray(block)) return block;
-  const record = block as Record<string, unknown>;
-  if (record.type === "tool_reference") {
-    return { type: "text", text: toolReferenceText(record) };
-  }
-  if (record.type === "tool_result" && Array.isArray(record.content)) {
-    return { ...record, content: record.content.map(sanitizeBlock) };
-  }
-  return record;
+/** 清理结果：变化判断走标志位，避免对整段内容反复做 JSON.stringify 比较。 */
+interface SanitizeResult {
+  value: unknown;
+  changed: boolean;
 }
 
-function sanitizeContent(value: unknown): unknown {
-  return Array.isArray(value) ? value.map(sanitizeBlock) : value;
+function sanitizeBlock(block: unknown): SanitizeResult {
+  if (!block || typeof block !== "object" || Array.isArray(block)) {
+    return { value: block, changed: false };
+  }
+  const record = block as Record<string, unknown>;
+  if (record.type === "tool_reference") {
+    return { value: { type: "text", text: toolReferenceText(record) }, changed: true };
+  }
+  if (record.type === "tool_result" && Array.isArray(record.content)) {
+    let changed = false;
+    const content = record.content.map((item) => {
+      const result = sanitizeBlock(item);
+      if (result.changed) changed = true;
+      return result.value;
+    });
+    return changed ? { value: { ...record, content }, changed: true } : { value: record, changed: false };
+  }
+  return { value: record, changed: false };
+}
+
+function sanitizeContent(value: unknown): SanitizeResult {
+  if (!Array.isArray(value)) return { value, changed: false };
+  let changed = false;
+  const next = value.map((item) => {
+    const result = sanitizeBlock(item);
+    if (result.changed) changed = true;
+    return result.value;
+  });
+  return changed ? { value: next, changed: true } : { value, changed: false };
 }
 
 /**
@@ -30,19 +51,20 @@ function sanitizeContent(value: unknown): unknown {
  */
 export function sanitizeToolReferences(body: Record<string, unknown>): boolean {
   let changed = false;
-  if (Array.isArray(body.system)) {
-    const next = sanitizeContent(body.system) as unknown[];
-    if (JSON.stringify(next) !== JSON.stringify(body.system)) changed = true;
-    body.system = next;
+  const system = sanitizeContent(body.system);
+  if (system.changed) {
+    body.system = system.value;
+    changed = true;
   }
   if (!Array.isArray(body.messages)) return changed;
   for (const message of body.messages) {
     if (!message || typeof message !== "object" || Array.isArray(message)) continue;
     const record = message as Record<string, unknown>;
-    if (!Array.isArray(record.content)) continue;
-    const next = sanitizeContent(record.content) as unknown[];
-    if (JSON.stringify(next) !== JSON.stringify(record.content)) changed = true;
-    record.content = next;
+    const content = sanitizeContent(record.content);
+    if (content.changed) {
+      record.content = content.value;
+      changed = true;
+    }
   }
   return changed;
 }
