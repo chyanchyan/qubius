@@ -20,7 +20,7 @@ usage() {
   --apply       创建缺失的仓库（幂等）
   -h, --help    显示本帮助
 
-环境变量（可写在 ~/.config/qubius/env 或 <checkout>/deploy/env）：
+环境变量（可写在 <checkout>/.qubius/env 或 <checkout>/deploy/env；也可用 QUBIUS_ENV 指定）：
   QUBIUS_GITEA_URL     Gitea 根地址，默认 http://gitea.example.com
   QUBIUS_GITEA_OWNER   仓库所属用户或组织，默认 example
   QUBIUS_GITEA_TOKEN   API token，仅 --apply 需要；只从环境读取，不会打印
