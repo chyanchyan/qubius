@@ -363,7 +363,7 @@ export const WatchEditor = memo(function WatchEditor({
           集成评审
         </label>
         <span className="we-actions-label">
-          整合完成后，用指定模型只读评审集成分支相对 {actions.baseBranch || "main"} 的整体改动（默认不勾选）
+          整合完成后，用指定模型只读评审集成分支相对 {actions.baseBranch || "main"} 的整体改动；不勾选时整合只在合并出现代码冲突时复查，不做最后阶段的整体评审（默认不勾选）
         </span>
         {postReviewEnabled && (
           <div className="we-actions-row">

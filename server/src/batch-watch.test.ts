@@ -247,6 +247,34 @@ test("buildIntegrationPrompt 包含来源会话与所有所选收尾动作", () 
   assert.match(text, /推送/);
   assert.match(text, /部署/);
   assert.match(text, /跑完 web 和 server 测试/);
+  // 未启用集成评审：没有冲突时不要额外做整体评审。
+  assert.match(text, /本次没有启用集成评审/);
+  assert.match(text, /没有发生代码冲突就不要在最后阶段额外做一次整体代码评审/);
+});
+
+test("buildIntegrationPrompt 启用集成评审时整体评审交给评审会话", () => {
+  const text = buildIntegrationPrompt({
+    projectName: "qubius",
+    projectPath: "/home/q/qubius",
+    git: true,
+    actions: { commit: true, mergeMode: "none", push: false, deploy: false },
+    snapshots: [{
+      sessionId: "s1",
+      title: "修复遮挡",
+      branch: "qubius/s1",
+      cwd: "/tmp/wt/s1",
+      git: true,
+      phase: "completed",
+      statusShort: "",
+      diffStat: "",
+      commitsAhead: "abc1234 修复遮挡",
+      lastAssistantSummary: "",
+    }],
+    postReviewEnabled: true,
+  });
+  assert.match(text, /本次启用了集成评审/);
+  assert.match(text, /不要在最后阶段重复做一次整体代码评审/);
+  assert.doesNotMatch(text, /本次没有启用集成评审/);
 });
 
 test("normalizePostReview 校验集成评审配置，默认不启用", () => {
@@ -447,6 +475,7 @@ test("BatchWatchManager 集成评审：整合审核完成后用单独选择的�
     await waitFor(() => launched.length === 1);
     assert.equal(launched[0]!.model, "model-review");
     assert.match(launched[0]!.title, /整合审核/);
+    assert.match(launched[0]!.prompt, /本次启用了集成评审/);
     assert.equal(watchStore.get(watch.id)?.status, "reviewing");
 
     // 整合审核完成后自动启动集成评审，使用单独选择的接口/模型/effort。
@@ -572,6 +601,7 @@ test("BatchWatchManager 脚本监听会话：等待不触发模型，全部完�
     assert.match(launched[0]!.title, /^\[监听合并\] /);
     assert.match(launched[0]!.prompt, /功能 A/);
     assert.match(launched[0]!.prompt, /功能 B/);
+    assert.match(launched[0]!.prompt, /本次没有启用集成评审/);
     assert.equal(watchStore.get(watch.id)?.status, "reviewing");
     assert.equal(watchStore.get(watch.id)?.reviewSessionId, reviewId);
 

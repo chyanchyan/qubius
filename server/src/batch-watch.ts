@@ -365,13 +365,22 @@ export function evaluateWatchTargets(
   return { decision: "ready", pausedSessionIds: [] };
 }
 
-/** 构造发给整合审核会话的 prompt：带上脚本采集好的各会话工作区状态与所选收尾动作。 */
+/**
+ * 构造发给整合审核会话的 prompt：带上脚本采集好的各会话工作区状态与所选收尾动作。
+ *
+ * 未启用集成评审时明确要求：只有合并/变基出现代码冲突（或审核中发现跨会话不兼容
+ * 而做了修订）才复查这些改动，没有冲突就不要在最后阶段额外做整体 code review，
+ * 避免在来源会话已经各自审过的情况下重复评审。启用集成评审时则由后续的只读评审
+ * 会话负责整体评审，本会话同样不重复。
+ */
 export function buildIntegrationPrompt(input: {
   projectName: string;
   projectPath: string;
   git: boolean;
   actions: BatchWatchActions;
   snapshots: readonly CollectedTargetSnapshot[];
+  /** 是否启用了集成评审；启用后整体评审交给单独的评审会话。 */
+  postReviewEnabled?: boolean;
   extraPrompt?: string;
 }): string {
   const baseBranch = input.actions.baseBranch || "main";
@@ -436,6 +445,9 @@ export function buildIntegrationPrompt(input: {
     "1. 逐一检查上述会话的实际代码改动（包括未提交改动和分支提交），核对正确性、边界条件、代码风格与跨会话冲突/重复修改。",
     "2. 如有缺陷、遗漏或跨会话不兼容，直接修订并补充必要测试。",
     "3. 运行项目测试与构建检查，确保所有改动合并在一起后整体通过。",
+    ...(input.postReviewEnabled
+      ? ["4. 本次启用了集成评审：整合完成后会有单独的只读评审会话评审整体改动，本会话不要在最后阶段重复做一次整体代码评审。"]
+      : ["4. 本次没有启用集成评审：只有在合并/变基过程中出现代码冲突，或审核时发现跨会话不兼容并做了修订，才针对这些具体改动重点复查；没有发生代码冲突就不要在最后阶段额外做一次整体代码评审，完成收尾动作并跑通测试与构建即可。"]),
     "",
     "## 本次指定的收尾动作",
     ...actionSteps,
@@ -1139,6 +1151,7 @@ export class BatchWatchManager {
         git,
         actions: watch.actions,
         snapshots,
+        postReviewEnabled: watch.postReview?.enabled === true,
         extraPrompt: watch.extraPrompt,
       });
 
