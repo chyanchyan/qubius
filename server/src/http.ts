@@ -1985,12 +1985,13 @@ export function createAppServer(options: {
       return;
     }
     if (url.pathname === "/api/projects/browse" && method === "GET") {
-      // 添加/新建仓库弹窗里的目录选择器：只列出允许的项目根目录内的子目录。
-      // 和新增项目使用同一套根目录配置，避免选择器能看到、添加时却被拒。
+      // 添加/新建仓库弹窗里的目录选择器：可以浏览整个文件系统，只列子目录。
+      // 允许的项目根目录只作为快捷入口；真正新增时仍由 POST /api/projects 校验，
+      // 被拒时前端会提示把建议的目录加入白名单并重试。
       try {
         sendJson(res, 200, browseProjectDirs({
           target: url.searchParams.get("path") ?? "",
-          roots: projectRoots(config, process.env, ctx.settings.current),
+          projectRoots: projectRoots(config, process.env, ctx.settings.current),
           baseDir: config.configDir,
         }));
       } catch (error) {

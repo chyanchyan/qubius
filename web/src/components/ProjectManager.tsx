@@ -33,6 +33,25 @@ function errorText(reason: unknown, fallback: string): string {
   return reason instanceof Error && reason.message ? reason.message : fallback;
 }
 
+/** 目录选择按钮上的文件夹图标，和顶栏图标一样跟随 currentColor。 */
+function FolderIcon() {
+  return (
+    <svg
+      className="project-manage-browse-icon"
+      viewBox="0 0 16 16"
+      aria-hidden="true"
+      focusable="false"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.5}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="M1.75 4.5c0-.55.45-1 1-1h2.9l1.5 1.5h5.1c.55 0 1 .45 1 1v5.5c0 .55-.45 1-1 1H2.75c-.55 0-1-.45-1-1z" />
+    </svg>
+  );
+}
+
 /**
  * 单个项目的 swarm 单元上限：失焦或回车时保存，非法输入不保存并提示。
  * 只影响 swarm 拆解，不碰全局并发上限或 prl 的拆解参数。
@@ -540,18 +559,21 @@ export function ProjectManager({
                     onChange={(event) => setDraft({ path: event.target.value })}
                   />
                   <button
-                    className="btn"
+                    className="btn project-manage-browse"
                     type="button"
                     disabled={addBusy}
+                    title="选择文件夹"
+                    aria-label="选择文件夹"
                     onClick={() => setBrowseTarget("path")}
                   >
+                    <FolderIcon />
                     浏览…
                   </button>
                 </div>
               </div>
             </div>
             <p className="project-manage-add-hint">
-              名称取 git 仓库名，id 由名称自动生成。路径必须在运行服务的开发机上；目录不存在时会自动创建并初始化 git 仓库，已存在的目录必须是 git 仓库。可以点「浏览…」在弹窗里选择，只显示允许的项目根目录内的文件夹。添加后立即出现在项目列表里，重启后仍保留。
+              名称取 git 仓库名，id 由名称自动生成。路径必须在运行服务的开发机上；目录不存在时会自动创建并初始化 git 仓库，已存在的目录必须是 git 仓库。可以点「浏览…」选择整台机器上的文件夹；如果不在允许的项目根目录内，添加时会提示把所在目录加入白名单并重试。添加后立即出现在项目列表里，重启后仍保留。
             </p>
             {addError && <p className="error" role="alert">{addError}</p>}
             <div className="project-manage-add-actions">
@@ -594,18 +616,21 @@ export function ProjectManager({
                     onChange={(event) => setCreateDraft((current) => ({ ...current, parent: event.target.value }))}
                   />
                   <button
-                    className="btn"
+                    className="btn project-manage-browse"
                     type="button"
                     disabled={createBusy}
+                    title="选择文件夹"
+                    aria-label="选择文件夹"
                     onClick={() => setBrowseTarget("parent")}
                   >
+                    <FolderIcon />
                     浏览…
                   </button>
                 </div>
               </div>
             </div>
             <p className="project-manage-add-hint">
-              可以点「浏览…」选择母目录。会在
+              可以点「浏览…」选择母目录；如果不在允许的项目根目录内，创建时会提示加入白名单并重试。会在
               {" "}
               <span className="mono">
                 {createDraft.parent.trim() || "<目录路径>"}/{createDraft.name.trim() || "<仓库名称>"}

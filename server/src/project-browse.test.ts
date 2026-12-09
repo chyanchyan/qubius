@@ -13,8 +13,8 @@ function real(target: string): string {
   return fs.realpathSync.native(target);
 }
 
-function browse(target: string, roots: string[], baseDir = roots[0] ?? os.tmpdir()) {
-  return browseProjectDirs({ target, roots, baseDir });
+function browse(target: string, projectRoots: string[] = [], baseDir = projectRoots[0] ?? path.parse(target).root) {
+  return browseProjectDirs({ target, projectRoots, baseDir, platform: "linux" });
 }
 
 test("只列目录：跳过普通文件、标记 git 仓库并按名称排序", () => {
@@ -31,93 +31,95 @@ test("只列目录：跳过普通文件、标记 git 仓库并按名称排序", 
   assert.equal(listing.entries.find((entry) => entry.name === "repo")?.git, true);
   assert.equal(listing.entries.find((entry) => entry.name === "alpha")?.git, false);
   assert.equal(listing.truncated, false);
-  // 根目录的上一级不在允许范围内，不能导航出去。
-  assert.equal(listing.parent, null);
 });
 
-test("默认进入第一个存在的根目录，并回报每个根目录是否存在", () => {
+test("快捷入口包含允许根目录、主目录和文件系统根目录，并去重", () => {
   const base = tempBase();
-  const missing = path.join(base, "missing");
-  const root = path.join(base, "root");
-  fs.mkdirSync(root);
+  const home = path.join(base, "home");
+  fs.mkdirSync(home);
 
-  const listing = browseProjectDirs({ roots: [missing, root], baseDir: base });
-  assert.equal(listing.path, real(root));
+  const listing = browseProjectDirs({
+    projectRoots: [home, path.join(base, "missing")],
+    baseDir: base,
+    env: { ...process.env, HOME: home },
+    platform: "linux",
+  });
+  // 主目录同时是项目根目录时只保留一个入口；不存在的项目根目录也展示但标记 exists=false。
   assert.deepEqual(
-    listing.roots.map((item) => [item.path, item.name, item.exists]),
-    [[missing, "missing", false], [root, "root", true]],
+    listing.shortcuts.map((item) => [item.path, item.name, item.exists]),
+    [
+      [home, "home", true],
+      [path.join(base, "missing"), "missing", false],
+      [path.parse(base).root, path.parse(base).root, true],
+    ],
   );
+  assert.equal(listing.path, real(home));
 });
 
-test("子目录可以回到上一级，但不能越过允许的根目录", () => {
+test("可以浏览允许根目录之外的目录，并逐级回到文件系统根目录", () => {
   const base = tempBase();
-  const root = path.join(base, "root");
-  const sub = path.join(root, "sub");
-  fs.mkdirSync(sub, { recursive: true });
+  const allowed = path.join(base, "allowed");
+  const outside = path.join(base, "outside", "nested");
+  fs.mkdirSync(allowed);
+  fs.mkdirSync(outside, { recursive: true });
 
-  const inSub = browse(sub, [root]);
-  assert.equal(inSub.path, real(sub));
-  assert.equal(inSub.parent, real(root));
+  // 允许根目录只影响快捷入口，不限制浏览范围。
+  const listing = browse(outside, [allowed]);
+  assert.equal(listing.path, real(outside));
+  assert.deepEqual(listing.entries, []);
+  assert.equal(listing.parent, real(path.join(base, "outside")));
 
-  const atRoot = browse(root, [root]);
-  assert.equal(atRoot.parent, null);
+  const root = browse(path.parse(base).root, [allowed]);
+  assert.equal(root.path, path.parse(base).root);
+  assert.equal(root.parent, null);
 });
 
-test("拒绝根目录外的路径和不接收 ~user 写法", () => {
+test("默认从主目录开始，相对路径按配置目录解析，支持 ~ 展开", () => {
   const base = tempBase();
-  const root = path.join(base, "root");
-  const outside = path.join(base, "outside");
-  fs.mkdirSync(root);
-  fs.mkdirSync(outside);
+  const home = path.join(base, "home");
+  fs.mkdirSync(path.join(home, "code"), { recursive: true });
+  const env = { ...process.env, HOME: home };
 
-  assert.throws(() => browse(outside, [root]), (error: unknown) => (
-    error instanceof BrowseError && error.status === 403
-  ));
-  assert.throws(() => browse("~other/repo", [root]), (error: unknown) => (
-    error instanceof BrowseError && error.status === 400 && /~user/.test(error.message)
-  ));
+  const initial = browseProjectDirs({ baseDir: base, env, platform: "linux" });
+  assert.equal(initial.path, real(home));
+
+  fs.mkdirSync(path.join(base, "sub"));
+  const relative = browseProjectDirs({ target: "sub", baseDir: base });
+  assert.equal(relative.path, real(path.join(base, "sub")));
+
+  const tilde = browseProjectDirs({ target: "~/code", baseDir: base, env, platform: "linux" });
+  assert.equal(tilde.path, real(path.join(home, "code")));
 });
 
-test("目录不存在时返回 404，相对路径按配置目录解析，支持 ~ 展开", () => {
+test("目录不存在返回 404，~user 写法返回 400", () => {
   const base = tempBase();
   fs.mkdirSync(path.join(base, "sub"));
-
-  const relative = browse("sub", [base], base);
-  assert.equal(relative.path, real(path.join(base, "sub")));
 
   assert.throws(() => browse("missing", [base], base), (error: unknown) => (
     error instanceof BrowseError && error.status === 404
   ));
-
-  fs.mkdirSync(path.join(base, "home", "code"), { recursive: true });
-  const listing = browseProjectDirs({
-    target: "~/code",
-    roots: [path.join(base, "home")],
-    baseDir: base,
-    env: { ...process.env, HOME: path.join(base, "home") },
-  });
-  assert.equal(listing.path, real(path.join(base, "home", "code")));
+  assert.throws(() => browse("~other/repo", [base], base), (error: unknown) => (
+    error instanceof BrowseError && error.status === 400 && /~user/.test(error.message)
+  ));
 });
 
-test("指向根目录外的软链接不出现在列表里，直接访问也被拒绝", (t) => {
+test("软链接目录会列出，指向普通文件的链接不会", (t) => {
   const base = tempBase();
   const root = path.join(base, "root");
-  const outside = path.join(base, "outside");
+  const target = path.join(base, "target");
   fs.mkdirSync(root);
-  fs.mkdirSync(outside);
-  const link = path.join(root, "escape");
+  fs.mkdirSync(target);
+  fs.writeFileSync(path.join(base, "file.txt"), "x");
   try {
-    fs.symlinkSync(outside, link, "dir");
+    fs.symlinkSync(target, path.join(root, "dir-link"), "dir");
+    fs.symlinkSync(path.join(base, "file.txt"), path.join(root, "file-link"), "file");
   } catch {
-    t.skip("当前平台不允许创建目录软链接");
+    t.skip("当前平台不允许创建软链接");
     return;
   }
 
   const listing = browse(root, [root]);
-  assert.equal(listing.entries.some((entry) => entry.name === "escape"), false);
-  assert.throws(() => browse(link, [root]), (error: unknown) => (
-    error instanceof BrowseError && error.status === 403
-  ));
+  assert.deepEqual(listing.entries.map((entry) => entry.name), ["dir-link"]);
 });
 
 test("子目录过多时截断并标记 truncated", () => {
@@ -133,14 +135,15 @@ test("子目录过多时截断并标记 truncated", () => {
   assert.equal(listing.truncated, true);
 });
 
-test("没有可访问的根目录时返回空列表而不是报错", () => {
+test("主目录不可用时回退到第一个存在的快捷入口", () => {
   const base = tempBase();
   const listing = browseProjectDirs({
-    roots: [path.join(base, "missing")],
+    projectRoots: [path.join(base, "missing")],
     baseDir: base,
+    env: { ...process.env, HOME: path.join(base, "missing-home") },
+    platform: "linux",
   });
-  assert.equal(listing.path, null);
-  assert.equal(listing.parent, null);
-  assert.deepEqual(listing.entries, []);
-  assert.equal(listing.roots[0]?.exists, false);
+  // 主目录不存在时退回文件系统根目录，而不是直接报错。
+  assert.equal(listing.path, path.parse(base).root);
+  assert.equal(listing.shortcuts.some((item) => item.exists), true);
 });

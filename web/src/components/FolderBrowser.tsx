@@ -16,8 +16,8 @@ function samePath(a: string | null | undefined, b: string | null | undefined): b
 }
 
 /**
- * 添加项目 / 新建仓库时的目录选择弹窗：只列服务端允许的项目根目录内的子目录，
- * 可以点根目录、逐级进入或直接输入路径，确认后把当前目录交给调用方。
+ * 添加项目 / 新建仓库时的目录选择弹窗：可以浏览整台机器上的目录，
+ * 提供项目根目录、主目录和盘符等快捷入口，确认后把当前目录交给调用方。
  */
 export function FolderBrowser({
   title,
@@ -27,7 +27,7 @@ export function FolderBrowser({
   onClose,
 }: {
   title: string;
-  /** 打开时定位到的路径；为空或不可访问时从第一个根目录开始。 */
+  /** 打开时定位到的路径；为空或不可访问时从主目录开始。 */
   initialPath?: string;
   confirmLabel?: string;
   onPick: (path: string) => void;
@@ -54,17 +54,17 @@ export function FolderBrowser({
     } catch (reason) {
       if (id !== requestId.current) return;
       const message = errorText(reason, "无法读取目录");
-      // 输入框里的路径可能还不存在：退回根目录让用户继续点选，而不是只剩一行报错。
+      // 输入框里的路径可能还不存在：退回主目录让用户继续点选，而不是只剩一行报错。
       if (target) {
         try {
           const fallback = await browseProjectDirs();
           if (id !== requestId.current) return;
           setListing(fallback);
           setPathInput(fallback.path ?? "");
-          setNotice(`${message}；已回到根目录`);
+          setNotice(`${message}；已回到起始目录`);
           return;
         } catch {
-          // 根目录也读不到时按原始错误显示。
+          // 起始目录也读不到时按原始错误显示。
         }
       }
       setError(message);
@@ -88,7 +88,7 @@ export function FolderBrowser({
     <Dialog
       open
       title={title}
-      description="只显示允许的项目根目录内的文件夹；可在「设置 → 其他 → 允许新增项目的根目录」里调整范围。"
+      description="可以浏览整台机器上的文件夹；选中不在允许的项目根目录内的目录时，添加/创建时会提示把所在目录加入白名单后重试。"
       wide
       showActions={false}
       initialFocus=".folder-browser-root"
@@ -96,19 +96,19 @@ export function FolderBrowser({
       onClose={onClose}
     >
       <div className="folder-browser">
-        {listing && listing.roots.length > 0 && (
-          <div className="folder-browser-roots" role="group" aria-label="允许的根目录">
-            {listing.roots.map((root) => (
+        {listing && listing.shortcuts.length > 0 && (
+          <div className="folder-browser-roots" role="group" aria-label="快捷入口">
+            {listing.shortcuts.map((shortcut) => (
               <button
-                key={root.path}
+                key={shortcut.path}
                 type="button"
                 className="btn folder-browser-root"
-                data-current={samePath(root.path, current) || undefined}
-                disabled={!root.exists || loading}
-                title={root.exists ? root.path : `${root.path}（不存在）`}
-                onClick={() => void load(root.path)}
+                data-current={samePath(shortcut.path, current) || undefined}
+                disabled={!shortcut.exists || loading}
+                title={shortcut.exists ? shortcut.path : `${shortcut.path}（不存在）`}
+                onClick={() => void load(shortcut.path)}
               >
-                {root.name}
+                {shortcut.name}
               </button>
             ))}
           </div>
@@ -141,7 +141,7 @@ export function FolderBrowser({
             上一级
           </button>
           <span className="folder-browser-current mono" title={current ?? undefined}>
-            {current ?? "没有可访问的根目录"}
+            {current ?? "没有可访问的目录"}
           </span>
         </div>
 
