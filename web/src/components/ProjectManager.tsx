@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import {
   addProject,
+  addProjectRoot,
   createRepo,
   deleteProject,
   getProjects,
   PERMISSION_LABEL,
+  projectRootSuggestion,
   saveProjectSwarmMaxUnits,
   type Project,
 } from "../api";
@@ -400,6 +402,31 @@ export function ProjectManager({
     setContextId(open ? null : projectId);
   }
 
+  /**
+   * 目标路径被项目根目录拦住时，弹窗让用户确认把建议的根目录加入白名单，
+   * 确认后重试一次；取消或其它错误保持原样抛给调用方展示。
+   */
+  async function allowRootAndRetry<T>(action: () => Promise<T>): Promise<T> {
+    try {
+      return await action();
+    } catch (reason) {
+      const suggestion = projectRootSuggestion(reason);
+      if (!suggestion) throw reason;
+      const confirmed = await dialogs.confirm({
+        title: "允许这个项目根目录",
+        message:
+          `目标路径不在允许的项目根目录内：\n${suggestion.path}\n\n`
+          + `要把「${suggestion.root}」加入允许的项目根目录并重试吗？`
+          + "加入后该目录下的项目都可以添加。",
+        confirmLabel: "添加并重试",
+      });
+      if (!confirmed) throw reason;
+      await addProjectRoot(suggestion.root);
+      // 只重试一次：再次被拒（例如软链接指向别处）按普通错误展示。
+      return await action();
+    }
+  }
+
   async function onAdd(event: FormEvent) {
     event.preventDefault();
     if (addBusy) return;
@@ -407,9 +434,9 @@ export function ProjectManager({
     setAddError("");
     setError("");
     try {
-      const { project } = await addProject({
+      const { project } = await allowRootAndRetry(() => addProject({
         path: draft.path.trim(),
-      });
+      }));
       setProjects((current) => (current ? [...current, project] : [project]));
       setNotice(`已添加「${project.name}」；无需重启，刷新页面后仍保留。`);
       setDraft({ path: "" });
@@ -429,10 +456,10 @@ export function ProjectManager({
     setCreateError("");
     setError("");
     try {
-      const { project } = await createRepo({
+      const { project } = await allowRootAndRetry(() => createRepo({
         name: createDraft.name.trim(),
         parent: createDraft.parent.trim(),
-      });
+      }));
       setProjects((current) => (current ? [...current, project] : [project]));
       setNotice(`已创建仓库「${project.name}」：${project.path}`);
       setCreateDraft({ name: "", parent: "" });

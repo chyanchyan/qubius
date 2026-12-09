@@ -601,6 +601,24 @@ function projectPathAllowed(
   ));
 }
 
+/**
+ * 目标路径不在允许根目录内时的 403。除文案外附带结构化字段，设置页之外的
+ * 调用方（例如「管理项目」弹窗）可以据此提示用户把建议的根目录加入白名单。
+ * 建议值是目标的父目录：它通常就是用户填写的仓库母目录，加入后重试即可。
+ */
+function projectRootDenied(target: string): HttpError {
+  return new HttpError(
+    403,
+    `目标路径不在允许的项目根目录内：${target}；可在「设置 → 其他 → 允许新增项目的根目录」里添加，或在 config.yaml 设置 projectRoots / 设置 QUBIUS_PROJECT_ROOTS（${path.delimiter} 分隔）`,
+    undefined,
+    {
+      code: "project-root-denied",
+      path: target,
+      suggestedRoot: path.dirname(target),
+    },
+  );
+}
+
 /** 纯字面路径判断；不跟随软链接，只用于上面 ENOTDIR 的兜底。 */
 function lexicallyInside(root: string, target: string): boolean {
   const relative = path.relative(path.resolve(root), path.resolve(target));
@@ -1464,6 +1482,41 @@ export function createAppServer(options: {
       sendJson(res, 200, settingsView(next, config, ctx.archive));
       return;
     }
+    if (url.pathname === "/api/settings/project-roots" && method === "POST") {
+      // 「管理项目」被项目根目录拦下后，用户确认即可把建议的根目录追加到白名单。
+      // 只追加不替换：当前生效的目录（含 config.yaml / 环境变量 / 默认值）继续有效。
+      const body = asRecord(await readJson(req));
+      const raw = typeof body.root === "string" ? body.root.trim() : "";
+      if (!raw) throw new HttpError(400, "根目录不能为空");
+      if (isTildeUserPath(raw)) {
+        throw new HttpError(400, "根目录不支持 ~user 写法，请使用 ~/... 或绝对路径");
+      }
+      const root = path.resolve(config.configDir, expandHomePath(raw, process.env));
+      const effective = projectRoots(config, process.env, ctx.settings.current);
+      if (effective.some((item) => isInside(item, root))) {
+        sendJson(res, 200, { ok: true, added: false, projectRoots: effective });
+        return;
+      }
+      // 已保存过设置时沿用原始写法（例如 ~/code）；没有设置过时把当前生效的
+      // 绝对路径固化下来，避免保存后丢失 config.yaml / 环境变量里的其它目录。
+      const base = ctx.settings.current.projectRoots !== undefined
+        ? [...ctx.settings.current.projectRoots]
+        : [...effective];
+      let next: ReturnType<typeof applySettingsPatch>;
+      try {
+        next = applySettingsPatch(ctx.settings.current, { projectRoots: [...base, root] });
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : "根目录无效");
+      }
+      saveSettings(config.configDir, next, config.role);
+      ctx.settings.current = next;
+      sendJson(res, 200, {
+        ok: true,
+        added: true,
+        projectRoots: projectRoots(config, process.env, next),
+      });
+      return;
+    }
     if (url.pathname === "/api/settings/postgres/test" && method === "POST") {
       if (!ctx.analytics) throw new HttpError(503, "分析服务不可用");
       const body = asRecord(await readJson(req));
@@ -1957,10 +2010,7 @@ export function createAppServer(options: {
       const projectPath = path.resolve(config.configDir, expandProjectPath(rawPath, "路径"));
       // 只允许在受控根目录下新增项目，防止把任意路径（含 ../、符号链接逃逸）暴露给 agent。
       if (!projectPathAllowed(projectPath, config, process.env, ctx.settings.current)) {
-        throw new HttpError(
-          403,
-          `目标路径不在允许的项目根目录内：${projectPath}；可在「设置 → 其他 → 允许新增项目的根目录」里添加，或在 config.yaml 设置 projectRoots / 设置 QUBIUS_PROJECT_ROOTS（${path.delimiter} 分隔）`,
-        );
+        throw projectRootDenied(projectPath);
       }
       // 先预检额外项目文件：文件损坏或 id 已占用时不要先在磁盘上建出目录/仓库。
       const projectsFile = config.projectsFile ?? path.join(config.configDir, "projects.yaml");
@@ -2073,10 +2123,7 @@ export function createAppServer(options: {
           name,
         );
         if (!projectPathAllowed(target, config, process.env, ctx.settings.current)) {
-          throw new HttpError(
-            403,
-            `目标路径不在允许的项目根目录内：${target}；可在「设置 → 其他 → 允许新增项目的根目录」里添加，或在 config.yaml 设置 projectRoots / 设置 QUBIUS_PROJECT_ROOTS（${path.delimiter} 分隔）`,
-          );
+          throw projectRootDenied(target);
         }
         await createGitRepo(target);
       } catch (error) {

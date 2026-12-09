@@ -1198,6 +1198,9 @@ export interface RequestError extends Error {
   suggestedName?: string;
   existingDir?: string;
   candidates?: string[];
+  /** 项目根目录拒绝时的目标路径和建议加入白名单的父目录。 */
+  path?: string;
+  suggestedRoot?: string;
 }
 
 function requestError(message: string, response?: Response, data?: unknown): RequestError {
@@ -1215,8 +1218,14 @@ function requestError(message: string, response?: Response, data?: unknown): Req
       suggestedName?: unknown;
       existingDir?: unknown;
       candidates?: unknown;
+      path?: unknown;
+      suggestedRoot?: unknown;
     };
     if (typeof record.code === "string" && record.code) error.code = record.code;
+    if (typeof record.path === "string" && record.path) error.path = record.path;
+    if (typeof record.suggestedRoot === "string" && record.suggestedRoot) {
+      error.suggestedRoot = record.suggestedRoot;
+    }
     if (typeof record.suggestedName === "string") error.suggestedName = record.suggestedName;
     if (typeof record.existingDir === "string") error.existingDir = record.existingDir;
     if (Array.isArray(record.candidates)) {
@@ -1237,6 +1246,21 @@ function requestError(message: string, response?: Response, data?: unknown): Req
     }
   }
   return error;
+}
+
+/**
+ * 从「项目根目录不允许」的错误里取出目标路径和建议加入白名单的父目录。
+ * 其它错误返回 null，调用方按普通失败处理即可。
+ */
+export function projectRootSuggestion(
+  reason: unknown,
+): { path: string; root: string } | null {
+  if (!(reason instanceof Error)) return null;
+  const error = reason as RequestError;
+  if (error.code !== "project-root-denied") return null;
+  const root = error.suggestedRoot?.trim();
+  if (!root) return null;
+  return { path: error.path?.trim() || root, root };
 }
 
 export async function request<T>(
@@ -1314,6 +1338,22 @@ export function addProject(body: {
   permission?: PermissionLevel;
 }, signal?: AbortSignal): Promise<{ project: Project }> {
   return request("/api/projects", { method: "POST", body: JSON.stringify(body) }, signal);
+}
+
+/**
+ * 把目录追加到允许新增项目的根目录白名单（只追加，不替换当前生效列表）。
+ * 「管理项目」遇到 project-root-denied 时，用户确认后调用并重试原操作。
+ */
+export function addProjectRoot(root: string, signal?: AbortSignal): Promise<{
+  ok: boolean;
+  added: boolean;
+  projectRoots: string[];
+}> {
+  return request(
+    "/api/settings/project-roots",
+    { method: "POST", body: JSON.stringify({ root }) },
+    signal,
+  );
 }
 
 /** 在机器上新建 git 仓库并加入项目列表；服务端会创建目录、git init 并提交初始版本。 */

@@ -9,6 +9,7 @@ import {
   lanLoginRedirectUrl,
   needsFullHistory,
   parseMaxConcurrentInput,
+  projectRootSuggestion,
   parseSessionEvent,
   recheckArchiveTargets,
   request,
@@ -92,6 +93,40 @@ test("超过 timeoutMs 时抛出 TimeoutError", { timeout: 1_000 }, async () => 
     assert.match(error.message, /请求超时/);
     return true;
   });
+});
+
+test("projectRootSuggestion 只识别项目根目录拒绝错误", () => {
+  const denied = Object.assign(new Error("目标路径不在允许的项目根目录内"), {
+    code: "project-root-denied",
+    path: "/srv/projects/repo",
+    suggestedRoot: "/srv/projects",
+  });
+  assert.deepEqual(projectRootSuggestion(denied), {
+    path: "/srv/projects/repo",
+    root: "/srv/projects",
+  });
+
+  // 缺 path 时退回建议根目录，弹窗仍然可用。
+  const noPath = Object.assign(new Error("no"), {
+    code: "project-root-denied",
+    suggestedRoot: " /srv/projects ",
+  });
+  assert.deepEqual(projectRootSuggestion(noPath), {
+    path: "/srv/projects",
+    root: "/srv/projects",
+  });
+
+  // 其它错误、缺建议目录或非 Error 都不触发弹窗。
+  assert.equal(projectRootSuggestion(new Error("普通失败")), null);
+  assert.equal(
+    projectRootSuggestion(Object.assign(new Error("no"), { code: "other", suggestedRoot: "/srv" })),
+    null,
+  );
+  assert.equal(
+    projectRootSuggestion(Object.assign(new Error("no"), { code: "project-root-denied" })),
+    null,
+  );
+  assert.equal(projectRootSuggestion({ code: "project-root-denied", suggestedRoot: "/srv" }), null);
 });
 
 test("clampMaxConcurrent 把任意值夹到 1..256，非法值退回默认", () => {

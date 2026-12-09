@@ -444,6 +444,64 @@ test("设置页保存的 projectRoots 立即生效，并优先于 config.yaml �
   }
 });
 
+test("项目根目录被拒时返回建议目录，设置接口可追加并立即放行", async () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "rc-auth-suggest-"));
+  const target = path.join(parent, "repo");
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "rc-auth-suggest-out-"));
+  const outsideTarget = path.join(outside, "repo");
+  fs.mkdirSync(target, { recursive: true });
+  fs.mkdirSync(outsideTarget, { recursive: true });
+  const harness = await startHarness({ config: { projectRoots: [] } });
+  try {
+    const rejected = await request(harness.port, "POST", "/api/projects", {}, {
+      id: "suggest-denied",
+      name: "被拒",
+      path: target,
+    });
+    assert.equal(rejected.status, 403);
+    assert.equal(rejected.data.code, "project-root-denied");
+    assert.equal(rejected.data.path, target);
+    // 建议加入的是仓库母目录，加入后同一目录下的项目都能添加。
+    assert.equal(rejected.data.suggestedRoot, parent);
+
+    const added = await request(harness.port, "POST", "/api/settings/project-roots", {}, {
+      root: String(rejected.data.suggestedRoot),
+    });
+    assert.equal(added.status, 200);
+    assert.equal(added.data.ok, true);
+    assert.equal(added.data.added, true);
+    assert.deepEqual(added.data.projectRoots, [parent]);
+
+    // 重试通过根目录校验，只会在 git 仓库检查处失败。
+    const retried = await request(harness.port, "POST", "/api/projects", {}, {
+      id: "suggest-retried",
+      name: "重试",
+      path: target,
+    });
+    assert.equal(retried.status, 400);
+    assert.match(String(retried.data.error), /不是 git 仓库/);
+
+    // 只追加建议目录，不会顺带放行无关目录。
+    const stillDenied = await request(harness.port, "POST", "/api/projects", {}, {
+      id: "suggest-outside",
+      name: "目录外",
+      path: outsideTarget,
+    });
+    assert.equal(stillDenied.status, 403);
+
+    // 重复确认同一个根目录是幂等的。
+    const again = await request(harness.port, "POST", "/api/settings/project-roots", {}, {
+      root: parent,
+    });
+    assert.equal(again.status, 200);
+    assert.equal(again.data.added, false);
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+    await harness.close();
+  }
+});
+
 test("config.projectRoots 显式空数组时 fail-closed", async () => {
   const harness = await startHarness({ config: { projectRoots: [] } });
   try {
