@@ -1000,6 +1000,46 @@ test("运行期添加 git 仓库：立即生效并写入 projects.yaml", async (
   }
 });
 
+test("GET /api/projects/browse 只列允许根目录内的子目录", async () => {
+  const harness = await startHarness();
+  try {
+    const allowed = path.join(harness.base, "allowed");
+    fs.mkdirSync(path.join(allowed, "sub"), { recursive: true });
+    // 设置页保存的 projectRoots 优先于默认目录，选择器和新增项目共用这套范围。
+    harness.settings.current.projectRoots = [allowed];
+
+    const initial = await call<{
+      path: string;
+      roots: Array<{ path: string; exists: boolean }>;
+      entries: Array<{ name: string; path: string }>;
+    }>(harness, "GET", "/api/projects/browse");
+    assert.equal(initial.status, 200);
+    assert.equal(initial.data.path, fs.realpathSync.native(allowed));
+    assert.deepEqual(initial.data.entries.map((entry) => entry.name), ["sub"]);
+    assert.deepEqual(initial.data.roots, [{ path: allowed, name: "allowed", exists: true }]);
+
+    const inside = await call<{ path: string }>(
+      harness,
+      "GET",
+      `/api/projects/browse?path=${encodeURIComponent(path.join(allowed, "sub"))}`,
+    );
+    assert.equal(inside.status, 200);
+    assert.equal(inside.data.path, fs.realpathSync.native(path.join(allowed, "sub")));
+
+    const outside = await call(harness, "GET", `/api/projects/browse?path=${encodeURIComponent(harness.base)}`);
+    assert.equal(outside.status, 403);
+
+    const missing = await call(
+      harness,
+      "GET",
+      `/api/projects/browse?path=${encodeURIComponent(path.join(allowed, "missing"))}`,
+    );
+    assert.equal(missing.status, 404);
+  } finally {
+    await harness.close();
+  }
+});
+
 test("项目级 swarm 单元上限：默认 8，可保存并回显；非法值 400", async () => {
   const harness = await startHarness();
   try {

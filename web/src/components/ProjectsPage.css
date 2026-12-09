@@ -154,6 +154,26 @@
 
 .project-manage-add-grid .field { min-width: 0; }
 
+/* 路径输入框旁放「浏览…」按钮：输入框占满剩余宽度，按钮不被压缩。 */
+.project-manage-path-row {
+  display: flex;
+  align-items: center;
+  gap: calc(6px * var(--control-scale));
+  min-width: 0;
+}
+
+/* 特异性高于全局 `.field input`，否则输入框的 width:100% 会把按钮挤出容器。 */
+.field .project-manage-path-row input {
+  flex: 1 1 0;
+  width: auto;
+  min-width: 0;
+}
+
+.project-manage-path-row .btn {
+  flex: none;
+  white-space: nowrap;
+}
+
 .project-manage-add-hint {
   margin: 0;
   color: var(--muted);

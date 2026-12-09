@@ -1323,6 +1323,40 @@ export function getProjects(signal?: AbortSignal): Promise<{ projects: Project[]
   return request("/api/projects", undefined, signal);
 }
 
+/** 目录选择器里的一个根目录；不存在的根目录显示为不可点。 */
+export interface ProjectBrowseRoot {
+  path: string;
+  name: string;
+  exists: boolean;
+}
+
+/** 目录选择器里的子目录；git 表示目录下已有 .git。 */
+export interface ProjectBrowseEntry {
+  name: string;
+  path: string;
+  git: boolean;
+}
+
+export interface ProjectBrowseListing {
+  path: string | null;
+  parent: string | null;
+  roots: ProjectBrowseRoot[];
+  entries: ProjectBrowseEntry[];
+  truncated: boolean;
+}
+
+/**
+ * 列出允许的项目根目录内的子目录，供添加项目/新建仓库时弹窗选择。
+ * 不传 path 时从第一个存在的根目录开始；路径必须在允许的根目录内。
+ */
+export function browseProjectDirs(
+  path?: string,
+  signal?: AbortSignal,
+): Promise<ProjectBrowseListing> {
+  const query = path ? `?path=${encodeURIComponent(path)}` : "";
+  return request(`/api/projects/browse${query}`, undefined, signal);
+}
+
 export function saveProjectPermission(id: string, permission: PermissionLevel, signal?: AbortSignal): Promise<{ project: Project }> {
   return request(`/api/projects/${id}`, { method: "PUT", body: JSON.stringify({ permission }) }, signal);
 }

@@ -25,6 +25,7 @@ import {
   SWARM_MAX_UNITS_MIN,
 } from "../project-swarm";
 import { Notice, Skeleton, useDialogs } from "../ui";
+import { FolderBrowser } from "./FolderBrowser";
 
 const LOAD_ERROR_FALLBACK = "请检查网络或服务器状态";
 
@@ -318,6 +319,8 @@ export function ProjectManager({
   const [loadError, setLoadError] = useState("");
   const [reloadToken, setReloadToken] = useState(0);
   const [form, setForm] = useState<null | "add" | "create">(null);
+  /** 打开目录选择弹窗的字段：添加仓库的路径，或新建仓库的母目录。 */
+  const [browseTarget, setBrowseTarget] = useState<null | "path" | "parent">(null);
   const [draft, setDraft] = useState({ path: "" });
   const [addError, setAddError] = useState("");
   const [addBusy, setAddBusy] = useState(false);
@@ -526,18 +529,29 @@ export function ProjectManager({
         {form === "add" ? (
           <form className="project-manage-add-form" onSubmit={(event) => void onAdd(event)}>
             <div className="project-manage-add-grid project-manage-add-single">
-              <label className="field">
-                路径
-                <input
-                  value={draft.path}
-                  placeholder="/home/you/repo"
-                  autoComplete="off"
-                  onChange={(event) => setDraft({ path: event.target.value })}
-                />
-              </label>
+              <div className="field">
+                <label htmlFor="project-manage-add-path">路径</label>
+                <div className="project-manage-path-row">
+                  <input
+                    id="project-manage-add-path"
+                    value={draft.path}
+                    placeholder="/home/you/repo"
+                    autoComplete="off"
+                    onChange={(event) => setDraft({ path: event.target.value })}
+                  />
+                  <button
+                    className="btn"
+                    type="button"
+                    disabled={addBusy}
+                    onClick={() => setBrowseTarget("path")}
+                  >
+                    浏览…
+                  </button>
+                </div>
+              </div>
             </div>
             <p className="project-manage-add-hint">
-              名称取 git 仓库名，id 由名称自动生成。路径必须在运行服务的开发机上；目录不存在时会自动创建并初始化 git 仓库，已存在的目录必须是 git 仓库。添加后立即出现在项目列表里，重启后仍保留。
+              名称取 git 仓库名，id 由名称自动生成。路径必须在运行服务的开发机上；目录不存在时会自动创建并初始化 git 仓库，已存在的目录必须是 git 仓库。可以点「浏览…」在弹窗里选择，只显示允许的项目根目录内的文件夹。添加后立即出现在项目列表里，重启后仍保留。
             </p>
             {addError && <p className="error" role="alert">{addError}</p>}
             <div className="project-manage-add-actions">
@@ -569,18 +583,29 @@ export function ProjectManager({
                   onChange={(event) => setCreateDraft((current) => ({ ...current, name: event.target.value }))}
                 />
               </label>
-              <label className="field">
-                目录路径（母目录）
-                <input
-                  value={createDraft.parent}
-                  placeholder="/home/you/projects（不要带仓库名）"
-                  autoComplete="off"
-                  onChange={(event) => setCreateDraft((current) => ({ ...current, parent: event.target.value }))}
-                />
-              </label>
+              <div className="field">
+                <label htmlFor="project-manage-create-parent">目录路径（母目录）</label>
+                <div className="project-manage-path-row">
+                  <input
+                    id="project-manage-create-parent"
+                    value={createDraft.parent}
+                    placeholder="/home/you/projects（不要带仓库名）"
+                    autoComplete="off"
+                    onChange={(event) => setCreateDraft((current) => ({ ...current, parent: event.target.value }))}
+                  />
+                  <button
+                    className="btn"
+                    type="button"
+                    disabled={createBusy}
+                    onClick={() => setBrowseTarget("parent")}
+                  >
+                    浏览…
+                  </button>
+                </div>
+              </div>
             </div>
             <p className="project-manage-add-hint">
-              会在
+              可以点「浏览…」选择母目录。会在
               {" "}
               <span className="mono">
                 {createDraft.parent.trim() || "<目录路径>"}/{createDraft.name.trim() || "<仓库名称>"}
@@ -631,6 +656,22 @@ export function ProjectManager({
           </div>
         )}
       </div>
+      {browseTarget && (
+        <FolderBrowser
+          title={browseTarget === "parent" ? "选择母目录" : "选择项目目录"}
+          initialPath={browseTarget === "parent" ? createDraft.parent : draft.path}
+          confirmLabel={browseTarget === "parent" ? "使用此目录" : "选择此目录"}
+          onPick={(selected) => {
+            if (browseTarget === "parent") {
+              setCreateDraft((current) => ({ ...current, parent: selected }));
+            } else {
+              setDraft({ path: selected });
+            }
+            setBrowseTarget(null);
+          }}
+          onClose={() => setBrowseTarget(null)}
+        />
+      )}
       {loadError ? (
         <div className="project-manage-error">
           <Notice tone="error" onDismiss={() => setLoadError("")}>

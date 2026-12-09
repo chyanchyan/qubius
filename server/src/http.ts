@@ -77,6 +77,7 @@ import {
 } from "./images.js";
 import { createAuthThrottle, isLoopbackAddress } from "./auth-throttle.js";
 import { isInside, isPermission, type PermissionLevel } from "./permissions.js";
+import { browseProjectDirs, BrowseError } from "./project-browse.js";
 import { resolvePermission, saveProjectPermissions } from "./project-permissions.js";
 import {
   isValidSwarmMaxUnits,
@@ -1981,6 +1982,21 @@ export function createAppServer(options: {
         )
       )));
       sendJson(res, 200, { projects });
+      return;
+    }
+    if (url.pathname === "/api/projects/browse" && method === "GET") {
+      // 添加/新建仓库弹窗里的目录选择器：只列出允许的项目根目录内的子目录。
+      // 和新增项目使用同一套根目录配置，避免选择器能看到、添加时却被拒。
+      try {
+        sendJson(res, 200, browseProjectDirs({
+          target: url.searchParams.get("path") ?? "",
+          roots: projectRoots(config, process.env, ctx.settings.current),
+          baseDir: config.configDir,
+        }));
+      } catch (error) {
+        if (error instanceof BrowseError) throw new HttpError(error.status, error.message);
+        throw error;
+      }
       return;
     }
     if (url.pathname === "/api/projects" && method === "POST") {
