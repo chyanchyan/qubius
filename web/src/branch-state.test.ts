@@ -67,7 +67,7 @@ test("本轮开始前就有的提交仍算「还没有产出」", () => {
   );
 });
 
-test("本轮结束、没有改动时是浅绿灯", () => {
+test("本轮结束、没有改动时是青绿灯", () => {
   assert.equal(
     branchLampState({ merged: true, untouched: true }),
     "untouched",
@@ -94,21 +94,21 @@ test("合入状态未知且本轮已结束时不着色", () => {
   assert.equal(branchLampState({ merged: undefined, untouched: false }), undefined);
 });
 
-test("项目灯按橙 > 黄 > 浅绿 > 绿 > 灰取第一个存在的状态", () => {
-  const lightGreen = "qubius/bbbbbbbb";
+test("项目灯按橙 > 黄 > 青绿 > 绿 > 灰取第一个存在的状态", () => {
+  const teal = "qubius/bbbbbbbb";
   const green = "qubius/cccccccc";
   const yellow = "qubius/dddddddd";
   const orange = "qubius/eeeeeeee";
   const gray = "qubius/ffffffff";
   const status = branchStatus({
-    merged: new Set([lightGreen, green]),
-    untouched: new Set([lightGreen, gray]),
+    merged: new Set([teal, green]),
+    untouched: new Set([teal, gray]),
     dirty: new Set([orange]),
   });
   const sessions = [
     branch("completed", green),
     branch("completed", yellow),
-    branch("completed", lightGreen),
+    branch("completed", teal),
     branch("failed", orange),
     branch("running", gray),
   ];
@@ -159,7 +159,7 @@ test("找不到基准分支时不显示黄灯或绿灯", () => {
   const sessions = [branch("completed", branchName)];
   const unknown = branchStatus({ mergedKnown: false });
   assert.equal(projectLampState(sessions, unknown), undefined);
-  // 浅绿灯、橙灯和进行中的灰灯不依赖合入状态，仍然可见。
+  // 青绿灯、橙灯和进行中的灰灯不依赖合入状态，仍然可见。
   assert.equal(
     projectLampState(sessions, branchStatus({ mergedKnown: false, untouched: new Set([branchName]) })),
     "untouched",

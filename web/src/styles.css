@@ -12,8 +12,10 @@
   --clay: #c6613f;
   --ivory: #faf9f5;
   --green: #74c991;
-  /* 比 --green 更浅的绿：表示「做过答复但没改代码」，和已合入的深绿区分开。 */
-  --green-light: #a8e6b4;
+  /* 青绿：表示「做过答复但没改代码」。不用浅绿是因为和已合入的 --green
+     同色相，11px 的小标签上几乎分不出来；青色既保持「安全可归档」的冷色
+     语义，又和绿、黄、橙、灰拉开距离。 */
+  --teal: #4ecdc4;
   --red: #c74e39;
   --error: #f48771;
   --warn: #e1c08d;
@@ -720,11 +722,11 @@ button.agent-badge:hover:not(:disabled) { border-color: var(--muted); color: var
   color: var(--orange);
 }
 
-/* 做了答复且没有任何代码改动：浅绿灯。归档不会丢掉任何代码。 */
+/* 做了答复且没有任何代码改动：青绿灯。归档不会丢掉任何代码。 */
 .branch-badge[data-state="untouched"] {
-  border-color: color-mix(in srgb, var(--green-light) 45%, var(--line));
-  background: color-mix(in srgb, var(--green-light) 16%, transparent);
-  color: var(--green-light);
+  border-color: color-mix(in srgb, var(--teal) 45%, var(--line));
+  background: color-mix(in srgb, var(--teal) 16%, transparent);
+  color: var(--teal);
 }
 
 /* 已发言、当前这一轮还在进行，且没有未提交改动：灰灯，表示结果还没落定。 */
@@ -2011,10 +2013,10 @@ button.chat-sub-cwd:hover:not(:disabled) {
 .dot[data-tone="run"] { background: var(--green); animation: blink 1s linear infinite; }
 
 /* 项目列表的灯：与会话分支灯同色；项目里没有任何分支时用空心灯。
-   橙 > 黄 > 浅绿 > 绿 > 灰 的取舍在 projectLampState 里完成。 */
+   橙 > 黄 > 青绿 > 绿 > 灰 的取舍在 projectLampState 里完成。 */
 .dot[data-tone="dirty"] { background: var(--orange); }
 .dot[data-tone="unmerged"] { background: var(--warn); }
-.dot[data-tone="untouched"] { background: var(--green-light); }
+.dot[data-tone="untouched"] { background: var(--teal); }
 .dot[data-tone="merged"] { background: var(--green); }
 .dot[data-tone="starting"] { background: var(--muted); }
 .dot[data-tone="empty"] { background: transparent; box-shadow: inset 0 0 0 1px var(--muted); }
@@ -2692,6 +2694,8 @@ h1 { font-size: var(--fs-15); font-weight: 600; margin: calc(4px * var(--control
     --clay: #a84a27;
     --ivory: #ffffff;
     --green: #2f7d4f;
+    /* 浅色主题下同样换成青色；亮度压到 4.6:1 左右，小字号也能看清。 */
+    --teal: #116b63;
     --red: #b03325;
     --error: #a12d20;
     --warn: #7a5a12;
