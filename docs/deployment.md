@@ -104,7 +104,7 @@
 | `QUBIUS_TERMINAL` | 浏览器命令行页，`0` 关闭；`config.yaml` 里的 `terminal` 优先 | `1` |
 | `QUBIUS_ADMIN_API` | 允许非本机直连调用运维写接口（`/api/deploy*`、`/api/edge*`、`/api/secondary/*`）；`1/true/yes` 开启，仅应在代理已终止认证时使用。远程模式下部署页不能修改 Node 路径（只允许留空、沿用已保存值或当前服务进程的 node），部署响应也不会返回明文 API 令牌 | `0` |
 | `QUBIUS_UPSTREAM_ALLOW_PRIVATE` | 允许接口地址指向本机/内网（本地模型代理、one-api 等）；接口类型选「本地模型（local）」时测试连接默认放行回环/私网，不需要这个开关。默认拒绝，回环/私网/链路本地和云元数据地址受控。链路本地与云元数据地址始终拒绝，即使开启该开关 | 空（拒绝） |
-| `QUBIUS_PROJECT_ROOTS` | 允许新建项目/仓库的根目录，`path.delimiter` 分隔，支持 `~/` 展开；`config.yaml` 里写了 `projectRoots` 时以配置为准；未设置或置空时默认用户主目录、配置目录、数据目录；显式设置但没有任何有效条目时拒绝所有新建（fail-closed） | 空 |
+| `QUBIUS_PROJECT_ROOTS` | 允许新建项目/仓库的根目录，`path.delimiter` 分隔，支持 `~/` 展开；页面「设置 → 其他」里保存的根目录优先，其次是 `config.yaml` 的 `projectRoots`；都没设置或置空时默认用户主目录、配置目录、数据目录；显式设置但没有任何有效条目时拒绝所有新建（fail-closed） | 空 |
 | `QUBIUS_VAPID_SUBJECT` | Web Push 的 VAPID 联系地址，`mailto:` 或 `https://` | `mailto:admin@example.com` |
 
 `QUBIUS_EDGECTL_CONFIG` / `QUBIUS_EDGECTL_BIN` / `QUBIUS_EDGE_PROVIDER` / `QUBIUS_EDGE_PLAN_TIMEOUT_MS` 不参与 `install.sh` 渲染，只影响部署页的「公网入口」，见下文。

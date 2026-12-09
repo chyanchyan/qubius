@@ -22,10 +22,14 @@ const {
   formatAnalyticsTestResult,
   machineIdSourceLabel,
   onSettingsTabRequest,
+  projectRootsFromText,
+  projectRootsToText,
   settingsCanSave,
   settingsTabFromRequest,
 } = await import(componentUrl) as {
   settingsCanSave: (loadState: "loading" | "ready" | "error", saving: boolean) => boolean;
+  projectRootsFromText: (text: string) => string[] | null;
+  projectRootsToText: (roots: string[] | undefined) => string;
   machineIdSourceLabel: (source?: "config" | "env" | "hostname") => string;
   analyticsSavePatch: (state: {
     touched: boolean;
@@ -140,6 +144,18 @@ test("未修改分析连接串时不带 analytics 字段", () => {
     analyticsSavePatch({ touched: false, cleared: false, url: "postgres://x" }),
     undefined,
   );
+});
+
+/* 项目根目录文本框：每行一个，空行忽略；全空发送 null 表示回退到配置或默认目录。 */
+test("项目根目录文本框解析为每行一个目录", () => {
+  assert.deepEqual(
+    projectRootsFromText(" D:\\projects\r\n\r\n/srv/repos\n"),
+    ["D:\\projects", "/srv/repos"],
+  );
+  assert.equal(projectRootsFromText(""), null);
+  assert.equal(projectRootsFromText("  \n \r\n"), null);
+  assert.equal(projectRootsToText(undefined), "");
+  assert.equal(projectRootsToText(["/srv/repos", "~/code"]), "/srv/repos\n~/code");
 });
 
 test("机器标识展示区分覆盖来源", () => {

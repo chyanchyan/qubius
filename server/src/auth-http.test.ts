@@ -371,6 +371,79 @@ test("config.projectRoots 优先于 QUBIUS_PROJECT_ROOTS 和默认目录", async
   }
 });
 
+test("设置页保存的 projectRoots 立即生效，并优先于 config.yaml 和环境变量", async () => {
+  const configRoots = fs.mkdtempSync(path.join(os.tmpdir(), "rc-auth-set-cfg-"));
+  const settingsRoots = fs.mkdtempSync(path.join(os.tmpdir(), "rc-auth-set-roots-"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "rc-auth-set-outside-"));
+  const settingsInside = path.join(settingsRoots, "repo");
+  const configInside = path.join(configRoots, "repo");
+  fs.mkdirSync(settingsInside, { recursive: true });
+  fs.mkdirSync(configInside, { recursive: true });
+  const harness = await startHarness({ config: { projectRoots: [configRoots] } });
+  const savedRoots = process.env.QUBIUS_PROJECT_ROOTS;
+  process.env.QUBIUS_PROJECT_ROOTS = configRoots;
+  try {
+    const saved = await request(harness.port, "PUT", "/api/settings", {}, {
+      projectRoots: [settingsRoots],
+    });
+    assert.equal(saved.status, 200);
+    assert.deepEqual(saved.data.projectRoots, [settingsRoots]);
+
+    // 设置页的根目录覆盖 config.yaml / 环境变量：只在设置根目录里的路径放行。
+    const inside = await request(harness.port, "POST", "/api/projects", {}, {
+      id: "set-root-inside",
+      name: "设置根内",
+      path: settingsInside,
+    });
+    assert.equal(inside.status, 400);
+    assert.match(String(inside.data.error), /不是 git 仓库/);
+
+    const configRootRejected = await request(harness.port, "POST", "/api/projects", {}, {
+      id: "set-root-config",
+      name: "配置根内",
+      path: configInside,
+    });
+    assert.equal(configRootRejected.status, 403);
+
+    const outsideRejected = await request(harness.port, "POST", "/api/projects", {}, {
+      id: "set-root-outside",
+      name: "设置根外",
+      path: outside,
+    });
+    assert.equal(outsideRejected.status, 403);
+    assert.match(String(outsideRejected.data.error), /设置 → 其他/);
+
+    // 清除设置后回退到 config.yaml 的根目录，设置根目录不再放行。
+    const cleared = await request(harness.port, "PUT", "/api/settings", {}, {
+      projectRoots: null,
+    });
+    assert.equal(cleared.status, 200);
+    assert.equal("projectRoots" in cleared.data, false);
+
+    const configRootInside = await request(harness.port, "POST", "/api/projects", {}, {
+      id: "set-root-cleared-config",
+      name: "清除后配置根内",
+      path: configInside,
+    });
+    assert.equal(configRootInside.status, 400);
+    assert.match(String(configRootInside.data.error), /不是 git 仓库/);
+
+    const settingsRootRejected = await request(harness.port, "POST", "/api/projects", {}, {
+      id: "set-root-cleared-settings",
+      name: "清除后设置根内",
+      path: settingsInside,
+    });
+    assert.equal(settingsRootRejected.status, 403);
+  } finally {
+    if (savedRoots === undefined) delete process.env.QUBIUS_PROJECT_ROOTS;
+    else process.env.QUBIUS_PROJECT_ROOTS = savedRoots;
+    fs.rmSync(configRoots, { recursive: true, force: true });
+    fs.rmSync(settingsRoots, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+    await harness.close();
+  }
+});
+
 test("config.projectRoots 显式空数组时 fail-closed", async () => {
   const harness = await startHarness({ config: { projectRoots: [] } });
   try {

@@ -104,6 +104,7 @@ maxConcurrent: 4
 # 相对路径按本文件所在目录解析，支持 ~/；写了该字段就不再读取 QUBIUS_PROJECT_ROOTS。
 # 不写时回退到 QUBIUS_PROJECT_ROOTS，仍未设置则默认用户主目录、配置目录和数据目录。
 # 显式空数组表示拒绝所有新增项目（fail-closed）。
+# 页面「设置 → 其他 → 允许新增项目的根目录」保存的列表优先于这里，保存后立即生效。
 # projectRoots:
 #   - ~/code
 #   - /srv/repos

@@ -6,6 +6,7 @@ import { writeFileAtomic } from "./atomic-file.js";
 import { CODEX_DEFAULT_ARGS, GENERIC_DEFAULT_ARGS } from "./cli-agent.js";
 import { LEGACY_SETTINGS_FILE, settingsFile } from "./config-files.js";
 import { DEFAULT_LIMITS, LIMIT_RULES, type LimitsConfig, type Role } from "./config.js";
+import { isTildeUserPath } from "./home-path.js";
 import {
   isCliOutputFormat,
   isCliPreset,
@@ -99,6 +100,11 @@ export interface StoredSettings {
   /** 浏览器命令行页；保存后立即生效。 */
   terminal?: boolean;
   /**
+   * 允许运行期新增项目/仓库的根目录；undefined 表示沿用 config.yaml、
+   * QUBIUS_PROJECT_ROOTS 或默认目录，空数组表示拒绝所有新增（fail-closed）。
+   */
+  projectRoots?: string[];
+  /**
    * 「普通对话」可以检索全局未归档会话的记忆；默认关闭。
    * 只影响内置普通对话项目，不会给代码项目的 agent 开放跨会话读取。
    */
@@ -159,6 +165,7 @@ export interface SettingsDefaults {
   archiveDir?: string;
   archiveRetentionDays?: number;
   terminal?: boolean;
+  projectRoots?: string[];
 }
 
 function defaultSettings(defaults?: SettingsDefaults): ResolvedSettings {
@@ -171,6 +178,9 @@ function defaultSettings(defaults?: SettingsDefaults): ResolvedSettings {
     archiveDir: defaults?.archiveDir ?? "",
     archiveRetentionDays: defaults?.archiveRetentionDays ?? DEFAULT_ARCHIVE_RETENTION_DAYS,
     terminal: defaults?.terminal !== false,
+    ...(defaults?.projectRoots !== undefined
+      ? { projectRoots: [...defaults.projectRoots] }
+      : {}),
     sessionMemory: false,
   };
 }
@@ -316,6 +326,7 @@ export function saveSettings(
       archiveDir: settings.archiveDir,
       archiveRetentionDays: settings.archiveRetentionDays,
       terminal: settings.terminal,
+      ...(settings.projectRoots !== undefined ? { projectRoots: settings.projectRoots } : {}),
       sessionMemory: settings.sessionMemory,
       ...(settings.roleTeam ? { roleTeam: settings.roleTeam } : {}),
       ...(settings.analytics?.postgresUrl
@@ -356,6 +367,7 @@ export function publicSettings(stored: StoredSettings): PublicSettingsView {
     archiveDir: settings.archiveDir,
     archiveRetentionDays: settings.archiveRetentionDays,
     terminal: settings.terminal,
+    ...(settings.projectRoots !== undefined ? { projectRoots: [...settings.projectRoots] } : {}),
     sessionMemory: settings.sessionMemory,
     ...(settings.roleTeam ? { roleTeam: settings.roleTeam } : {}),
     // 分析库连接串只在服务端使用：对外只回发是否已配置和脱敏后的地址。
@@ -393,6 +405,8 @@ export interface SettingsPatch {
   archiveDir?: unknown;
   archiveRetentionDays?: unknown;
   terminal?: unknown;
+  /** 路径数组表示只允许这些根目录；null 表示清除设置、回退到 config.yaml / 环境变量 / 默认目录。 */
+  projectRoots?: unknown;
   sessionMemory?: unknown;
   roleTeam?: unknown;
   /** { postgresUrl } 或 null（清除）；undefined 表示保留当前值。 */
@@ -409,6 +423,7 @@ export function applySettingsPatch(current: StoredSettings, patch: SettingsPatch
     archiveDir: base.archiveDir,
     archiveRetentionDays: base.archiveRetentionDays,
     terminal: base.terminal,
+    ...(base.projectRoots !== undefined ? { projectRoots: [...base.projectRoots] } : {}),
     sessionMemory: base.sessionMemory,
     ...(base.roleTeam ? { roleTeam: base.roleTeam } : {}),
     ...(base.analytics?.postgresUrl
@@ -438,6 +453,10 @@ export function applySettingsPatch(current: StoredSettings, patch: SettingsPatch
   if (patch.terminal !== undefined) {
     if (typeof patch.terminal !== "boolean") throw new Error("命令行页开关必须是布尔值");
     next.terminal = patch.terminal;
+  }
+  if (patch.projectRoots !== undefined) {
+    if (patch.projectRoots === null) delete next.projectRoots;
+    else next.projectRoots = readProjectRoots(patch.projectRoots);
   }
   if (patch.sessionMemory !== undefined) {
     if (typeof patch.sessionMemory !== "boolean") {
@@ -529,6 +548,18 @@ function parseStored(
   const terminal = record.terminal === undefined
     ? defaults.terminal
     : record.terminal !== false;
+  // projectRoots 是后加的可选字段：缺失时沿用调用方默认值（通常来自 config.yaml），
+  // 单个非法条目只丢弃这一项并告警，不能连接口和密钥一起降级。
+  const defaultProjectRoots = defaults.projectRoots !== undefined
+    ? [...defaults.projectRoots]
+    : undefined;
+  const projectRoots = record.projectRoots === undefined
+    ? defaultProjectRoots
+    : readOrDefault(
+      "projectRoots",
+      () => readProjectRoots(record.projectRoots),
+      defaultProjectRoots,
+    );
   // 手改或旧数据里的非布尔值按关闭处理，不让整份设置加载失败。
   const sessionMemory = record.sessionMemory === undefined
     ? defaults.sessionMemory
@@ -544,6 +575,7 @@ function parseStored(
     archiveDir,
     archiveRetentionDays,
     terminal,
+    ...(projectRoots !== undefined ? { projectRoots } : {}),
     sessionMemory,
     ...(analytics ? { analytics } : {}),
   };
@@ -778,6 +810,33 @@ export function readArchiveDir(value: unknown): string {
   if (/[\u0000-\u001f\u007f]/.test(dir)) throw new Error("归档目录不能包含控制字符");
   if (!path.isAbsolute(dir)) throw new Error("归档目录必须是绝对路径，或留空");
   return path.normalize(dir);
+}
+
+/**
+ * 设置页里的项目根目录：路径数组，去掉首尾空白和重复项；空数组合法，
+ * 表示拒绝所有新增项目（与 config.yaml 的 fail-closed 语义一致）。
+ * 允许 `~` / `~/`，不支持 `~user`；相对路径在使用时按配置目录解析。
+ */
+export function readProjectRoots(value: unknown): string[] {
+  if (!Array.isArray(value)) throw new Error("项目根目录必须是路径数组");
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  for (const [index, item] of value.entries()) {
+    if (typeof item !== "string" || !item.trim()) {
+      throw new Error(`项目根目录第 ${index + 1} 项必须是非空字符串`);
+    }
+    const raw = item.trim();
+    if (/[\u0000-\u001f\u007f]/.test(raw)) {
+      throw new Error(`项目根目录第 ${index + 1} 项不能包含控制字符`);
+    }
+    if (isTildeUserPath(raw)) {
+      throw new Error(`项目根目录第 ${index + 1} 项不支持 ~user 写法，请使用 ~/... 或绝对路径`);
+    }
+    if (seen.has(raw)) continue;
+    seen.add(raw);
+    roots.push(raw);
+  }
+  return roots;
 }
 
 function readSavedProvider(value: unknown, tolerantPricing = false): ProviderConfig {

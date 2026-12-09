@@ -1341,3 +1341,60 @@ test("副实例优先读自己的 dataDir/secrets.json，不读共享配置目�
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("项目根目录随设置保存、回发，并能清除或显式拒绝所有新增", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-settings-roots-"));
+  try {
+    saveSettings(dir, { ...sample(), projectRoots: ["/srv/repos", "~/code"] });
+    const loaded = loadSettings(dir);
+    assert.deepEqual(loaded.projectRoots, ["/srv/repos", "~/code"]);
+    assert.deepEqual(publicSettings(loaded).projectRoots, ["/srv/repos", "~/code"]);
+
+    // null 表示清除设置，沿用 config.yaml / 环境变量 / 默认目录。
+    const cleared = applySettingsPatch(loaded, { projectRoots: null });
+    assert.equal(cleared.projectRoots, undefined);
+
+    // 空数组合法，表示拒绝所有新增（fail-closed），不能当成“未设置”丢掉。
+    const denied = applySettingsPatch(loaded, { projectRoots: [] });
+    assert.deepEqual(denied.projectRoots, []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("设置页项目根目录去空白、去重，并拒绝非法条目", () => {
+  assert.deepEqual(
+    applySettingsPatch(sample(), {
+      projectRoots: ["  /srv/repos  ", "/srv/repos", "~/code"],
+    }).projectRoots,
+    ["/srv/repos", "~/code"],
+  );
+  assert.throws(
+    () => applySettingsPatch(sample(), { projectRoots: "/srv/repos" }),
+    /项目根目录必须是路径数组/,
+  );
+  assert.throws(
+    () => applySettingsPatch(sample(), { projectRoots: [""] }),
+    /项目根目录第 1 项必须是非空字符串/,
+  );
+  assert.throws(
+    () => applySettingsPatch(sample(), { projectRoots: ["~other/code"] }),
+    /不支持 ~user 写法/,
+  );
+});
+
+test("设置文件里非法的项目根目录只回退这一项，不丢接口和密钥", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-settings-roots-bad-"));
+  try {
+    saveSettings(dir, { ...sample(), projectRoots: ["/srv/repos"] });
+    const file = path.join(dir, "settings.json");
+    const record = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+    record.projectRoots = "/srv/repos";
+    fs.writeFileSync(file, JSON.stringify(record));
+    const loaded = loadSettings(dir, { projectRoots: ["/fallback"] });
+    assert.deepEqual(loaded.projectRoots, ["/fallback"]);
+    assert.equal(loaded.providers[0]?.apiKey, secret);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

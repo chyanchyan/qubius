@@ -871,6 +871,11 @@ export interface Settings {
   archiveRetentionDays: number;
   /** 浏览器命令行页开关；保存后立即生效。 */
   terminal?: boolean;
+  /**
+   * 允许运行期新增项目/仓库的根目录；没有设置时沿用 config.yaml、
+   * QUBIUS_PROJECT_ROOTS 或默认目录。旧服务端没有这个字段。
+   */
+  projectRoots?: string[];
   /** 当前归档位置与旧数据情况；旧服务端没有这个字段。 */
   archive?: {
     dir: string;
@@ -1362,6 +1367,11 @@ export function saveSettings(body: {
   archiveAction?: "move" | "keep" | "delete";
   /** 浏览器命令行页开关；保存后立即生效。 */
   terminal?: boolean;
+  /**
+   * 允许运行期新增项目/仓库的根目录；null 表示清除设置、回退到
+   * config.yaml / QUBIUS_PROJECT_ROOTS / 默认目录，数组表示只允许这些目录。
+   */
+  projectRoots?: string[] | null;
   /** 「普通对话」的全局未归档会话记忆；默认关闭。 */
   sessionMemory?: boolean;
   /** null 表示清除默认团队，弹窗退回会话当前模型。 */

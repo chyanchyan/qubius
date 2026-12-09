@@ -484,6 +484,23 @@ export function analyticsSavePatch(state: {
   return { postgresUrl: url };
 }
 
+/**
+ * 设置页的「允许新增项目的根目录」文本框：每行一个目录，忽略空行。
+ * 全部为空时返回 null，表示清除设置、回退到 config.yaml / 环境变量 / 默认目录。
+ */
+export function projectRootsFromText(text: string): string[] | null {
+  const roots = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  return roots.length > 0 ? roots : null;
+}
+
+/** 把服务端保存的根目录列表回填到文本框。 */
+export function projectRootsToText(roots: string[] | undefined): string {
+  return (roots ?? []).join("\n");
+}
+
 /** 把 PostgreSQL 测试结果整理成一行提示，包含目标、版本、表是否存在和建表权限。 */
 export function formatAnalyticsTestResult(result: PostgresTestResultView): string {
   const parts = [result.ok ? "连接正常" : `连接失败：${result.detail || "未知错误"}`];
@@ -566,6 +583,8 @@ export function SettingsPage() {
   const [archiveHasData, setArchiveHasData] = useState(false);
   /** 浏览器命令行页开关；保存后立即生效。 */
   const [terminal, setTerminal] = useState(true);
+  /** 允许新增项目/仓库的根目录，每行一个；空串表示沿用配置或默认目录。 */
+  const [projectRootsText, setProjectRootsText] = useState("");
   /** 切换归档目录时的三选一提示；resolve 对应 onSave 里的等待。 */
   const [archivePrompt, setArchivePrompt] = useState<ArchivePromptInfo | null>(null);
   const archivePromptResolve = useRef<((action: ArchiveAction | null) => void) | null>(null);
@@ -714,6 +733,7 @@ export function SettingsPage() {
       setArchiveInstance(data.archive?.instance ?? "");
       setArchiveHasData(data.archive?.hasData === true);
       setTerminal(data.terminal !== false);
+      setProjectRootsText(projectRootsToText(data.projectRoots));
       setArchiveRetentionDays(data.archiveRetentionDays ?? DEFAULT_ARCHIVE_RETENTION_DAYS);
       setSessionMemory(data.sessionMemory === true);
       setRoleRows(roleRowsFromTeam(data.roleTeam, editableProviders, data.effort));
@@ -1107,6 +1127,7 @@ export function SettingsPage() {
         archiveDir: nextArchiveDir,
         archiveRetentionDays,
         terminal,
+        projectRoots: projectRootsFromText(projectRootsText),
         sessionMemory,
       };
       if (archiveAction) payload.archiveAction = archiveAction;
@@ -1127,6 +1148,7 @@ export function SettingsPage() {
       setArchiveInstance(saved.archive?.instance ?? archiveInstance);
       setArchiveHasData(saved.archive?.hasData === true);
       setTerminal(saved.terminal !== false);
+      setProjectRootsText(projectRootsToText(saved.projectRoots));
       setArchiveRetentionDays(saved.archiveRetentionDays ?? DEFAULT_ARCHIVE_RETENTION_DAYS);
       setSessionMemory(saved.sessionMemory === true);
       // 保存后以服务端回发的脱敏配置为准，输入框同步成新的明文（密码段打码）。
@@ -2160,6 +2182,26 @@ export function SettingsPage() {
           同时进行的对话数上限（{MAX_CONCURRENT_MIN} 到 {MAX_CONCURRENT_MAX}），顶栏「运行中 / 上限」也用这个值作为 agent 上限。
           超出的对话会排队；保存后立即生效，调高后排队中的对话马上开始，调低不会打断正在运行的对话。
           config.yaml / 部署环境里的 maxConcurrent 只作为初始默认值。
+        </p>
+        <label className="field">
+          允许新增项目的根目录（每行一个）
+          <textarea
+            rows={3}
+            spellCheck={false}
+            autoComplete="off"
+            ref={(element) => { fieldRefs.current["other:projectRoots"] = element; }}
+            value={projectRootsText}
+            placeholder={"例如 D:\\projects 或 /srv/repos；留空沿用 config.yaml / 环境变量 / 默认目录"}
+            onChange={(event) => {
+              setProjectRootsText(event.target.value);
+              setDirty(true);
+            }}
+          />
+        </label>
+        <p className="muted">
+          在「管理项目」里添加项目或新建仓库时，目标路径必须落在这些目录下；保存后立即生效。
+          填写后只允许这些目录（不会叠加默认目录），支持 ~/ 写法；留空表示沿用 config.yaml 的 projectRoots、
+          环境变量 QUBIUS_PROJECT_ROOTS 或默认的用户主目录、配置目录和数据目录。
         </p>
         <label className="field">
           确认超时（分钟，0 不自动拒绝）

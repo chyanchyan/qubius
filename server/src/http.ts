@@ -545,13 +545,21 @@ function isAdminApiPath(pathname: string): boolean {
 }
 
 /**
- * 允许创建项目的根目录：config.yaml 的 projectRoots 优先，其次是
- * QUBIUS_PROJECT_ROOTS（path.delimiter 分隔），否则 home + 配置/数据目录。
+ * 允许创建项目的根目录：设置页保存的 projectRoots 优先，其次是 config.yaml 的
+ * projectRoots、QUBIUS_PROJECT_ROOTS（path.delimiter 分隔），否则 home + 配置/数据目录。
  */
 function projectRoots(
   config: Pick<AppConfig, "configDir" | "dataDir" | "projectRoots">,
   env: NodeJS.ProcessEnv,
+  settings?: Pick<StoredSettings, "projectRoots">,
 ): string[] {
+  // 设置页里显式保存的根目录优先；null/未设置表示回退到配置文件或环境变量。
+  // 相对路径按配置目录解析，支持 ~/，与 config.yaml 的写法保持一致。
+  if (settings?.projectRoots !== undefined) {
+    return settings.projectRoots.map((item) => (
+      path.resolve(config.configDir, expandHomePath(item, env))
+    ));
+  }
   // config.yaml 里显式写了 projectRoots 就完全以它为准（空数组 = 全部拒绝），
   // 不再读取环境变量，避免两处配置互相覆盖、结果难以预料。
   if (config.projectRoots !== undefined) return config.projectRoots;
@@ -583,8 +591,9 @@ function projectPathAllowed(
   target: string,
   config: Pick<AppConfig, "configDir" | "dataDir" | "projectRoots">,
   env: NodeJS.ProcessEnv,
+  settings?: Pick<StoredSettings, "projectRoots">,
 ): boolean {
-  return projectRoots(config, env).some((root) => (
+  return projectRoots(config, env, settings).some((root) => (
     isInside(root, target)
     // isInside 依赖 realpath：目标的父路径是普通文件时会因 ENOTDIR 判为 false。
     // 这种情况下创建目录必然失败（后续会给 400），按字面位置放行以便报出真实原因。
@@ -1947,10 +1956,10 @@ export function createAppServer(options: {
       // 允许 ~/ 写法：与部署 env 的路径展开一致，避免把 ~ 当作配置目录下的名字。
       const projectPath = path.resolve(config.configDir, expandProjectPath(rawPath, "路径"));
       // 只允许在受控根目录下新增项目，防止把任意路径（含 ../、符号链接逃逸）暴露给 agent。
-      if (!projectPathAllowed(projectPath, config, process.env)) {
+      if (!projectPathAllowed(projectPath, config, process.env, ctx.settings.current)) {
         throw new HttpError(
           403,
-          `目标路径不在允许的项目根目录内：${projectPath}；可在 config.yaml 设置 projectRoots，或设置 QUBIUS_PROJECT_ROOTS（${path.delimiter} 分隔）`,
+          `目标路径不在允许的项目根目录内：${projectPath}；可在「设置 → 其他 → 允许新增项目的根目录」里添加，或在 config.yaml 设置 projectRoots / 设置 QUBIUS_PROJECT_ROOTS（${path.delimiter} 分隔）`,
         );
       }
       // 先预检额外项目文件：文件损坏或 id 已占用时不要先在磁盘上建出目录/仓库。
@@ -2063,10 +2072,10 @@ export function createAppServer(options: {
           path.resolve(config.configDir, expandProjectPath(rawParent, "目录路径")),
           name,
         );
-        if (!projectPathAllowed(target, config, process.env)) {
+        if (!projectPathAllowed(target, config, process.env, ctx.settings.current)) {
           throw new HttpError(
             403,
-            `目标路径不在允许的项目根目录内：${target}；可在 config.yaml 设置 projectRoots，或设置 QUBIUS_PROJECT_ROOTS（${path.delimiter} 分隔）`,
+            `目标路径不在允许的项目根目录内：${target}；可在「设置 → 其他 → 允许新增项目的根目录」里添加，或在 config.yaml 设置 projectRoots / 设置 QUBIUS_PROJECT_ROOTS（${path.delimiter} 分隔）`,
           );
         }
         await createGitRepo(target);

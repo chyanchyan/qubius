@@ -856,6 +856,11 @@ export interface PublicSettings {
   archiveRetentionDays: number;
   /** 浏览器命令行页开关；保存后立即生效。 */
   terminal: boolean;
+  /**
+   * 允许运行期新增项目/仓库的根目录；没有设置时沿用 config.yaml、
+   * QUBIUS_PROJECT_ROOTS 或默认目录。
+   */
+  projectRoots?: string[];
   /** 「普通对话」可以检索全局未归档会话的记忆；默认关闭。 */
   sessionMemory: boolean;
   /** 设置页保存的 prl-role 默认四角色团队；没有配置时缺省。 */
