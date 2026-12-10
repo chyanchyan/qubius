@@ -3074,27 +3074,36 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
           </button>
         </div>
       )}
-      {allBoardEntries.length > 0 && (
-        <div className="archive-bar board-search-bar" role="search">
-          <div className="archive-search">
-            <input
-              type="search"
-              value={boardQuery}
-              placeholder="搜索标题、摘要或分支"
-              aria-label="搜索对话"
-              onChange={(event) => setBoardQuery(event.target.value)}
-            />
-            {boardQuery !== "" && (
-              <button className="text-btn" type="button" onClick={() => setBoardQuery("")}>
-                清除
-              </button>
-            )}
-          </div>
-          {trimmedBoardQuery && (
-            <span className="archive-path">
-              匹配 {boardEntries.length - alwaysVisibleCount} 个
-              {alwaysVisibleCount > 0 && ` · ${alwaysVisibleCount} 个进行中/监听中始终显示`}
-            </span>
+      {/* 没有会话时也保留这一行，只显示右侧的主分支状态：空项目同样能看出
+          主检出当前在哪个分支、有哪些未提交改动。 */}
+      {(allBoardEntries.length > 0 || headStatus !== null) && (
+        <div
+          className="archive-bar board-search-bar"
+          role={allBoardEntries.length > 0 ? "search" : undefined}
+        >
+          {allBoardEntries.length > 0 && (
+            <>
+              <div className="archive-search">
+                <input
+                  type="search"
+                  value={boardQuery}
+                  placeholder="搜索标题、摘要或分支"
+                  aria-label="搜索对话"
+                  onChange={(event) => setBoardQuery(event.target.value)}
+                />
+                {boardQuery !== "" && (
+                  <button className="text-btn" type="button" onClick={() => setBoardQuery("")}>
+                    清除
+                  </button>
+                )}
+              </div>
+              {trimmedBoardQuery && (
+                <span className="archive-path">
+                  匹配 {boardEntries.length - alwaysVisibleCount} 个
+                  {alwaysVisibleCount > 0 && ` · ${alwaysVisibleCount} 个进行中/监听中始终显示`}
+                </span>
+              )}
+            </>
           )}
           {headStatus && (
             <span
