@@ -19,6 +19,12 @@ export interface ProjectHeadStatus {
   branch: string;
   /** 未提交改动条目数（含未跟踪文件和目录）。 */
   dirty: number;
+  /** 未提交改动里的新增条目数；未跟踪文件和目录也算新增。旧服务端不返回。 */
+  added?: number;
+  /** 未提交改动里的修改条目数（含改名/复制和未合并冲突）。旧服务端不返回。 */
+  modified?: number;
+  /** 未提交改动里的删除条目数。旧服务端不返回。 */
+  deleted?: number;
   /** 相对上游分支的领先/落后提交数；没有上游时为 null。 */
   ahead: number | null;
   behind: number | null;

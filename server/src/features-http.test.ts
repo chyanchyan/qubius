@@ -1428,7 +1428,16 @@ test("合入状态接口返回基准分支、已合入分支和未提交改动",
     merged: string[];
     untouched: string[];
     dirty: string[];
-    head?: { branch: string; dirty: number; ahead: number | null; behind: number | null; upstream: string | null } | null;
+    head?: {
+      branch: string;
+      dirty: number;
+      added: number;
+      modified: number;
+      deleted: number;
+      ahead: number | null;
+      behind: number | null;
+      upstream: string | null;
+    } | null;
   };
   const harness = await startHarness();
   try {
@@ -1457,6 +1466,9 @@ test("合入状态接口返回基准分支、已合入分支和未提交改动",
     assert.deepEqual(head.data.head, {
       branch: base,
       dirty: 0,
+      added: 0,
+      modified: 0,
+      deleted: 0,
       ahead: null,
       behind: null,
       upstream: null,

@@ -79,7 +79,7 @@ import {
   type ProjectHeadStatus,
   type SessionLandingStatus,
 } from "./api-git";
-import { gitHeadTitle } from "./git-head";
+import { gitChangeSegments, gitHeadTitle } from "./git-head";
 import { branchLampState, type BranchLamp } from "./branch-state";
 import { isActivePhase } from "./project-activity";
 import { patchSession } from "./api-sessions";
@@ -1593,6 +1593,8 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   const mergeBase = mergeStatus?.base ?? undefined;
   /* 主检出当前分支的汇总状态：搜索栏右侧用命令行提示符风格展示。 */
   const headStatus = mergeStatus?.head ?? null;
+  /* posh-git 风格的改动分类计数（+新增 ~修改 -删除）；旧服务端返回 null。 */
+  const headChanges = headStatus ? gitChangeSegments(headStatus) : null;
   const [archived, setArchived] = useState<ArchivedSession[]>([]);
   const [archiveStatus, setArchiveStatus] = useState<ArchiveStatus | null>(null);
   /* 所有「归档/删除」文案按服务端是否开启冷归档切换：未开启时实际是永久删除。 */
@@ -1685,6 +1687,9 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         a === b || Boolean(a && b
           && a.branch === b.branch
           && a.dirty === b.dirty
+          && a.added === b.added
+          && a.modified === b.modified
+          && a.deleted === b.deleted
           && a.ahead === b.ahead
           && a.behind === b.behind
           && a.upstream === b.upstream)
@@ -3099,7 +3104,18 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
               aria-label={gitHeadTitle(headStatus)}
             >
               <span className="board-git-branch">{headStatus.branch}</span>
-              {headStatus.dirty > 0 && <span className="board-git-dirty" aria-hidden="true">*</span>}
+              {headStatus.dirty > 0 && (headChanges?.length ? (
+                <span className="board-git-changes" aria-hidden="true">
+                  {headChanges.map((segment) => (
+                    <span key={segment.key} className={`board-git-${segment.key}`}>
+                      {segment.text}
+                    </span>
+                  ))}
+                </span>
+              ) : (
+                // 旧服务端只给改动总数；保留原来的 * 标记。
+                <span className="board-git-dirty" aria-hidden="true">*</span>
+              ))}
               {headStatus.ahead !== null && headStatus.ahead > 0 && (
                 <span className="board-git-ahead" aria-hidden="true">↑{headStatus.ahead}</span>
               )}

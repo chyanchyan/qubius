@@ -436,27 +436,46 @@ test("projectHeadStatus 报告分支、未提交改动和与上游的距离", as
     assert.deepEqual(status, {
       branch: "main",
       dirty: 0,
+      added: 0,
+      modified: 0,
+      deleted: 0,
       ahead: 0,
       behind: 0,
       upstream: "origin/main",
     });
 
+    // 多准备一个已跟踪文件，稍后用来验证删除计数。
+    fs.writeFileSync(path.join(work, "remove.txt"), "bye\n");
+    git(work, "add", "remove.txt");
+    git(work, "commit", "-qm", "add remove.txt");
+
+    // 新增（暂存）、修改、删除、未跟踪混合：分类计数和 posh-git 一致，
     // 未跟踪目录按一条条目计数，和命令行 `git status` 的显示一致。
+    fs.writeFileSync(path.join(work, "created.txt"), "created\n");
+    git(work, "add", "created.txt");
+    fs.writeFileSync(path.join(work, "a.txt"), "two\n");
+    fs.rmSync(path.join(work, "remove.txt"));
     fs.writeFileSync(path.join(work, "dirty.txt"), "dirty\n");
     fs.mkdirSync(path.join(work, "untracked-dir"));
     fs.writeFileSync(path.join(work, "untracked-dir", "a.txt"), "a\n");
     status = await projectHeadStatus(work);
-    assert.equal(status?.dirty, 2);
+    assert.equal(status?.dirty, 5);
+    assert.equal(status?.added, 3);
+    assert.equal(status?.modified, 1);
+    assert.equal(status?.deleted, 1);
 
-    // 提交后工作区干净，领先上游 1 个提交。
-    git(work, "add", "dirty.txt");
-    git(work, "commit", "-qm", "local");
+    // 提交后工作区干净，领先上游 2 个提交。
     fs.rmSync(path.join(work, "untracked-dir"), { recursive: true, force: true });
+    git(work, "add", "-A");
+    git(work, "commit", "-qm", "local");
     status = await projectHeadStatus(work);
     assert.deepEqual(status, {
       branch: "main",
       dirty: 0,
-      ahead: 1,
+      added: 0,
+      modified: 0,
+      deleted: 0,
+      ahead: 2,
       behind: 0,
       upstream: "origin/main",
     });

@@ -613,8 +613,9 @@ button.agent-badge:hover:not(:disabled) { border-color: var(--muted); color: var
 /* 详情页头部的「更多」菜单不能随标题收缩。 */
 .session-menu { flex: none; }
 
-/* 会话列表搜索栏右侧的主分支状态：仿命令行提示符，只显示分支名和
-   `*`（未提交改动）、`↑n`（领先）、`↓n`（落后），完整说明放进悬停提示。 */
+/* 会话列表搜索栏右侧的主分支状态：仿 posh-git 的命令行提示符，显示分支名、
+   `+n ~n -n`（新增/修改/删除）、`↑n`（领先）、`↓n`（落后），完整说明放进
+   悬停提示。没有分类计数的旧服务端只显示 `*`。 */
 .board-git {
   flex: none;
   display: inline-flex;
@@ -635,8 +636,16 @@ button.agent-badge:hover:not(:disabled) { border-color: var(--muted); color: var
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.board-git-changes {
+  display: inline-flex;
+  gap: 4px;
+  margin-left: 4px;
+}
 .board-git-dirty { color: var(--warn); }
-.board-git-ahead { color: var(--blue); }
+.board-git-added { color: var(--green); }
+.board-git-modified { color: var(--warn); }
+.board-git-deleted { color: var(--red); }
+.board-git-ahead { color: var(--blue); margin-left: 4px; }
 .board-git-behind { color: var(--warn); }
 
 .provider-head { padding: 0; }

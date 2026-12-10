@@ -719,6 +719,12 @@ export interface ProjectHeadStatus {
   branch: string;
   /** 未提交改动条目数（含未跟踪文件和目录）。 */
   dirty: number;
+  /** 未提交改动里的新增条目数；未跟踪文件和目录也算新增。 */
+  added: number;
+  /** 未提交改动里的修改条目数（含改名/复制和未合并冲突）。 */
+  modified: number;
+  /** 未提交改动里的删除条目数。 */
+  deleted: number;
   /** 相对上游分支的领先/落后提交数；没有上游时为 null。 */
   ahead: number | null;
   behind: number | null;
@@ -1397,11 +1403,12 @@ export async function gitStatus(cwd: string): Promise<GitStatus> {
 }
 
 /**
- * 读取主检出的分支、未提交改动数和与上游的领先/落后关系。
+ * 读取主检出的分支、未提交改动数（按新增/修改/删除分类）和与上游的
+ * 领先/落后关系。
  *
- * 用 `--porcelain=v2 --branch` 一次拿到所有字段：上游和 ahead/behind 是
- * 机器可读格式，不受 git 输出的本地化影响。读取失败（不是仓库、超时、
- * 大仓库输出超限）时返回 null，界面隐藏这一块，不影响会话列表。
+ * 用 `--porcelain=v2 --branch` 一次拿到所有字段：上游、ahead/behind 和
+ * XY 状态码都是机器可读格式，不受 git 输出的本地化影响。读取失败（不是
+ * 仓库、超时、大仓库输出超限）时返回 null，界面隐藏这一块，不影响会话列表。
  */
 export async function projectHeadStatus(projectPath: string): Promise<ProjectHeadStatus | null> {
   let stdout: string;
@@ -1435,6 +1442,9 @@ export async function projectHeadStatus(projectPath: string): Promise<ProjectHea
   let ahead: number | null = null;
   let behind: number | null = null;
   let dirty = 0;
+  let added = 0;
+  let modified = 0;
+  let deleted = 0;
   const tokens = stdout.split("\0");
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index];
@@ -1454,11 +1464,25 @@ export async function projectHeadStatus(projectPath: string): Promise<ProjectHea
       }
       continue;
     }
+    // 未跟踪条目形如 `? <path>`，没有 XY 状态码；按新增计，和 posh-git
+    // 的 `+` 含义一致。忽略条目（`!`）不会出现在默认输出里，保险起见过滤。
+    if (token.startsWith("?")) {
+      added += 1;
+      dirty += 1;
+      continue;
+    }
+    if (token.startsWith("!")) continue;
     // 改名/复制条目在 -z 下占两个字段：第二个是原路径，不是新条目。
     if (token.startsWith("2 ")) index += 1;
     dirty += 1;
+    // 普通（`1`）、改名（`2`）和未合并（`u`）条目的 XY 都从第 3 个字符
+    // 开始。删除优先于新增：先加了又删掉的文件最终算删除。
+    const changes = token.slice(2, 4);
+    if (changes.includes("D")) deleted += 1;
+    else if (changes.includes("A")) added += 1;
+    else modified += 1;
   }
-  return { branch, dirty, ahead, behind, upstream };
+  return { branch, dirty, added, modified, deleted, ahead, behind, upstream };
 }
 
 /**
