@@ -7,6 +7,7 @@ import {
   canSubmitMessageEdit,
   hasRunningBackgroundTasks,
   messageActionPreparation,
+  messageActionStopHint,
   rewindCheckboxState,
   rewindComposerRefill,
 } from "./message-actions";
@@ -16,13 +17,14 @@ function item(overrides: Partial<Transcript> = {}): Transcript {
 }
 
 function session(
-  overrides: Partial<Pick<Session, "phase" | "pending" | "queue" | "subagents">> = {},
-): Pick<Session, "phase" | "pending" | "queue" | "subagents"> {
+  overrides: Partial<Pick<Session, "phase" | "pending" | "queue" | "subagents" | "backgroundTasks">> = {},
+): Pick<Session, "phase" | "pending" | "queue" | "subagents" | "backgroundTasks"> {
   return {
     phase: "completed",
     pending: null,
     queue: [],
     subagents: [],
+    backgroundTasks: [],
     ...overrides,
   };
 }
@@ -64,24 +66,50 @@ test("发送请求或另一个消息操作在途时隐藏菜单", () => {
   assert.equal(canOfferMessageActions(item(), { busy: false }), true);
 });
 
-test("有正在运行的后台任务时不显示菜单（phase 仍可能 completed）", () => {
-  assert.equal(canOfferMessageActions(item(), { backgroundBusy: true }), false);
-  assert.equal(canOfferMessageActions(item(), { backgroundBusy: false }), true);
+test("有正在运行的后台任务时仍显示菜单，确认前先停止会话", () => {
+  // 后台任务不改变 phase（仍可能 completed），停止会话会把它收成 stopped。
+  const background = session({
+    backgroundTasks: [{ status: "running" } as NonNullable<Session["backgroundTasks"]>[number]],
+  });
+  assert.equal(messageActionPreparation(background), "stop");
+  assert.equal(messageActionStopHint(background), "后台任务仍在运行，确认后会先停止它。");
+  assert.equal(canOfferMessageActions(item()), true);
 });
 
-test("有排队消息时先不提供操作：停止当前轮会把排队内容一起丢弃", () => {
+test("有排队消息时仍显示菜单，确认后会先停止会话并丢弃排队消息", () => {
   const queued = session({ queue: [{ id: "q1" } as NonNullable<Session["queue"]>[number]] });
-  assert.equal(messageActionPreparation(queued), "queue-blocked");
-  assert.equal(canOfferMessageActions(item(), { queuedBusy: true }), false);
+  assert.equal(messageActionPreparation(queued), "stop");
+  assert.equal(messageActionStopHint(queued), "还有 1 条排队消息，确认后会一并丢弃。");
+  assert.equal(canOfferMessageActions(item()), true);
 });
 
-test("准备动作：运行中/等待确认/子 agent 在跑时先停止，落定后直接执行", () => {
+test("多条影响同时存在时提示全部列出，已落定时没有提示", () => {
+  const both = session({
+    phase: "running",
+    queue: [
+      { id: "q1" } as NonNullable<Session["queue"]>[number],
+      { id: "q2" } as NonNullable<Session["queue"]>[number],
+    ],
+    backgroundTasks: [{ status: "running" } as NonNullable<Session["backgroundTasks"]>[number]],
+  });
+  assert.equal(
+    messageActionStopHint(both),
+    "还有 2 条排队消息，确认后会一并丢弃。后台任务仍在运行，确认后会先停止它。当前轮还在运行，确认后会先停止它。",
+  );
+  assert.equal(messageActionStopHint(session()), undefined);
+});
+
+test("准备动作：运行中/等待确认/子 agent/后台任务/排队消息时先停止，落定后直接执行", () => {
   for (const phase of ["queued", "running", "needs_input"] as const) {
     assert.equal(messageActionPreparation(session({ phase })), "stop", phase);
   }
   assert.equal(messageActionPreparation(session({ pending: {} as Session["pending"] })), "stop");
   assert.equal(
     messageActionPreparation(session({ subagents: [{ status: "running" } as Session["subagents"][number]] })),
+    "stop",
+  );
+  assert.equal(
+    messageActionPreparation(session({ backgroundTasks: [{ status: "running" } as NonNullable<Session["backgroundTasks"]>[number]] })),
     "stop",
   );
   for (const phase of ["completed", "failed", "stopped", "setup"] as const) {

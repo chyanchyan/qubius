@@ -190,7 +190,6 @@ import {
 import { forkSession, rewindSession } from "./api-rewind";
 import {
   canSubmitMessageEdit,
-  hasRunningBackgroundTasks,
   messageActionPreparation,
   rewindComposerRefill,
 } from "./message-actions";
@@ -3969,26 +3968,20 @@ function DetailPage({ sessionId, go, brand, terminal }: {
     setMessageBusy(false);
   }, []);
 
-  /* 回滚/分叉要求会话完全落定。用户想第一时间改刚发出去的消息时，当前轮可能
-     还在跑：先停止它（停止响应里运行时会按 transcript 补齐回滚截断点），再
-     执行原操作。排队消息会被停止一起丢弃，所以先让用户处理它们。 */
+  /* 回滚/分叉要求会话完全落定。用户想第一时间改刚发出去的消息时，当前轮、
+     后台任务或排队消息可能还在：先停止会话（停止响应里运行时会按 transcript
+     补齐回滚截断点，并把后台任务收成 stopped、清空排队消息），再执行原操作。
+     气泡旁的内联面板会提前提示会停止/丢弃什么。 */
   const prepareMessageAction = useCallback(async (): Promise<boolean> => {
     const current = sessionRef.current;
     if (!current) return false;
-    const preparation = messageActionPreparation(current);
-    if (preparation === "queue-blocked") {
-      setError("还有排队中的消息，先等它们执行完或删除后再操作");
-      return false;
-    }
-    if (preparation === "proceed") return true;
+    if (messageActionPreparation(current) === "proceed") return true;
     try {
-      /* 服务端会在真正停止前再核对一次运行时队列：PR 自动跟进等不经过
-         store 的排队消息可能还没出现在当前快照里，停止会把它一起丢掉。 */
-      const data = await stopSession(sessionId, undefined, { requireEmptyQueue: true });
+      const data = await stopSession(sessionId);
       applySnapshot(data.session);
       return true;
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "停止当前轮失败");
+      setError(reason instanceof Error ? reason.message : "停止当前任务失败");
       return false;
     }
   }, [applySnapshot, sessionId]);
@@ -4493,9 +4486,6 @@ function DetailPage({ sessionId, go, brand, terminal }: {
   /* 失败原因是调用超时：失败提示里的默认动作改成「重试」，重发原请求。 */
   const retryFailure = session.phase === "failed" && shouldRetryFailure(session.lastError);
   const continueBusy = actions.busy === "continue" || actions.busy === "retry";
-  /* 后台 shell 任务运行时不改变 phase（仍是 completed），但服务端会拒绝
-     回滚/分叉；菜单要按这里一起隐藏。 */
-  const backgroundBusy = hasRunningBackgroundTasks(session.backgroundTasks);
   /* 讨论运行中不能在会话里再发消息：服务端会拒绝，输入框先禁用。 */
   const discussionRunning = session.discussion?.phase === "running";
   /* prl-role 运行中同样会收到 409，先禁用发送。 */
@@ -4612,7 +4602,6 @@ function DetailPage({ sessionId, go, brand, terminal }: {
           messageBusy={messageBusy}
           sending={sending}
           continuing={continueBusy}
-          backgroundBusy={backgroundBusy}
           onRewindMessage={onRewindMessage}
           onEditMessage={onEditMessage}
           onForkMessage={onForkMessage}

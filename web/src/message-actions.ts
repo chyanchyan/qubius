@@ -18,29 +18,35 @@ const ACTIVE_PHASES: ReadonlySet<Session["phase"]> = new Set<Session["phase"]>([
 ]);
 
 /** 执行回滚/编辑重发/分叉前的准备动作。 */
-export type MessageActionPreparation = "proceed" | "stop" | "queue-blocked";
+export type MessageActionPreparation = "proceed" | "stop";
+
+/** 影响消息操作准备动作的会话字段。 */
+export type MessageActionSession = Pick<
+  Session,
+  "phase" | "pending" | "queue" | "subagents"
+> & Partial<Pick<Session, "backgroundTasks">>;
 
 /**
  * 消息操作前要做什么：
  *
- * - `queue-blocked`：还有排队消息。停止会丢弃这些消息，服务端也会拒绝回滚，
- *   先让用户等它们执行完或删除。
- * - `stop`：当前轮还在跑/等待确认，先停止它再回滚；停止后运行时会把 SDK
- *   回显过的消息补上回滚截断点。
+ * - `stop`：当前轮还在跑、在等待确认、有子 agent 或后台任务在跑，或还有
+ *   排队消息；先停止会话（会一并停止运行中的任务并丢弃排队消息），等它
+ *   落定后再回滚/分叉。停止后运行时会把 SDK 回显过的消息补上回滚截断点。
  * - `proceed`：会话已经落定，直接执行。
  */
 export function messageActionPreparation(
-  session: Pick<Session, "phase" | "pending" | "queue" | "subagents">,
+  session: MessageActionSession,
 ): MessageActionPreparation {
-  if ((session.queue?.length ?? 0) > 0) return "queue-blocked";
+  if ((session.queue?.length ?? 0) > 0) return "stop";
   if (ACTIVE_PHASES.has(session.phase) || session.pending) return "stop";
   if (session.subagents.some((item) => item.status === "running")) return "stop";
+  if (hasRunningBackgroundTasks(session.backgroundTasks)) return "stop";
   return "proceed";
 }
 
 /**
  * 有正在运行的后台 shell 任务时，phase 仍是 completed，但服务端会拒绝
- * 回滚/分叉；页面据此隐藏消息操作菜单。
+ * 回滚/分叉；执行前必须先停止会话把后台任务收敛掉。
  */
 export function hasRunningBackgroundTasks(
   tasks: ReadonlyArray<Pick<BackgroundTask, "status">> | undefined,
@@ -48,19 +54,31 @@ export function hasRunningBackgroundTasks(
   return tasks?.some((task) => task.status === "running") === true;
 }
 
+/**
+ * 确认操作前给用户的提示：会先停止当前轮/后台任务，排队消息会一并丢弃。
+ * 会话已经落定时返回 undefined。
+ */
+export function messageActionStopHint(session: MessageActionSession): string | undefined {
+  if (messageActionPreparation(session) !== "stop") return undefined;
+  const parts: string[] = [];
+  const queued = session.queue?.length ?? 0;
+  if (queued > 0) parts.push(`还有 ${queued} 条排队消息，确认后会一并丢弃。`);
+  if (hasRunningBackgroundTasks(session.backgroundTasks)) {
+    parts.push("后台任务仍在运行，确认后会先停止它。");
+  }
+  if (
+    ACTIVE_PHASES.has(session.phase)
+    || session.pending
+    || session.subagents.some((item) => item.status === "running")
+  ) {
+    parts.push("当前轮还在运行，确认后会先停止它。");
+  }
+  return parts.length > 0 ? parts.join("") : undefined;
+}
+
 export interface MessageActionState {
   /** Composer 发送、另一个消息操作或「继续上次」在途。 */
   busy?: boolean;
-  /**
-   * 有正在运行的后台 shell 任务。此时 phase 仍是 completed，但服务端会拒绝
-   * 回滚/分叉（409），所以同样不提供菜单入口。
-   */
-  backgroundBusy?: boolean;
-  /**
-   * 还有排队中的用户消息。停止当前轮会把它们一起丢弃（服务端也要求队列为空
-   * 才能回滚），先让用户执行或删除排队消息。
-   */
-  queuedBusy?: boolean;
 }
 
 /**
@@ -68,13 +86,14 @@ export interface MessageActionState {
  *
  * 需要同时满足：没有操作在途、是用户消息、不是本地乐观发送中的条目、
  * 服务端标记了 rewindable。旧服务端不带 rewindable，一律不显示。
- * 会话仍在运行时不再隐藏菜单：执行回滚/重发前会先停止当前轮。
+ * 会话仍在运行、有后台任务或排队消息时不再隐藏菜单：执行回滚/重发前
+ * 会先停止会话（必要时丢弃排队消息），面板里会给出提示。
  */
 export function canOfferMessageActions(
   item: Transcript,
   state: MessageActionState = {},
 ): boolean {
-  if (state.busy || state.backgroundBusy || state.queuedBusy) return false;
+  if (state.busy) return false;
   if (item.role !== "user") return false;
   if (item.status === "sending") return false;
   return item.rewindable === true;
@@ -85,11 +104,11 @@ export function rewindCheckboxState(
   canRewindFiles: boolean | undefined,
   willStop = false,
 ): { disabled: boolean; description: string } {
-  /* 先停止当前轮会关闭 SDK query，文件检查点随之失效，只能回滚对话。 */
+  /* 先停止会话会关闭 SDK query，文件检查点随之失效，只能回滚对话。 */
   if (willStop) {
     return {
       disabled: true,
-      description: "当前轮还在运行：会先停止它再回滚，停止后无法同时回滚代码改动。",
+      description: "还有任务或排队消息在处理：会先停止它们再回滚，停止后无法同时回滚代码改动。",
     };
   }
   if (canRewindFiles === true) {

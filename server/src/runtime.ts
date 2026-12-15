@@ -3054,6 +3054,13 @@ export class Runtime {
     } catch (error) {
       console.warn(`[runtime] 停止时清理 swarm 单元工作区失败（${id}）:`, error);
     }
+    // 没有活跃 run 时（例如进程已结束但后台任务残留 running，或只有排队消息）
+    // 上面的 finally 不会执行；这里兜底把后台任务收成 stopped，后续回滚/分叉
+    // 才能通过服务端的 settled 检查。有 run 时 finally 已收敛，不重复调用。
+    const remaining = this.store.get(id);
+    if (remaining?.backgroundTasks?.some((item) => item.status === "running")) {
+      this.store.stopBackgroundTasks(id, "已停止");
+    }
     // 停止会丢掉还没回显的 user 消息的 forkPoint；先按 transcript 补回来，
     // 让停止响应里的消息马上还能被回滚/重发。
     await this.repairForkPoints(id, { force: true });

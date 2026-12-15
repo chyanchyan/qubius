@@ -679,6 +679,39 @@ test("后台任务运行时回滚和分叉都返回 409", async () => {
   }
 });
 
+test("停止会话会收敛运行中的后台任务，之后回滚和分叉可执行", async () => {
+  const harness = await startHarness();
+  try {
+    const created = await createSession(harness, "p2", "停止后台任务");
+    const id = created.id;
+    const settled = await waitSettled(harness, id);
+    const first = userMessages(settled)[0];
+    assert.ok(first);
+    harness.store.apply(id, {
+      type: "system",
+      subtype: "task_started",
+      uuid: randomUUID(),
+      task_id: randomUUID(),
+      task_type: "local_bash",
+      description: "后台下载",
+    } as unknown as SdkMessage);
+    assert.equal(
+      (await getSession(harness, id)).backgroundTasks?.some((task) => task.status === "running"),
+      true,
+    );
+    const stopped = await call(harness, "POST", `/api/sessions/${id}/stop`, {});
+    assert.equal(stopped.status, 200);
+    const afterStop = await getSession(harness, id);
+    assert.equal(afterStop.backgroundTasks?.some((task) => task.status === "running"), false);
+    const fork = await call(harness, "POST", `/api/sessions/${id}/fork`, { messageId: first.id });
+    assert.equal(fork.status, 201);
+    const rewind = await call(harness, "POST", `/api/sessions/${id}/rewind`, { messageId: first.id });
+    assert.equal(rewind.status, 200);
+  } finally {
+    await harness.close();
+  }
+});
+
 test("rewind/fork 的方法与未知形态", async () => {
   const harness = await startHarness();
   try {

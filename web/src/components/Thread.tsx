@@ -83,6 +83,7 @@ import {
   canOfferMessageActions,
   canSubmitMessageEdit,
   messageActionPreparation,
+  messageActionStopHint,
   rewindCheckboxState,
 } from "../message-actions";
 import { Lightbox, Menu, type LightboxImage } from "../ui";
@@ -236,7 +237,6 @@ export function Thread({
   messageBusy = false,
   sending = false,
   continuing = false,
-  backgroundBusy = false,
   onRewindMessage,
   onEditMessage,
   onForkMessage,
@@ -258,8 +258,6 @@ export function Thread({
   sending?: boolean;
   /** 「继续上次」发送在途；本地 phase 可能仍是 failed/stopped，菜单要一并隐藏。 */
   continuing?: boolean;
-  /** 有运行中的后台任务：phase 仍是 completed，但服务端会拒绝回滚/分叉。 */
-  backgroundBusy?: boolean;
   /** 回滚到这条用户消息之前（气泡旁的操作面板已经确认，父组件直接执行）。 */
   onRewindMessage: (item: Transcript, files: boolean) => Promise<void>;
   /** 编辑后回滚并重发；返回 true 表示已提交，内联编辑器可以关闭。 */
@@ -322,6 +320,8 @@ export function Thread({
      展开状态、Lightbox 和焦点都不会因跨父节点重挂而丢失。 */
   const rowCache = useRef<RowCache | null>(null);
   const actionPreparation = messageActionPreparation(session);
+  const stopBeforeAction = actionPreparation === "stop";
+  const stopHint = messageActionStopHint(session);
   const rowContext: RowContext = {
     sessionId: session.id,
     now,
@@ -329,13 +329,12 @@ export function Thread({
     stickRef,
     cwd: session.cwd,
     density,
-    stopBeforeAction: actionPreparation === "stop",
-    queuedBusy: actionPreparation === "queue-blocked",
+    stopBeforeAction,
+    stopHint,
     canRewindFiles: session.canRewindFiles === true,
     messageBusy,
     sending,
     continuing,
-    backgroundBusy,
     onRewindMessage,
     onEditMessage,
     onForkMessage,
@@ -349,13 +348,12 @@ export function Thread({
     && cached.stickRef === stickRef
     && cached.cwd === session.cwd
     && cached.density === density
-    && cached.stopBeforeAction === (actionPreparation === "stop")
-    && cached.queuedBusy === (actionPreparation === "queue-blocked")
+    && cached.stopBeforeAction === stopBeforeAction
+    && cached.stopHint === stopHint
     && cached.canRewindFiles === (session.canRewindFiles === true)
     && cached.messageBusy === messageBusy
     && cached.sending === sending
     && cached.continuing === continuing
-    && cached.backgroundBusy === backgroundBusy
     && cached.onRewindMessage === onRewindMessage
     && cached.onEditMessage === onEditMessage
     && cached.onForkMessage === onForkMessage
@@ -372,13 +370,12 @@ export function Thread({
       stickRef,
       cwd: session.cwd,
       density,
-      stopBeforeAction: actionPreparation === "stop",
-      queuedBusy: actionPreparation === "queue-blocked",
+      stopBeforeAction,
+      stopHint,
       canRewindFiles: session.canRewindFiles === true,
       messageBusy,
       sending,
       continuing,
-      backgroundBusy,
       onRewindMessage,
       onEditMessage,
       onForkMessage,
@@ -588,14 +585,13 @@ interface RowContext {
   density: Density;
   /** 执行消息操作前会不会先停止当前轮；面板据此提示并禁用代码回滚。 */
   stopBeforeAction: boolean;
-  /** 还有排队消息：停止会丢弃它们，先不提供消息操作。 */
-  queuedBusy: boolean;
+  /** 确认后会先停止/丢弃什么；会话已落定时为空。 */
+  stopHint?: string;
   /** 当前能否回滚文件，决定操作面板里的勾选项是否可用。 */
   canRewindFiles: boolean;
   messageBusy: boolean;
   sending: boolean;
   continuing: boolean;
-  backgroundBusy: boolean;
   onRewindMessage: (item: Transcript, files: boolean) => Promise<void>;
   onEditMessage: (item: Transcript, text: string, options: EditSendOptions) => Promise<boolean>;
   onForkMessage: (item: Transcript) => Promise<void>;
@@ -609,12 +605,11 @@ interface RowCache {
   cwd: string;
   density: Density;
   stopBeforeAction: boolean;
-  queuedBusy: boolean;
+  stopHint?: string;
   canRewindFiles: boolean;
   messageBusy: boolean;
   sending: boolean;
   continuing: boolean;
-  backgroundBusy: boolean;
   onRewindMessage: (item: Transcript, files: boolean) => Promise<void>;
   onEditMessage: (item: Transcript, text: string, options: EditSendOptions) => Promise<boolean>;
   onForkMessage: (item: Transcript) => Promise<void>;
@@ -918,16 +913,13 @@ function renderUserRow(item: Transcript, key: string, ctx: RowContext): ReactEle
       sessionId={ctx.sessionId}
       canOffer={canOfferMessageActions(
         item,
-        {
-          busy: ctx.messageBusy || ctx.sending || ctx.continuing,
-          backgroundBusy: ctx.backgroundBusy,
-          queuedBusy: ctx.queuedBusy,
-        },
+        { busy: ctx.messageBusy || ctx.sending || ctx.continuing },
       )}
       busy={ctx.messageBusy}
       composerSending={ctx.sending}
       continuing={ctx.continuing}
       willStop={ctx.stopBeforeAction}
+      stopHint={ctx.stopHint}
       canRewindFiles={ctx.canRewindFiles}
       onRewind={ctx.onRewindMessage}
       onEdit={ctx.onEditMessage}
@@ -996,6 +988,7 @@ const UserRow = memo(function UserRow({
   composerSending,
   continuing,
   willStop,
+  stopHint,
   canRewindFiles,
   onRewind,
   onEdit,
@@ -1009,6 +1002,8 @@ const UserRow = memo(function UserRow({
   continuing: boolean;
   /** 确认操作后会先停止当前轮；面板提示并禁用代码回滚。 */
   willStop: boolean;
+  /** 确认后会先停止当前轮/后台任务或丢弃排队消息的说明。 */
+  stopHint?: string;
   canRewindFiles: boolean;
   onRewind: (item: Transcript, files: boolean) => Promise<void>;
   onEdit: (item: Transcript, text: string, options: EditSendOptions) => Promise<boolean>;
@@ -1055,8 +1050,8 @@ const UserRow = memo(function UserRow({
     () => views.map((view) => ({ src: view.src, alt: view.label, href: view.src })),
     [views],
   );
-  /* 勾选项文案和禁用状态由服务端算出的 canRewindFiles 决定；运行中的消息
-     会先停止当前轮，停止后文件检查点关闭，因此不能同时回滚代码。 */
+  /* 勾选项文案和禁用状态由服务端算出的 canRewindFiles 决定；需要先停止会话时
+     文件检查点会关闭，因此不能同时回滚代码。 */
   const rewindState = rewindCheckboxState(canRewindFiles, willStop);
 
   /* 进入编辑时把光标放到末尾，长消息也能直接继续输入。 */
@@ -1086,7 +1081,7 @@ const UserRow = memo(function UserRow({
     return () => document.removeEventListener("pointerdown", onPointerDown);
   }, [editing, submitting, composerSending, continuing, item.text]);
 
-  /* 有排队消息、后台任务或操作在途时收起面板，避免展示一个不会被接受的操作。 */
+  /* 操作在途或消息不再可回滚时收起面板，避免展示一个不会被接受的操作。 */
   useEffect(() => {
     if (!canOffer) setPrompt(null);
   }, [canOffer]);
@@ -1299,7 +1294,7 @@ const UserRow = memo(function UserRow({
     if (submitting) return;
     setSubmitting(true);
     try {
-      /* 运行中的消息会先停止当前轮，停止后文件检查点已关闭，只能回滚对话。 */
+      /* 需要先停止会话时文件检查点会关闭，只能回滚对话。 */
       await onRewind(item, rewindFiles && !willStop);
       setPrompt(null);
     } finally {
@@ -1453,7 +1448,10 @@ const UserRow = memo(function UserRow({
                 />
                 同时回滚代码改动
               </label>
-              {rewindState.disabled && <span className="msg-prompt-hint">{rewindState.description}</span>}
+              {willStop && stopHint && <span className="msg-prompt-hint">{stopHint}</span>}
+              {rewindState.disabled && !willStop && (
+                <span className="msg-prompt-hint">{rewindState.description}</span>
+              )}
               <div className="msg-prompt-actions">
                 <button
                   type="button"
@@ -1469,8 +1467,8 @@ const UserRow = memo(function UserRow({
           {prompt === "fork" && (
             <>
               <span className="msg-prompt-text">分叉新对话？保留这条及之前的内容，父对话不变。</span>
-              {willStop && (
-                <span className="msg-prompt-hint">当前轮还在运行，确认后会先停止它。</span>
+              {willStop && stopHint && (
+                <span className="msg-prompt-hint">{stopHint}</span>
               )}
               <div className="msg-prompt-actions">
                 <button
@@ -1490,9 +1488,9 @@ const UserRow = memo(function UserRow({
                 编辑后重新发送：前两项会回滚这条消息及之后的记录再发送（原消息里的图片会保留），
                 第二项同时恢复文件改动；分叉会新建独立对话、原对话不变。
               </span>
-              {willStop && (
+              {willStop && stopHint && (
                 <span className="msg-prompt-hint">
-                  当前轮还在运行，确认后会先停止它；停止后文件检查点关闭，只能回滚对话。
+                  {stopHint}停止后文件检查点关闭，只能回滚对话。
                 </span>
               )}
               <div className="msg-prompt-actions">
