@@ -74,11 +74,18 @@ import { PullToRefresh } from "./components/PullToRefresh";
 import { supportsPullToRefresh } from "./pull-to-refresh";
 import {
   getMergeStatus,
+  getProjectHeadStatus,
   getSessionLanding,
   type MergeStatus,
   type ProjectHeadStatus,
   type SessionLandingStatus,
 } from "./api-git";
+import {
+  getCachedHeadStatus,
+  getCachedMergeStatus,
+  setCachedHeadStatus,
+  setCachedMergeStatus,
+} from "./merge-status-cache";
 import { gitChangeSegments, gitHeadTitle } from "./git-head";
 import { branchLampState, type BranchLamp } from "./branch-state";
 import { isActivePhase } from "./project-activity";
@@ -1581,19 +1588,34 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   }, []);
   /* 分支合入 / 改动状态：列表里用分支标签底色展示（绿=已合入，黄=未合入，
      橙=有未提交改动，青绿=做过答复且无改动，灰=本轮还没产出提交），「全部归档」跳过
-     运行中的会话，默认只归档已合入的。 */
-  const [mergeStatus, setMergeStatus] = useState<MergeStatus | null>(null);
+     运行中的会话，默认只归档已合入的。进入项目时先用客户端缓存立即渲染。 */
+  const [mergeStatus, setMergeStatus] = useState<MergeStatus | null>(() => getCachedMergeStatus(projectId));
   const mergeSeq = useRef(0);
+  const mergeAbortRef = useRef<AbortController | null>(null);
+  const mergeRunningRef = useRef(false);
+  const mergeTrailingRef = useRef(false);
+  const mergeTrailingFreshRef = useRef(false);
+  const refreshMergeRef = useRef<(fresh?: boolean) => void>(() => {});
+  const headAbortRef = useRef<AbortController | null>(null);
+  const refreshHeadRef = useRef<(fresh?: boolean) => void>(() => {});
+  const mergeRefreshTimer = useRef(0);
   const mergedBranches = useMemo(() => new Set(mergeStatus?.merged ?? []), [mergeStatus]);
   /* 分支创建后从未提交过代码；本轮结束后据此显示青绿灯，归档按已合入处理。 */
   const untouchedBranches = useMemo(() => new Set(mergeStatus?.untouched ?? []), [mergeStatus]);
   /* 有未提交改动的分支：橙灯，归档会连同这些文件一起删掉。 */
   const dirtyBranches = useMemo(() => new Set(mergeStatus?.dirty ?? []), [mergeStatus]);
   const mergeBase = mergeStatus?.base ?? undefined;
-  /* 主检出当前分支的汇总状态：搜索栏右侧用命令行提示符风格展示。 */
-  const headStatus = mergeStatus?.head ?? null;
+  /* 主检出当前分支的汇总状态：搜索栏右侧用命令行提示符风格展示。单独请求，
+     主检出 git status 慢时不阻塞分支灯的合入/改动状态。 */
+  const [headStatus, setHeadStatus] = useState<ProjectHeadStatus | null>(
+    () => getCachedHeadStatus(projectId) ?? null,
+  );
   /* posh-git 风格的改动分类计数（+新增 ~修改 -删除）；旧服务端返回 null。 */
   const headChanges = headStatus ? gitChangeSegments(headStatus) : null;
+  const hasActiveSessions = useMemo(
+    () => sessions.some((session) => isActivePhase(session.phase)),
+    [sessions],
+  );
   const [archived, setArchived] = useState<ArchivedSession[]>([]);
   const [archiveStatus, setArchiveStatus] = useState<ArchiveStatus | null>(null);
   /* 所有「归档/删除」文案按服务端是否开启冷归档切换：未开启时实际是永久删除。 */
@@ -1672,39 +1694,53 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     if (status.status === "fulfilled") setArchiveStatus(status.value.archive);
   }, [projectId]);
 
-  /* 合入状态是辅助信息：失败时保留上一次结果，不打断对话列表。 */
-  const refreshMerge = useCallback(async () => {
+  // 内容没变时保留旧对象，避免定时刷新让整个列表重渲染。
+  const sameBranches = (a: readonly string[], b: readonly string[]) => (
+    a.length === b.length && a.every((branch, index) => branch === b[index])
+  );
+  // 分支 tip 的提交时间也要比较：本轮提交后即使合入/改动状态没变，
+  // 灯也要从灰灯切到黄灯或绿灯。
+  const sameTipTimes = (
+    a: Record<string, string> | undefined,
+    b: Record<string, string> | undefined,
+  ) => {
+    const left = a ?? {};
+    const right = b ?? {};
+    const keys = Object.keys(left);
+    return keys.length === Object.keys(right).length
+      && keys.every((branch) => left[branch] === right[branch]);
+  };
+  const sameHeadStatus = (
+    a: ProjectHeadStatus | null | undefined,
+    b: ProjectHeadStatus | null | undefined,
+  ) => (
+    a === b || Boolean(a && b
+      && a.branch === b.branch
+      && a.dirty === b.dirty
+      && a.added === b.added
+      && a.modified === b.modified
+      && a.deleted === b.deleted
+      && a.ahead === b.ahead
+      && a.behind === b.behind
+      && a.upstream === b.upstream)
+  );
+
+  /* 合入状态是辅助信息：失败时保留上一次结果，不打断对话列表。
+     同一个项目同一时刻只跑一个请求，期间再有刷新请求时排一次尾随刷新。 */
+  const refreshMerge = useCallback(async (fresh = false) => {
+    if (mergeRunningRef.current) {
+      mergeTrailingRef.current = true;
+      if (fresh) mergeTrailingFreshRef.current = true;
+      return;
+    }
+    mergeRunningRef.current = true;
     const seq = ++mergeSeq.current;
+    const controller = new AbortController();
+    mergeAbortRef.current = controller;
     try {
-      const status = await getMergeStatus(projectId, undefined, true);
-      if (seq !== mergeSeq.current) return;
-      // 内容没变时保留旧对象，避免定时刷新让整个列表重渲染。
-      const sameBranches = (a: readonly string[], b: readonly string[]) => (
-        a.length === b.length && a.every((branch, index) => branch === b[index])
-      );
-      const sameHead = (a: ProjectHeadStatus | null | undefined, b: ProjectHeadStatus | null | undefined) => (
-        a === b || Boolean(a && b
-          && a.branch === b.branch
-          && a.dirty === b.dirty
-          && a.added === b.added
-          && a.modified === b.modified
-          && a.deleted === b.deleted
-          && a.ahead === b.ahead
-          && a.behind === b.behind
-          && a.upstream === b.upstream)
-      );
-      // 分支 tip 的提交时间也要比较：本轮提交后即使合入/改动状态没变，
-      // 灯也要从灰灯切到黄灯或绿灯。
-      const sameTipTimes = (
-        a: Record<string, string> | undefined,
-        b: Record<string, string> | undefined,
-      ) => {
-        const left = a ?? {};
-        const right = b ?? {};
-        const keys = Object.keys(left);
-        return keys.length === Object.keys(right).length
-          && keys.every((branch) => left[branch] === right[branch]);
-      };
+      const status = await getMergeStatus(projectId, controller.signal, false, fresh);
+      if (seq !== mergeSeq.current || controller.signal.aborted) return;
+      setCachedMergeStatus(projectId, status);
       setMergeStatus((current) => (
         current
         && current.base === status.base
@@ -1712,14 +1748,55 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         && sameBranches(current.untouched, status.untouched)
         && sameBranches(current.dirty ?? [], status.dirty ?? [])
         && sameTipTimes(current.tipTimes, status.tipTimes)
-        && sameHead(current.head, status.head)
           ? current
           : status
       ));
     } catch {
       // 读取失败不影响列表；下一次刷新会再试。
+    } finally {
+      if (mergeAbortRef.current === controller) mergeAbortRef.current = null;
+      mergeRunningRef.current = false;
+      if (mergeTrailingRef.current) {
+        const trailingFresh = mergeTrailingFreshRef.current;
+        mergeTrailingRef.current = false;
+        mergeTrailingFreshRef.current = false;
+        if (!controller.signal.aborted) refreshMergeRef.current(trailingFresh);
+      }
     }
   }, [projectId]);
+  refreshMergeRef.current = (fresh) => { void refreshMerge(fresh); };
+
+  /* 主检出状态单独刷新；与分支灯互不阻塞。 */
+  const refreshHead = useCallback(async (fresh = false) => {
+    headAbortRef.current?.abort();
+    const controller = new AbortController();
+    headAbortRef.current = controller;
+    try {
+      const { head } = await getProjectHeadStatus(projectId, controller.signal, fresh);
+      if (controller.signal.aborted) return;
+      setCachedHeadStatus(projectId, head);
+      setHeadStatus((current) => (sameHeadStatus(current, head) ? current : head));
+    } catch {
+      // 读取失败保留上一次结果，下一次刷新再试。
+    }
+  }, [projectId]);
+  refreshHeadRef.current = (fresh) => { void refreshHead(fresh); };
+
+  const scheduleMergeRefresh = useCallback((delayMs: number) => {
+    window.clearTimeout(mergeRefreshTimer.current);
+    mergeRefreshTimer.current = window.setTimeout(() => {
+      if (document.visibilityState === "visible") {
+        refreshMergeRef.current(true);
+        refreshHeadRef.current(true);
+      }
+    }, delayMs);
+  }, []);
+
+  useEffect(() => () => {
+    mergeAbortRef.current?.abort();
+    headAbortRef.current?.abort();
+    window.clearTimeout(mergeRefreshTimer.current);
+  }, []);
 
   /* 监听任务是列表条目和整合面板的共同数据源；读取失败只影响监听相关 UI。 */
   const refreshWatches = useCallback(async () => {
@@ -2150,17 +2227,19 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     setListLoaded(false);
     setSelectMode(false);
     setSelectedIds(new Set());
-    setMergeStatus(null);
+    setMergeStatus(getCachedMergeStatus(projectId));
+    setHeadStatus(getCachedHeadStatus(projectId) ?? null);
     setSessionUsage(new Map());
     void refreshSessions();
     void refreshUsage();
     void refreshArchive();
-    void refreshMerge();
+    void refreshMerge(true);
+    void refreshHead(true);
     loadSettings();
     setBatchWatches(null);
     setBatchWatchError("");
     void refreshWatches();
-  }, [projectId, loadProject, loadSettings, refreshMerge, refreshWatches, refreshUsage]);
+  }, [projectId, loadProject, loadSettings, refreshMerge, refreshHead, refreshWatches, refreshUsage]);
 
   /* 会话被归档或被其他端删除后，选中集合里已经不在列表中的 id 要丢掉。 */
   useEffect(() => {
@@ -2199,7 +2278,8 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
       void refreshSessions();
       void refreshUsage();
       void refreshArchive();
-      void refreshMerge();
+      void refreshMerge(true);
+      void refreshHead(true);
     },
     handlers: {
       session: (event) => {
@@ -2208,9 +2288,12 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         const data = parseSessionEvent(event.data);
         if (!data) return;
         if (data.removed) {
+          const known = sessionsRef.current.some((item) => item.id === data.id);
           removedIds.current.set(data.id, Date.now());
           setSessions((current) => current.filter((item) => item.id !== data.id));
           void refreshArchive();
+          // 会话被删除后它占用的分支/工作区也不在了，立即刷新分支灯。
+          if (known) scheduleMergeRefresh(0);
           return;
         }
         if (data.projectId !== projectId) return;
@@ -2219,10 +2302,23 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         removedIds.current.delete(data.id);
         sseTouchedAt.current.set(data.id, Date.now());
         setSessions((current) => upsertSession(current, data));
+        const finishedTurn = previous
+          && isActivePhase(previous.phase)
+          && !isActivePhase(data.phase);
         /* 一轮跑完时用量才落定：只在 running → 落定这个跳变时补拉一次，
            避免每个流式分片都请求整表用量。 */
-        if (previous && isActivePhase(previous.phase) && !isActivePhase(data.phase)) {
+        if (finishedTurn) {
           void refreshUsage();
+        }
+        /* 分支灯依赖本轮起点、阶段和分支名：这些变化时立即重新分析合并/改动
+           状态；回合结束的提交已经落定，不等 4 秒轮询。流式分片不触发。 */
+        if (
+          !previous
+          || previous.phase !== data.phase
+          || previous.runStartedAt !== data.runStartedAt
+          || previous.branch !== data.branch
+        ) {
+          scheduleMergeRefresh(finishedTurn ? 0 : 150);
         }
       },
     },
@@ -2235,13 +2331,14 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         void refreshSessions();
         void refreshUsage();
         void refreshArchive();
-        void refreshMerge();
+        void refreshMerge(true);
+        void refreshHead(true);
         void refreshWatches();
       }
     }
     document.addEventListener("visibilitychange", onVisibility);
     return () => document.removeEventListener("visibilitychange", onVisibility);
-  }, [projectId, refreshMerge, refreshWatches, refreshUsage]);
+  }, [projectId, refreshMerge, refreshHead, refreshWatches, refreshUsage]);
 
   /* 用量随每轮对话增长，低频兜底刷新；页面的 SSE/可见性刷新会更及时。 */
   useEffect(() => {
@@ -2251,16 +2348,25 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     return () => window.clearInterval(timer);
   }, [refreshUsage]);
 
-  /* 分支合入状态可能在本页打开期间变化（例如在终端里跑完 ttb）：低频轮询，
-     页面不可见时暂停；内容没变时 refreshMerge 不会触发重渲染。非 git 项目
-     没有可比较的分支，不轮询。 */
+  /* 分支合入状态可能在本页打开期间变化（例如在终端里跑完 ttb）：有活跃会话
+     时 4 秒轮询，本轮中途提交/改动也能尽快反映；空闲时 20 秒兜底。页面不可见
+     时暂停；内容没变时 refreshMerge 不会触发重渲染。非 git 项目不轮询。 */
   useEffect(() => {
     if (project?.git === false) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void refreshMerge();
+    }, hasActiveSessions ? 4_000 : 20_000);
+    return () => window.clearInterval(timer);
+  }, [refreshMerge, project?.git, hasActiveSessions]);
+
+  /* 主检出状态和分支灯分开轮询，低频兜底外部提交/切分支。 */
+  useEffect(() => {
+    if (project?.git === false) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refreshHead();
     }, 20_000);
     return () => window.clearInterval(timer);
-  }, [refreshMerge, project?.git]);
+  }, [refreshHead, project?.git]);
 
   /* 监听任务的就绪/暂停状态由服务端脚本推进；面板、列表行或审核中的任务
      存在时低频轮询，全部落定后停下来。 */
@@ -2278,9 +2384,10 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
       // 面板的默认预选依赖最新橙灯状态；打开时主动刷新一次，不必等 20 秒轮询，
       // 避免刚完成的会话因为 merge-status 还是旧值而漏选。
       void refreshWatches();
-      void refreshMerge();
+      void refreshMerge(true);
+      void refreshHead(true);
     }
-  }, [showBatchWatch, refreshWatches, refreshMerge]);
+  }, [showBatchWatch, refreshWatches, refreshMerge, refreshHead]);
 
   /* 从收件箱的 batch_paused / schedule_failed 条目进入时，直接展开对应面板
      并滚到可见位置。依赖 projectId，确保先切到目标项目再执行。 */

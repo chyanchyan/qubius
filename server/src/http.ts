@@ -199,8 +199,11 @@ import {
   mergedSessionBranches,
   projectHeadStatus,
   removeWorktree,
+  resetWorktreeProbeCaches,
   sessionBranch,
   sessionLandingStatus,
+  type MergeStatus,
+  type ProjectHeadStatus,
 } from "./worktree.js";
 import { prepareWorktree } from "./worktree-prep.js";
 
@@ -211,6 +214,72 @@ const APPLY_DIFF_PROMPT = "应用diff成功";
 const MAX_APPLIED_STAT_CHARS = 20_000;
 const IMMUTABLE_CACHE = "public, max-age=31536000, immutable";
 const NO_CACHE = "no-cache";
+
+/* 项目分支/改动状态是轮询接口：多个标签页和项目页会同时请求。按项目路径 +
+   worktree 集合做短 TTL 缓存与 singleflight，避免重复 spawn 一批 git 进程；
+   新会话创建/移除会改变 worktree 集合，立即绕过缓存。 */
+const PROJECT_STATUS_CACHE_TTL_MS = 1_500;
+const DIRTY_PROBE_CACHE_TTL_MS = 1_500;
+type ProjectMergeStatusPayload = MergeStatus & { dirty: string[] };
+const mergeStatusProbeCache = new Map<string, { value: ProjectMergeStatusPayload; at: number }>();
+const mergeStatusInflight = new Map<string, Promise<ProjectMergeStatusPayload>>();
+const headStatusProbeCache = new Map<string, { value: ProjectHeadStatus | null; at: number }>();
+const headStatusInflight = new Map<string, Promise<ProjectHeadStatus | null>>();
+
+function singleFlightCache<T>(
+  cache: Map<string, { value: T; at: number }>,
+  inflight: Map<string, Promise<T>>,
+  ttlMs: number,
+  key: string,
+  compute: () => Promise<T>,
+): Promise<T> {
+  const cached = cache.get(key);
+  if (cached && Date.now() - cached.at < ttlMs) return Promise.resolve(cached.value);
+  const pending = inflight.get(key);
+  if (pending) return pending;
+  const startedAt = Date.now();
+  let promise: Promise<T>;
+  promise = compute().then(
+    (value) => {
+      // fresh 请求可能在本请求执行期间写入了更新的结果，不能用旧结果覆盖。
+      const existing = cache.get(key);
+      if (!existing || existing.at <= startedAt) {
+        cache.set(key, { value, at: Date.now() });
+        if (cache.size > 200) {
+          const oldest = cache.keys().next().value;
+          if (oldest !== undefined) cache.delete(oldest);
+        }
+      }
+      if (inflight.get(key) === promise) inflight.delete(key);
+      return value;
+    },
+    (error) => {
+      if (inflight.get(key) === promise) inflight.delete(key);
+      throw error;
+    },
+  );
+  inflight.set(key, promise);
+  return promise;
+}
+
+function cachedProjectHeadStatus(projectPath: string): Promise<ProjectHeadStatus | null> {
+  return singleFlightCache(
+    headStatusProbeCache,
+    headStatusInflight,
+    PROJECT_STATUS_CACHE_TTL_MS,
+    projectPath,
+    () => projectHeadStatus(projectPath),
+  );
+}
+
+/** 清空项目状态探测缓存；测试直接改仓库/工作区后调用，确保读到最新状态。 */
+export function resetProjectStatusCaches(): void {
+  mergeStatusProbeCache.clear();
+  mergeStatusInflight.clear();
+  headStatusProbeCache.clear();
+  headStatusInflight.clear();
+  resetWorktreeProbeCaches();
+}
 
 // 保守的 CSP：生产构建只加载同源的 /assets/*.js，没有内联脚本。
 // style 放开内联，img 允许 data:/blob:（附件预览），避免误伤前端。
@@ -2334,6 +2403,28 @@ export function createAppServer(options: {
       sendJson(res, 201, { session: withQueue(store.summary(session.id, true)) });
       return;
     }
+    // 主检出当前分支状态单独成接口，主检出 git status 慢时不再阻塞分支灯。
+    const projectHeadStatusRoute = url.pathname.match(
+      /^\/api\/projects\/([a-z0-9][a-z0-9-]{0,62})\/head-status$/,
+    );
+    if (projectHeadStatusRoute) {
+      if (method !== "GET") throw new HttpError(405, "不支持的方法");
+      const project = findProject(config, projectHeadStatusRoute[1] || "");
+      const info = await describeProject(project);
+      if (!info.git) {
+        sendJson(res, 200, { head: null });
+        return;
+      }
+      const fresh = url.searchParams.get("fresh") === "1";
+      if (fresh) {
+        const head = await projectHeadStatus(project.path);
+        headStatusProbeCache.set(project.path, { value: head, at: Date.now() });
+        sendJson(res, 200, { head });
+        return;
+      }
+      sendJson(res, 200, { head: await cachedProjectHeadStatus(project.path) });
+      return;
+    }
     // 会话列表用来显示分支是否已合入 main，也供「全部归档」过滤未合入的会话。
     const projectMergeStatus = url.pathname.match(
       /^\/api\/projects\/([a-z0-9][a-z0-9-]{0,62})\/merge-status$/,
@@ -2342,9 +2433,11 @@ export function createAppServer(options: {
       if (method !== "GET") throw new HttpError(405, "不支持的方法");
       const project = findProject(config, projectMergeStatus[1] || "");
       const info = await describeProject(project);
-      // 会话列表搜索栏还要显示主检出的分支状态；项目列表等其它调用方不传
-      // head=1，避免每次轮询都为每个项目多跑一次 git status。
+      // 兼容旧客户端：带 head=1 时仍附带主检出状态；新前端改用独立接口。
       const withHead = url.searchParams.get("head") === "1";
+      // 会话回合结束等事件触发的刷新带 fresh=1，跳过 1.5 秒轮询缓存，避免
+      // 刚提交/合并的状态被上一次轮询的旧结果挡住。
+      const fresh = url.searchParams.get("fresh") === "1";
       if (!info.git) {
         sendJson(res, 200, {
           base: null,
@@ -2360,12 +2453,42 @@ export function createAppServer(options: {
       const worktrees = store.list(project.id).flatMap((session) => (
         session.branch ? [{ branch: session.branch, cwd: session.cwd }] : []
       ));
-      const [status, dirty, head] = await Promise.all([
-        mergedSessionBranches(project.path),
-        dirtySessionBranches(worktrees),
-        withHead ? projectHeadStatus(project.path) : Promise.resolve(null),
-      ]);
-      sendJson(res, 200, { ...status, dirty, ...(withHead ? { head } : {}) });
+      const worktreeKey = worktrees
+        .map((item) => `${item.branch}\0${item.cwd}`)
+        .sort()
+        .join("\n");
+      const cacheKey = `${project.path}\0${worktreeKey}`;
+      if (fresh) {
+        const [status, dirty, head] = await Promise.all([
+          mergedSessionBranches(project.path),
+          dirtySessionBranches(worktrees),
+          withHead ? projectHeadStatus(project.path) : Promise.resolve(null),
+        ]);
+        const core = { ...status, dirty };
+        mergeStatusProbeCache.set(cacheKey, { value: core, at: Date.now() });
+        if (withHead) headStatusProbeCache.set(project.path, { value: head, at: Date.now() });
+        sendJson(res, 200, { ...core, ...(withHead ? { head } : {}) });
+        return;
+      }
+      const corePromise = singleFlightCache(
+        mergeStatusProbeCache,
+        mergeStatusInflight,
+        PROJECT_STATUS_CACHE_TTL_MS,
+        cacheKey,
+        async () => {
+          const [status, dirty] = await Promise.all([
+            mergedSessionBranches(project.path),
+            dirtySessionBranches(worktrees, { cacheTtlMs: DIRTY_PROBE_CACHE_TTL_MS }),
+          ]);
+          return { ...status, dirty };
+        },
+      );
+      if (!withHead) {
+        sendJson(res, 200, await corePromise);
+        return;
+      }
+      const [core, head] = await Promise.all([corePromise, cachedProjectHeadStatus(project.path)]);
+      sendJson(res, 200, { ...core, head });
       return;
     }
     const projectSchedules = url.pathname.match(/^\/api\/projects\/([a-z0-9][a-z0-9-]{0,62})\/schedules$/);

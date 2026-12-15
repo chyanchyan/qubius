@@ -20,6 +20,7 @@ import {
   redactGitCredentials,
   removeDirWithRetry,
   removeWorktree,
+  resetWorktreeProbeCaches,
   sessionLandingStatus,
   untrackedText,
 } from "./worktree.js";
@@ -561,6 +562,30 @@ test("mergedSessionBranches 把 rebase / cherry-pick 后补丁等价的会话分
   }
 });
 
+test("mergedSessionBranches 在分支或基准变化后立即刷新缓存", async () => {
+  const { base, work } = setupRepo();
+  try {
+    const branch = `qubius/${randomUUID()}`;
+    git(work, "checkout", "-q", "-b", branch, "main");
+    fs.writeFileSync(path.join(work, "cached.txt"), "cached\n");
+    git(work, "add", "-A");
+    git(work, "commit", "-qm", "cached");
+
+    let status = await mergedSessionBranches(work);
+    assert.deepEqual(status.merged, []);
+    // 同一分支再次查询命中指纹缓存，结果一致。
+    assert.deepEqual((await mergedSessionBranches(work)).merged, []);
+
+    // 合入 main 后基准分支 OID 变化，下一次查询必须立即看到已合入。
+    git(work, "checkout", "-q", "main");
+    git(work, "merge", "-q", "--ff-only", branch);
+    status = await mergedSessionBranches(work);
+    assert.deepEqual(status.merged, [branch]);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
 test("mergedSessionBranches 没有 main 时退回 master，非仓库返回 null", async () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "rc-git-merge-"));
   const work = path.join(base, "work");
@@ -618,6 +643,23 @@ test("dirtySessionBranches 报告有未提交改动的会话分支", async () =>
       [branch],
     );
   } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("dirtySessionBranches 短缓存可复用，清理缓存后重新探测", async () => {
+  const { base, work } = setupRepo();
+  try {
+    const branch = `qubius/${randomUUID()}`;
+    git(work, "checkout", "-q", "-b", branch);
+    assert.deepEqual(await dirtySessionBranches([{ branch, cwd: work }], { cacheTtlMs: 60_000 }), []);
+    fs.writeFileSync(path.join(work, "cached-dirty.txt"), "dirty\n");
+    // TTL 内复用上一次结果，不重复 spawn git status。
+    assert.deepEqual(await dirtySessionBranches([{ branch, cwd: work }], { cacheTtlMs: 60_000 }), []);
+    resetWorktreeProbeCaches();
+    assert.deepEqual(await dirtySessionBranches([{ branch, cwd: work }], { cacheTtlMs: 60_000 }), [branch]);
+  } finally {
+    resetWorktreeProbeCaches();
     fs.rmSync(base, { recursive: true, force: true });
   }
 });

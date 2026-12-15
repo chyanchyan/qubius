@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { DEFAULT_LIMITS, type AppConfig } from "./config.js";
-import { createAppServer } from "./http.js";
+import { createAppServer, resetProjectStatusCaches } from "./http.js";
 import { Runtime } from "./runtime.js";
 import { ScheduleRunner, ScheduleStore } from "./schedules.js";
 import type { StoredSettings } from "./settings.js";
@@ -1487,9 +1487,20 @@ test("合入状态接口返回基准分支、已合入分支和未提交改动",
     assert.deepEqual(status.data.untouched, [`qubius/${id}`]);
     assert.deepEqual(status.data.dirty, []);
 
+    // 主检出状态也可以单独读取，不再和分支灯挤在同一个响应里。
+    const headOnly = await call<{ head: MergeStatusBody["head"] }>(
+      harness,
+      "GET",
+      "/api/projects/p2/head-status",
+    );
+    assert.equal(headOnly.status, 200);
+    assert.deepEqual(headOnly.data.head, head.data.head);
+
     // 会话 worktree 里出现未提交文件：分支进入 dirty，合入状态不变。
     const detail = await call<{ session: { cwd: string } }>(harness, "GET", `/api/sessions/${id}`);
     fs.writeFileSync(path.join(detail.data.session.cwd, "dirty.txt"), "dirty\n");
+    // 轮询接口有 1.5 秒短缓存；测试直接改工作区后清掉缓存，模拟 TTL 到期。
+    resetProjectStatusCaches();
     const dirtied = await call<MergeStatusBody>(
       harness,
       "GET",
@@ -1498,6 +1509,21 @@ test("合入状态接口返回基准分支、已合入分支和未提交改动",
     assert.deepEqual(dirtied.data.merged, [`qubius/${id}`]);
     assert.deepEqual(dirtied.data.untouched, [`qubius/${id}`]);
     assert.deepEqual(dirtied.data.dirty, [`qubius/${id}`]);
+
+    // 事件触发的 fresh=1 跳过轮询缓存：清理工作区后立即看到干净状态。
+    fs.rmSync(path.join(detail.data.session.cwd, "dirty.txt"));
+    const fresh = await call<MergeStatusBody>(
+      harness,
+      "GET",
+      "/api/projects/p2/merge-status?fresh=1",
+    );
+    assert.deepEqual(fresh.data.dirty, []);
+    const afterFresh = await call<MergeStatusBody>(
+      harness,
+      "GET",
+      "/api/projects/p2/merge-status",
+    );
+    assert.deepEqual(afterFresh.data.dirty, []);
 
     // 非 git 项目没有可比较的分支。
     const plain = await call<MergeStatusBody>(
@@ -1515,9 +1541,17 @@ test("合入状态接口返回基准分支、已合入分支和未提交改动",
       "/api/projects/p1/merge-status?head=1",
     );
     assert.equal(plainHead.data.head, null);
+    const plainHeadOnly = await call<{ head: MergeStatusBody["head"] }>(
+      harness,
+      "GET",
+      "/api/projects/p1/head-status",
+    );
+    assert.equal(plainHeadOnly.data.head, null);
 
     const missing = await call(harness, "GET", "/api/projects/nope/merge-status");
     assert.equal(missing.status, 404);
+    const missingHead = await call(harness, "GET", "/api/projects/nope/head-status");
+    assert.equal(missingHead.status, 404);
   } finally {
     await harness.close();
   }

@@ -47,21 +47,42 @@ export interface MergeStatus {
    * 和会话的本轮开始时间比较，判断这一轮有没有产出提交。
    */
   tipTimes?: Record<string, string>;
-  /** 主检出当前分支的状态；只有请求时带 head=1 才返回，旧服务端或非 git 项目为 null。 */
+  /**
+   * 旧接口字段：请求带 head=1 时才返回主检出状态。新前端改用
+   * getProjectHeadStatus 单独读取，避免慢的主检出 git status 阻塞分支灯。
+   */
   head?: ProjectHeadStatus | null;
 }
 
 /**
  * `withHead` 为真时让服务端额外读一次主检出的分支状态（多一次 git status）。
- * 只有会话列表顶栏需要，项目列表等低频调用保持默认关闭。
+ * 仅为兼容保留；前端用 getMergeStatus(projectId) + getProjectHeadStatus(projectId)。
  */
 export function getMergeStatus(
   projectId: string,
   signal?: AbortSignal,
   withHead = false,
+  fresh = false,
 ): Promise<MergeStatus> {
+  const params = new URLSearchParams();
+  if (withHead) params.set("head", "1");
+  if (fresh) params.set("fresh", "1");
+  const query = params.toString();
   return request(
-    `/api/projects/${projectId}/merge-status${withHead ? "?head=1" : ""}`,
+    `/api/projects/${projectId}/merge-status${query ? `?${query}` : ""}`,
+    undefined,
+    signal,
+  );
+}
+
+/** 单独读取项目主检出的分支状态；与分支灯并行请求，互不阻塞。 */
+export function getProjectHeadStatus(
+  projectId: string,
+  signal?: AbortSignal,
+  fresh = false,
+): Promise<{ head: ProjectHeadStatus | null }> {
+  return request(
+    `/api/projects/${projectId}/head-status${fresh ? "?fresh=1" : ""}`,
     undefined,
     signal,
   );

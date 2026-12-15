@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { childEnv } from "./child-env.js";
@@ -780,6 +781,37 @@ async function readRefs(projectPath: string, refs: readonly string[]): Promise<S
   }
 }
 
+/** ref 短名 → tip 提交 SHA；用来给合入结果生成随 ref 变化的缓存指纹。 */
+async function readRefOids(projectPath: string, refs: readonly string[]): Promise<Map<string, string>> {
+  try {
+    const { stdout } = await exec(
+      "git",
+      [
+        "-C",
+        projectPath,
+        ...READ_ONLY_GIT_CONFIG,
+        "for-each-ref",
+        "--format=%(refname)%00%(objectname)",
+        ...refs,
+      ],
+      {
+        windowsHide: true,
+        timeout: PROBE_TIMEOUT_MS,
+        maxBuffer: PROBE_MAX_BUFFER,
+        env: { ...childEnv(process.env), GIT_OPTIONAL_LOCKS: "0" },
+      },
+    );
+    const oids = new Map<string, string>();
+    for (const line of stdout.split("\n")) {
+      const [ref, oid] = line.split("\0");
+      if (ref && oid) oids.set(ref, oid);
+    }
+    return oids;
+  } catch {
+    return new Map();
+  }
+}
+
 /** 会话分支当前的 tip（提交 SHA 和提交时间）。 */
 interface SessionBranchTip {
   sha: string;
@@ -870,11 +902,11 @@ async function sessionBranchCreations(projectPath: string): Promise<Map<string, 
  * 有补丁等价的提交，`+` 表示没有；合并提交不参与（会被跳过）。全部是 `-`
  * 才算补丁等价，空输出（没有领先提交）交给祖先判断处理，这里返回 false。
  */
-async function patchEquivalentMerged(
+async function patchEquivalentMergedProbe(
   projectPath: string,
   baseRef: string,
   branch: string,
-): Promise<boolean> {
+): Promise<boolean | null> {
   try {
     const { stdout } = await exec(
       "git",
@@ -890,8 +922,71 @@ async function patchEquivalentMerged(
     return lines.length > 0 && lines.every((line) => line.startsWith("- "));
   } catch {
     // 超时、仓库损坏或分支刚好被删除：保守按未合入处理，下一次轮询再试。
-    return false;
+    return null;
   }
+}
+
+async function patchEquivalentMerged(
+  projectPath: string,
+  baseRef: string,
+  branch: string,
+): Promise<boolean> {
+  return (await patchEquivalentMergedProbe(projectPath, baseRef, branch)) ?? false;
+}
+
+/* 分支合入分析的缓存。git cherry 和全量 reflog 在大仓库里最贵，但结果只在
+   分支 tip / 基准分支变化或新分支出现时才会变：
+   - 合入结果按项目缓存，指纹由基准分支 OID 和全部分支 tip OID 组成；
+   - 单个分支的补丁等价结论（cherry-pick / rebase 合入）按 base OID + tip OID
+     缓存，避免每次轮询都重算；
+   - reflog 创建提交表按分支集合缓存 60 秒。 */
+const CREATIONS_CACHE_TTL_MS = 60_000;
+const CHERRY_CACHE_MAX_ENTRIES = 10_000;
+const creationsCache = new Map<string, { key: string; value: Map<string, string>; at: number }>();
+const mergedStatusCache = new Map<string, { key: string; merged: string[] }>();
+const cherryCache = new Map<string, boolean>();
+
+/** 清空 worktree 只读探测缓存；测试在直接改仓库/工作区后调用，确保读到最新状态。 */
+export function resetWorktreeProbeCaches(): void {
+  creationsCache.clear();
+  mergedStatusCache.clear();
+  cherryCache.clear();
+  dirtyStatusCache.clear();
+  headStatusCache.clear();
+}
+
+async function sessionBranchCreationsCached(
+  projectPath: string,
+  branchesKey: string,
+): Promise<Map<string, string>> {
+  const now = Date.now();
+  const cached = creationsCache.get(projectPath);
+  if (cached && cached.key === branchesKey && now - cached.at < CREATIONS_CACHE_TTL_MS) {
+    return cached.value;
+  }
+  const value = await sessionBranchCreations(projectPath);
+  creationsCache.set(projectPath, { key: branchesKey, value, at: now });
+  return value;
+}
+
+async function patchEquivalentMergedCached(
+  projectPath: string,
+  baseRef: string,
+  baseOid: string,
+  branch: string,
+  tipSha: string,
+): Promise<boolean> {
+  const key = `${projectPath}\0${baseOid}\0${tipSha}`;
+  const cached = cherryCache.get(key);
+  if (cached !== undefined) return cached;
+  const probed = await patchEquivalentMergedProbe(projectPath, baseRef, branch);
+  if (probed === null) return false;
+  if (cherryCache.size >= CHERRY_CACHE_MAX_ENTRIES) {
+    const oldest = cherryCache.keys().next().value;
+    if (oldest !== undefined) cherryCache.delete(oldest);
+  }
+  cherryCache.set(key, probed);
+  return probed;
 }
 
 /**
@@ -908,23 +1003,31 @@ async function patchEquivalentMerged(
  * 分支不会丢掉任何代码，全部归档按已合入处理。
  */
 export async function mergedSessionBranches(projectPath: string): Promise<MergeStatus> {
-  const [refs, tips, creations] = await Promise.all([
-    readRefs(projectPath, MERGE_BASE_CANDIDATES.map((candidate) => candidate.ref)),
+  const [refOids, tips] = await Promise.all([
+    readRefOids(projectPath, MERGE_BASE_CANDIDATES.map((candidate) => candidate.ref)),
     sessionBranchTips(projectPath),
-    sessionBranchCreations(projectPath),
   ]);
+  const sortedBranches = [...tips.keys()].sort();
+  const creations = await sessionBranchCreationsCached(projectPath, sortedBranches.join("\n"));
   const untouched = [...creations]
     .filter(([branch, createdSha]) => tips.get(branch)?.sha === createdSha)
     .map(([branch]) => branch)
     .sort();
   // 按分支名排序生成，响应内容稳定，前端比较时不会因为键顺序变化重渲染。
   const tipTimes: Record<string, string> = {};
-  for (const branch of [...tips.keys()].sort()) {
+  for (const branch of sortedBranches) {
     const at = tips.get(branch)?.at;
     if (at) tipTimes[branch] = at;
   }
-  const base = MERGE_BASE_CANDIDATES.find((candidate) => refs.has(candidate.ref));
+  const base = MERGE_BASE_CANDIDATES.find((candidate) => refOids.has(candidate.ref));
   if (!base) return { base: null, merged: [], untouched, tipTimes };
+  const baseOid = refOids.get(base.ref) ?? base.ref;
+  const tipsKey = sortedBranches.map((branch) => `${branch}:${tips.get(branch)?.sha ?? ""}`).join("\n");
+  const fingerprint = `${base.ref}\0${baseOid}\0${tipsKey}`;
+  const cachedMerged = mergedStatusCache.get(projectPath);
+  if (cachedMerged && cachedMerged.key === fingerprint) {
+    return { base: base.name, merged: [...cachedMerged.merged], untouched, tipTimes };
+  }
   try {
     const { stdout } = await exec(
       "git",
@@ -949,12 +1052,16 @@ export async function mergedSessionBranches(projectPath: string): Promise<MergeS
       for (;;) {
         const branch = queue.shift();
         if (!branch) return;
-        if (await patchEquivalentMerged(projectPath, base.ref, branch)) equivalent.push(branch);
+        const tipSha = tips.get(branch)?.sha ?? "";
+        if (await patchEquivalentMergedCached(projectPath, base.ref, baseOid, branch, tipSha)) {
+          equivalent.push(branch);
+        }
       }
     });
     await Promise.all(workers);
     const merged = [...ancestorMerged, ...equivalent].sort();
-    return { base: base.name, merged, untouched, tipTimes };
+    mergedStatusCache.set(projectPath, { key: fingerprint, merged });
+    return { base: base.name, merged: [...merged], untouched, tipTimes };
   } catch {
     // 仓库还没有提交或基准分支损坏：保守返回空列表，界面按未合入显示。
     return { base: base.name, merged: [], untouched, tipTimes };
@@ -967,30 +1074,65 @@ export interface SessionWorktree {
   cwd: string;
 }
 
+/** 未提交改动 / 主检出状态的短 TTL 缓存；HTTP 轮询传入，单元测试默认不缓存。 */
+export interface ProbeCacheOptions {
+  cacheTtlMs?: number;
+}
+
+interface DirtyStatusCacheEntry {
+  dirty: boolean;
+  at: number;
+}
+
+const dirtyStatusCache = new Map<string, DirtyStatusCacheEntry>();
+const DIRTY_PROBE_CONCURRENCY = Math.min(8, Math.max(4, os.availableParallelism()));
+
 /**
  * 有未提交改动（含未跟踪文件）的会话分支。逐个 worktree 跑 `git status`：
  * 分支没有新提交时也可能有改动，列表用橙灯提醒，归档会连带删掉这些文件。
  *
- * 只读探测，目录已删除、不是仓库或超时都按「没有改动」处理；并发限制在
- * 4 个，避免会话多时一次拉起大量 git 进程。
+ * 只读探测，目录已删除、不是仓库或超时都按「没有改动」处理；并发按 CPU
+ * 数量控制在 4–8 个，避免会话多时一次拉起大量 git 进程。
+ *
+ * 传了 cacheTtlMs 时按 worktree 目录缓存短时间的结果，让多个标签页/项目页
+ * 的轮询共享探测；目录不存在时先 stat 跳过，不启动 git 进程。
  */
 export async function dirtySessionBranches(
   worktrees: readonly SessionWorktree[],
+  options?: ProbeCacheOptions,
 ): Promise<string[]> {
   // 正常每个会话一个 worktree；同一个 cwd 只查一次，结果按分支记录。
   const unique = new Map<string, string>();
   for (const { branch, cwd } of worktrees) {
     if (branch && cwd) unique.set(cwd, branch);
   }
-  const queue = [...unique];
+  const candidates = [...unique];
+  const present = await Promise.all(candidates.map(async (item) => {
+    try {
+      const info = await fs.promises.stat(item[0]);
+      return info.isDirectory() ? item : null;
+    } catch {
+      return null;
+    }
+  }));
+  const queue = present.filter((item): item is [string, string] => item !== null);
+  const cacheTtlMs = options?.cacheTtlMs ?? 0;
   const dirty: string[] = [];
-  const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+  const workers = Array.from({ length: Math.min(DIRTY_PROBE_CONCURRENCY, queue.length) }, async () => {
     for (;;) {
       const next = queue.shift();
       if (!next) return;
       const [cwd, branch] = next;
+      const now = Date.now();
+      const cached = dirtyStatusCache.get(cwd);
+      if (cacheTtlMs > 0 && cached && now - cached.at < cacheTtlMs) {
+        if (cached.dirty) dirty.push(branch);
+        continue;
+      }
       try {
-        if ((await readStatusEntries(cwd, DIRTY_PROBE_TIMEOUT_MS)).length > 0) dirty.push(branch);
+        const isDirty = (await readStatusEntries(cwd, DIRTY_PROBE_TIMEOUT_MS)).length > 0;
+        dirtyStatusCache.set(cwd, { dirty: isDirty, at: Date.now() });
+        if (isDirty) dirty.push(branch);
       } catch {
         // 目录不存在或 git 不可用：按没有改动处理，下一次轮询再试。
       }
@@ -1410,7 +1552,25 @@ export async function gitStatus(cwd: string): Promise<GitStatus> {
  * XY 状态码都是机器可读格式，不受 git 输出的本地化影响。读取失败（不是
  * 仓库、超时、大仓库输出超限）时返回 null，界面隐藏这一块，不影响会话列表。
  */
-export async function projectHeadStatus(projectPath: string): Promise<ProjectHeadStatus | null> {
+const headStatusCache = new Map<string, { value: ProjectHeadStatus | null; at: number }>();
+
+export async function projectHeadStatus(
+  projectPath: string,
+  options?: ProbeCacheOptions,
+): Promise<ProjectHeadStatus | null> {
+  const cacheTtlMs = options?.cacheTtlMs ?? 0;
+  if (cacheTtlMs > 0) {
+    const cached = headStatusCache.get(projectPath);
+    if (cached && Date.now() - cached.at < cacheTtlMs) return cached.value;
+  }
+  const value = await readProjectHeadStatus(projectPath);
+  if (cacheTtlMs > 0) {
+    headStatusCache.set(projectPath, { value, at: Date.now() });
+  }
+  return value;
+}
+
+async function readProjectHeadStatus(projectPath: string): Promise<ProjectHeadStatus | null> {
   let stdout: string;
   try {
     ({ stdout } = await exec(

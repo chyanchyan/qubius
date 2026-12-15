@@ -13,6 +13,8 @@ import {
 import { listAllSessions } from "../api-sessions";
 import { getMergeStatus, type MergeStatus } from "../api-git";
 import { projectLampState } from "../branch-state";
+import { getCachedMergeStatus, setCachedMergeStatus } from "../merge-status-cache";
+import { applyLampSessionEvent, mergeLampSessionSnapshot } from "../lamp-sessions";
 import { formatRelativeTime } from "../format";
 import {
   activeProjectIds,
@@ -29,6 +31,9 @@ import "./ProjectsPage.css";
 
 const LOAD_ERROR_FALLBACK = "请检查网络或服务器状态";
 const UNAVAILABLE_HINT = "请检查服务器配置中的路径是否存在，以及运行用户是否有访问权限。";
+
+/** 上次离开项目列表时的会话快照：再次进入先立即渲染汇总灯，再在后台刷新。 */
+let cachedLampSessions: Session[] | null = null;
 
 function errorText(reason: unknown, fallback: string): string {
   return reason instanceof Error && reason.message ? reason.message : fallback;
@@ -75,10 +80,14 @@ export function ProjectsPage({ go }: { go: (to: string) => void }) {
   const runningIdsRef = useRef<ReadonlySet<string>>(runningIds);
   const activityRef = useRef<ProjectActivity>(emptyActivity());
   /* 项目列表的灯：会话快照 + 每个项目的分支状态。灯数据没到位前沿用原来的
-     活动灯（run / idle），避免首屏闪一下空心。 */
-  const [lampSessions, setLampSessions] = useState<Session[] | null>(null);
+     活动灯（run / idle），避免首屏闪一下空心；重新进入时先用上次快照。 */
+  const [lampSessions, setLampSessions] = useState<Session[] | null>(() => cachedLampSessions);
+  const lampSessionsRef = useRef<Session[] | null>(lampSessions);
   const [projectStatuses, setProjectStatuses] = useState<Record<string, MergeStatus>>({});
   const lampSeq = useRef(0);
+  const lampAbortRef = useRef<AbortController | null>(null);
+  const lampRefreshTimer = useRef(0);
+  const refreshLampsRef = useRef<(fresh?: boolean) => void>(() => {});
   const fetchSeq = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   const fetching = useRef(false);
@@ -99,7 +108,50 @@ export function ProjectsPage({ go }: { go: (to: string) => void }) {
     }
   }, []);
 
-  const refreshActivity = useCallback(() => {
+  const publishLampSessions = useCallback((next: Session[] | null) => {
+    lampSessionsRef.current = next;
+    cachedLampSessions = next;
+    setLampSessions(next);
+  }, []);
+
+  /* 项目灯探测：按当前会话快照为有分支的项目并发刷新 merge-status。
+     每个项目返回后立即写入自己的状态，慢项目不再阻塞其它项目的灯。 */
+  const refreshLamps = useCallback((fresh = false) => {
+    if (!projects) return;
+    const sessions = lampSessionsRef.current;
+    if (!sessions) return;
+    const withBranches = new Set(
+      sessions.filter((session) => session.branch).map((session) => session.projectId),
+    );
+    const targets = projects.filter(
+      (project) => project.git && project.available && withBranches.has(project.id),
+    );
+    const seq = ++lampSeq.current;
+    lampAbortRef.current?.abort();
+    const controller = new AbortController();
+    lampAbortRef.current = controller;
+    for (const project of targets) {
+      getMergeStatus(project.id, controller.signal, false, fresh)
+        .then((status) => {
+          if (seq !== lampSeq.current || controller.signal.aborted) return;
+          setCachedMergeStatus(project.id, status);
+          setProjectStatuses((current) => ({ ...current, [project.id]: status }));
+        })
+        .catch(() => {
+          // 单个项目失败时沿用上次成功的状态（或客户端缓存），灯不会突然变成空心。
+        });
+    }
+  }, [projects]);
+  refreshLampsRef.current = refreshLamps;
+
+  const scheduleLampRefresh = useCallback((delayMs: number, fresh = true) => {
+    window.clearTimeout(lampRefreshTimer.current);
+    lampRefreshTimer.current = window.setTimeout(() => {
+      if (document.visibilityState === "visible") refreshLampsRef.current(fresh);
+    }, delayMs);
+  }, []);
+
+  const refreshActivity = useCallback((freshLamps = false) => {
     // 取消在途请求，避免旧响应晚到覆盖新状态。
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -112,6 +164,9 @@ export function ProjectsPage({ go }: { go: (to: string) => void }) {
         // mergeActivity 会丢弃比快照旧的活跃事件，乱序时不会把状态改回去。
         const merged = mergeActivity(data.sessions, pendingEvents.current.values());
         publishActivity(merged);
+        // 同一份快照同时更新项目灯的会话数据，不再为灯单独再拉一次 /api/sessions。
+        publishLampSessions(mergeLampSessionSnapshot(data.sessions, pendingEvents.current.values()));
+        scheduleLampRefresh(0, freshLamps);
       })
       .catch(() => {
         // 活动灯只是辅助信息，失败时静默保留现状，不新增错误横幅。
@@ -121,7 +176,7 @@ export function ProjectsPage({ go }: { go: (to: string) => void }) {
         fetching.current = false;
         pendingEvents.current.clear();
       });
-  }, [publishActivity]);
+  }, [publishActivity, publishLampSessions, scheduleLampRefresh]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -141,61 +196,36 @@ export function ProjectsPage({ go }: { go: (to: string) => void }) {
     return () => controller.abort();
   }, [reloadToken]);
 
-  /* 项目灯的数据：一次拉全部会话，再为有分支的项目并发取 merge-status。
-     merge-status 会按会话 worktree 探测未提交改动，比普通列表请求重，
-     所以单独按 30 秒低频刷新；页面不可见时暂停。 */
-  const refreshLamps = useCallback(async () => {
-    if (!projects) return;
-    const seq = ++lampSeq.current;
-    let sessions: Session[];
-    try {
-      sessions = (await listAllSessions()).sessions;
-    } catch {
-      // 灯是辅助信息：失败时保留上一次结果，不打断项目列表。
-      return;
-    }
-    if (seq !== lampSeq.current) return;
-    const withBranches = new Set(
-      sessions.filter((session) => session.branch).map((session) => session.projectId),
-    );
-    const targets = projects.filter(
-      (project) => project.git && project.available && withBranches.has(project.id),
-    );
-    const results = await Promise.allSettled(targets.map((project) => getMergeStatus(project.id)));
-    if (seq !== lampSeq.current) return;
-    setProjectStatuses((current) => {
-      const next: Record<string, MergeStatus> = {};
-      targets.forEach((project, index) => {
-        const result = results[index];
-        // 单个项目请求失败时沿用上次成功的状态，灯不会突然变成空心。
-        if (result?.status === "fulfilled") next[project.id] = result.value;
-        else if (current[project.id]) next[project.id] = current[project.id];
-      });
-      return next;
-    });
-    setLampSessions(sessions);
-  }, [projects]);
+  const hasActiveSessions = activeIds.size > 0;
 
+  /* 项目列表加载后先拉一次会话快照（同时驱动活动灯和项目灯），并用缓存
+     立即刷新一遍分支状态，不等快照返回。 */
   useEffect(() => {
     if (!projects) return;
-    void refreshLamps();
+    refreshActivity(true);
+    refreshLamps(true);
+  }, [projects, refreshLamps, refreshActivity]);
+
+  /* 定期对齐会话快照并刷新分支状态：有活跃会话时 5 秒高频探测（本轮中途
+     提交/改动能及时反映），空闲时 20 秒兜底外部合并、以及 SSE 断开时的情况。
+     刷新失败时保留上一次结果。 */
+  useEffect(() => {
+    if (!projects) return;
     const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void refreshLamps();
-    }, 30_000);
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") void refreshLamps();
-    };
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
-  }, [projects, refreshLamps]);
+      if (document.visibilityState === "visible") refreshActivity();
+    }, hasActiveSessions ? 5_000 : 20_000);
+    return () => window.clearInterval(timer);
+  }, [projects, refreshActivity, hasActiveSessions]);
+
+  useEffect(() => () => {
+    lampAbortRef.current?.abort();
+    window.clearTimeout(lampRefreshTimer.current);
+  }, []);
 
   const retry = useCallback(() => {
     setRetrying(true);
     setReloadToken((value) => value + 1);
-    refreshActivity();
+    refreshActivity(true);
   }, [refreshActivity]);
 
   /* 订阅全部项目的会话事件，按 id 增量更新活动状态。走 useEventStream 的
@@ -208,7 +238,7 @@ export function ProjectsPage({ go }: { go: (to: string) => void }) {
       // 重连同理整表对齐，补齐断线期间漏掉的事件。
       // 首次请求失败后重连 open 也会再拉一次；refreshActivity 自己 abort
       // 旧请求并用序号丢弃迟到响应，重复调用是安全的。
-      refreshActivity();
+      refreshActivity(true);
     },
     handlers: {
       session: (event) => {
@@ -224,13 +254,18 @@ export function ProjectsPage({ go }: { go: (to: string) => void }) {
         // 同时实时应用，灯不必等整表响应才变化。
         const next = applyActivity(activityRef.current, data);
         if (next !== activityRef.current) publishActivity(next);
+        if (lampSessionsRef.current !== null) {
+          const lampResult = applyLampSessionEvent(lampSessionsRef.current, data);
+          if (lampResult.changed) publishLampSessions(lampResult.sessions);
+          if (lampResult.probe) scheduleLampRefresh(lampResult.urgent ? 0 : 250);
+        }
       },
     },
   });
 
   useEffect(() => {
     const onVisibility = () => {
-      if (document.visibilityState === "visible") refreshActivity();
+      if (document.visibilityState === "visible") refreshActivity(true);
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
@@ -310,10 +345,12 @@ export function ProjectsPage({ go }: { go: (to: string) => void }) {
               // 不可用项目优先显示红点；灯数据到位后按项目内的分支灯取
               // 橙 > 黄 > 青绿 > 绿 > 灰，没有分支时用空心灯；数据加载前沿用活动灯。
               // 项目里有会话正在运行时，灯在灯色上叠加呼吸效果。
-              const status = projectStatuses[project.id];
+              const status = projectStatuses[project.id] ?? getCachedMergeStatus(project.id) ?? undefined;
+              const projectSessions = lampGroups.get(project.id) ?? [];
+              const hasBranchSessions = projectSessions.some((session) => session.branch);
               const lamp = lampSessions === null
                 ? undefined
-                : projectLampState(lampGroups.get(project.id) ?? [], {
+                : projectLampState(projectSessions, {
                     mergedKnown: Boolean(status?.base),
                     merged: new Set(status?.merged ?? []),
                     untouched: new Set(status?.untouched ?? []),
@@ -322,7 +359,7 @@ export function ProjectsPage({ go }: { go: (to: string) => void }) {
                   });
               const tone = !project.available
                 ? "bad"
-                : lampSessions === null
+                : (lampSessions === null || (hasBranchSessions && !status))
                   ? (activeIds.has(project.id) ? "run" : "idle")
                   : (lamp ?? "empty");
               // 不可用项目保持静态红点，避免呼吸效果掩盖路径错误。
