@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
   EFFORTS,
-  isTextOnlyProviderKind,
   type Effort,
   type Provider,
   type RoleBinding,
@@ -27,35 +26,24 @@ import "./RoleTeamPanel.css";
  * 开始后服务端把每个阶段的发言追加进对话记录，这里保留一块只读进度面板。
  */
 
-/** 某一行可选的接口配置：设置还没加载时提示加载中，确实找不到时才标已删除。
-  执行者要改文件、跑命令，本版不接 agy，所以执行角色不提供纯文本接口。 */
+/** 某一行可选的接口配置：设置还没加载时提示加载中，确实找不到时才标已删除。 */
 function providerOptions(
   binding: RoleBinding,
   providers: Provider[],
-  kind: RoleKind,
+  _kind: RoleKind,
 ): Array<{ id: string; label: string; models: string[] }> {
-  const options = providers
-    .filter((provider) => kind !== "executor" || !isTextOnlyProviderKind(provider.kind))
-    .map((provider) => ({
-      id: provider.id,
-      label: provider.name,
-      models: provider.models,
-    }));
+  const options = providers.map((provider) => ({
+    id: provider.id,
+    label: provider.name,
+    models: provider.models,
+  }));
   if (
     binding.providerId
     && !options.some((provider) => provider.id === binding.providerId)
   ) {
-    const textOnlyExecutor = kind === "executor"
-      && providers.some(
-        (provider) => provider.id === binding.providerId && isTextOnlyProviderKind(provider.kind),
-      );
     options.unshift({
       id: binding.providerId,
-      label: providers.length === 0
-        ? "接口配置加载中"
-        : textOnlyExecutor
-          ? "agy 不支持执行角色"
-          : "已删除的接口",
+      label: providers.length === 0 ? "接口配置加载中" : "已删除的接口",
       models: [binding.model],
     });
   }

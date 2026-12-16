@@ -172,7 +172,6 @@ import {
   saveProjectPermission,
   isAgentCliProviderKind,
   isRoleTeamProviderKind,
-  isTextOnlyProviderKind,
   sendMessage,
   SETTINGS_SAVED_EVENT,
   SETTINGS_TAB_EVENT,
@@ -1834,8 +1833,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     getSettings()
       .then((data) => {
         setSettings(data);
-        // 主输入区不接 agy：默认接口取第一个非 agy 接口。
-        const first = data.providers.find((item) => !isTextOnlyProviderKind(item.kind));
+        const first = data.providers[0];
         setProviderId(first?.id ?? "");
         setModel(first?.models[0] ?? "");
         setEffort(data.effort);
@@ -2405,20 +2403,10 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   /* Composer 是 memo 组件：回调引用必须稳定，否则列表/会话更新会连带重渲染输入框。 */
   const onCreate = useCallback(async (event: FormEvent) => {
     event.preventDefault();
-    const mainProvider = settings?.providers.find((item) => item.id === providerId);
-    const initialExecutorProvider = settings?.providers.find((item) => item.id === executorProviderId);
-    const executorReady = !isTextOnlyProviderKind(mainProvider?.kind)
-      || Boolean(
-        executorProviderId
-        && executorModel
-        && initialExecutorProvider
-        && !isTextOnlyProviderKind(initialExecutorProvider.kind),
-      );
     if (
       (!prompt.trim() && attachments.images.length === 0 && attachments.texts.length === 0)
       || !providerId
       || !model
-      || !executorReady
       || attachments.busy
     ) return;
     setBusy(true);
@@ -2505,20 +2493,10 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   }, [agentId, attachments, projectId, prompt, workflowMode]);
 
   const provider = settings?.providers.find((item) => item.id === providerId);
-  /* 主模型是纯文本问答接口时不能调用工具，必须再选一个可用（存在且非纯文本）的执行模型。 */
-  const mainNeedsExecutor = isTextOnlyProviderKind(provider?.kind);
-  const initialExecutorProvider = settings?.providers.find((item) => item.id === executorProviderId);
-  const executorReady = !mainNeedsExecutor || Boolean(
-    executorProviderId
-    && executorModel
-    && initialExecutorProvider
-    && !isTextOnlyProviderKind(initialExecutorProvider.kind),
-  );
   const canSend = Boolean(
     (prompt.trim() || attachments.images.length > 0 || attachments.texts.length > 0)
       && providerId
       && model
-      && executorReady
       && project?.available !== false
       && !busy
       && !attachments.busy,
@@ -2556,15 +2534,14 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         })
         .catch((reason) => reportActionError(reason instanceof Error ? reason.message : "无法保存授权级别"));
     };
-    // 首轮执行模型：只列能调用工具的接口，先选接口再选该接口下的模型。
+    // 首轮执行模型：先选接口再选该接口下的模型。
     const executorProvider = settings?.providers.find((item) => item.id === executorProviderId);
     const executorProviderOptions: Array<{ value: string; label: string }> = [
       { value: "", label: "无（主模型执行）" },
       ...(settings?.providers ?? [])
-        .filter((item) => !isTextOnlyProviderKind(item.kind))
         .map((item) => ({ value: item.id, label: item.name })),
     ];
-    if (executorProviderId && (!executorProvider || isTextOnlyProviderKind(executorProvider.kind))) {
+    if (executorProviderId && !executorProvider) {
       executorProviderOptions.push({ value: executorProviderId, label: "已删除或不可用的执行接口" });
     }
     const executorModels = executorProvider?.models ?? (executorModel ? [executorModel] : []);
@@ -2573,7 +2550,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
       executorModelOptions.push({ value: executorModel, label: `${executorModel}（不可用）` });
     }
     // 选 agent 只是用它的默认配置预填，之后仍可在下面的 chip 里再改；
-    // agent 的接口已被删除或是纯文本接口时保持当前配置，不报错。
+    // agent 的接口已被删除时保持当前配置，不报错。
     // 下拉项里写明每个 agent 的默认模型/思考强度，选择前就能看出会预填什么。
     const agentOptions: ChipSelectOption[] = [
       { value: "", label: "无 Agent" },
@@ -2598,7 +2575,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
       }
       let prefilled = false;
       const nextProvider = picked.providerId
-        ? settings?.providers.find((item) => item.id === picked.providerId && !isTextOnlyProviderKind(item.kind))
+        ? settings?.providers.find((item) => item.id === picked.providerId)
         : undefined;
       if (nextProvider) {
         setProviderId(nextProvider.id);
@@ -2626,14 +2603,13 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
        需要在这里提示，避免误导。
        工作流按实际生效的取值判断：正文末尾的 token 优先于下拉。 */
     const effectiveWorkflow = detectWorkflowSkill(prompt) ?? workflowMode;
-    // cursor / 通用 CLI 执行模型没有 consult_primary，会退化为普通计划 + 执行，
+    // agy / cursor / 通用 CLI 执行模型没有 consult_primary，会退化为普通计划 + 执行，
     // 不能再按「主模型节点评审」提示。
     const consultWorkflow = effectiveWorkflow === "prl"
       || effectiveWorkflow === "ser"
       || effectiveWorkflow === "plan";
     const prlConsult = consultWorkflow && Boolean(
       executorProvider
-      && !isTextOnlyProviderKind(executorProvider.kind)
       && !isAgentCliProviderKind(executorProvider.kind)
       && executorModel,
     );
@@ -2715,10 +2691,10 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
             />
           )}
           {isAgentCliProviderKind(executorProvider?.kind) ? (
-            /* cursor / 通用 CLI 执行模型没有主模型逐动作评审；显式说明，避免控件
+            /* agy / cursor / 通用 CLI 执行模型没有主模型逐动作评审；显式说明，避免控件
                直接消失让人以为配置丢了。 */
             <span className="muted" role="status">
-              {executorProvider?.kind === "cli" ? "CLI" : "Cursor"} 执行模型自行规划动作，不提供主模型逐动作评审
+              {executorProvider?.kind === "cli" ? "CLI" : executorProvider?.kind === "agy" ? "Antigravity" : "Cursor"} 执行模型自行规划动作，不提供主模型逐动作评审
             </span>
           ) : (
             <ChipSelect
@@ -2731,15 +2707,12 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
               onChange={(next) => setReviewLevel(next as ReviewLevel)}
             />
           )}
-          {mainNeedsExecutor && !executorReady && (
-            <span className="config-warning" role="status">主模型是纯文本问答模型，必须选择执行模型</span>
-          )}
         </div>
         {/* 行内配置区在窄屏收起；补一条只在窄屏显示的说明，避免 CLI 模式下
             用户以为「主模型评审」配置丢了。 */}
         {isAgentCliProviderKind(executorProvider?.kind) && (
           <span className="executor-warning-narrow muted" role="status">
-            {executorProvider?.kind === "cli" ? "CLI" : "Cursor"} 执行模型自行规划动作，不提供主模型逐动作评审
+            {executorProvider?.kind === "cli" ? "CLI" : executorProvider?.kind === "agy" ? "Antigravity" : "Cursor"} 执行模型自行规划动作，不提供主模型逐动作评审
           </span>
         )}
         <div className="composer-config-drawer">
@@ -2766,7 +2739,6 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
                 label: "执行接口",
                 value: executorProviderId,
                 options: executorProviderOptions,
-                hint: mainNeedsExecutor && !executorReady ? "主模型是纯文本问答模型，必须选择执行模型" : undefined,
                 onChange: changeExecutorProvider,
               },
               {
@@ -2795,7 +2767,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         </div>
       </>
     );
-  }, [agentPrefillNote, agents, agentId, executorModel, executorProviderId, executorReady, providerOptions, modelOptions, providerId, model, effort, mainNeedsExecutor, project, projectId, prompt, reportActionError, settings, reviewLevel, workflowMode]);
+  }, [agentPrefillNote, agents, agentId, executorModel, executorProviderId, providerOptions, modelOptions, providerId, model, effort, project, projectId, prompt, reportActionError, settings, reviewLevel, workflowMode]);
 
   /* 窄屏顶栏只留返回图标，其余入口收进「更多」，避免文字按钮把标题挤没。
      宽屏仍用原来的文字按钮，行为不变。 */
@@ -3106,7 +3078,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
           projectId={projectId}
           sessions={sessions}
           dirtyBranches={dirtyBranches}
-          providers={settings?.providers?.filter((item) => !isTextOnlyProviderKind(item.kind)) ?? []}
+          providers={settings?.providers ?? []}
           defaultProviderId={providerId}
           defaultModel={model}
           defaultEffort={effort}
@@ -3123,7 +3095,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
       {showApplyDiff && project?.git && (
         <ApplyDiffPanel
           projectId={projectId}
-          providers={settings?.providers?.filter((item) => !isTextOnlyProviderKind(item.kind)) ?? []}
+          providers={settings?.providers ?? []}
           defaultProviderId={providerId}
           defaultModel={model}
           defaultEffort={effort}
@@ -3262,7 +3234,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
                 projectId={projectId}
                 watch={entry.watch}
                 sessions={sessions}
-                providers={settings?.providers?.filter((item) => !isTextOnlyProviderKind(item.kind)) ?? []}
+                providers={settings?.providers ?? []}
                 onChanged={refreshWatches}
                 onOpenPanel={() => setShowBatchWatch(true)}
                 go={go}
@@ -3371,11 +3343,6 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
           已恢复上次未发送的草稿
         </Notice>
       )}
-      {mainNeedsExecutor && !executorReady && (
-        <div className="executor-warning-narrow">
-          <Notice tone="warn">主模型是纯文本问答模型，必须选择执行模型</Notice>
-        </div>
-      )}
       <Composer
         onSubmit={onCreate}
         value={prompt}
@@ -3390,7 +3357,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         extraActions={(
           <MultiModelRun
             projectId={projectId}
-            providers={settings?.providers?.filter((item) => !isTextOnlyProviderKind(item.kind)) ?? []}
+            providers={settings?.providers ?? []}
             defaults={{ providerId, model, effort }}
             disabled={
               busy
@@ -4294,7 +4261,7 @@ function DetailPage({ sessionId, go, brand, terminal }: {
     if (!session) return null;
     const provider = settings?.providers.find((item) => item.id === session.providerId);
     const models = provider && provider.models.length > 0 ? provider.models : [session.model];
-    // 主模型可以是纯文本问答接口；是否必须搭配执行模型由下面的校验提示负责。
+    // 主模型也可以直接自己执行；选择执行模型时由执行模型运行工具循环。
     const providerOptions = (settings?.providers ?? [])
       .map((item) => ({ value: item.id, label: item.name }));
     // 会话当前接口可能是已删除的配置；补一项让选择器能显示当前值。
@@ -4311,10 +4278,6 @@ function DetailPage({ sessionId, go, brand, terminal }: {
     };
     const changeModel = (model: string) => void onConfigChange({ model });
     const changeEffort = (effort: string) => void onConfigChange({ effort: effort as Effort });
-    // 主模型是纯文本问答接口时必须选择执行模型；执行模型只列能调用工具的接口。
-    const mainProvider = settings?.providers.find((item) => item.id === session.providerId)
-      ?? provider;
-    const mainNeedsExecutor = isTextOnlyProviderKind(mainProvider?.kind);
     const executor = session.executor;
     const executorProvider = settings?.providers.find((item) => item.id === executor?.providerId);
     /* prl / ser / plan 配置了可用执行模型时，拆解/计划、单元/集成评审由
@@ -4330,7 +4293,7 @@ function DetailPage({ sessionId, go, brand, terminal }: {
       && !workflowMode
       && (runningSkill === "prl" || runningSkill === "ser" || runningSkill === "plan")
       && !session.workflow?.endedAt;
-    // cursor / 通用 CLI 执行模型没有 consult_primary，会退化为普通计划 + 执行。
+    // agy / cursor / 通用 CLI 执行模型没有 consult_primary，会退化为普通计划 + 执行。
     const consultWorkflow = effectiveWorkflow === "prl"
       || effectiveWorkflow === "ser"
       || effectiveWorkflow === "plan"
@@ -4338,7 +4301,6 @@ function DetailPage({ sessionId, go, brand, terminal }: {
     const prlConsult = consultWorkflow && Boolean(
       executor
       && executorProvider
-      && !isTextOnlyProviderKind(executorProvider.kind)
       && !isAgentCliProviderKind(executorProvider.kind),
     );
     const consultHint = (effectiveWorkflow === "plan" || (!effectiveWorkflow && runningConsult && runningSkill === "plan"))
@@ -4347,7 +4309,6 @@ function DetailPage({ sessionId, go, brand, terminal }: {
     const executorProviderOptions: Array<{ value: string; label: string }> = [
       { value: "", label: "无（主模型执行）" },
       ...(settings?.providers ?? [])
-        .filter((item) => !isTextOnlyProviderKind(item.kind))
         .map((item) => ({ value: item.id, label: item.name })),
     ];
     if (executor && !executorProvider) {
@@ -4361,9 +4322,6 @@ function DetailPage({ sessionId, go, brand, terminal }: {
     if (executor && !executorModels.includes(executor.model)) {
       executorModelOptions.push({ value: executor.model, label: `${executor.model}（不可用）` });
     }
-    const executorReady = !mainNeedsExecutor || Boolean(
-      executor?.model && executorProvider && !isTextOnlyProviderKind(executorProvider.kind),
-    );
     const changeExecutorProvider = (providerId: string) => {
       if (!providerId) {
         void onExecutorChange(null);
@@ -4457,9 +4415,6 @@ function DetailPage({ sessionId, go, brand, terminal }: {
               onChange={(next) => void onReviewLevelChange(next as ReviewLevel)}
             />
           )}
-          {!executorReady && (
-            <span className="config-warning" role="status">主模型是纯文本问答模型，必须选择执行模型</span>
-          )}
         </div>
         <div className="composer-config-drawer">
           <ComposerConfig
@@ -4481,7 +4436,6 @@ function DetailPage({ sessionId, go, brand, terminal }: {
                 label: "执行接口",
                 value: executor?.providerId ?? "",
                 options: executorProviderOptions,
-                hint: !executorReady ? "主模型是纯文本问答模型，必须选择执行模型" : undefined,
                 onChange: changeExecutorProvider,
               },
               {
@@ -4597,20 +4551,8 @@ function DetailPage({ sessionId, go, brand, terminal }: {
   const discussionRunning = session.discussion?.phase === "running";
   /* prl-role 运行中同样会收到 409，先禁用发送。 */
   const roleRunning = session.roleRun?.phase === "running";
-  /* 主模型是纯文本问答接口时必须先选好可用（存在且非纯文本）的执行模型，否则没有模型能调用工具。 */
-  const sessionMainProvider = settings?.providers.find((item) => item.id === session.providerId);
-  const sessionExecutorProvider = settings?.providers.find(
-    (item) => item.id === session.executor?.providerId,
-  );
-  const executorReady = !isTextOnlyProviderKind(sessionMainProvider?.kind)
-    || Boolean(
-      session.executor?.model
-      && sessionExecutorProvider
-      && !isTextOnlyProviderKind(sessionExecutorProvider.kind),
-    );
   const canSend = Boolean(
     (prompt.trim() || attachments.images.length > 0 || attachments.texts.length > 0)
-      && executorReady
       && !attachments.busy
       && !sending
       /* 回滚/编辑重发/分叉/继续上次进行中不能并发发送。 */
@@ -4782,7 +4724,7 @@ function DetailPage({ sessionId, go, brand, terminal }: {
       <WorkflowDock
         key={session.id + ":" + (session.workflow?.startedAt ?? "")}
         session={session}
-        /* cursor / 通用 CLI 执行模型没有 consult_primary，和后端的 executionKind 判断保持一致。 */
+        /* agy / cursor / 通用 CLI 执行模型没有 consult_primary，和后端的 executionKind 判断保持一致。 */
         consultCapable={
           !isAgentCliProviderKind(
             settings?.providers.find(
@@ -4805,11 +4747,6 @@ function DetailPage({ sessionId, go, brand, terminal }: {
         />
       )}
       <QueuePanel session={session} onChange={handleSessionChange} />
-      {!executorReady && (
-        <div className="executor-warning-narrow">
-          <Notice tone="warn">主模型是纯文本问答模型，必须选择执行模型</Notice>
-        </div>
-      )}
       <Composer
         onSubmit={onSend}
         value={prompt}

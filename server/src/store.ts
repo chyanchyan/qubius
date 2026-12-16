@@ -81,7 +81,7 @@ export interface CreateSessionInput {
   providerName: string;
   model: string;
   effort: Effort;
-  /** 可选的执行模型；主模型是纯文本接口时必填。 */
+  /** 可选的执行模型；不设置时由主模型自己执行。 */
   executor?: Executor;
   /** 主模型评审动作的级别；缺省关闭。 */
   reviewLevel?: ReviewLevel;
@@ -122,7 +122,7 @@ export interface CreateBranchInput {
   branch?: string;
   git: boolean;
   messages: TranscriptItem[];
-  /** forkSession 返回的新 SDK session id；cursor 执行过的会话没有 SDK 上下文时省略。 */
+  /** forkSession 返回的新 SDK session id；agy / cursor / 通用 CLI 执行过的会话没有 SDK 上下文时省略。 */
   claudeSessionId?: string;
   lastSdkUuid?: string;
   summary: string;

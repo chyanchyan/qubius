@@ -192,29 +192,43 @@ test("cursor 登录接口：未注入编排器时返回 503", async () => {
   }
 });
 
-test("createSession：agy 作为主模型时必须搭配执行模型", async () => {
+test("createSession：agy 可以作为主模型或执行模型，不强制搭配执行模型", async () => {
   const harness = await startHarness();
   try {
-    const rejected = await post(`${harness.url}/api/projects/p1/sessions`, {
+    const main = await post(`${harness.url}/api/projects/p1/sessions`, {
       prompt: "你好",
       providerId: "agy1",
       model: "antigravity-pro",
     });
-    assert.equal(rejected.status, 400);
-    assert.match(await rejected.text(), /必须选择一个执行模型|请先选择一个执行模型/);
+    assert.equal(main.status, 201);
+    const mainBody = await main.json() as {
+      session: { model: string; executor?: { providerId: string; model: string } };
+    };
+    assert.equal(mainBody.session.model, "antigravity-pro");
+    assert.equal(mainBody.session.executor, undefined);
 
-    const accepted = await post(`${harness.url}/api/projects/p1/sessions`, {
+    const asExecutor = await post(`${harness.url}/api/projects/p1/sessions`, {
+      prompt: "你好",
+      providerId: "anthropic1",
+      model: "sonnet",
+      executor: { providerId: "agy1", model: "antigravity-pro" },
+    });
+    assert.equal(asExecutor.status, 201);
+    const executorBody = await asExecutor.json() as {
+      session: { executor?: { providerId: string; model: string; providerName: string } };
+    };
+    assert.equal(executorBody.session.executor?.providerId, "agy1");
+    assert.equal(executorBody.session.executor?.model, "antigravity-pro");
+    assert.equal(executorBody.session.executor?.providerName, "Antigravity");
+
+    // 也可以显式给 agy 主模型搭配另一个执行模型。
+    const withExecutor = await post(`${harness.url}/api/projects/p1/sessions`, {
       prompt: "你好",
       providerId: "agy1",
       model: "antigravity-pro",
       executor: { providerId: "anthropic1", model: "sonnet" },
     });
-    assert.equal(accepted.status, 201);
-    const { session } = await accepted.json() as {
-      session: { model: string; executor?: { providerId: string; model: string } };
-    };
-    assert.equal(session.model, "antigravity-pro");
-    assert.equal(session.executor?.model, "sonnet");
+    assert.equal(withExecutor.status, 201);
   } finally {
     await harness.close();
   }
@@ -257,7 +271,7 @@ test("createSession：cursor 作为普通模型不强制搭配执行模型", asy
   }
 });
 
-test("PATCH 可以临时切到纯文本主模型，但发消息前必须选执行模型", async () => {
+test("PATCH 可以切到 agy 主模型并直接发消息", async () => {
   const harness = await startHarness();
   try {
     const created = await post(`${harness.url}/api/projects/p1/sessions`, {
@@ -278,14 +292,13 @@ test("PATCH 可以临时切到纯文本主模型，但发消息前必须选执�
     const send = await post(`${harness.url}/api/sessions/${session.id}/messages`, {
       prompt: "现在开始",
     });
-    assert.equal(send.status, 400);
-    assert.match(await send.text(), /请先选择一个执行模型/);
+    assert.equal(send.status, 200);
   } finally {
     await harness.close();
   }
 });
 
-test("定时任务：provider 为 agy 被拒绝", async () => {
+test("定时任务：provider 为 agy 可以创建", async () => {
   const harness = await startHarness();
   try {
     const response = await post(`${harness.url}/api/projects/p1/schedules`, {
@@ -295,8 +308,7 @@ test("定时任务：provider 为 agy 被拒绝", async () => {
       effort: "high",
       intervalMinutes: 60,
     });
-    assert.equal(response.status, 400);
-    assert.match(await response.text(), /需要能调用工具的接口/);
+    assert.equal(response.status, 201);
   } finally {
     await harness.close();
   }
@@ -341,18 +353,24 @@ test("批量监听：审核模型为 cursor 可以创建", async () => {
   }
 });
 
-test("批量监听：审核模型为 agy 被拒绝", async () => {
+test("批量监听：审核模型为 agy 可以创建", async () => {
   const harness = await startHarness();
   try {
+    const created = await post(`${harness.url}/api/projects/p1/sessions`, {
+      prompt: "待监听会话",
+      providerId: "anthropic1",
+      model: "sonnet",
+    });
+    assert.equal(created.status, 201);
+    const { session } = await created.json() as { session: { id: string } };
     const response = await post(`${harness.url}/api/projects/p1/batch-watches`, {
-      sessionIds: ["whatever"],
+      sessionIds: [session.id],
       providerId: "agy1",
       model: "antigravity-pro",
       effort: "high",
       actions: { commit: false, mergeMode: "none", push: false, deploy: false },
     });
-    assert.equal(response.status, 400);
-    assert.match(await response.text(), /审核模型/);
+    assert.equal(response.status, 201);
   } finally {
     await harness.close();
   }

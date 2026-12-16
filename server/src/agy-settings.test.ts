@@ -95,21 +95,35 @@ test("applySettingsPatch：缺省 kind 的旧配置仍按 anthropic 处理", () 
   assert.equal(next.providers[0]?.kind, "anthropic");
 });
 
-test("readRoleTeam：executor 绑定纯文本接口报错，另外三个角色允许", () => {
-  // 编排 / 子审核 / 集成审核都能绑定 agy / cursor，执行绑定 anthropic。
+test("readRoleTeam：四个角色都可以绑定 agy / cursor", () => {
+  // 编排 / 子审核 / 集成审核绑定 agy，执行绑定 anthropic。
   const ok = readRoleTeam(team(), providers);
   assert.equal(ok.orchestrator.providerId, "agy1");
   assert.equal(ok.executor.providerId, "anthropic1");
 
-  assert.throws(
-    () => readRoleTeam(team({
-      executor: { providerId: "agy1", providerName: "Antigravity", model: "antigravity-pro", effort: "high" },
-    }), providers),
-    /执行模型暂不支持纯文本接口/,
-  );
-  // cursor 可以像普通模型一样作为执行角色。
+  // agy 和 cursor 都可以像普通模型一样作为执行角色。
+  const agyExecutor = readRoleTeam(team({
+    executor: { providerId: "agy1", providerName: "Antigravity", model: "antigravity-pro", effort: "high" },
+  }), providers);
+  assert.equal(agyExecutor.executor.providerId, "agy1");
   const cursorExecutor = readRoleTeam(team({
     executor: { providerId: "cursor1", providerName: "Cursor", model: "gpt-5", effort: "high" },
   }), providers);
   assert.equal(cursorExecutor.executor.providerId, "cursor1");
+
+  // 通用 CLI agent 仍不接角色团队。
+  assert.throws(
+    () => readRoleTeam(team({
+      executor: { providerId: "cli1", providerName: "Codex", model: "gpt-5-codex", effort: "high" },
+    }), [...providers, {
+      id: "cli1",
+      name: "Codex",
+      kind: "cli" as const,
+      baseUrl: "",
+      apiKey: "",
+      models: ["gpt-5-codex"],
+      cli: { command: "codex", args: ["exec", "{prompt}"], outputFormat: "jsonl" as const, preset: "codex" as const },
+    }]),
+    /暂不支持通用 CLI agent/,
+  );
 });

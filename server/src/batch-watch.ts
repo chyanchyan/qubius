@@ -7,10 +7,10 @@ import { writeFileAtomic } from "./atomic-file.js";
 import { childEnv } from "./child-env.js";
 import type { AppConfig, ProjectConfig } from "./config.js";
 import type { FeatureContext, FeatureResult } from "./feature-routes.js";
-import { findProvider, providerKind, type StoredSettings } from "./settings.js";
+import { findProvider, type StoredSettings } from "./settings.js";
 import { isActivePhase } from "./status.js";
 import type { SessionEvent, Store } from "./store.js";
-import { isEffort, isTextOnlyProviderKind, type Effort, type Phase, type SessionSummary } from "./types.js";
+import { isEffort, type Effort, type Phase, type SessionSummary } from "./types.js";
 import { isGitRepo, redactGitCredentials } from "./worktree.js";
 import type { Runtime } from "./runtime.js";
 
@@ -272,19 +272,15 @@ export function normalizePostReview(
     throw new BatchWatchError(400, "集成评审的 effort 必须是 low、medium、high、xhigh 或 max");
   }
   const provider = providerId ? findProvider(settings, providerId) : undefined;
-  const usableProvider = provider && !isTextOnlyProviderKind(providerKind(provider)) ? provider : undefined;
   if (enabled) {
-    if (!usableProvider) {
-      if (!provider) throw new BatchWatchError(400, "先选择一套集成评审的接口配置");
-      throw new BatchWatchError(400, "集成评审需要能调用工具的接口；agy 等纯文本接口不能作为评审模型");
-    }
-    if (!usableProvider.models.includes(model)) {
+    if (!provider) throw new BatchWatchError(400, "先选择一套集成评审的接口配置");
+    if (!provider.models.includes(model)) {
       throw new BatchWatchError(400, "集成评审模型不在这套配置里");
     }
-    return { enabled: true, providerId: usableProvider.id, providerName: usableProvider.name, model, effort };
+    return { enabled: true, providerId: provider.id, providerName: provider.name, model, effort };
   }
-  if (usableProvider && usableProvider.models.includes(model)) {
-    return { enabled: false, providerId: usableProvider.id, providerName: usableProvider.name, model, effort };
+  if (provider && provider.models.includes(model)) {
+    return { enabled: false, providerId: provider.id, providerName: provider.name, model, effort };
   }
   return fallback ? { enabled: false, ...fallback } : { enabled: false };
 }
@@ -1496,10 +1492,6 @@ export async function handleBatchWatchRoutes(ctx: FeatureContext): Promise<Featu
         const providerId = typeof body.providerId === "string" ? body.providerId.trim() : "";
         const provider = findProvider(ctx.settings.current, providerId);
         if (!provider) throw new BatchWatchError(400, "先选择一套审核模型的接口配置");
-        // 监听的整合审核会新建普通对话；纯文本接口不能作为这里的审核模型。
-        if (isTextOnlyProviderKind(providerKind(provider))) {
-          throw new BatchWatchError(400, "监听的整合审核需要能调用工具的接口；agy 等纯文本接口不能作为审核模型");
-        }
         const model = typeof body.model === "string" ? body.model.trim() : "";
         if (!provider.models.includes(model)) throw new BatchWatchError(400, "审核模型不在这套配置里");
         const effort = body.effort === undefined ? ctx.settings.current.effort : body.effort;
@@ -1558,10 +1550,6 @@ export async function handleBatchWatchRoutes(ctx: FeatureContext): Promise<Featu
         }
         const provider = findProvider(ctx.settings.current, providerId);
         if (!provider) throw new BatchWatchError(400, "这套接口配置已不存在，请重新选择");
-        // 监听的整合审核会新建普通对话；纯文本接口不能作为这里的审核模型。
-        if (isTextOnlyProviderKind(providerKind(provider))) {
-          throw new BatchWatchError(400, "监听的整合审核需要能调用工具的接口；agy 等纯文本接口不能作为审核模型");
-        }
         let model = existing.model;
         if (body.model !== undefined) {
           if (typeof body.model !== "string" || !body.model.trim()) {

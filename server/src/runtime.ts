@@ -55,6 +55,12 @@ import {
 } from "./review.js";
 import { claudeConnection, claudeEnv } from "./endpoint.js";
 import {
+  runAgyAgentTurn,
+  type AgyAgentDeps,
+  type AgyAgentEvent,
+  type AgyAgentTurnResult,
+} from "./agy-agent.js";
+import {
   runCursorAgentTurn,
   type CursorAgentDeps,
   type CursorAgentEvent,
@@ -130,7 +136,6 @@ import { MAX_PRL_UNITS, type Store } from "./store.js";
 import {
   isAgentCliProviderKind,
   isLocalCliProviderKind,
-  isTextOnlyProviderKind,
   type DiscussionKind,
   type DiscussionParticipant,
   type DiscussionStrategy,
@@ -616,21 +621,13 @@ export function executorKey(executor: SessionCore["executor"]): string {
 
 /**
  * 执行模型当前是否真的可用：会话绑定了执行模型，并且对应接口仍然存在。
- * 接口被删除后自动失效，不阻断主对话；主模型是纯文本接口时由调用方报错。
+ * 接口被删除后自动失效，不阻断主对话，由主模型自己执行。
  */
 export function executorMounted(
   executor: SessionCore["executor"],
   providerExists?: (providerId: string) => boolean,
 ): boolean {
   return Boolean(executor && providerExists?.(executor.providerId));
-}
-
-/** 主模型是否会以纯文本方式运行；纯文本接口必须搭配执行模型。 */
-export function mainNeedsExecutor(
-  session: Pick<SessionCore, "providerId">,
-  providerKindOf?: (providerId: string) => ProviderKind,
-): boolean {
-  return isTextOnlyProviderKind(providerKindOf?.(session.providerId));
 }
 
 /** 当前 run 的配置与 Store 里的会话配置是否已经不一致。 */
@@ -663,8 +660,8 @@ function plannerContext(
   return discussionContext(eligible);
 }
 
-/** 取出队列消息里的文本块；图片只留一句说明（cursor-agent 的 -p 只收文本）。 */
-function cursorPromptText(content: unknown): string {
+/** 取出队列消息里的文本块；图片只留一句说明（本机 CLI 无头模式只收文本）。 */
+function localAgentPromptText(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   const parts: string[] = [];
@@ -674,7 +671,7 @@ function cursorPromptText(content: unknown): string {
     if (item.type === "text" && typeof item.text === "string") {
       parts.push(item.text);
     } else if (item.type === "image") {
-      parts.push("（用户随消息附带了图片；cursor-agent 无头模式无法读取图片，请按文字说明处理。）");
+      parts.push("（用户随消息附带了图片；本机 CLI 无头模式无法读取图片，请按文字说明处理。）");
     }
   }
   return parts.filter(Boolean).join("\n\n");
@@ -1282,6 +1279,8 @@ export class Runtime {
       providerExists?: (providerId: string) => boolean;
       /** 接口保存的 API key（可能为空）；cursor 主模型规划和 cursor 执行使用。 */
       providerApiKey?: (providerId: string) => string | undefined;
+      /** agy 执行模型的 runner/查找函数；测试可注入假实现，缺省用真实 CLI。 */
+      agyAgent?: AgyAgentDeps;
       /** cursor 执行模型的 runner/查找函数；测试可注入假实现，缺省用真实 CLI。 */
       cursorAgent?: CursorAgentDeps;
       /** 通用 CLI 接口的执行配置（可执行文件、参数模板、环境变量等）。 */
@@ -1318,10 +1317,9 @@ export class Runtime {
     this.approvalTimeoutMs = value * 60_000;
   }
 
-  /** 执行模型接口存在、且不是纯文本接口时才可用。 */
+  /** 执行模型接口仍然存在时才可用。 */
   private executorUsable(providerId: string | undefined): boolean {
-    if (!providerId || !this.deps.providerExists?.(providerId)) return false;
-    return !isTextOnlyProviderKind(this.deps.providerKindOf?.(providerId));
+    return Boolean(providerId && this.deps.providerExists?.(providerId));
   }
 
   /**
@@ -1345,7 +1343,7 @@ export class Runtime {
     };
   }
 
-  /** 这一轮实际执行工具循环的接口类型；cursor / cli 需要单独的执行后端。 */
+  /** 这一轮实际执行工具循环的接口类型；agy / cursor / cli 需要单独的执行后端。 */
   private executionKind(session: SessionCore): ProviderKind | undefined {
     const execution = executionBinding(session, (providerId) => this.executorUsable(providerId));
     return this.deps.providerKindOf?.(execution.providerId);
@@ -1353,7 +1351,7 @@ export class Runtime {
 
   /**
    * 当前执行后端是否支持 Claude Agent SDK 的主模型咨询通道（consult_primary）。
-   * cursor / cli 自己维护工具循环、没有挂载这些 MCP 工具，工作流要退回普通执行。
+   * agy / cursor / cli 自己维护工具循环、没有挂载这些 MCP 工具，工作流要退回普通执行。
    */
   private executionSupportsConsult(session: SessionCore): boolean {
     return !isAgentCliProviderKind(this.executionKind(session));
@@ -1921,9 +1919,9 @@ export class Runtime {
             preset: true,
             tools: ["Read", "Grep", "Glob", "LS"],
             maxTurns: 8,
-            // 只读探索：cursor 等本地 CLI 用 plan 模式拿到 --mode plan，不会写文件；
+            // 只读探索：cursor / agy 等本地 CLI 用 plan 模式拿到 --mode plan，不会写文件；
             // Claude SDK 仍用 default + readOnlyPermission，避免额外改变其系统提示行为。
-            permissionMode: this.deps.providerKindOf?.(executorBinding.providerId) === "cursor"
+            permissionMode: isAgentCliProviderKind(this.deps.providerKindOf?.(executorBinding.providerId))
               ? "plan"
               : "default",
             canUseTool: readOnlyPermission(session.cwd),
@@ -3250,16 +3248,6 @@ export class Runtime {
     this.store.resetDeferredWorkflows(id);
     const abort = new AbortController();
     this.aborters.set(id, abort);
-    // 主模型是纯文本接口时必须搭配一个仍可用的执行模型，否则没有任何模型能调用工具。
-    if (mainNeedsExecutor(starting, this.deps.providerKindOf)
-      && !this.executorUsable(starting.executor?.providerId)) {
-      this.buffered.delete(id);
-      this.store.fail(id, "主模型是纯文本问答模型，请先选择一个执行模型");
-      this.aborters.delete(id);
-      this.active.delete(id);
-      this.schedule();
-      return;
-    }
     // 记下这一轮 query 启动时的配置；轮间配置变化时用它判断是否需要重启。
     this.runConfigs.set(id, {
       providerId: starting.providerId,
@@ -3336,9 +3324,10 @@ export class Runtime {
       if (!this.store.require(id).pending) this.store.beginTurn(id);
       if (this.deps.fake) await this.runFake(id, queue, abort.signal);
       else {
-        // cursor / cli 执行模型走各自本机 CLI 的 agent 模式，不走 Claude Agent SDK。
+        // agy / cursor / cli 执行模型走各自本机 CLI 的 agent 模式，不走 Claude Agent SDK。
         const kind = this.executionKind(this.store.require(id));
-        if (kind === "cursor") await this.runCursor(id, queue, abort.signal);
+        if (kind === "agy") await this.runAgy(id, queue, abort.signal);
+        else if (kind === "cursor") await this.runCursor(id, queue, abort.signal);
         else if (kind === "cli") await this.runCli(id, queue, abort.signal);
         else await this.runSdk(id, queue, abort.signal);
       }
@@ -3413,7 +3402,7 @@ export class Runtime {
     // swarm 同样不走盲规划：执行模型先只读探索，再通过 swarm MCP 工具完成拆解、
     // 单元评审、合并和集成评审。只有当前 workflow 仍是未结束的 swarm、且本轮没有
     // 显式切到别的工作流时才注入协作说明，与工具内部 active() 口径一致。
-    // cursor / cli 执行模型没有 MCP 工具，退回普通执行。
+    // agy / cursor / cli 执行模型没有 MCP 工具，退回普通执行。
     const swarmState = session.workflow?.skill === "swarm" && session.workflow.endedAt === undefined
       ? (session.workflow.swarm ?? {})
       : undefined;
@@ -3451,7 +3440,7 @@ export class Runtime {
     // 进行中显式选另一种工作流时 setWorkflow 会 defer，当前 workflow 仍是原来的，
     // 此时不注入（consult_primary 也不可用）。插话（skill undefined）沿用当前
     // workflow 的协作说明。
-    // cursor / cli 执行模型没有 consult_primary 这个 MCP 工具，逐步咨询会落空；
+    // agy / cursor / cli 执行模型没有 consult_primary 这个 MCP 工具，逐步咨询会落空；
     // 这种情况下按普通执行处理，plan 仍由主模型给出。
     const consult = consultStateOf(session.workflow);
     const consultActive = consult !== undefined
@@ -5737,6 +5726,175 @@ export class Runtime {
   }
 
   /**
+   * agy 执行模型的一轮：逐条消费队列消息，在会话自己的工作目录里跑
+   * Antigravity CLI 的 agent 模式，把正文流、工具调用和最终结果翻译成对话记录。
+   *
+   * 和 cursor 执行模型一样，agy 自己维护工具上下文和文件状态，qubius 只把
+   * 这一轮的用户请求（含主模型计划、工作流说明）连同此前的对话正文交给它；
+   * 项目权限映射成 agy 的 --mode / --dangerously-skip-permissions。SDK 专属
+   * 能力（确认面板、hooks 评审、文件检查点、会话记忆、consult_primary）不适用。
+   */
+  private async runAgy(id: string, queue: PromptQueue, signal: AbortSignal): Promise<void> {
+    const session = this.store.require(id);
+    const execution = executionBinding(session, (providerId) => this.executorUsable(providerId));
+    const runModel = execution.model;
+    // agy 不接受 effort：记录来源时不带它，避免回答开头显示未实际使用的档位。
+    const origin = { providerId: execution.providerId, providerName: execution.providerName };
+    const permission = this.deps.permission(session.projectId);
+    const abort = new AbortController();
+    const onAbort = () => abort.abort();
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+    const stamp = (): string => new Date().toISOString();
+    const apply = (message: SdkMessage): void => {
+      if (this.store.get(id)) this.store.apply(id, message, runModel, origin);
+    };
+    try {
+      for await (const message of queue.messages()) {
+        if (signal.aborted || this.releasing.has(id)) break;
+        const current = this.store.get(id);
+        if (!current) break;
+        if (!current.turnActive) this.store.beginTurn(id);
+        const uuid = message.uuid;
+        if (uuid) {
+          apply({
+            type: "user",
+            uuid,
+            parent_tool_use_id: null,
+            message: { role: "user", content: [{ type: "text", text: "" }] },
+          });
+        }
+        const latest = this.store.get(id);
+        if (!latest) break;
+        const transcriptId = uuid
+          ? latest.messages.find((item) => item.role === "user" && item.sdkUuid === uuid)?.id
+          : undefined;
+        const body = localAgentPromptText(message.message.content).trim();
+        const context = plannerContext(
+          latest.messages.filter((item) => item.kind !== "plan"),
+          transcriptId,
+        );
+        const prompt = context ? `${context}\n\n---\n\n${body}` : body;
+
+        let pendingText = "";
+        let streamedText = "";
+        let sawText = false;
+        const flushText = (usage?: TokenUsage): boolean => {
+          const text = pendingText.trim();
+          pendingText = "";
+          if (!text) return false;
+          apply({
+            type: "assistant",
+            uuid: randomUUID(),
+            timestamp: stamp(),
+            parent_tool_use_id: null,
+            message: {
+              role: "assistant",
+              content: [{ type: "text", text }],
+              ...(usage ? { usage: cursorRawUsage(usage) } : {}),
+            },
+          });
+          return true;
+        };
+        const onEvent = (event: AgyAgentEvent): void => {
+          if (event.kind === "text") {
+            if (!event.text) return;
+            sawText = true;
+            pendingText += event.text;
+            streamedText += event.text;
+            apply({
+              type: "stream_event",
+              parent_tool_use_id: null,
+              event: { type: "content_block_delta", delta: { type: "text_delta", text: event.text } },
+            });
+            return;
+          }
+          if (event.kind === "tool-start") {
+            flushText();
+            apply({
+              type: "assistant",
+              uuid: randomUUID(),
+              timestamp: stamp(),
+              parent_tool_use_id: null,
+              message: {
+                role: "assistant",
+                content: [{ type: "tool_use", id: event.id, name: event.name, input: event.input ?? {} }],
+              },
+            });
+            return;
+          }
+          apply({
+            type: "user",
+            timestamp: stamp(),
+            parent_tool_use_id: null,
+            message: {
+              role: "user",
+              content: [{
+                type: "tool_result",
+                tool_use_id: event.id,
+                content: event.output,
+                ...(event.ok ? {} : { is_error: true }),
+              }],
+            },
+          });
+        };
+
+        let result: AgyAgentTurnResult;
+        try {
+          result = await runAgyAgentTurn(this.deps.agyAgent ?? {}, {
+            cwd: latest.cwd,
+            model: runModel,
+            prompt,
+            permission,
+            signal: abort.signal,
+            onEvent,
+          });
+        } catch (error) {
+          flushText();
+          throw error;
+        }
+        if (result.aborted || abort.signal.aborted) {
+          flushText();
+          throw new Error("已停止");
+        }
+        const complete = result.text.trim();
+        const streamed = streamedText.trim();
+        if (!sawText) {
+          if (complete) pendingText = result.text;
+        } else if (
+          complete
+          && streamed
+          && complete.length > streamed.length
+          && complete.startsWith(streamed)
+        ) {
+          pendingText += complete.slice(streamed.length);
+        }
+        const flushed = flushText(result.usage);
+        if (result.usage && !flushed) {
+          // 这一轮以工具调用收尾、没有正文可挂用量：单独把用量补到最近一条
+          // 助手正文上，别让顶栏/统计漏算。
+          apply({ type: "system", subtype: "cursor_usage", usage: cursorRawUsage(result.usage) });
+        }
+        const resultMessage: SdkMessage = {
+          type: "result",
+          subtype: result.error ? "error" : "success",
+          ...(result.error ? { is_error: true, errors: [result.error] } : {}),
+          uuid: randomUUID(),
+          timestamp: stamp(),
+          parent_tool_use_id: null,
+        };
+        const applied = this.store.apply(id, resultMessage, runModel, origin);
+        const finished = applied && resultMessage.type === "result";
+        if (finished) this.maybeSummarizeTitle(id);
+        if (finished && queue.releaseNext() && this.store.get(id)) this.store.beginTurn(id);
+        this.releaseIdle();
+      }
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  /**
    * cursor 执行模型的一轮：逐条消费队列消息，在会话自己的工作目录里跑
    * cursor-agent 的 agent 模式，把正文流、工具调用和最终结果翻译成对话记录。
    *
@@ -5786,7 +5944,7 @@ export class Runtime {
         const transcriptId = uuid
           ? latest.messages.find((item) => item.role === "user" && item.sdkUuid === uuid)?.id
           : undefined;
-        const body = cursorPromptText(message.message.content).trim();
+        const body = localAgentPromptText(message.message.content).trim();
         // 本轮主模型计划已经作为【主模型执行计划】拼在 body 里，历史上下文里
         // 再带一遍会重复；只保留普通对话正文。
         const context = plannerContext(
@@ -5983,7 +6141,7 @@ export class Runtime {
         const transcriptId = uuid
           ? latest.messages.find((item) => item.role === "user" && item.sdkUuid === uuid)?.id
           : undefined;
-        const body = cursorPromptText(message.message.content).trim();
+        const body = localAgentPromptText(message.message.content).trim();
         const context = plannerContext(
           latest.messages.filter((item) => item.kind !== "plan"),
           transcriptId,

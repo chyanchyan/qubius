@@ -12,10 +12,9 @@ export type Effort = (typeof EFFORTS)[number];
  * local 接口的自动调度池，由本机回环代理按对话前缀粘性分配到具体实例；
  * gemini 走服务内置的 Gemini 适配层，agy 走本机 Antigravity CLI 的无头模式，
  * cursor 走本机 Cursor CLI 的无头模式，cli 走用户配置的任意本机 CLI agent
- * （内置 Codex 预设）。agy 只能做纯文本调用（prl-role 只读角色、多模型讨论、
- * 普通对话主模型规划）；cursor / cli 既能在这些只读场景做纯文本调用，也能作为
- * 普通模型在会话工作区里以 agent 模式读写文件和执行命令。老设置文件没有这个
- * 字段，按 anthropic 处理。
+ * （内置 Codex 预设）。agy / cursor / cli 既能作为普通模型在会话工作区里以
+ * agent 模式读写文件和执行命令，也能在只读场景（规划、只读角色、讨论发言、
+ * 标题总结）走严格纯文本调用。老设置文件没有这个字段，按 anthropic 处理。
  */
 export const PROVIDER_KINDS = ["anthropic", "local", "local-pool", "gemini", "agy", "cursor", "cli"] as const;
 
@@ -23,11 +22,6 @@ export type ProviderKind = (typeof PROVIDER_KINDS)[number];
 
 export function isProviderKind(value: unknown): value is ProviderKind {
   return typeof value === "string" && (PROVIDER_KINDS as readonly string[]).includes(value);
-}
-
-/** 只能做纯文本问答的接口类型（agy），不能当执行模型。 */
-export function isTextOnlyProviderKind(kind: ProviderKind | undefined): boolean {
-  return kind === "agy";
 }
 
 /**
@@ -60,11 +54,11 @@ export function isLocalProviderKind(kind: ProviderKind | undefined): boolean {
 }
 
 /**
- * 自己维护工具循环的本机 CLI 接口（cursor / cli）。这类接口没有 Claude Agent
- * SDK 的 MCP 工具、咨询通道和 SDK transcript，运行时需要走单独的 run 分支。
+ * 自己维护工具循环的本机 CLI 接口（agy / cursor / cli）。这类接口没有 Claude
+ * Agent SDK 的 MCP 工具、咨询通道和 SDK transcript，运行时需要走单独的 run 分支。
  */
 export function isAgentCliProviderKind(kind: ProviderKind | undefined): boolean {
-  return kind === "cursor" || kind === "cli";
+  return kind === "agy" || kind === "cursor" || kind === "cli";
 }
 
 /** 通用 CLI agent 的输出格式。 */
@@ -680,9 +674,8 @@ export interface PendingRequest {
 
 /**
  * 普通对话里的「执行模型」：主模型负责思考并给出计划，执行模型运行工具
- * 循环、调用工具、修改文件和执行命令。必须是能调用工具的接口；
- * agy 等纯文本接口只能当主模型，不能当执行模型。cursor 走本机
- * cursor-agent 的 agent 模式，可以正常执行。
+ * 循环、调用工具、修改文件和执行命令。agy / cursor 走各自本机 CLI 的
+ * agent 模式，通用 CLI 走用户配置的命令。
  */
 export interface Executor {
   providerId: string;
@@ -745,8 +738,8 @@ export interface SessionCore {
   effort: Effort;
   /**
    * 可选的执行模型；设置后由它运行工具循环，主模型只负责规划。
-   * 主模型是纯文本接口（agy）时必填。执行模型可以是 Anthropic 兼容 /
-   * Gemini 接口，也可以是本机 cursor-agent。
+   * 执行模型可以是 Anthropic 兼容 / Gemini 接口，也可以是本机
+   * agy / cursor-agent / 通用 CLI。
    */
   executor?: Executor;
   /** 主模型正在规划当前消息；规划结束后清除。 */

@@ -6,6 +6,7 @@ import {
   type SDKResultMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import { callAgyText, type AgyTextDeps } from "./agy.js";
+import { runAgyAgentTurn, type AgyAgentDeps } from "./agy-agent.js";
 import { callCursorText, type CursorTextDeps } from "./cursor.js";
 import { runCursorAgentTurn, type CursorAgentDeps } from "./cursor-agent.js";
 import { claudeConnection, claudeEnv } from "./endpoint.js";
@@ -274,11 +275,45 @@ export function createSdkRoleAgent(deps: RoleAgentDeps): RoleAgent {
 }
 
 /**
- * 用本机 agy 完成一次只读角色调用：只支持编排、子审核、集成审核三个纯文本
- * 角色。执行者要改文件和跑命令，本版不接 agy，由分派器在更早的入口拒绝。
+ * 用本机 agy 完成一次角色调用。
+ *
+ * 编排/审核是只读角色，沿用纯文本的 callAgyText；执行角色需要在工作区里
+ * 真正改文件、跑命令，走 agy 的 agent 模式（runAgyAgentTurn）。
  */
-export function createAgyRoleAgent(deps: AgyTextDeps = {}): RoleAgent {
+export function createAgyRoleAgent(
+  deps: AgyTextDeps = {},
+  agentDeps: AgyAgentDeps = {},
+): RoleAgent {
   return async (request) => {
+    if (request.role === "executor") {
+      request.onProgress?.({ message: "调用 agy 执行中" });
+      const prompt = request.systemPrompt.trim()
+        ? `${request.systemPrompt.trim()}\n\n${request.prompt}`
+        : request.prompt;
+      const tools: string[] = [];
+      const result = await runAgyAgentTurn(agentDeps, {
+        cwd: request.cwd,
+        model: request.binding.model,
+        prompt,
+        permission: request.permissionMode,
+        timeoutMs: request.timeoutMs ?? ROLE_AGENT_TIMEOUT_MS,
+        signal: request.signal,
+        onEvent: (event) => {
+          if (event.kind === "tool-start") {
+            if (!tools.includes(event.name)) tools.push(event.name);
+            request.onProgress?.({ toolName: event.name });
+          }
+        },
+      });
+      if (result.aborted) throw new Error("已停止");
+      if (result.error) throw new Error(`agy 调用失败：${result.error}`);
+      return {
+        // 只改了文件、没有输出总结时不要让 prl-role 把整个单元判成失败。
+        text: result.text.trim() || "（agy 已完成本单元，未输出文字总结。）",
+        tools: tools.length > 0 ? tools : result.toolNames,
+        ...(result.usage ? { usage: result.usage } : {}),
+      };
+    }
     request.onProgress?.({ message: "调用 agy 中" });
     const result = await callAgyText(deps, {
       model: request.binding.model,
@@ -361,6 +396,8 @@ export interface RoleAgentDispatcherDeps {
   credential: RoleAgentDeps["credential"];
   /** 便于测试注入假 runner/findAgy；缺省用真实 agy CLI。 */
   agy?: AgyTextDeps;
+  /** agy 执行角色的 agent runner；缺省用真实 agy。 */
+  agyAgent?: AgyAgentDeps;
   /** 便于测试注入假 runner/findCursor；缺省用真实 Cursor CLI。 */
   cursor?: CursorTextDeps;
   /** cursor 执行角色的 agent runner；缺省用真实 cursor-agent。 */
@@ -371,7 +408,7 @@ export interface RoleAgentDispatcherDeps {
 
 /**
  * prl-role 角色调用的分派器：按 binding.providerId 的 provider kind 选择实现。
- * agy 走纯文本 CLI；cursor 的只读角色走纯文本 CLI、执行角色走 agent 模式；
+ * agy / cursor 的只读角色走纯文本 CLI、执行角色走 agent 模式；
  * 其它 provider 走现有 Claude Agent SDK 实现。
  */
 export function createRoleAgentDispatcher(deps: RoleAgentDispatcherDeps): RoleAgent {
@@ -379,8 +416,7 @@ export function createRoleAgentDispatcher(deps: RoleAgentDispatcherDeps): RoleAg
     const provider = deps.providerById(request.binding.providerId);
     if (!provider) throw new Error("这个角色的接口配置已删除，请重新配置角色团队");
     if ((provider.kind ?? "anthropic") === "agy") {
-      if (request.role === "executor") throw new Error("执行角色暂不支持 agy 接口");
-      return createAgyRoleAgent(deps.agy ?? {})(request);
+      return createAgyRoleAgent(deps.agy ?? {}, deps.agyAgent ?? {})(request);
     }
     if ((provider.kind ?? "anthropic") === "cursor") {
       return createCursorRoleAgent(

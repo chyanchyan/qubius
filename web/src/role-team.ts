@@ -1,4 +1,3 @@
-import { isTextOnlyProviderKind } from "./api";
 import type {
   Effort,
   Provider,
@@ -43,13 +42,6 @@ function bindingComplete(binding: RoleBinding | undefined): boolean {
 export function roleTeamComplete(team: RoleTeam | undefined): boolean {
   if (!team) return false;
   return ROLE_FIELDS.every(({ key }) => bindingComplete(team[key]));
-}
-
-/** 执行角色绑定了纯文本接口：执行者要改文件、跑命令，本版不接 agy。 */
-function executorUsesTextOnly(team: RoleTeam, providers: Provider[]): boolean {
-  return providers.some(
-    (item) => item.id === team.executor.providerId && isTextOnlyProviderKind(item.kind),
-  );
 }
 
 function copyBinding(binding: RoleBinding): RoleBinding {
@@ -124,30 +116,19 @@ export function roleTeamDefaults(
   if (
     roleTeamComplete(runTeam)
     && !teamReferencesCli(runTeam as RoleTeam, providers)
-    && !executorUsesTextOnly(runTeam as RoleTeam, usableProviders)
   ) {
     return copyTeam(runTeam as RoleTeam);
   }
   if (
     roleTeamComplete(settingsTeam)
     && !teamReferencesCli(settingsTeam as RoleTeam, providers)
-    && !executorUsesTextOnly(settingsTeam as RoleTeam, usableProviders)
   ) {
     return copyTeam(settingsTeam as RoleTeam);
   }
   const binding = fallbackBinding(fallback, usableProviders);
-  // 执行者要改文件、跑命令，本版不接 agy；回退到第一个接口时跳过纯文本接口。
-  const executorBinding = usableProviders.some(
-    (item) => item.id === binding.providerId && isTextOnlyProviderKind(item.kind),
-  )
-    ? fallbackBinding(
-      { ...fallback, providerId: "" },
-      usableProviders.filter((item) => !isTextOnlyProviderKind(item.kind)),
-    )
-    : binding;
   return {
     orchestrator: { ...binding },
-    executor: { ...executorBinding },
+    executor: { ...binding },
     subReviewer: { ...binding },
     integrationReviewer: { ...binding },
   };

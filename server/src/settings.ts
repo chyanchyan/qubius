@@ -16,7 +16,6 @@ import {
   isLocalPoolProviderKind,
   isLocalProviderKind,
   isProviderKind,
-  isTextOnlyProviderKind,
   type CliOutputFormat,
   type CliPreset,
   type Effort,
@@ -718,9 +717,6 @@ export function readRoleTeam(value: unknown, providers: ProviderConfig[]): RoleT
     if (providerKind(provider) === "cli") {
       throw new Error(`${field.label}暂不支持通用 CLI agent 接口，请换成其它接口`);
     }
-    if (field.key === "executor" && isTextOnlyProviderKind(providerKind(provider))) {
-      throw new Error("执行模型暂不支持纯文本接口（agy），请换成其它接口");
-    }
     const model = typeof binding.model === "string" ? binding.model.trim() : "";
     if (!model || !provider.models.includes(model)) {
       throw new Error(`${field.label}的模型不在「${provider.name}」里`);
@@ -846,7 +842,7 @@ function readSavedProvider(value: unknown, tolerantPricing = false): ProviderCon
   if (typeof record.name !== "string" || !record.name.trim()) throw new Error("接口配置缺少名称");
   const kind = readProviderKind(record.kind);
   const localCli = isLocalCliProviderKind(kind);
-  // local-pool 没有地址；cursor / cli / 本地模型接口允许没有 apiKey 字段。
+  // local-pool 没有地址；cursor / cli / 本地模型接口允许没有 apiKey 字段；agy 不需要密钥。
   const addressless = localCli || isLocalPoolProviderKind(kind);
   const keyMayBeMissing = kind === "cursor" || kind === "cli" || isLocalProviderKind(kind);
   const keyOptional = kind === "cursor" || isLocalProviderKind(kind);

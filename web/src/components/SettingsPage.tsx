@@ -19,7 +19,6 @@ import {
   isLocalModelProviderKind,
   isLocalPoolProviderKind,
   isLocalProviderKind,
-  isTextOnlyProviderKind,
   LIMIT_RANGES,
   MAX_CONCURRENT_MAX,
   MAX_CONCURRENT_MIN,
@@ -333,34 +332,27 @@ interface RoleProviderOption {
 
 /**
  * 角色可选接口：只用已经保存、有服务端 id 的接口，新加的接口要保存后才能被引用。
- * 执行者要改文件、跑命令，本版不接 agy，所以执行角色不提供 agy 选项。
- * 已保存的接口被删除时补一个占位项，让界面能显示旧值并提示重新选择。
+ * 通用 CLI agent 暂不接角色团队。已保存的接口被删除时补一个占位项，
+ * 让界面能显示旧值并提示重新选择。
  */
 function roleProviderOptions(
   providers: EditableProvider[],
   current: RoleBinding | undefined,
-  role: keyof RoleTeam,
+  _role: keyof RoleTeam,
 ): RoleProviderOption[] {
   const options: RoleProviderOption[] = providers
     .filter((provider): provider is EditableProvider & { id: string } => Boolean(provider.id))
-    // 通用 CLI agent 暂不接角色团队；执行角色还不接纯文本接口（agy）。
+    // 通用 CLI agent 暂不接角色团队。
     .filter((provider) => provider.kind !== "cli")
-    .filter((provider) => role !== "executor" || !isTextOnlyProviderKind(provider.kind))
     .map((provider) => ({
       id: provider.id,
       label: provider.name.trim() || "未命名配置",
       models: provider.models.map((model) => model.trim()).filter(Boolean),
     }));
   if (current?.providerId && !options.some((option) => option.id === current.providerId)) {
-    const textOnlyExecutor = role === "executor"
-      && providers.some(
-        (provider) => provider.id === current.providerId && isTextOnlyProviderKind(provider.kind),
-      );
     options.unshift({
       id: current.providerId,
-      label: textOnlyExecutor
-        ? "agy 不支持执行角色（不可用）"
-        : `${current.providerName.trim() || "已删除的接口"}（不可用）`,
+      label: `${current.providerName.trim() || "已删除的接口"}（不可用）`,
       models: current.model ? [current.model] : [],
     });
   }
@@ -430,9 +422,6 @@ function validateRoleTeam(
         field,
         message: `${field.label}的模型「${model}」不在「${provider.name.trim() || "未命名配置"}」里，请重新选择。`,
       };
-    }
-    if (field.key === "executor" && isTextOnlyProviderKind(provider.kind)) {
-      return { field, message: "执行模型暂不支持纯文本接口（agy），请换成其它接口。" };
     }
     if (!EFFORTS.includes(binding.effort)) {
       return { field, message: `${field.label}的 effort 无效，请重新选择。` };
@@ -1829,7 +1818,7 @@ export function SettingsPage() {
                 {provider.kind === "gemini"
                   ? "例如 gemini-2.5-pro、gemini-2.5-flash。"
                   : provider.kind === "agy"
-                    ? "先在本页顶部「本机 CLI 登录」Tab 里登录；模型 ID 以 agy 中可用的为准。agy 可作为普通对话的主模型（此时必须再选一个执行模型），也可用于 prl-role 只读角色和多模型讨论；它本身不能调用工具，不能作为执行模型。"
+                    ? "先在本页顶部「本机 CLI 登录」Tab 里登录；模型 ID 以 agy 中可用的为准。agy 可以像普通模型一样作为主模型或执行模型，在自己的会话工作区里读写文件、执行命令，也可用于 prl-role 只读角色和多模型讨论。注意：个人版 Antigravity 套餐把 agy 接入第三方应用属于服务条款灰色地带，仍有误判停用报告，请自行评估合规性。"
                     : provider.kind === "cursor"
                       ? "本机 cursor-agent 的模型 ID。可以在本页顶部「本机 CLI 登录」Tab 的「Cursor 登录」里登录，或填 Cursor API key（这里或服务环境变量 CURSOR_API_KEY）；cursor 可以像普通模型一样作为主模型或执行模型，在自己的会话工作区里读写文件、执行命令，也可用于 prl-role 只读角色和多模型讨论。"
                       : provider.kind === "cli"

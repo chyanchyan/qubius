@@ -101,7 +101,7 @@ export interface WorkflowView {
 
 export interface DeriveWorkflowOptions {
   /**
-   * 执行模型是否支持 consult_primary。cursor 执行模型没有这个工具，会退回原
+   * 执行模型是否支持 consult_primary。agy / cursor / 通用 CLI 执行模型没有这个工具，会退回原
    * skill 流程起 review 子 agent；此时不能按 consult 协作轮展示。缺省按支持处理，
    * 兼容旧调用方。
    */
@@ -283,7 +283,7 @@ export function deriveWorkflow(
   // plan 不做单元评审（计划评审仍由执行模型启动 review 子 agent），保持旧逻辑。
   // 除了当前配置了执行模型，本轮已出现带 verdict 的单元评审也说明是协作轮次：
   // 会话跑完后用户关闭执行模型，历史进度仍要按 done 收敛。
-  // cursor 执行模型没有 consult_primary，会退回原 skill 流程；后端按 executionKind
+  // agy / cursor / 通用 CLI 执行模型没有 consult_primary，会退回原 skill 流程；后端按 executionKind
   // 排除它，这里必须用同一个口径，否则 ser / prl 会误判成 consult 布局。
   const consultReviews = workflow.skill === "prl" || workflow.skill === "ser"
     ? collectConsultReviews(session, workflow.startedAt)

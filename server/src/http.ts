@@ -176,7 +176,6 @@ import {
   isLocalPoolProviderKind,
   isLocalProviderKind,
   isReviewLevel,
-  isTextOnlyProviderKind,
   type DiscussionParticipant,
   type Effort,
   type Executor,
@@ -2510,9 +2509,6 @@ export function createAppServer(options: {
         const providerId = typeof body.providerId === "string" ? body.providerId.trim() : "";
         const provider = findProvider(ctx.settings.current, providerId);
         if (!provider) throw new HttpError(400, "先选择一套接口配置");
-        if (isTextOnlyProviderKind(providerKind(provider))) {
-          throw new HttpError(400, "定时任务需要能调用工具的接口；agy 等纯文本接口只能作为普通对话的主模型或只读角色");
-        }
         const model = typeof body.model === "string" ? body.model.trim() : "";
         if (!provider.models.includes(model)) throw new HttpError(400, "模型不在这套配置里");
         const effort = body.effort === undefined ? ctx.settings.current.effort : body.effort;
@@ -3295,17 +3291,6 @@ export function createAppServer(options: {
         // 先检查上限再写用户消息；否则消息进了对话却排不到执行。
         const check = runtime.canSubmit(id);
         if (!check.ok) throw new HttpError(check.status, check.error);
-        // 纯文本主模型必须搭配一个仍可用的执行模型，否则没有模型能调用工具。
-        const current = store.require(id);
-        const mainProvider = findProvider(ctx.settings.current, current.providerId);
-        if (mainProvider && isTextOnlyProviderKind(providerKind(mainProvider))) {
-          const executorProvider = current.executor
-            ? findProvider(ctx.settings.current, current.executor.providerId)
-            : undefined;
-          if (!executorProvider || isTextOnlyProviderKind(providerKind(executorProvider))) {
-            throw new HttpError(400, "主模型是纯文本问答模型，请先选择一个执行模型");
-          }
-        }
         const images = saveImages(config.dataDir, id, input.images);
         // 每条用户消息都带一个 uuid：SDK 会把它作为 transcript 的 chain uuid，
         // 回滚/分叉依赖它。
@@ -3451,22 +3436,19 @@ export async function createSession(
   // agent 的默认模型只对它自己的接口有意义；请求换了接口就不能套用。
   const model = requestedModel || (providerId === agent?.providerId ? agent?.model ?? "" : "");
   if (!provider.models.includes(model)) throw new HttpError(400, "模型不在这套配置里");
-  // 主模型可以是纯文本问答接口；此时必须再选一个能调用工具的执行模型。
+  // 执行模型可选；不选时由主模型自己执行。
   const executor = readExecutor(
     record.executor,
     ctx.settings.current,
     !envFlag("QUBIUS_FAKE_AGENT"),
   );
   const reviewLevel = readReviewLevel(record.reviewLevel);
-  if (isTextOnlyProviderKind(providerKind(provider)) && !executor) {
-    throw new HttpError(400, "主模型是纯文本问答模型，请先选择一个执行模型");
-  }
   const fake = envFlag("QUBIUS_FAKE_AGENT");
   // 实际运行工具循环的是执行模型；主模型只做纯文本规划时，不要求它有 API key。
   const executionProvider = executor
     ? findProvider(ctx.settings.current, executor.providerId)
     : provider;
-  // cursor / 通用 CLI 走本机 CLI 登录，API key 可选；其它接口仍然要求密钥。
+  // agy / cursor / 通用 CLI 走本机 CLI 登录，API key 可选；其它接口仍然要求密钥。
   if (
     !fake
     && executionProvider !== undefined
@@ -3476,12 +3458,11 @@ export async function createSession(
   ) {
     throw new HttpError(400, "这套配置还没有 API key");
   }
-  // 主模型如果不是纯文本接口，规划也要走它自己的接口，同样需要 API key。
+  // 主模型规划也要走它自己的接口，同样需要 API key（本机 CLI / 本地模型除外）。
   if (
     !fake
     && !isLocalCliProviderKind(providerKind(provider))
     && !isLocalProviderKind(providerKind(provider))
-    && !isTextOnlyProviderKind(providerKind(provider))
     && !provider.apiKey.trim()
   ) {
     throw new HttpError(400, "主模型这套配置还没有 API key");
@@ -3846,7 +3827,7 @@ function resolveKeepImages(
   return out;
 }
 
-/** 这个会话当前是否由本机 CLI（cursor-agent / 通用 CLI）执行（没有 SDK transcript，也不能 fork SDK 会话）。 */
+/** 这个会话当前是否由本机 CLI（agy / cursor-agent / 通用 CLI）执行（没有 SDK transcript，也不能 fork SDK 会话）。 */
 function sessionExecutesViaLocalCli(
   session: Pick<SessionCore, "providerId" | "executor">,
   settings: StoredSettings,
@@ -3924,8 +3905,8 @@ async function rewindSession(
     if (!target.sdkUuid || !target.forkPoint) {
       throw new HttpError(409, "这条消息不支持回滚（旧消息缺少 SDK 标记）");
     }
-    // cursor 执行过的会话没有 SDK transcript：回滚只截断对话，不 fork SDK 会话，
-    // 也不能恢复文件检查点。下一轮 cursor 会按截断后的对话正文重新带上下文。
+    // agy / cursor / 通用 CLI 执行过的会话没有 SDK transcript：回滚只截断对话，
+    // 不 fork SDK 会话，也不能恢复文件检查点。下一轮会按截断后的对话正文重新带上下文。
     const cursorSession = sessionExecutesViaLocalCli(latest, ctx.settings.current);
     // 讨论/角色团队的触发消息不经过 SDK transcript，没有对应的文件检查点。
     if (request.files && target.local) {
@@ -4123,7 +4104,7 @@ async function forkSession(
     if (!project) throw new HttpError(409, "项目已不在配置里");
     const info = await describeProject(project);
     if (!info.available) throw new HttpError(409, "项目目录不存在");
-    // cursor 执行过的会话没有 SDK transcript，只复制对话前缀，不 fork SDK 会话。
+    // agy / cursor / 通用 CLI 执行过的会话没有 SDK transcript，只复制对话前缀，不 fork SDK 会话。
     const cursorSession = sessionExecutesViaLocalCli(latest, ctx.settings.current);
     // 真实模式必须有可以 fork 的源 transcript；假模式忽略 SDK 参数。
     if (!ctx.runtime.isFake() && !latest.claudeSessionId && !cursorSession) {
@@ -4409,10 +4390,7 @@ function readExecutor(
   const providerId = typeof record.providerId === "string" ? record.providerId.trim() : "";
   const provider = findProvider(settings, providerId);
   if (!provider) throw new HttpError(400, "执行接口配置不存在");
-  if (isTextOnlyProviderKind(providerKind(provider))) {
-    throw new HttpError(400, "执行模型必须使用支持工具的接口；agy 只能作为主模型或只读角色");
-  }
-  // cursor / 通用 CLI 走本机 CLI 登录，API key 可选。
+  // agy / cursor / 通用 CLI 走本机 CLI 登录，API key 可选。
   if (
     requireApiKey
     && !isLocalCliProviderKind(providerKind(provider))

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AgyRunInput, AgyRunResult, AgyRunner } from "./agy.js";
+import type { AgyAgentRunnerInput } from "./agy-agent.js";
 import type { CursorAgentRunner } from "./cursor-agent.js";
 import type { CursorRunInput, CursorRunResult } from "./cursor.js";
 import { parseRoleVerdict } from "./prl-role.js";
@@ -67,6 +68,13 @@ function providerById(kind: ProviderKind) {
 function dispatcher(overrides: {
   kind?: ProviderKind;
   runner?: AgyRunner;
+  agyAgent?: (input: AgyAgentRunnerInput) => Promise<{
+    stdout: string;
+    stderr: string;
+    exitCode: number | null;
+    timedOut: boolean;
+    aborted: boolean;
+  }>;
   cursorRunner?: (input: CursorRunInput) => Promise<CursorRunResult>;
   cursorAgent?: CursorAgentRunner;
   providerApiKey?: (providerId: string) => string | undefined;
@@ -77,6 +85,9 @@ function dispatcher(overrides: {
     credential: overrides.credential ?? (() => ({ apiKey: "sk", baseUrl: "https://example.test" })),
     ...(overrides.providerApiKey ? { providerApiKey: overrides.providerApiKey } : {}),
     ...(overrides.runner ? { agy: { runner: overrides.runner, findAgy: () => "/opt/agy" } } : {}),
+    ...(overrides.agyAgent
+      ? { agyAgent: { runner: overrides.agyAgent, findAgy: () => "/opt/agy" } }
+      : {}),
     ...(overrides.cursorRunner
       ? { cursor: { findCursor: () => "/usr/bin/cursor-agent", runner: overrides.cursorRunner } }
       : {}),
@@ -86,9 +97,62 @@ function dispatcher(overrides: {
   });
 }
 
-test("分派器：executor 绑定 agy 明确报错", async () => {
-  const agent = dispatcher({ runner: runner({ stdout: resultLine("不应执行") }) });
-  await assert.rejects(agent(request({ role: "executor" })), /执行角色暂不支持 agy/);
+test("分派器：agy 执行角色走 agent 模式并带回工具名", async () => {
+  const calls: AgyAgentRunnerInput[] = [];
+  const events: string[] = [];
+  const agent = dispatcher({
+    agyAgent: async (input) => {
+      calls.push(input);
+      input.onLine?.(JSON.stringify({
+        event: "step_update",
+        step_update: {
+          step_index: 2,
+          state: "ACTIVE",
+          step_type: "tool",
+          tool_name: "run_command",
+          tool_info: { name: "run_command", parameters: { CommandLine: "npm test" } },
+        },
+      }));
+      input.onLine?.(JSON.stringify({
+        event: "step_update",
+        step_update: {
+          step_index: 2,
+          state: "DONE",
+          step_type: "tool",
+          tool_name: "run_command",
+          tool_info: { name: "run_command", parameters: { CommandLine: "npm test" }, output: "ok" },
+        },
+      }));
+      input.onLine?.(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "改好了" } }));
+      return { stdout: "", stderr: "", exitCode: 0, timedOut: false, aborted: false };
+    },
+  });
+  const result = await agent(request({
+    role: "executor",
+    permissionMode: "acceptEdits",
+    onProgress: (item) => {
+      if (item.toolName) events.push(item.toolName);
+    },
+  }));
+  assert.equal(result.text, "改好了");
+  assert.deepEqual(result.tools, ["run_command"]);
+  assert.deepEqual(events, ["run_command"]);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0]!.argv.slice(1, 3), ["--mode", "accept-edits"]);
+  assert.equal(calls[0]!.cwd, "/tmp/worktree");
+  const payload = JSON.parse(calls[0]!.stdin) as { message: { content: string } };
+  assert.equal(payload.message.content, "你是子审核者\n\n请审核改动");
+});
+
+test("分派器：agy 执行角色只改文件没有正文时不判失败", async () => {
+  const agent = dispatcher({
+    agyAgent: async (input) => {
+      input.onLine?.(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "" } }));
+      return { stdout: "", stderr: "", exitCode: 0, timedOut: false, aborted: false };
+    },
+  });
+  const result = await agent(request({ role: "executor" }));
+  assert.match(result.text, /未输出文字总结/);
 });
 
 test("分派器：编排、子审核、集成审核绑定 agy 都允许", async () => {

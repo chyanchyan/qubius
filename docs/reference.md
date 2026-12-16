@@ -36,7 +36,16 @@
 
 接口类型有七种。**Anthropic 兼容**（默认）：地址作为 `ANTHROPIC_BASE_URL` 传给 Agent SDK。**本地模型（local）**：给 llama.cpp 等本机或局域网服务使用，地址可以直接填 `http://127.0.0.1:<端口>` 或局域网 IP，API key 可留空（服务启用 `--api-key` 时填同一个值）。协议与 Anthropic 兼容一致，llama-server 会提供 `/v1/messages` 和 `/v1/messages/count_tokens`；选这个类型不需要再设置 `QUBIUS_UPSTREAM_ALLOW_PRIVATE` 就能在设置页测试连接。本地模型请求也会经过服务内置的回环代理转发，代理会把 `tool_reference` 等本地模板不支持的内容块换成文本，避免上游 500。**本地模型池（local-pool）**：不对应单个地址，只填模型名；服务端在本机回环地址起一个池代理，把所有支持该模型的 `local` 接口作为候选。代理按「模型 + system + 第一条 user 消息」给每个对话（主会话或子 agent）计算粘性键，同一对话始终回到同一个实例，因此 prompt cache 不会因为调度丢失；新对话优先去空闲实例，并行子 agent 会自动用上没有占用的卡。只有某个实例被删掉、模型不再支持，或上游返回 502/503/504/连接失败时才会重新分配；失败实例会冷却 30 秒，重试会落到其它健康实例。**Gemini**：只填 Gemini API key 和模型名；服务端在本机回环地址起一个适配服务，把 Anthropic Messages 请求翻译成 Gemini 原生 `generateContent`（含流式响应、工具调用、图片和 token 用量），再把结果翻译回 Anthropic 格式。Gemini 地址会自动补 `/v1beta`，一般保持默认的 `https://generativelanguage.googleapis.com`。修改接口类型或地址时，留空的密钥会沿用原来的值，不需要重新填写。agy 不使用地址和密钥，切到 agy 时这两项会被清空；cursor 不使用地址、API key 可选；cli 不使用地址和密钥；从这三种切回其它类型需要重新填写地址和密钥。
 
-**Antigravity（agy）**：走本机安装的 Antigravity CLI 无头模式（`agy --input-format stream-json --output-format stream-json --model <id>`），不需要填地址或 API key，只填模型 ID（以 `agy` 中可用的为准）。首次使用前在设置页的「Antigravity（agy）登录」里完成 Google 登录（也可以直接在终端运行一次 `agy`）；服务进程会按 `AGY_BIN` → `PATH` → `~/.local/bin/agy` 的顺序查找二进制。agy 接口只支持**纯文本只读**的调用：prl-role 的编排、子审核、集成审核三个角色、多模型讨论（discuss / dis-prl）的所有发言、普通对话主模型的规划，以及主模型本身。每次调用都在空临时目录里运行，并禁用 slash/skill 展开；审核拿到的 diff 里会额外附上未跟踪文件的内容（有大小上限）。agy 被严格限制为纯文本问答：除了继续传 plan 模式，还会用会话级 `--settings` 拒绝文件读写、命令、网络和 MCP 权限，并在临时工作区写入一个匹配所有工具的 `PreToolUse` hook，对任何工具调用直接返回 deny。因此即使 agy 在 `--disable-slash-commands` 下不再受 plan 模式约束，或者将来新增了权限命名空间之外的工具，也无法读写文件、执行命令或访问网络。执行角色、定时任务和多模型对比需要改文件或走 SDK，本版不接 agy；agy 也不能作为执行模型，但可以作为普通对话的主模型——此时必须再选一个执行模型来调用工具（见「执行模型」）。cursor 不受此限制，见下一节。注意：如果你使用的是面向个人消费者的 Antigravity 套餐，把 agy 包装进第三方应用（如 qubius）属于服务条款的灰色地带，请自行评估合规性后再使用。
+**Antigravity（agy）**：走本机安装的 Antigravity CLI 无头模式，不需要填地址或 API key，只填模型 ID（以 `agy` 中可用的为准）。首次使用前在设置页的「Antigravity（agy）登录」里完成 Google 登录（也可以直接在终端运行一次 `agy`）；服务进程会按 `AGY_BIN` → `PATH` → `~/.local/bin/agy` 的顺序查找二进制。
+
+agy 有两条调用路径：
+
+- **普通模型（执行）**：在会话自己的工作目录里以 agent 模式运行（`agy --mode <mode> --disable-slash-commands --input-format stream-json --output-format stream-json --model <id>`，stdin 写一条 `user` 事件并关闭）。可以读写文件、执行命令，作为普通对话的主模型或执行模型、定时任务、批量监听审核、prl-role 执行角色都可用。项目权限映射：`plan` → `--mode plan`，`acceptEdits` → `--mode accept-edits`，`auto` → `--mode auto`，`bypassPermissions` → `--mode auto --dangerously-skip-permissions`，`default` 不传模式、交给 agy 自己的无头默认策略。无头模式没有交互确认，需要询问的操作会被 agy 软拒绝；对不可信仓库建议用 `plan` 或不要用 agy 执行。输出按 NDJSON 解析：正文增量、工具调用（`tool_info`）和结果写入对话记录，token 用量取自最终 `result.usage`。这条路径沿用用户自己的 `~/.gemini/antigravity-cli` 登录与配置，qubius 不读取也不转发 OAuth token。
+- **只读文本（角色/规划）**：prl-role 的编排、子审核、集成审核三个角色、多模型讨论（discuss / dis-prl）的所有发言、会话标题总结，以及（配置了执行模型时的）主模型规划，仍然用严格纯文本调用：空临时目录 + `--mode plan --disable-slash-commands` + 会话级 `--settings` 拒绝文件读写、命令、网络和 MCP 权限，并在临时工作区写入匹配所有工具的 `PreToolUse` hook 直接 deny。审核拿到的 diff 里会额外附上未跟踪文件的内容（有大小上限）。
+
+执行路径里 agy 自己维护工具上下文和文件状态，qubius 每条消息会把此前的对话正文一起带上，因此回滚/分叉后新一轮不会继承旧 agy 会话的上下文。qubius 的确认面板、hooks 评审、文件检查点、会话记忆、prl/ser/plan 技能和 `consult_primary` 都依赖 Claude Agent SDK，对 agy 自己的工具循环不生效；配置了 agy 执行模型时这些工作流会按普通计划 + 执行退化处理。agy 不接收 effort（记录来源时省略档位），无头 stream-json 输入只收文本块，图片只以文字说明转告。
+
+注意：Antigravity 条款在 2026-11-30 更新后明确允许通过受支持接口（ACP、无头 CLI `agy -p`、被其它 harness 当工具或子 agent 调用）运行未修改的 agy harness，同时仍禁止把 OAuth token/凭据用于第三方软件、修改或绕过 runtime、把 harness 当原始模型代理以及共享/池化/转卖额度；违规只暂停 Antigravity 访问并提供申诉（每账号一次）。但 2026 年 12 月仍有使用 ACP / 无头方式的个别停用报告，把个人版套餐接进第三方应用仍有风险，请自行评估合规性后再使用；希望零风险时请改用上面的 Gemini 接口 + API key。
 
 **Cursor（cursor-agent）**：走本机安装的 Cursor CLI，不需要地址；API key 可选，填在配置里或在服务进程环境里设置 `CURSOR_API_KEY`，也可以在设置页的「本机 CLI 登录 → Cursor 登录」里完成浏览器登录（等同于在终端运行 `cursor-agent login`）。服务进程会按 `CURSOR_BIN` → `PATH` 里的 `cursor-agent` / `agent` → `~/.local/bin` 的顺序查找二进制。
 
@@ -85,24 +94,24 @@ git 项目每次新建对话会执行 `git worktree add`，目录固定为 `<dat
 
 输入区可切换工作流：普通、`prl`（并行开发 + 一对一评审，配置执行模型时由主模型按单元评审）、`swarm`（动态拆解 + 每个单元独立 worktree 并行开发 + 按依赖合并后集成评审）、`ser`（串行开发 + 一对一评审，配置执行模型时同样由主模型按单元评审）、`plan`（只出计划和独立评审，不改代码，配置执行模型时由主模型制定计划）、`prl-role`（四角色分工：编排拆解 + 执行开发 + 子审核 + 集成审核，执行者会真正修改工作区）。工作流在 prompt 真正执行时生效，不因排队提前切换。详情页输入框上方有进度条，折叠显示阶段/当前子任务/用时，展开显示各单元的开发、评审状态和修复轮次（配置可协作的执行模型（非 cursor）时，`prl` 和 `ser` 都不再有评审子任务，每个单元显示开发子任务、主模型评审阶段与修复轮次，评审结论以「主模型评审」消息出现在对话记录里；`plan` 仍保留一个只读的计划评审子 agent）；配置执行模型时，进度条还会显示主模型拆解、评审或制定计划的等待状态，`plan` 制定/修订期间底部显示「主模型制定计划中」；单元行在等待评审时显示「待评审」胶囊、评审退回后显示「待修复」胶囊，`prl` 顶部阶段显示「并行评审」「修复复审」、`ser` 按串行顺序逐个推进，集成阶段有单独的「集成评审」行；每条评审记录带轮次与「通过」/「需修改」结论。子任务 description 用 `[wf:prl:1/4:dev]`、`[wf:ser:1/4:dev]`、`[wf:plan:1/1:review]` 这类标签关联单元。也可在消息末尾直接写 `prl` / `ser` / `plan` / `swarm`。配置了执行模型时，`prl` / `ser` 会先由执行模型只读探索并整理简报，再由主模型基于简报拆分单元、按单元 diff 评审和做集成评审；`plan` 则由主模型基于简报制定计划，执行模型启动只读评审子 agent 复审，详见「prl / ser / plan 工作流的主模型节点协作」。
 
-权限默认 `acceptEdits`：工作区内的读、改、搜索和 Bash 自动通过，工作区外需要允许或拒绝。Bash 是否放行靠 `server/src/permissions.ts` 里的命令文本启发式判断（检查字面路径是否越界），**不是操作系统级沙箱**：`sh script.sh`、`npm run ...`、`make ...`、`curl -d @.env ...` 这类命令会直接执行，脚本内容和 Makefile 不会被检查。只要仓库内容、网页或依赖里藏着提示词注入，就可能在当前用户权限下执行任意代码、外传数据。处理不可信内容时请把项目权限改成 `default`（每条 Bash 都确认），并建议用专用系统用户或容器运行，不要在该用户下放 SSH key、云凭据和浏览器 cookie。执行模型是 cursor 时，工具授权由 Cursor CLI 自己决定（qubius 只把项目权限映射成 `--force` / `--mode plan`），上面的路径启发式确认不生效；处理不可信仓库时请谨慎用 cursor 执行模型。已开始的一轮要等下一条消息才换级别；提问在任何级别下都会等待回答。授权框的「本对话内允许这个工具」会在当前进程内记住该工具，重启或归档后失效，提问不套用。
+权限默认 `acceptEdits`：工作区内的读、改、搜索和 Bash 自动通过，工作区外需要允许或拒绝。Bash 是否放行靠 `server/src/permissions.ts` 里的命令文本启发式判断（检查字面路径是否越界），**不是操作系统级沙箱**：`sh script.sh`、`npm run ...`、`make ...`、`curl -d @.env ...` 这类命令会直接执行，脚本内容和 Makefile 不会被检查。只要仓库内容、网页或依赖里藏着提示词注入，就可能在当前用户权限下执行任意代码、外传数据。处理不可信内容时请把项目权限改成 `default`（每条 Bash 都确认），并建议用专用系统用户或容器运行，不要在该用户下放 SSH key、云凭据和浏览器 cookie。执行模型是 cursor、agy 或通用 CLI 时，工具授权由各自的 CLI 决定（qubius 只把项目权限映射成 这些参数：cursor 是 `--force` / `--mode plan`，agy 是 `--mode plan` / `accept-edits` / `auto` / `--dangerously-skip-permissions`，通用 CLI 是沙箱参数），上面的路径启发式确认不生效；处理不可信仓库时请谨慎使用这些本机 CLI 执行模型。已开始的一轮要等下一条消息才换级别；提问在任何级别下都会等待回答。授权框的「本对话内允许这个工具」会在当前进程内记住该工具，重启或归档后失效，提问不套用。
 
 同一对话可随时切换接口、模型和 effort，下一轮生效，上下文保留；只改变之后的模型调用，不改历史。运行时在轮间检测配置变化并重启底层 query（`resume` 接上上下文）。只改同一套 Anthropic 兼容接口的地址或 key 不会重启已有对话，需要新开对话、重启服务，或换到另一套再切回；Gemini 接口由本机适配层在每次请求时读取最新配置，改完立即生效。
 
 ### 执行模型（普通对话）
 
-普通对话的「主模型」负责思考并给出执行计划；「执行模型」负责实际调用工具、修改文件和执行命令。会话的配置 chips 里可以先选执行接口，再从该接口的模型列表里选执行模型；在项目页新建对话时也可以直接选，首轮就生效。执行模型只接受能调用工具的接口：Anthropic 兼容、Gemini、本机 cursor-agent 和通用 CLI 都可以，agy 等纯文本接口不能作为执行模型。
+普通对话的「主模型」负责思考并给出执行计划；「执行模型」负责实际调用工具、修改文件和执行命令。会话的配置 chips 里可以先选执行接口，再从该接口的模型列表里选执行模型；在项目页新建对话时也可以直接选，首轮就生效。执行模型可以是 Anthropic 兼容、Gemini、本机 agy、本机 cursor-agent 或通用 CLI；agy / cursor / 通用 CLI 作为执行模型时没有 Claude Agent SDK 的工具与协作能力，会以各自的 agent 模式运行。
 
-主模型可以是纯文本问答接口（agy）。这时没有模型能直接调用工具，**必须选择执行模型**；界面会在执行接口旁提示，未选择时发送按钮不可用，服务端也会拒绝发送。cursor 和通用 CLI 既可以作为主模型自己执行（不要求再选执行模型），也可以被选为执行模型；主模型本身能调用工具且没有选择执行模型时，由主模型自己完成工具调用和文件修改。
+所有接口都可以作为主模型自己执行；agy、cursor 和通用 CLI 既可以作为主模型（不要求再选执行模型，自己完成工具调用和文件修改），也可以被选为执行模型。选择执行模型后，主模型只负责规划，执行模型负责运行工具循环。
 
 每条用户消息的流程（`prl` / `ser` / `plan` 配置执行模型时走「主模型节点协作」，改为执行模型先探索、再通过 `consult_primary` 拆分或制定计划，见「prl / ser / plan 工作流的主模型节点协作」）：
 
-- 主模型先做一次纯文本规划。agy / cursor / 通用 CLI 接口走严格纯文本的 CLI 调用；其他接口走一次无工具的 SDK 调用（和讨论发言相同，`tools: []`、`maxTurns: 1`、不落盘）。主模型看不到工作区，规划时只能依据对话上下文。cursor / 通用 CLI 作为执行模型时同样会先规划，但 `prl` / `ser` / `plan` 的 `consult_primary` 协作都不适用（会退化为普通计划 + 执行）。
+- 主模型先做一次纯文本规划。agy / cursor / 通用 CLI 接口走严格纯文本的 CLI 调用；其他接口走一次无工具的 SDK 调用（和讨论发言相同，`tools: []`、`maxTurns: 1`、不落盘）。主模型看不到工作区，规划时只能依据对话上下文。agy / cursor / 通用 CLI 作为执行模型时同样会先规划，但 `prl` / `ser` / `plan` 的 `consult_primary` 协作都不适用（它们没有挂载这个 MCP 工具，会退化为普通计划 + 执行）。
 - 规划结果作为一条「主模型计划」写入对话记录，并标注主模型的接口/模型；随后执行模型收到隐藏的【主模型执行计划】和用户原文，按计划调用工具。
 - 规划失败不会阻断执行：记录里会写明失败原因，执行模型直接按用户请求处理。
 - 每条思考、回答和计划都会标注实际产出它的模型；执行模型输出的思考/回答标注执行模型，主模型计划标注主模型。
 
-切换执行模型在下一轮生效；执行模型接口被删除后自动失效，主模型不是纯文本时回退为主模型自己执行，主模型是纯文本时会提示必须重新选择执行模型。cursor / 通用 CLI 执行过的会话切换到 Claude Agent SDK 执行模型时会新建 SDK 上下文（历史正文仍会作为主模型规划材料），反过来切到 cursor / 通用 CLI 不受影响。定时任务和批量监听的审核模型需要能直接调用工具，因此仍不接受 agy 这类纯文本接口；cursor 和通用 CLI 可以。
+切换执行模型在下一轮生效；执行模型接口被删除后自动失效，回退为主模型自己执行。agy / cursor / 通用 CLI 执行过的会话切换到 Claude Agent SDK 执行模型时会新建 SDK 上下文（历史正文仍会作为主模型规划材料），反过来切到 agy / cursor / 通用 CLI 不受影响。定时任务和批量监听的审核模型可以使用所有接口（包括 agy / cursor / 通用 CLI）。
 
 ### 主模型评审（普通对话）
 
@@ -213,7 +222,7 @@ git 项目每次新建对话会执行 `git worktree add`，目录固定为 `<dat
 
 发送区选择 `swarm`（显示「swarm 集群」）、在消息末尾写独立 token `swarm`，或以 `/swarm` 开头，都会进入 swarm 工作流。它与 `prl` 的区别是：`prl` 是固定的开发子 agent + 主模型按单元评审流水线；`swarm` 不是固定角色流水线，而是由主模型动态拆解出带依赖关系的工作单元，每个单元在独立的 git worktree 里并行开发、独立评审，最后按依赖顺序合并回会话工作区，再做一次合并后的集成评审。
 
-swarm 依赖执行模型：编排工具 `swarm_*` 只在配置了可用执行模型（非 cursor）时挂载并注入协作说明。没有执行模型时本轮退化为普通执行，不会自动拆解或建立单元工作区；cursor 执行模型没有 MCP 工具，同样退化为普通执行。
+swarm 依赖执行模型：编排工具 `swarm_*` 只在配置了支持 MCP 工具的执行模型（非 agy / cursor / 通用 CLI）时挂载并注入协作说明。没有执行模型或执行模型是本机 CLI 时本轮退化为普通执行，不会自动拆解或建立单元工作区。
 
 #### 状态与恢复
 
@@ -257,7 +266,7 @@ swarm 依赖执行模型：编排工具 `swarm_*` 只在配置了可用执行模
 
 - swarm 的单元 worktree 和共享决策直接复用 `server/src/unit-workspace.ts` 与 `server/src/field-guide.ts`，与 prl 是同一套路径、分支和清理语义，不再维护单独的临时实现。
 - 单元工作区在停止、删除会话、切换工作流或服务重启后的孤儿扫描中清理；同一轮因配置变化重启 query 时保留当前工作区。
-- cursor 执行模型没有 MCP 工具，服务端不会注入 swarm 协作说明，会退化为普通执行（与 `prl` / `ser` / `plan` 的 cursor 处理一致）。
+- agy / cursor / 通用 CLI 执行模型没有 MCP 工具，服务端不会注入 swarm 协作说明，会退化为普通执行（与 `prl` / `ser` / `plan` 的处理一致）。
 
 #### 测试
 
@@ -284,7 +293,7 @@ swarm 依赖执行模型：编排工具 `swarm_*` 只在配置了可用执行模
 - **编辑并重新发送**：点气泡就地编辑，点「保存并重发」后气泡旁一次给出三个去向：分叉新会话、当前对话重发、回滚代码并重发。分叉时在新对话里重发、原对话不变；后两项回滚这条消息及之后的记录，再用编辑后的文本发送，其中「回滚代码并重发」还会恢复 agent 改过的文件（不可用时按钮禁用并给出原因）。需要先停止会话时，确认后会先停止当前轮并关闭文件检查点，因此「回滚代码并重发」禁用。原消息里的图片会保留，不重复上传。
 - **分叉新对话**：新建一个独立对话，保留这条消息及之前的全部内容，父对话不受影响。git 项目会从父对话分支的最新提交新建独立 worktree 和分支，父对话未提交的改动不会带过去；非 git 的 `isolated` 项目新建独立子目录。分叉出的对话处于「本轮完成」状态，直接发消息即可继续。
 
-只有升级后发送的消息带 SDK 标记才支持这些操作，更早的消息不显示菜单，服务端也会拒绝。回滚丢弃的消息从会话记录里移除，旧的 SDK transcript 在回滚时立即删除；图片等资源到删除对话时才清理。回滚和分叉用 SDK 的会话分叉复制上下文，不改动父对话；回滚到第一条消息之前时从空白上下文重新开始。由 cursor 执行过的会话没有 SDK transcript：回滚/分叉只截断或复制对话记录，不支持「同时回滚代码改动」，下一轮 cursor 会按截断后的对话正文重新带上下文。
+只有升级后发送的消息带 SDK 标记才支持这些操作，更早的消息不显示菜单，服务端也会拒绝。回滚丢弃的消息从会话记录里移除，旧的 SDK transcript 在回滚时立即删除；图片等资源到删除对话时才清理。回滚和分叉用 SDK 的会话分叉复制上下文，不改动父对话；回滚到第一条消息之前时从空白上下文重新开始。由 agy / cursor / 通用 CLI 执行过的会话没有 SDK transcript：回滚/分叉只截断或复制对话记录，不支持「同时回滚代码改动」，下一轮会按截断后的对话正文重新带上下文。
 
 ### 后台任务与下载进度
 
@@ -299,7 +308,7 @@ agent 用 Bash 的 `run_in_background` 启动下载、安装等耗时命令后�
 会话相关接口：
 
 - `GET /api/sessions?q=<关键词>`：全部项目的会话；搜索标题、摘要和正文。
-- `PATCH /api/sessions/<id>`：改名、置顶，或改 `providerId` / `model` / `effort`；`executor: { providerId, model }` 设置执行模型（必须是支持工具的接口，模型必须在配置里），`executor: null` 关闭；`reviewLevel: "off" | "key" | "all"` 设置主模型评审级别。新建会话的 `POST /api/projects/<id>/sessions` 也接受同名字段；主模型是纯文本接口时必须提供 `executor`。
+- `PATCH /api/sessions/<id>`：改名、置顶，或改 `providerId` / `model` / `effort`；`executor: { providerId, model }` 设置执行模型（必须是支持工具的接口，模型必须在配置里），`executor: null` 关闭；`reviewLevel: "off" | "key" | "all"` 设置主模型评审级别。新建会话的 `POST /api/projects/<id>/sessions` 也接受同名字段；`executor` 可选，不提供时由主模型自己执行。
 - `POST /api/sessions/<id>/messages`：body `{ prompt, images?, workflow?, interject? }`。`interject: true` 是插话，立即交给正在跑的 agent；缺省是排队，当前轮结束后再执行。
 - `GET /api/sessions/<id>/queue/<promptId>`：读取未被取走的排队消息完整正文，用于编辑。
 - `PATCH /api/sessions/<id>/queue/<promptId>`：body `{ text }`，改写排队消息正文（消息还没写进对话记录）。

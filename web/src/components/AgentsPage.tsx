@@ -247,11 +247,6 @@ function AgentForm({
   );
 }
 
-/** 纯文本接口（agy / cursor）不能单独当主模型跑工具循环，不放进默认接口候选。 */
-function usableProviders(providers: Provider[]): Provider[] {
-  return providers.filter((item) => item.kind !== "agy" && item.kind !== "cursor");
-}
-
 function AgentItem({
   agent,
   providers,
@@ -480,7 +475,7 @@ export function AgentsPage() {
     );
   }
 
-  const providerChoices = usableProviders(providers);
+  const providerChoices = providers;
   return (
     <section className="page agents-page">
       {heading}

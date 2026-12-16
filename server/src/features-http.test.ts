@@ -201,7 +201,7 @@ test("全局列表、改名置顶、搜索和非法输入", async () => {
   }
 });
 
-test("会话可以设置/清除执行模型，纯文本接口不能当执行模型", async () => {
+test("会话可以设置/清除执行模型，agy 也可以当执行模型", async () => {
   const harness = await startHarness();
   try {
     harness.settings.current.providers.push({
@@ -231,11 +231,18 @@ test("会话可以设置/清除执行模型，纯文本接口不能当执行模�
 
     const id = await createSession(harness, "p1", "需要执行模型");
 
-    // 纯文本接口不能调用工具，不能作为执行模型。
-    const textOnly = await call(harness, "PATCH", `/api/sessions/${id}`, {
+    // agy 走本机 CLI agent 模式，不需要 API key，可以作为执行模型。
+    const agyExecutor = await call<{
+      session: { executor?: { providerId: string; providerName: string; model: string } };
+    }>(harness, "PATCH", `/api/sessions/${id}`, {
       executor: { providerId: "agy1", model: "gemini-4-neon-high" },
     });
-    assert.equal(textOnly.status, 400);
+    assert.equal(agyExecutor.status, 200);
+    assert.deepEqual(agyExecutor.data.session.executor, {
+      providerId: "agy1",
+      providerName: "Antigravity",
+      model: "gemini-4-neon-high",
+    });
 
     const set = await call<{
       session: { executor?: { providerId: string; providerName: string; model: string } };

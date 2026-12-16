@@ -242,6 +242,126 @@ test("cursor 主模型：直接走 cursor-agent，不经过 SDK", async () => {
   }
 });
 
+test("agy 主模型：直接走 agy agent 模式，工具卡、正文和 usage 映射到对话记录", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    const runtimeStore = new Store(dataDir);
+    store = runtimeStore;
+    const calls: Array<{ argv: string[]; cwd: string; env: NodeJS.ProcessEnv; stdin: string }> = [];
+    const runtime = new Runtime(runtimeStore, {
+      maxConcurrent: 1,
+      fake: false,
+      // 走到 SDK 会立刻抛错；这个用例必须完全由 agy 后端完成。
+      credential: () => {
+        throw new Error("不应调用 SDK 凭据");
+      },
+      permission: () => "acceptEdits",
+      secrets: () => [],
+      providerKindOf: () => "agy",
+      providerExists: () => true,
+      agyAgent: {
+        findAgy: () => "/opt/agy",
+        runner: async (input) => {
+          calls.push({ argv: input.argv, cwd: input.cwd, env: input.env, stdin: input.stdin });
+          input.onLine?.(JSON.stringify({
+            event: "init",
+            conversation_id: "conv-1",
+            init: { model: "Gemini 4 Neon (High)", permission_mode: "request-review" },
+          }));
+          input.onLine?.(JSON.stringify({
+            event: "step_update",
+            step_update: {
+              step_index: 1,
+              state: "ACTIVE",
+              step_type: "agent_response",
+              text_delta: "先看看",
+            },
+          }));
+          input.onLine?.(JSON.stringify({
+            event: "step_update",
+            step_update: {
+              step_index: 2,
+              state: "ACTIVE",
+              step_type: "tool",
+              tool_name: "run_command",
+              tool_info: { name: "run_command", parameters: { CommandLine: "cat a.txt" } },
+            },
+          }));
+          input.onLine?.(JSON.stringify({
+            event: "step_update",
+            step_update: {
+              step_index: 2,
+              state: "DONE",
+              step_type: "tool",
+              tool_name: "run_command",
+              tool_info: { name: "run_command", parameters: { CommandLine: "cat a.txt" }, output: "hello\n" },
+            },
+          }));
+          input.onLine?.(JSON.stringify({
+            event: "step_update",
+            step_update: {
+              step_index: 3,
+              state: "ACTIVE",
+              step_type: "agent_response",
+              text_delta: "读完了",
+            },
+          }));
+          input.onLine?.(JSON.stringify({
+            event: "result",
+            result: {
+              status: "SUCCESS",
+              response: "先看看读完了",
+              usage: { input_tokens: 10, output_tokens: 5, cache_read_tokens: 2 },
+            },
+          }));
+          return { stdout: "", stderr: "", exitCode: 0, timedOut: false, aborted: false };
+        },
+      },
+    });
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "qubius-agy-cwd-"));
+    try {
+      runtimeStore.create({ ...createInput("s1"), cwd, projectPath: cwd });
+      runtime.submit("s1", { text: "看 a.txt", images: [] });
+      await waitUntil(() => runtimeStore.get("s1")?.phase === "completed");
+
+      const session = runtimeStore.get("s1")!;
+      assert.equal(calls.length, 1);
+      assert.deepEqual(calls[0]!.argv.slice(1, 3), ["--mode", "accept-edits"]);
+      assert.ok(calls[0]!.argv.includes("--input-format"));
+      assert.ok(calls[0]!.argv.includes("--model"));
+      assert.equal(calls[0]!.cwd, cwd);
+      const payload = JSON.parse(calls[0]!.stdin) as { event: string; message: { content: string } };
+      assert.equal(payload.event, "user");
+      assert.match(payload.message.content, /看 a\.txt/);
+
+      const tool = session.messages.find((item) => item.role === "tool");
+      assert.equal(tool?.toolName, "run_command");
+      assert.equal(tool?.result, "hello\n");
+      assert.equal(tool?.toolStatus, "ok");
+      const texts = session.messages
+        .filter((item) => item.role === "assistant")
+        .map((item) => item.text)
+        .join("\n");
+      assert.match(texts, /先看看/);
+      assert.match(texts, /读完了/);
+      assert.equal((texts.match(/先看看读完了/g) ?? []).length, 0);
+      assert.deepEqual(
+        session.messages.find((item) => item.role === "assistant" && item.usage)?.usage,
+        { input: 10, output: 5, cacheRead: 2, cacheWrite: 0 },
+      );
+      assert.equal(session.lastResult, "success");
+
+      await runtime.stop("s1");
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("通用 CLI 主模型：走配置的 CLI agent，正文、工具和 usage 映射到对话记录", async () => {
   const dataDir = tempDir();
   let store: Store | undefined;

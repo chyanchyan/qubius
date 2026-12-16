@@ -11,7 +11,7 @@ import { Notice } from "../ui";
 
 export interface ApplyDiffPanelProps {
   projectId: string;
-  /** 可调用工具的接口列表（纯文本接口不在此列）。 */
+  /** 可用于发起应用的接口列表。 */
   providers: readonly Provider[];
   defaultProviderId: string;
   defaultModel: string;

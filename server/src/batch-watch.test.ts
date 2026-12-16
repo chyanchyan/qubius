@@ -341,9 +341,16 @@ test("normalizePostReview 校验集成评审配置，默认不启用", () => {
     effort: "high",
   });
 
-  assert.throws(
-    () => normalizePostReview({ enabled: true, providerId: "agy", model: "text-model" }, settings),
-    /纯文本接口/,
+  // agy 现在可以执行工具，也能作为集成评审模型。
+  assert.deepEqual(
+    normalizePostReview({ enabled: true, providerId: "agy", model: "text-model", effort: "low" }, settings),
+    {
+      enabled: true,
+      providerId: "agy",
+      providerName: "纯文本",
+      model: "text-model",
+      effort: "low",
+    },
   );
   assert.throws(
     () => normalizePostReview({ enabled: true, providerId: "prov1", model: "missing-model" }, settings),

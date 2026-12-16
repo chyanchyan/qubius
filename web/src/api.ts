@@ -197,7 +197,7 @@ export interface RoleRunState {
   activeRole?: RoleKind;
   activeUnit?: number;
   activeTool?: string;
-  /** 纯文本角色（agy / cursor）的进行中说明；没有工具名时展示。 */
+  /** 只读纯文本角色（agy / cursor）的进行中说明；没有工具名时展示。 */
   activeMessage?: string;
   /** 编排前正在由执行模型只读探索代码。 */
   exploring?: boolean;
@@ -478,7 +478,7 @@ export interface Session {
   providerName: string;
   model: string;
   effort: Effort;
-  /** 可选的执行模型；主模型是纯文本接口时必填。 */
+  /** 可选的执行模型；不设置时由主模型自己执行。 */
   executor?: Executor;
   /** 主模型正在规划当前消息；规划结束后省略。 */
   planning?: PlannerState;
@@ -748,14 +748,10 @@ export interface ArchiveStatus {
  * local-pool：一组 local 接口的自动调度池，由服务端回环代理按对话前缀
  * 粘性分配；gemini：走服务端内置适配层；agy：本机 Antigravity CLI 无头模式；
  * cursor：本机 Cursor CLI 无头模式；cli：用户配置的通用本机 CLI agent
- * （内置 Codex 预设）。agy 只能做纯文本调用，不能作为执行模型；
- * cursor / cli 可以作为普通模型在会话里执行任务，也可以做纯文本角色。
+ * （内置 Codex 预设）。agy / cursor / cli 可以作为普通模型在会话里执行任务，
+ * 也可以做只读角色、讨论发言、规划和标题总结。
  */
 export type ProviderKind = "anthropic" | "local" | "local-pool" | "gemini" | "agy" | "cursor" | "cli";
-
-export function isTextOnlyProviderKind(kind: ProviderKind | undefined): boolean {
-  return kind === "agy";
-}
 
 /** 本地模型服务：地址必填，允许回环/局域网，API key 可选。 */
 export function isLocalModelProviderKind(kind: ProviderKind | undefined): boolean {
@@ -777,12 +773,12 @@ export function isLocalCliProviderKind(kind: ProviderKind | undefined): boolean 
   return kind === "agy" || kind === "cursor" || kind === "cli";
 }
 
-/** 自己维护工具循环的本机 CLI 接口（cursor / cli），没有 consult_primary 等 MCP 工具。 */
+/** 自己维护工具循环的本机 CLI 接口（agy / cursor / cli），没有 consult_primary 等 MCP 工具。 */
 export function isAgentCliProviderKind(kind: ProviderKind | undefined): boolean {
-  return kind === "cursor" || kind === "cli";
+  return kind === "agy" || kind === "cursor" || kind === "cli";
 }
 
-/** 可以参与 prl-role 角色团队的接口：纯文本 agy 只读角色可以，通用 CLI 暂不接。 */
+/** 可以参与 prl-role 角色团队的接口：通用 CLI 暂不接。 */
 export function isRoleTeamProviderKind(kind: ProviderKind | undefined): boolean {
   return kind !== "cli";
 }
@@ -1556,7 +1552,7 @@ export function createSession(projectId: string, body: {
   workflow?: WorkflowSkill;
   /** 显式标题；多模型对比等批量创建时用来区分同一批会话。 */
   title?: string;
-  /** 首轮就启用的执行模型；主模型是纯文本接口时必填。providerName 由服务端补全。 */
+  /** 首轮就启用的执行模型；可选，providerName 由服务端补全。 */
   executor?: { providerId: string; model: string };
   /** 首轮的主模型评审级别；缺省关闭。 */
   reviewLevel?: ReviewLevel;
