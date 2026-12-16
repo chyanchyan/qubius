@@ -95,7 +95,7 @@ import { projectDraftKey, sessionDraftKey } from "./drafts";
 import { useGlobalAttention } from "./global-attention";
 import { autoReadSessionInbox, shouldAutoReadInbox } from "./inbox-auto-read";
 import { useInboxAttention } from "./inbox-attention";
-import { isTouchPointer } from "./pointer";
+import { isTouchPointer, shouldAutoFocusComposer } from "./pointer";
 import { runMeta } from "./run-meta";
 import type { RunSelection } from "./run-selection";
 import { mergeTextAttachments } from "./text-attachments";
@@ -1418,6 +1418,12 @@ function formatArchiveTime(value: string): string {
     hour: "2-digit",
     minute: "2-digit",
   });
+}
+
+/** 页面加载期间用户是否已经把焦点移到了别的控件上。 */
+function hasUserFocus(): boolean {
+  const active = document.activeElement;
+  return active !== null && active !== document.body && active !== document.documentElement;
 }
 
 /** 距底部 80px 以内都算贴底，允许轻微抖动。 */
@@ -3465,7 +3471,7 @@ function DetailPage({ sessionId, go, brand, terminal }: {
   const threadRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const titleRef = useRef<HTMLDivElement>(null);
-  const titleFocused = useRef(false);
+  const initialFocusDone = useRef(false);
   const stickToBottom = useRef(true);
   /* 输入框获得焦点那一刻的消息区位置。键盘弹出会同时改变可见视口并触发布局
      重排，只有原本就贴着底部才继续跟随；否则按这里的位置钉住，避免 iPhone
@@ -3605,13 +3611,19 @@ function DetailPage({ sessionId, go, brand, terminal }: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
 
-  /* App's route effect cannot focus the heading while the session is still
-     loading, so focus it on the first render that actually has one.
-     有审批请求时把焦点留给 Approval 的标题，避免父组件 effect 后跑把它抢走。 */
+  /* App's route effect cannot focus while the session is still loading, so
+     decide on the first render that actually has one.
+     桌面键鼠环境自动聚焦输入框，方便直接打字；触摸设备聚焦会唤起软键盘，
+     继续像原来一样聚焦标题。有审批请求时把焦点留给 Approval 的标题，避免
+     父组件 effect 后跑把它抢走；加载期间用户已经点了别处也不抢焦点。 */
   useEffect(() => {
-    if (!session || titleFocused.current) return;
-    titleFocused.current = true;
+    if (!session || initialFocusDone.current) return;
+    initialFocusDone.current = true;
     if (session.pending) return;
+    if (shouldAutoFocusComposer() && !hasUserFocus()) {
+      inputRef.current?.focus({ preventScroll: true });
+      return;
+    }
     titleRef.current?.focus();
   }, [session]);
 
