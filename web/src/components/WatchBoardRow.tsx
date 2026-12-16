@@ -16,6 +16,8 @@ import {
 } from "../batch-watch";
 import { effortLabel } from "../format";
 import { Notice } from "../ui";
+import type { InboxItemKind } from "../api-inbox";
+import { UNREAD_KIND_LABEL, unreadKindCapsule, unreadTone } from "../unread";
 import { WatchEditor } from "./WatchEditor";
 import "./WatchBoardRow.css";
 
@@ -33,6 +35,8 @@ export const WatchBoardRow = memo(function WatchBoardRow({
   watch,
   sessions,
   providers,
+  unreadKind,
+  onMarkRead,
   onChanged,
   onOpenPanel,
   go,
@@ -41,6 +45,9 @@ export const WatchBoardRow = memo(function WatchBoardRow({
   watch: BatchWatch;
   sessions: readonly Session[];
   providers: readonly Provider[];
+  /** 未读条目类型；展开详情即视为已读。 */
+  unreadKind?: InboxItemKind;
+  onMarkRead?: () => void;
   onChanged: () => Promise<void> | void;
   onOpenPanel?: () => void;
   go: (to: string) => void;
@@ -81,7 +88,10 @@ export const WatchBoardRow = memo(function WatchBoardRow({
           type="button"
           className="convo watch-convo"
           aria-expanded={open}
-          onClick={() => setOpen((value) => !value)}
+          onClick={() => {
+            if (!open) onMarkRead?.();
+            setOpen((value) => !value);
+          }}
         >
           <span className="watch-mark" data-status={watch.status} aria-hidden="true" />
           <span className="convo-text">
@@ -89,6 +99,15 @@ export const WatchBoardRow = memo(function WatchBoardRow({
               <span className="watch-badge" data-status={watch.status}>
                 {WATCH_STATUS_LABEL[watch.status]}
               </span>
+              {unreadKind && (
+                <span
+                  className="unread-badge convo-unread-badge"
+                  data-tone={unreadTone(unreadKind)}
+                  title={`未读条目：${UNREAD_KIND_LABEL[unreadKind]}`}
+                >
+                  {unreadKindCapsule(unreadKind)}
+                </span>
+              )}
               <strong className="convo-title" title={title}>{title}</strong>
             </span>
             <span className="convo-sub">

@@ -483,10 +483,7 @@ export function OverviewPage({ go, children }: Props) {
     <section className="page overview-page">
       <h1>总览</h1>
       <p className="lead">
-        全局会话检索与用量总览；需要按通知逐条处理请去收件箱。
-        <button className="text-btn overview-inbox-link" type="button" onClick={() => go("/inbox")}>
-          打开收件箱
-        </button>
+        全局会话检索与用量总览。
       </p>
 
       <div className="overview-toolbar">

@@ -1,75 +1,78 @@
-import { useEffect, useRef, useState } from "react";
-import { getInbox } from "./api-inbox";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { getInbox, markInboxRead, type InboxItem } from "./api-inbox";
 
 /**
- * 收件箱未读数变化时广播的事件。收件箱页执行动作或加载快照后派发它，
- * 顶栏 badge 不必等下一次轮询就能同步；带上 detail.unread 时可直接使用，
- * 省掉一次重复的 GET /api/inbox。
+ * 未读条目快照：项目列表按项目汇总成胶囊，会话列表把对应会话标上未读胶囊。
+ * 数据仍来自服务端聚合（会话、批量监听、定时任务），但不再有独立的收件箱页面。
  */
+
+/** 未读状态变化时广播的事件：标记已读后触发监听方立即重新拉取快照。 */
 export const INBOX_CHANGED_EVENT = "qubius:inbox-changed";
 
-interface InboxChangedDetail {
-  unread?: number;
-}
-
-/** 通知监听方收件箱有变化；已知最新未读数时一并带上。 */
-export function notifyInboxChanged(unread?: number): void {
+export function notifyInboxChanged(): void {
   if (typeof window === "undefined") return;
-  window.dispatchEvent(new CustomEvent<InboxChangedDetail>(INBOX_CHANGED_EVENT, {
-    detail: typeof unread === "number" && Number.isFinite(unread)
-      ? { unread: Math.max(0, Math.floor(unread)) }
-      : {},
-  }));
+  window.dispatchEvent(new CustomEvent(INBOX_CHANGED_EVENT));
 }
 
-/** 页面可见时的兜底轮询间隔；收件箱本身也会在动作后主动广播。 */
-const REFRESH_INTERVAL_MS = 30_000;
+/** 页面可见时的兜底轮询间隔；页面自身的 SSE 变化会更快触发刷新。 */
+const REFRESH_INTERVAL_MS = 20_000;
+
+/** 条目集合内容相同就复用旧数组，避免定时轮询让页面无意义重渲染。 */
+function sameItems(a: readonly InboxItem[], b: readonly InboxItem[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i]!;
+    const right = b[i]!;
+    if (
+      left.id !== right.id
+      || left.kind !== right.kind
+      || left.unread !== right.unread
+      || left.eventAt !== right.eventAt
+      || left.projectId !== right.projectId
+      || left.sessionId !== right.sessionId
+      || left.title !== right.title
+      || left.detail !== right.detail
+    ) return false;
+  }
+  return true;
+}
+
+export interface UnreadSnapshot {
+  items: InboxItem[];
+  /** 立即重新拉取快照（SSE 阶段变化等场景调用）。 */
+  refresh: () => void;
+}
 
 /**
- * 顶栏「待处理」badge 的收件箱未读数。
- *
- * 计数与收件箱页完全一致（都来自 GET /api/inbox 的 counts.unread），不再按
- * 会话 phase 在客户端另算一套，避免同一个徽标在列表和收件箱里对不上。
- * 读取失败时保留上一次的值，不让辅助性的 badge 因为一次网络抖动闪成 0。
- *
- * enabled=false 时不主动轮询：收件箱页会自己加载快照并广播未读数，避免重复请求。
+ * 读取未读条目快照。
+ * - 挂载时拉取一次，页面可见时每 20 秒兜底刷新；
+ * - 标记已读后由 INBOX_CHANGED_EVENT 立即刷新；
+ * - 读取失败保留上一次成功结果，不打断页面主体。
  */
-export function useInboxAttention(enabled = true): number {
-  const [unread, setUnread] = useState(0);
+export function useUnreadItems(enabled = true): UnreadSnapshot {
+  const [items, setItems] = useState<InboxItem[]>([]);
   const mounted = useRef(true);
   /** 请求序号：只接受最新一次请求的结果，旧的慢响应不能覆盖新值。 */
   const seq = useRef(0);
 
+  const refresh = useCallback(() => {
+    const current = ++seq.current;
+    getInbox()
+      .then((snapshot) => {
+        if (!mounted.current || current !== seq.current) return;
+        setItems((previous) => sameItems(previous, snapshot.items) ? previous : snapshot.items);
+      })
+      .catch(() => {
+        // 读取失败保留上一次成功值；未读胶囊是辅助提示，不弹错误。
+      });
+  }, []);
+
   useEffect(() => {
     mounted.current = true;
 
-    function apply(next: number | undefined): boolean {
-      if (typeof next !== "number" || !Number.isFinite(next)) return false;
-      if (mounted.current) setUnread(Math.max(0, Math.floor(next)));
-      return true;
-    }
-
-    function refresh() {
-      const current = ++seq.current;
-      getInbox()
-        .then((snapshot) => {
-          if (!mounted.current || current !== seq.current) return;
-          apply(snapshot?.counts?.unread);
-        })
-        .catch(() => {
-          // 读取失败保留上一次成功值；顶栏提醒是辅助功能，不弹错误。
-        });
-    }
-
     function refreshIfVisible() {
       if (document.visibilityState === "visible") refresh();
-    }
-
-    function onChanged(event: Event) {
-      const detail = (event as CustomEvent<InboxChangedDetail>).detail;
-      // 事件已带最新计数时直接使用，避免动作后再发一次请求。
-      if (apply(detail?.unread)) return;
-      refresh();
     }
 
     let timer: number | undefined;
@@ -78,15 +81,24 @@ export function useInboxAttention(enabled = true): number {
       timer = window.setInterval(refreshIfVisible, REFRESH_INTERVAL_MS);
       document.addEventListener("visibilitychange", refreshIfVisible);
     }
-    window.addEventListener(INBOX_CHANGED_EVENT, onChanged);
+    window.addEventListener(INBOX_CHANGED_EVENT, refresh);
     return () => {
       mounted.current = false;
       seq.current += 1;
       if (timer !== undefined) window.clearInterval(timer);
       document.removeEventListener("visibilitychange", refreshIfVisible);
-      window.removeEventListener(INBOX_CHANGED_EVENT, onChanged);
+      window.removeEventListener(INBOX_CHANGED_EVENT, refresh);
     };
-  }, [enabled]);
+  }, [enabled, refresh]);
 
-  return unread;
+  return { items, refresh };
+}
+
+/** 把指定条目标为已读并通知各页面刷新；失败静默。 */
+export function markInboxItemsRead(ids: readonly string[]): void {
+  if (ids.length === 0) return;
+  void markInboxRead([...ids]).then(
+    () => notifyInboxChanged(),
+    () => {},
+  );
 }

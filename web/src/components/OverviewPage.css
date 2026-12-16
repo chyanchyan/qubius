@@ -172,7 +172,6 @@
 /* 会话绑定的 Agent 标识：用蓝色和相位的灰字区分开。 */
 .overview-agent { color: var(--blue); }
 
-.overview-inbox-link { margin-left: calc(6px * var(--control-scale)); }
 
 .overview-actions {
   display: flex;

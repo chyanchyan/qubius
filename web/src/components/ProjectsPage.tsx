@@ -26,6 +26,8 @@ import {
 } from "../project-activity";
 import { Dialog, ErrorState, Notice, Skeleton, useDialogs } from "../ui";
 import { useEventStream } from "../useEventStream";
+import { useUnreadItems } from "../inbox-attention";
+import { projectUnreadSummary } from "../unread";
 import { ProjectManager } from "./ProjectManager";
 import "./ProjectsPage.css";
 
@@ -50,6 +52,8 @@ function sameIds(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
 export function ProjectsPage({ go }: { go: (to: string) => void }) {
   const dialogs = useDialogs();
   const [projects, setProjects] = useState<Project[] | null>(null);
+  /* 未读条目快照：按项目汇总成胶囊，显示在运行中胶囊左侧。 */
+  const { items: unreadItems, refresh: refreshUnread } = useUnreadItems();
   const [loadError, setLoadError] = useState("");
   const [retrying, setRetrying] = useState(false);
   /* 项目列表和副实例信息共用一次重试：token 变化会同时重新请求两者。 */
@@ -252,6 +256,8 @@ export function ProjectsPage({ go }: { go: (to: string) => void }) {
         // 请求在途时缓存事件，成功响应会连同快照一起重放。
         if (fetching.current) pendingEvents.current.set(data.id, data);
         // 同时实时应用，灯不必等整表响应才变化。
+        const previous = lampSessionsRef.current?.find((item) => item.id === data.id);
+        if (data.removed || !previous || previous.phase !== data.phase) refreshUnread();
         const next = applyActivity(activityRef.current, data);
         if (next !== activityRef.current) publishActivity(next);
         if (lampSessionsRef.current !== null) {
@@ -364,6 +370,7 @@ export function ProjectsPage({ go }: { go: (to: string) => void }) {
                   : (lamp ?? "empty");
               // 不可用项目保持静态红点，避免呼吸效果掩盖路径错误。
               const busy = project.available && runningIds.has(project.id);
+              const unread = projectUnreadSummary(unreadItems, project.id);
               return (
                 <button
                   key={project.id}
@@ -379,6 +386,16 @@ export function ProjectsPage({ go }: { go: (to: string) => void }) {
                     <span className="convo-sub mono">{project.path}</span>
                   </span>
                   <span className="convo-meta project-row-meta">
+                    {unread && (
+                      <span
+                        className="unread-badge project-unread-badge"
+                        data-tone={unread.tone}
+                        title={unread.title}
+                        aria-label={unread.title}
+                      >
+                        {unread.label}
+                      </span>
+                    )}
                     {busy && <span className="project-running-badge">运行中</span>}
                     <span className="project-meta-text">
                       {!project.available

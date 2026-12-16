@@ -407,30 +407,6 @@ summary:focus-visible {
 /* 放大字号后按钮本身也更宽；固定内边距是为极窄屏+大字号刻意保留的例外。 */
 .bar.compact .nav-btn { padding: 2px 6px; }
 
-.attention-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: calc(3px * var(--control-scale));
-  flex: none;
-  min-height: calc(26px * var(--control-scale));
-  padding: calc(2px * var(--control-scale)) calc(8px * var(--control-scale));
-  border: 1px solid color-mix(in srgb, var(--warn) 55%, var(--line));
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--warn) 16%, transparent);
-  color: var(--warn);
-  font-size: var(--fs-12);
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.attention-badge:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--warn) 26%, transparent);
-}
-
-/* 紧凑顶栏只留数字，完整含义由 aria-label / title 提供。 */
-.bar.compact .attention-badge { gap: 0; padding: 1px 6px; }
-.bar.compact .attention-label { display: none; }
-
 /* 顶栏左上角：运行中的 agent 总数 / 上限。超过上限时用警告色提醒。 */
 .agent-badge {
   display: inline-flex;
@@ -743,6 +719,51 @@ button.agent-badge:hover:not(:disabled) { border-color: var(--muted); color: var
   border-color: color-mix(in srgb, var(--muted) 35%, var(--line));
   background: color-mix(in srgb, var(--muted) 12%, transparent);
   color: var(--muted);
+}
+
+/* 未读胶囊：项目列表按项目汇总的和会话/监听行标记的未读条目共用，
+   色调取该组里最紧急的未读类型。 */
+.unread-badge {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  white-space: nowrap;
+  padding: 0 calc(6px * var(--control-scale));
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: var(--fs-11);
+  line-height: 1.5;
+}
+
+.unread-badge[data-tone="bad"] {
+  border-color: color-mix(in srgb, var(--red) 55%, var(--line));
+  background: color-mix(in srgb, var(--red) 16%, transparent);
+  color: var(--error);
+}
+
+.unread-badge[data-tone="wait"] {
+  border-color: color-mix(in srgb, var(--warn) 55%, var(--line));
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  color: var(--warn);
+}
+
+.unread-badge[data-tone="stop"] {
+  border-color: color-mix(in srgb, var(--muted) 40%, var(--line));
+  background: color-mix(in srgb, var(--muted) 12%, transparent);
+  color: var(--muted);
+}
+
+.unread-badge[data-tone="ok"] {
+  border-color: color-mix(in srgb, var(--green) 45%, var(--line));
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+  color: var(--green);
+}
+
+/* 会话/监听行标题旁的未读胶囊过长时省略，标题仍占剩余宽度。 */
+.convo-head .convo-unread-badge {
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* 标题行：分支标签放在标题左侧，与标题同一行，不额外占一行高度。 */
@@ -2626,8 +2647,7 @@ h1 { font-size: var(--fs-15); font-weight: 600; margin: calc(4px * var(--control
   select { font-size: max(16px, calc(16px * var(--font-scale))); }
 
   .text-btn,
-  .nav-btn,
-  .attention-badge {
+  .nav-btn {
     min-height: calc(40px * var(--control-scale));
     padding: calc(6px * var(--control-scale)) calc(8px * var(--control-scale));
   }

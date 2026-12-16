@@ -93,8 +93,10 @@ import { isActivePhase } from "./project-activity";
 import { patchSession } from "./api-sessions";
 import { projectDraftKey, sessionDraftKey } from "./drafts";
 import { useGlobalAttention } from "./global-attention";
-import { autoReadSessionInbox, shouldAutoReadInbox } from "./inbox-auto-read";
-import { useInboxAttention } from "./inbox-attention";
+import { autoReadSessionInbox } from "./inbox-auto-read";
+import { isUnreadPhase, unreadBySessionId, unreadByWatchId, unreadKindCapsule, unreadScheduleIds, unreadTone, UNREAD_KIND_LABEL } from "./unread";
+import { markInboxItemsRead, useUnreadItems } from "./inbox-attention";
+import type { InboxItemKind } from "./api-inbox";
 import { isTouchPointer, shouldAutoFocusComposer } from "./pointer";
 import { runMeta } from "./run-meta";
 import type { RunSelection } from "./run-selection";
@@ -223,9 +225,6 @@ const McpServersPage = lazy(() =>
 );
 const TerminalPage = lazy(() =>
   import("./components/TerminalPage").then((module) => ({ default: module.TerminalPage })),
-);
-const InboxPage = lazy(() =>
-  import("./components/InboxPage").then((module) => ({ default: module.InboxPage })),
 );
 
 function RouteFallback() {
@@ -567,12 +566,10 @@ export function App() {
   const [path, setPath] = useState(window.location.pathname);
   /* 全局订阅一次，用于并发/输出速度等运行指标。 */
   const attention = useGlobalAttention();
-  /* 顶栏「待处理」badge 和标签页标题统一用收件箱未读数。收件箱页自己会加载并
-     广播未读数，其它页面后台轮询。 */
-  const inboxUnread = useInboxAttention(path !== "/inbox");
+  /* 标签页标题前的待处理计数沿用全局会话订阅：等待确认，或 24 小时内失败。 */
   useEffect(() => {
-    setAttentionCount(inboxUnread);
-  }, [inboxUnread]);
+    setAttentionCount(attention.count);
+  }, [attention.count]);
   /* 并发上限来自设置；顶栏的 agent 上限共用这个值。设置页保存后通过事件即时同步。 */
   const [sessionLimit, setSessionLimit] = useState(DEFAULT_MAX_CONCURRENT);
   useEffect(() => {
@@ -727,7 +724,6 @@ export function App() {
     else if (path === "/settings") setBaseTitle(`设置 · ${brand}`, 0, force);
     else if (path === "/skills") setBaseTitle(`技能 · ${brand}`, 0, force);
     else if (path === "/mcp") setBaseTitle(`MCP 服务器 · ${brand}`, 0, force);
-    else if (path === "/inbox") setBaseTitle(`收件箱 · ${brand}`, 0, force);
     else if (path === "/agents") setBaseTitle(`Agent · ${brand}`, 0, force);
     else if (project) setBaseTitle(`${project[1]} · ${brand}`, 0, force);
     else if (session) setBaseTitle(`对话 · ${brand}`, 0, force);
@@ -748,7 +744,6 @@ export function App() {
   else if (path === "/settings") page = <SettingsPage />;
   else if (path === "/skills") page = <SkillsPage />;
   else if (path === "/mcp") page = <McpServersPage />;
-  else if (path === "/inbox") page = <InboxPage go={go} />;
   else if (path === "/agents") page = <AgentsPage />;
   else if (path === "/terminal") {
     /* 明确关闭时不加载 TerminalPage（它一挂载就会请求 /api/terminal 并 404）；
@@ -772,11 +767,11 @@ export function App() {
   /* 只有低频页面是异步 chunk；error boundary 也只包它们。key 随 path 变化，
      切到别的路由时不会把旧的失败状态带过去；真正恢复仍靠刷新重新拿 index.html。 */
   const lazyRoute = path === "/overview" || path === "/deploy" || path === "/settings"
-    || path === "/skills" || path === "/mcp" || path === "/inbox" || path === "/agents"
+    || path === "/skills" || path === "/mcp" || path === "/agents"
     || path === "/terminal";
 
   /* 顶栏导航的单一来源：桌面 .bar-scroll 和窄屏「更多」菜单都由它生成，
-     避免两处手写入口失步（此前收件箱只出现在「更多」里）。 */
+     避免两处手写入口失步。 */
   type NavItem = {
     id: string;
     label: string;
@@ -787,7 +782,6 @@ export function App() {
     secondary?: boolean;
   };
   const navItems: NavItem[] = [
-    { id: "inbox", label: "收件箱", to: "/inbox", onSelect: () => go("/inbox"), secondary: true },
     { id: "overview", label: "总览", to: "/overview", onSelect: () => go("/overview"), secondary: true },
     ...(terminalEnabled === true
       ? [{ id: "terminal", label: "命令行", to: "/terminal", onSelect: openTerminal, secondary: true }]
@@ -892,21 +886,6 @@ export function App() {
               onStep={() => setFontPercent((value) => stepFontPercent(value, 1))}
             />
           </div>
-          {/* 待处理 badge 放在滚动层外：极窄/大字号时它也必须一眼可见。
-              计数直接取收件箱未读数，点击进入收件箱处理。 */}
-          {inboxUnread > 0 && (
-            <button
-              type="button"
-              className="attention-badge"
-              aria-live="polite"
-              aria-label={`${inboxUnread} 条收件箱未读，前往收件箱`}
-              title={`${inboxUnread} 条收件箱未读，前往收件箱`}
-              onClick={() => go("/inbox")}
-            >
-              {inboxUnread > 99 ? "99+" : inboxUnread}
-              <span className="attention-label"> 待处理</span>
-            </button>
-          )}
           <Menu
             className="bar-more"
             buttonClassName="nav-btn menu-trigger"
@@ -1234,6 +1213,7 @@ const BoardSessionRow = memo(function BoardSessionRow({
   lamp,
   mergeBase,
   usage,
+  unreadKind,
   onToggleOpen,
   onDelete,
   onContinue,
@@ -1252,6 +1232,8 @@ const BoardSessionRow = memo(function BoardSessionRow({
   mergeBase?: string;
   /** 这场会话的累计 token 用量和成本；还没有用量时为空。 */
   usage?: SessionUsageInfo;
+  /** 未读条目类型；有未读时在标题行显示未读胶囊。 */
+  unreadKind?: InboxItemKind;
   onToggleOpen: (id: string, open: boolean) => void;
   onDelete: (session: Session) => void;
   onContinue: (session: Session) => void;
@@ -1312,6 +1294,15 @@ const BoardSessionRow = memo(function BoardSessionRow({
                   state={lamp}
                   base={mergeBase}
                 />
+              )}
+              {unreadKind && (
+                <span
+                  className="unread-badge convo-unread-badge"
+                  data-tone={unreadTone(unreadKind)}
+                  title={`未读条目：${UNREAD_KIND_LABEL[unreadKind]}`}
+                >
+                  {unreadKindCapsule(unreadKind)}
+                </span>
               )}
               <strong className="convo-title" title={session.title}>{session.title}</strong>
             </span>
@@ -1575,6 +1566,10 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
   /* 列表内联回答：按会话记录在途状态，会话之间互不影响；同一会话防连点。 */
   const [answeringIds, setAnsweringIds] = useState<ReadonlySet<string>>(() => new Set());
   const answeringIdsRef = useRef(new Set<string>());
+  /* 未读条目：会话行显示对应会话的未读胶囊，监听行显示监听任务未读。 */
+  const { items: unreadItems, refresh: refreshUnread } = useUnreadItems();
+  const unreadSessions = useMemo(() => unreadBySessionId(unreadItems), [unreadItems]);
+  const unreadWatches = useMemo(() => unreadByWatchId(unreadItems), [unreadItems]);
   /* 批量归档任务放在模块级单例里：离开页面组件会卸载，任务和进度仍要保留；
      回来时通过订阅拿到当前 processed / total、在途会话和结果。 */
   const bulkTask = useSyncExternalStore(
@@ -2296,6 +2291,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
           const known = sessionsRef.current.some((item) => item.id === data.id);
           removedIds.current.set(data.id, Date.now());
           setSessions((current) => current.filter((item) => item.id !== data.id));
+          refreshUnread();
           void refreshArchive();
           // 会话被删除后它占用的分支/工作区也不在了，立即刷新分支灯。
           if (known) scheduleMergeRefresh(0);
@@ -2307,6 +2303,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         removedIds.current.delete(data.id);
         sseTouchedAt.current.set(data.id, Date.now());
         setSessions((current) => upsertSession(current, data));
+        if (!previous || previous.phase !== data.phase) refreshUnread();
         const finishedTurn = previous
           && isActivePhase(previous.phase)
           && !isActivePhase(data.phase);
@@ -2339,11 +2336,12 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
         void refreshMerge(true);
         void refreshHead(true);
         void refreshWatches();
+        refreshUnread();
       }
     }
     document.addEventListener("visibilitychange", onVisibility);
     return () => document.removeEventListener("visibilitychange", onVisibility);
-  }, [projectId, refreshMerge, refreshHead, refreshWatches, refreshUsage]);
+  }, [projectId, refreshMerge, refreshHead, refreshWatches, refreshUsage, refreshUnread]);
 
   /* 用量随每轮对话增长，低频兜底刷新；页面的 SSE/可见性刷新会更及时。 */
   useEffect(() => {
@@ -2383,6 +2381,13 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     return () => window.clearInterval(timer);
   }, [refreshWatches, shouldPollWatches]);
 
+  /* 打开定时任务面板说明用户已经看到失败项，把本项目的定时任务未读标已读。 */
+  useEffect(() => {
+    if (!showSchedules) return;
+    const ids = unreadScheduleIds(unreadItems, projectId);
+    if (ids.length > 0) markInboxItemsRead(ids);
+  }, [showSchedules, unreadItems, projectId]);
+
   /* 打开面板时先取一次最新状态，不必等第一个轮询周期。 */
   useEffect(() => {
     if (showBatchWatch) {
@@ -2394,18 +2399,6 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     }
   }, [showBatchWatch, refreshWatches, refreshMerge, refreshHead]);
 
-  /* 从收件箱的 batch_paused / schedule_failed 条目进入时，直接展开对应面板
-     并滚到可见位置。依赖 projectId，确保先切到目标项目再执行。 */
-  useEffect(() => {
-    const focus = new URLSearchParams(window.location.search).get("focus");
-    if (focus !== "batch" && focus !== "schedule") return;
-    if (focus === "batch") setShowBatchWatch(true);
-    else setShowSchedules(true);
-    const frame = window.requestAnimationFrame(() => {
-      document.querySelector(".batch-watch, .schedules")?.scrollIntoView({ block: "start" });
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [projectId]);
 
   /* Composer 是 memo 组件：回调引用必须稳定，否则列表/会话更新会连带重渲染输入框。 */
   const onCreate = useCallback(async (event: FormEvent) => {
@@ -2878,19 +2871,16 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
     [allBoardEntries, trimmedBoardQuery],
   );
 
-  /* 从收件箱的批量/定时条目进入项目页时，返回键回到收件箱而不是首页。 */
-  const fromInbox = new URLSearchParams(window.location.search).get("from") === "inbox";
-
   return (
     <section className="chat">
       <div className="chat-head">
         <button
           className="text-btn chat-back"
-          title={fromInbox ? "返回收件箱" : "返回"}
-          aria-label={fromInbox ? "返回收件箱" : "返回"}
-          onClick={() => go(fromInbox ? "/inbox" : "/")}
+          title="返回"
+          aria-label="返回"
+          onClick={() => go("/")}
         >
-          <span className="wide-only" aria-hidden="true">{fromInbox ? "返回收件箱" : "返回"}</span>
+          <span className="wide-only" aria-hidden="true">返回</span>
           <span className="narrow-only" aria-hidden="true">←</span>
         </button>
         <div className="chat-title" tabIndex={-1}>
@@ -3242,6 +3232,11 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
                 watch={entry.watch}
                 sessions={sessions}
                 providers={settings?.providers ?? []}
+                unreadKind={unreadWatches.get(entry.watch.id)?.kind}
+                onMarkRead={() => {
+                  const item = unreadWatches.get(entry.watch.id);
+                  if (item) markInboxItemsRead([item.id]);
+                }}
                 onChanged={refreshWatches}
                 onOpenPanel={() => setShowBatchWatch(true)}
                 go={go}
@@ -3267,6 +3262,7 @@ function BoardPage({ projectId, go, brand }: { projectId: string; go: (to: strin
                 }) : undefined}
                 mergeBase={mergeBase}
                 usage={sessionUsage.get(entry.session.id)}
+                unreadKind={unreadSessions.get(entry.session.id)?.kind}
                 onToggleOpen={onToggleSwipe}
                 onDelete={onDeleteSession}
                 onContinue={onContinueSession}
@@ -3511,17 +3507,17 @@ function DetailPage({ sessionId, go, brand, terminal }: {
   const historyAbort = useRef<AbortController | null>(null);
   const scrollFrame = useRef(0);
 
-  /* 会话就在当前窗口里，本轮结束（完成/失败/停止）时用户已经看到了，
-     不再把收件箱条目改成未读。只认非终态 → 终态的转换：直接打开一个
-     早已结束的会话不改变它的未读状态。 */
-  const inboxPhase = useRef<Phase | undefined>(undefined);
+  /* 打开会话即视为已读：首次加载到需要处理的阶段，以及本轮在窗口里结束时
+     都标记当前会话的未读条目，避免离开后列表上仍挂着未读胶囊。 */
+  const readMarker = useRef("");
   useEffect(() => {
-    const next = session?.phase;
-    if (!next) return;
-    const previous = inboxPhase.current;
-    inboxPhase.current = next;
-    if (shouldAutoReadInbox(previous, next)) void autoReadSessionInbox(sessionId);
-  }, [sessionId, session?.phase]);
+    const phase = session?.phase;
+    if (!phase || !isUnreadPhase(phase)) return;
+    const key = `${sessionId}:${phase}:${session?.updatedAt ?? ""}`;
+    if (readMarker.current === key) return;
+    readMarker.current = key;
+    void autoReadSessionInbox(sessionId);
+  }, [sessionId, session?.phase, session?.updatedAt]);
 
   function reload(): Promise<Session | null> {
     if (reloadInFlight.current) return reloadInFlight.current;
@@ -4575,18 +4571,15 @@ function DetailPage({ sessionId, go, brand, terminal }: {
       && !roleRunning,
   );
 
-  /* 从收件箱打开详情时返回收件箱，其余入口仍回项目页。 */
-  const fromInbox = new URLSearchParams(window.location.search).get("from") === "inbox";
-
   return (
     <section className="chat">
       <div className="chat-head">
         <button
           className="text-btn"
-          aria-label={fromInbox ? "返回收件箱" : "返回"}
-          title={fromInbox ? "返回收件箱" : "返回"}
-          onClick={() => go(fromInbox ? "/inbox" : `/projects/${session.projectId}`)}
-        >{fromInbox ? "返回收件箱" : "返回"}</button>
+          aria-label="返回"
+          title="返回"
+          onClick={() => go(`/projects/${session.projectId}`)}
+        >返回</button>
         <div className="chat-title" tabIndex={-1} ref={titleRef}>
           <div className="chat-title-head">
             {session.branch && <BranchBadge branch={session.branch} />}
