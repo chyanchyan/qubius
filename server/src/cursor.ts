@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { childEnv } from "./child-env.js";
+import { killProcessTree } from "./process-tree.js";
 import type { TokenUsage } from "./types.js";
 
 /**
@@ -179,14 +180,13 @@ export function defaultCursorRunner(input: CursorRunInput): Promise<CursorRunRes
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     const killGroup = () => {
-      try {
-        if (child.pid !== undefined) {
-          if (process.platform !== "win32") process.kill(-child.pid, "SIGKILL");
-          else child.kill("SIGKILL");
+      killProcessTree(child.pid, () => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // 进程可能已经退出；清理失败不影响结果。
         }
-      } catch {
-        // 进程可能已经退出；清理失败不影响结果。
-      }
+      });
     };
 
     const onAbort = () => {

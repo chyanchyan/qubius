@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { clipPrompt, defaultFindCursor, type CursorFinder } from "./cursor.js";
 import { sanitizeChildEnv } from "./endpoint.js";
+import { killProcessTree } from "./process-tree.js";
 import type { TokenUsage } from "./types.js";
 
 /**
@@ -151,14 +152,13 @@ export function defaultCursorAgentRunner(input: CursorAgentRunnerInput): Promise
     const lines = lineSplitter((line) => input.onLine?.(line));
 
     const killGroup = () => {
-      try {
-        if (child.pid !== undefined) {
-          if (process.platform !== "win32") process.kill(-child.pid, "SIGKILL");
-          else child.kill("SIGKILL");
+      killProcessTree(child.pid, () => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // 进程可能已经退出；清理失败不影响结果。
         }
-      } catch {
-        // 进程可能已经退出；清理失败不影响结果。
-      }
+      });
     };
 
     const arm = () => {

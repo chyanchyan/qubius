@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { clipPrompt } from "./cursor.js";
 import { sanitizeChildEnv } from "./endpoint.js";
+import { killProcessTree } from "./process-tree.js";
 import type { CliOutputFormat, ProviderCliConfig, TokenUsage } from "./types.js";
 
 /**
@@ -211,14 +212,13 @@ export function defaultCliRunner(input: CliRunInput): Promise<CliRunResult> {
     const lines = lineSplitter((line) => input.onLine?.(line));
 
     const killGroup = () => {
-      try {
-        if (child.pid !== undefined) {
-          if (process.platform !== "win32") process.kill(-child.pid, "SIGKILL");
-          else child.kill("SIGKILL");
+      killProcessTree(child.pid, () => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // 进程可能已经退出；清理失败不影响结果。
         }
-      } catch {
-        // 进程可能已经退出；清理失败不影响结果。
-      }
+      });
     };
 
     const arm = () => {

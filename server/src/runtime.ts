@@ -55,9 +55,11 @@ import {
 } from "./review.js";
 import { claudeConnection, claudeEnv } from "./endpoint.js";
 import {
+  createAgyAgentSession,
   runAgyAgentTurn,
   type AgyAgentDeps,
   type AgyAgentEvent,
+  type AgyAgentSession,
   type AgyAgentTurnResult,
 } from "./agy-agent.js";
 import {
@@ -5749,6 +5751,10 @@ export class Runtime {
     const apply = (message: SdkMessage): void => {
       if (this.store.get(id)) this.store.apply(id, message, runModel, origin);
     };
+    const agentDeps = this.deps.agyAgent ?? {};
+    // 持久会话复用一个 agy 进程跨轮执行；注入 runner 的测试/兼容路径保持逐轮调用。
+    let agySession: AgyAgentSession | undefined;
+    let agySessionCwd: string | undefined;
     try {
       for await (const message of queue.messages()) {
         if (signal.aborted || this.releasing.has(id)) break;
@@ -5841,14 +5847,31 @@ export class Runtime {
 
         let result: AgyAgentTurnResult;
         try {
-          result = await runAgyAgentTurn(this.deps.agyAgent ?? {}, {
-            cwd: latest.cwd,
-            model: runModel,
-            prompt,
-            permission,
-            signal: abort.signal,
-            onEvent,
-          });
+          if (agentDeps.runner) {
+            result = await runAgyAgentTurn(agentDeps, {
+              cwd: latest.cwd,
+              model: runModel,
+              prompt,
+              permission,
+              signal: abort.signal,
+              onEvent,
+            });
+          } else {
+            if (!agySession || agySessionCwd !== latest.cwd) {
+              agySession?.close();
+              agySession = createAgyAgentSession(agentDeps, {
+                cwd: latest.cwd,
+                model: runModel,
+                permission,
+              });
+              agySessionCwd = latest.cwd;
+            }
+            result = await agySession.runTurn({
+              prompt,
+              signal: abort.signal,
+              onEvent,
+            });
+          }
         } catch (error) {
           flushText();
           throw error;
@@ -5890,6 +5913,7 @@ export class Runtime {
         this.releaseIdle();
       }
     } finally {
+      agySession?.close();
       signal.removeEventListener("abort", onAbort);
     }
   }

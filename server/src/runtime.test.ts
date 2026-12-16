@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
+import type { AgyAgentProcess } from "./agy-agent.js";
 import type { PermissionResult, SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
   approvalInput,
@@ -353,6 +356,90 @@ test("agy 主模型：直接走 agy agent 模式，工具卡、正文和 usage �
       assert.equal(session.lastResult, "success");
 
       await runtime.stop("s1");
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("agy 主模型：同一会话跨消息复用持久 agy 进程，停止时回收进程树", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    const runtimeStore = new Store(dataDir);
+    store = runtimeStore;
+    const spawned: Array<{ writes: string[]; kills: () => number }> = [];
+    const runtime = new Runtime(runtimeStore, {
+      maxConcurrent: 1,
+      fake: false,
+      credential: () => {
+        throw new Error("不应调用 SDK 凭据");
+      },
+      permission: () => "acceptEdits",
+      secrets: () => [],
+      providerKindOf: () => "agy",
+      providerExists: () => true,
+      agyAgent: {
+        findAgy: () => "/opt/agy",
+        env: {},
+        spawnProcess: () => {
+          const emitter = new EventEmitter();
+          const stdin = new PassThrough();
+          const stdout = new PassThrough();
+          const stderr = new PassThrough();
+          const writes: string[] = [];
+          let kills = 0;
+          stdin.write = ((chunk: string | Uint8Array) => {
+            const line = String(chunk);
+            writes.push(line);
+            const payload = JSON.parse(line) as { message: { content: string } };
+            const turn = payload.message.content.includes("第二轮") ? "二" : "一";
+            queueMicrotask(() => {
+              stdout.write(`${JSON.stringify({
+                event: "result",
+                result: {
+                  status: "SUCCESS",
+                  response: `第${turn}轮完成`,
+                  usage: { input_tokens: 1, output_tokens: 2 },
+                },
+              })}\n`);
+            });
+            return true;
+          }) as typeof stdin.write;
+          spawned.push({ writes, kills: () => kills });
+          return Object.assign(emitter, {
+            pid: 4321,
+            stdin,
+            stdout,
+            stderr,
+            kill: () => {
+              kills += 1;
+              return true;
+            },
+          }) as unknown as AgyAgentProcess;
+        },
+      },
+    });
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "qubius-agy-reuse-"));
+    try {
+      runtimeStore.create({ ...createInput("s1"), cwd, projectPath: cwd });
+      runtime.submit("s1", { text: "第一轮", images: [] });
+      await waitUntil(() => runtimeStore.get("s1")?.phase === "completed");
+      assert.equal(spawned.length, 1);
+      assert.equal(spawned[0]!.writes.length, 1);
+
+      runtime.submit("s1", { text: "第二轮", images: [] });
+      await waitUntil(() => (runtimeStore.get("s1")?.messages.some(
+        (item) => item.role === "assistant" && (item.text ?? "").includes("第二轮完成"),
+      ) ?? false));
+      assert.equal(spawned.length, 1);
+      assert.equal(spawned[0]!.writes.length, 2);
+
+      await runtime.stop("s1");
+      assert.equal(spawned[0]!.kills(), 1);
     } finally {
       fs.rmSync(cwd, { recursive: true, force: true });
     }

@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 import {
   agyAgentModeArgs,
+  createAgyAgentSession,
   runAgyAgentTurn,
+  type AgyAgentDeps,
   type AgyAgentEvent,
+  type AgyAgentProcess,
   type AgyAgentRunner,
   type AgyAgentRunnerInput,
   type AgyAgentTurnInput,
@@ -287,4 +292,206 @@ test("runAgyAgentTurn：bypassPermissions 传 --dangerously-skip-permissions", a
     }),
   }, input({ permission: "bypassPermissions" }));
   assert.deepEqual(argv.slice(1, 4), ["--mode", "auto", "--dangerously-skip-permissions"]);
+});
+
+function flushMicrotasks(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+/** 模拟一个常驻 agy 子进程：记录 stdin 写入，允许测试往 stdout/stderr 推事件。 */
+function fakeAgyProcess() {
+  const emitter = new EventEmitter();
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const writes: string[] = [];
+  stdin.write = ((chunk: string | Uint8Array) => {
+    writes.push(String(chunk));
+    return true;
+  }) as typeof stdin.write;
+  let killed = 0;
+  const proc = Object.assign(emitter, {
+    pid: 4321,
+    stdin,
+    stdout,
+    stderr,
+    kill: () => {
+      killed += 1;
+      return true;
+    },
+  }) as unknown as AgyAgentProcess;
+  return {
+    proc,
+    writes,
+    lines(events: unknown[]) {
+      stdout.write(events.map((event) => JSON.stringify(event)).join("\n") + "\n");
+    },
+    stderrText(text: string) {
+      stderr.write(text);
+    },
+    exit() {
+      emitter.emit("close", 0, null);
+    },
+    get killed() {
+      return killed;
+    },
+  };
+}
+
+function okResult(response: string, usage = { input_tokens: 1, output_tokens: 2 }) {
+  return { event: "result", result: { status: "SUCCESS", response, usage } };
+}
+
+test("AgyAgentSession：同一进程连续处理多轮，进程退出后下一轮重建", async () => {
+  const spawned: Array<ReturnType<typeof fakeAgyProcess>> = [];
+  const spawnInputs: Array<{ argv: string[]; cwd: string; env: NodeJS.ProcessEnv }> = [];
+  const deps: AgyAgentDeps = {
+    findAgy: () => "/opt/agy",
+    env: { PATH: "/usr/bin", HOME: "/home/test", QUBIUS_AUTH_TOKEN: "secret" },
+    spawnProcess: (input) => {
+      spawnInputs.push(input);
+      const fake = fakeAgyProcess();
+      spawned.push(fake);
+      return fake.proc;
+    },
+  };
+  const session = createAgyAgentSession(deps, {
+    cwd: "/tmp/workspace",
+    model: "Gemini 4 Neon (High)",
+    permission: "acceptEdits",
+  });
+  try {
+    const first = session.runTurn({ prompt: "第一轮", timeoutMs: 2000, signal: new AbortController().signal });
+    await flushMicrotasks();
+    assert.equal(spawned.length, 1);
+    assert.equal(spawnInputs[0]!.cwd, "/tmp/workspace");
+    assert.deepEqual(spawnInputs[0]!.argv.slice(1), [
+      "--mode", "accept-edits",
+      "--disable-slash-commands",
+      "--input-format", "stream-json",
+      "--output-format", "stream-json",
+      "--model", "Gemini 4 Neon (High)",
+    ]);
+    assert.equal(spawnInputs[0]!.env.QUBIUS_AUTH_TOKEN, undefined);
+    assert.equal(spawnInputs[0]!.env.NO_COLOR, "1");
+    assert.equal(spawned[0]!.writes.length, 1);
+    assert.equal(JSON.parse(spawned[0]!.writes[0]!)!.message.content, "第一轮");
+    spawned[0]!.lines([okResult("第一轮完成")]);
+    assert.equal((await first).text, "第一轮完成");
+    assert.equal(spawned[0]!.killed, 0);
+
+    const second = session.runTurn({ prompt: "第二轮", timeoutMs: 2000, signal: new AbortController().signal });
+    await flushMicrotasks();
+    assert.equal(spawned.length, 1);
+    assert.equal(spawned[0]!.writes.length, 2);
+    assert.equal(JSON.parse(spawned[0]!.writes[1]!)!.message.content, "第二轮");
+    spawned[0]!.lines([okResult("第二轮完成", { input_tokens: 3, output_tokens: 4 })]);
+    const secondResult = await second;
+    assert.equal(secondResult.text, "第二轮完成");
+    assert.deepEqual(secondResult.usage, { input: 3, output: 4, cacheRead: 0, cacheWrite: 0 });
+
+    // 进程异常退出后，下一轮自动换新进程。
+    spawned[0]!.exit();
+    const third = session.runTurn({ prompt: "第三轮", timeoutMs: 2000, signal: new AbortController().signal });
+    await flushMicrotasks();
+    assert.equal(spawned.length, 2);
+    spawned[1]!.lines([okResult("第三轮完成")]);
+    assert.equal((await third).text, "第三轮完成");
+  } finally {
+    session.close();
+  }
+  assert.equal(spawned[1]!.killed, 1);
+});
+
+test("AgyAgentSession：中止会杀掉进程树并返回 aborted，下一轮重建进程", async () => {
+  const spawned: Array<ReturnType<typeof fakeAgyProcess>> = [];
+  const session = createAgyAgentSession({
+    findAgy: () => "/opt/agy",
+    env: {},
+    spawnProcess: () => {
+      const fake = fakeAgyProcess();
+      spawned.push(fake);
+      return fake.proc;
+    },
+  }, { cwd: "/tmp/workspace", model: "m" });
+  try {
+    const abort = new AbortController();
+    const turn = session.runTurn({ prompt: "做点事", timeoutMs: 2000, signal: abort.signal });
+    await flushMicrotasks();
+    abort.abort();
+    const result = await turn;
+    assert.equal(result.aborted, true);
+    assert.equal(spawned[0]!.killed, 1);
+
+    const next = session.runTurn({ prompt: "继续", timeoutMs: 2000, signal: new AbortController().signal });
+    await flushMicrotasks();
+    assert.equal(spawned.length, 2);
+    spawned[1]!.lines([okResult("好")]);
+    assert.equal((await next).text, "好");
+  } finally {
+    session.close();
+  }
+});
+
+test("AgyAgentSession：空转超时报错并杀掉进程", async () => {
+  const spawned: Array<ReturnType<typeof fakeAgyProcess>> = [];
+  const session = createAgyAgentSession({
+    findAgy: () => "/opt/agy",
+    env: {},
+    spawnProcess: () => {
+      const fake = fakeAgyProcess();
+      spawned.push(fake);
+      return fake.proc;
+    },
+  }, { cwd: "/tmp/workspace", model: "m" });
+  try {
+    await assert.rejects(
+      session.runTurn({ prompt: "卡住", timeoutMs: 20, signal: new AbortController().signal }),
+      /长时间没有输出/,
+    );
+    assert.equal(spawned[0]!.killed, 1);
+  } finally {
+    session.close();
+  }
+});
+
+test("AgyAgentSession：进程没有 result 就退出时报错并带 stderr", async () => {
+  const spawned: Array<ReturnType<typeof fakeAgyProcess>> = [];
+  const session = createAgyAgentSession({
+    findAgy: () => "/opt/agy",
+    env: {},
+    spawnProcess: () => {
+      const fake = fakeAgyProcess();
+      spawned.push(fake);
+      return fake.proc;
+    },
+  }, { cwd: "/tmp/workspace", model: "m" });
+  try {
+    const turn = session.runTurn({ prompt: "跑一下", timeoutMs: 2000, signal: new AbortController().signal });
+    await flushMicrotasks();
+    spawned[0]!.stderrText("boom");
+    spawned[0]!.exit();
+    await assert.rejects(turn, /没有返回结果.*boom/);
+  } finally {
+    session.close();
+  }
+});
+
+test("runAgyAgentTurn：未注入 runner 时通过持久会话执行并关闭进程", async () => {
+  const spawned: Array<ReturnType<typeof fakeAgyProcess>> = [];
+  const turn = runAgyAgentTurn({
+    findAgy: () => "/opt/agy",
+    env: {},
+    spawnProcess: () => {
+      const fake = fakeAgyProcess();
+      spawned.push(fake);
+      return fake.proc;
+    },
+  }, input());
+  await flushMicrotasks();
+  assert.equal(spawned.length, 1);
+  spawned[0]!.lines([okResult("完成了")]);
+  const result = await turn;
+  assert.equal(result.text, "完成了");
+  assert.equal(spawned[0]!.killed, 1);
 });

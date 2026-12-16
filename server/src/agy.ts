@@ -2,7 +2,9 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { acquireAgySlot } from "./agy-limit.js";
 import { childEnv } from "./child-env.js";
+import { killProcessTree } from "./process-tree.js";
 import type { TokenUsage } from "./types.js";
 
 /**
@@ -212,14 +214,13 @@ export function defaultAgyRunner(input: AgyRunInput): Promise<AgyRunResult> {
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     const killGroup = () => {
-      try {
-        if (child.pid !== undefined) {
-          if (process.platform !== "win32") process.kill(-child.pid, "SIGKILL");
-          else child.kill("SIGKILL");
+      killProcessTree(child.pid, () => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // 进程可能已经退出；清理失败不影响结果。
         }
-      } catch {
-        // 进程可能已经退出；清理失败不影响结果。
-      }
+      });
     };
 
     const onAbort = () => {
@@ -370,26 +371,34 @@ export async function callAgyText(deps: AgyTextDeps, input: AgyTextInput): Promi
     ? `${input.systemPrompt}\n\n${input.prompt}`
     : input.prompt;
   const payload = `${JSON.stringify({ event: "user", message: { content: combined } })}\n`;
-  const run = await runner({
-    argv: [
-      agy,
-      // 禁用 slash/skill 展开，避免把提示词里的文本当成命令执行；plan 模式
-      // 继续传，作为老版本 agy 的额外只读约束（新版本与禁用 slash 同用时
-      // 不生效，真正起作用的是下面的 permissions 和临时工作区 hook）。
-      "--mode", "plan",
-      "--disable-slash-commands",
-      // 会话级权限：拒绝所有文件/命令/网络/MCP 操作，保证 agy 只做文本问答。
-      "--settings", agyTextOnlySettings(),
-      "--input-format", "stream-json",
-      "--output-format", "stream-json",
-      "--model", input.model,
-    ],
-    stdin: payload,
-    timeoutMs: input.timeoutMs,
-    signal: input.signal,
-    // 子进程只需要 PATH/HOME 等基础变量，不继承服务端令牌和密钥。
-    env: childEnv(env),
-  });
+  const release = await acquireAgySlot(input.signal);
+  if (!release) throw new Error("已停止");
+  let run: AgyRunResult;
+  try {
+    if (input.signal.aborted) throw new Error("已停止");
+    run = await runner({
+      argv: [
+        agy,
+        // 禁用 slash/skill 展开，避免把提示词里的文本当成命令执行；plan 模式
+        // 继续传，作为老版本 agy 的额外只读约束（新版本与禁用 slash 同用时
+        // 不生效，真正起作用的是下面的 permissions 和临时工作区 hook）。
+        "--mode", "plan",
+        "--disable-slash-commands",
+        // 会话级权限：拒绝所有文件/命令/网络/MCP 操作，保证 agy 只做文本问答。
+        "--settings", agyTextOnlySettings(),
+        "--input-format", "stream-json",
+        "--output-format", "stream-json",
+        "--model", input.model,
+      ],
+      stdin: payload,
+      timeoutMs: input.timeoutMs,
+      signal: input.signal,
+      // 子进程只需要 PATH/HOME 等基础变量，不继承服务端令牌和密钥。
+      env: childEnv(env),
+    });
+  } finally {
+    release();
+  }
   if (run.timedOut) throw new Error("agy 调用超时");
   if (run.aborted) throw new Error("已停止");
   const { result, accumulated } = parseAgyStream(run.stdout);

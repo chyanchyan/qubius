@@ -40,8 +40,10 @@
 
 agy 有两条调用路径：
 
-- **普通模型（执行）**：在会话自己的工作目录里以 agent 模式运行（`agy --mode <mode> --disable-slash-commands --input-format stream-json --output-format stream-json --model <id>`，stdin 写一条 `user` 事件并关闭）。可以读写文件、执行命令，作为普通对话的主模型或执行模型、定时任务、批量监听审核、prl-role 执行角色都可用。项目权限映射：`plan` → `--mode plan`，`acceptEdits` → `--mode accept-edits`，`auto` → `--mode auto`，`bypassPermissions` → `--mode auto --dangerously-skip-permissions`，`default` 不传模式、交给 agy 自己的无头默认策略。无头模式没有交互确认，需要询问的操作会被 agy 软拒绝；对不可信仓库建议用 `plan` 或不要用 agy 执行。输出按 NDJSON 解析：正文增量、工具调用（`tool_info`）和结果写入对话记录，token 用量取自最终 `result.usage`。这条路径沿用用户自己的 `~/.gemini/antigravity-cli` 登录与配置，qubius 不读取也不转发 OAuth token。
-- **只读文本（角色/规划）**：prl-role 的编排、子审核、集成审核三个角色、多模型讨论（discuss / dis-prl）的所有发言、会话标题总结，以及（配置了执行模型时的）主模型规划，仍然用严格纯文本调用：空临时目录 + `--mode plan --disable-slash-commands` + 会话级 `--settings` 拒绝文件读写、命令、网络和 MCP 权限，并在临时工作区写入匹配所有工具的 `PreToolUse` hook 直接 deny。审核拿到的 diff 里会额外附上未跟踪文件的内容（有大小上限）。
+- **普通模型（执行）**：在会话自己的工作目录里以 agent 模式运行（`agy --mode <mode> --disable-slash-commands --input-format stream-json --output-format stream-json --model <id>`，stdin 每行一条 `user` 事件）。运行中的会话跨消息复用同一个 agy 进程，不再每条消息重启整套运行时；会话停止、配置切换、并发槽释放或进程异常退出时关闭/重建进程，进程树在 Windows 上用 `taskkill /T` 一起回收。单轮调用（如 prl-role 执行角色）仍然用完即关。可以读写文件、执行命令，作为普通对话的主模型或执行模型、定时任务、批量监听审核、prl-role 执行角色都可用。项目权限映射：`plan` → `--mode plan`，`acceptEdits` → `--mode accept-edits`，`auto` → `--mode auto`，`bypassPermissions` → `--mode auto --dangerously-skip-permissions`，`default` 不传模式、交给 agy 自己的无头默认策略。无头模式没有交互确认，需要询问的操作会被 agy 软拒绝；对不可信仓库建议用 `plan` 或不要用 agy 执行。输出按 NDJSON 解析：正文增量、工具调用（`tool_info`）和结果写入对话记录，token 用量取自最终 `result.usage`。这条路径沿用用户自己的 `~/.gemini/antigravity-cli` 登录与配置，qubius 不读取也不转发 OAuth token。
+- **只读文本（角色/规划）**：prl-role 的编排、子审核、集成审核三个角色、多模型讨论（discuss / dis-prl）的所有发言、会话标题总结，以及（配置了执行模型时的）主模型规划，仍然用严格纯文本调用：空临时目录 + `--mode plan --disable-slash-commands` + 会话级 `--settings` 拒绝文件读写、命令、网络和 MCP 权限，并在临时工作区写入匹配所有工具的 `PreToolUse` hook 直接 deny。这些调用彼此独立，每次仍起一个一次性进程，避免不同调用串到同一段 agy 对话里；审核拿到的 diff 里会额外附上未跟踪文件的内容（有大小上限）。
+
+所有 agy 调用（持久会话的每一轮和只读文本调用）共用全局并发上限，默认 4，可用环境变量 `QUBIUS_AGY_MAX_CONCURRENT`（1..64）调整；空闲的持久会话进程不占名额。
 
 执行路径里 agy 自己维护工具上下文和文件状态，qubius 每条消息会把此前的对话正文一起带上，因此回滚/分叉后新一轮不会继承旧 agy 会话的上下文。qubius 的确认面板、hooks 评审、文件检查点、会话记忆、prl/ser/plan 技能和 `consult_primary` 都依赖 Claude Agent SDK，对 agy 自己的工具循环不生效；配置了 agy 执行模型时这些工作流会按普通计划 + 执行退化处理。agy 不接收 effort（记录来源时省略档位），无头 stream-json 输入只收文本块，图片只以文字说明转告。
 
