@@ -10,11 +10,45 @@
   overflow: visible;
 }
 
+.overview-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: calc(8px * var(--control-scale));
+  margin-bottom: calc(14px * var(--control-scale));
+}
+
 .overview-search {
+  flex: 1 1 220px;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: calc(6px * var(--control-scale));
-  margin-bottom: calc(14px * var(--control-scale));
+}
+
+/* 分组方式切换：样式与对话页的展开程度切换一致，选中档用亮前景 + 浅底。 */
+.overview-groupby {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex: none;
+  padding: 1px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.overview-groupby-option {
+  min-height: calc(24px * var(--control-scale));
+  padding: calc(1px * var(--control-scale)) calc(8px * var(--control-scale));
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: var(--fs-12);
+  white-space: nowrap;
+}
+
+.overview-groupby-option[data-on="true"] {
+  color: var(--fg);
+  background: var(--hover);
 }
 
 .overview-search input {
@@ -108,13 +142,6 @@
 
 .overview-row:hover { background: var(--hover); }
 
-.overview-row[data-phase="needs_input"] { box-shadow: inset 2px 0 0 var(--warn); }
-.overview-row[data-phase="setup"] { box-shadow: inset 2px 0 0 var(--violet); }
-.overview-row[data-phase="failed"] { box-shadow: inset 2px 0 0 var(--red); }
-.overview-row[data-phase="running"],
-.overview-row[data-phase="queued"] { box-shadow: inset 2px 0 0 var(--blue); }
-.overview-row[data-phase="stopped"] { box-shadow: inset 2px 0 0 var(--line); }
-
 .overview-row-main {
   flex: 1;
   min-width: 0;
@@ -177,6 +204,8 @@
     min-width: calc(40px * var(--control-scale));
     min-height: calc(40px * var(--control-scale));
   }
+
+  .overview-groupby-option { min-height: calc(36px * var(--control-scale)); }
 }
 
 /* 每组折叠后的入口：对齐到行文本的左缘（pin 宽 + gap）。 */

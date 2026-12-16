@@ -55,6 +55,7 @@ import { Composer } from "./components/Composer";
 import { DiscussionPanel } from "./components/DiscussionPanel";
 import { GitPanel } from "./components/GitPanel";
 import { MultiModelRun } from "./components/MultiModelRun";
+import { PhaseMark } from "./components/PhaseMark";
 import { ProjectsPage } from "./components/ProjectsPage";
 import { RoleTeamPanel } from "./components/RoleTeamPanel";
 import { SchedulesPanel } from "./components/SchedulesPanel";
@@ -4768,23 +4769,3 @@ function DetailPage({ sessionId, go, brand, terminal }: {
   );
 }
 
-function toneForPhase(phase: Phase): string {
-  if (phase === "completed") return "ok";
-  if (phase === "failed") return "bad";
-  if (phase === "stopped") return "stop";
-  if (phase === "running") return "run";
-  if (phase === "needs_input" || phase === "setup") return "wait";
-  return "queue";
-}
-
-/** 会话行的阶段标记：本轮完成显示绿色对勾，其余仍是状态圆点。 */
-function PhaseMark({ phase }: { phase: Phase }) {
-  if (phase === "completed") {
-    return (
-      <svg className="phase-check" viewBox="0 0 12 12" aria-hidden="true" focusable="false">
-        <path d="M2.4 6.4 4.9 8.9 9.6 3.3" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />
-      </svg>
-    );
-  }
-  return <i className="dot" data-tone={toneForPhase(phase)} />;
-}

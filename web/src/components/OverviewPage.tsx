@@ -7,7 +7,6 @@ import {
   PHASE_LABEL,
   recheckArchiveTargets,
   windowSessionSnapshot,
-  type Phase,
   type Project,
   type Session,
 } from "../api";
@@ -16,9 +15,17 @@ import { addPending, hasPending, removePending } from "../pending-actions";
 import { listAllSessions, patchSession } from "../api-sessions";
 import { Approval } from "./Approval";
 import { BranchBadge } from "./BranchBadge";
+import { PhaseMark } from "./PhaseMark";
 import { archiveRestoreNote, archiveWording, deleteDetail } from "../archive-copy";
 import { formatMessageFullTime, formatRelativeTime } from "../format";
 import { applySessionRemoved, applySessionUpdate, sessionRowTime, sortSessions } from "../overview-search";
+import {
+  buildOverviewGroups,
+  OVERVIEW_GROUP_OPTIONS,
+  readOverviewGroupBy,
+  saveOverviewGroupBy,
+  type OverviewGroupBy,
+} from "../overview-groups";
 import {
   ConnectionBanner,
   ErrorState,
@@ -41,18 +48,6 @@ interface Props {
   /** 页面底部附加内容，例如用量面板。 */
   children?: ReactNode;
 }
-
-interface GroupDef {
-  title: string;
-  phases: readonly Phase[];
-}
-
-const GROUPS: readonly GroupDef[] = [
-  { title: "待配置 / 等待确认", phases: ["setup", "needs_input"] },
-  { title: "进行中 / 排队", phases: ["running", "queued"] },
-  { title: "失败 / 已停止", phases: ["failed", "stopped"] },
-  { title: "最近完成", phases: ["completed"] },
-];
 
 /** 每组默认展示条数；其余折叠在「显示更多」后面，避免长列表淹没重点。 */
 const GROUP_PREVIEW = 8;
@@ -130,6 +125,7 @@ export function OverviewPage({ go, children }: Props) {
   const [loadedOnce, setLoadedOnce] = useState(false);
   const [projects, setProjects] = useState<Project[]>([]);
   const [query, setQuery] = useState("");
+  const [groupBy, setGroupBy] = useState<OverviewGroupBy>(readOverviewGroupBy);
   const [listError, setListError] = useState("");
   const [projectsError, setProjectsError] = useState("");
   const [actionError, setActionError] = useState("");
@@ -342,12 +338,18 @@ export function OverviewPage({ go, children }: Props) {
     return map;
   }, [projects]);
 
+  useEffect(() => {
+    saveOverviewGroupBy(groupBy);
+  }, [groupBy]);
+
+  const projectOrder = useMemo(() => projects.map((project) => project.id), [projects]);
   const groups = useMemo(
-    () => GROUPS.map((group) => ({
-      ...group,
-      items: (sessions ?? []).filter((session) => group.phases.includes(session.phase)),
-    })),
-    [sessions],
+    () => buildOverviewGroups(sessions ?? [], groupBy, {
+      projectNames,
+      projectOrder,
+      now,
+    }),
+    [sessions, groupBy, projectNames, projectOrder, now],
   );
 
   function replaceSession(next: Session) {
@@ -466,8 +468,8 @@ export function OverviewPage({ go, children }: Props) {
     }
   }
 
-  function toggleGroup(title: string) {
-    setExpandedGroups((current) => ({ ...current, [title]: !current[title] }));
+  function toggleGroup(key: string) {
+    setExpandedGroups((current) => ({ ...current, [key]: !current[key] }));
   }
 
   const trimmedQuery = query.trim();
@@ -487,19 +489,34 @@ export function OverviewPage({ go, children }: Props) {
         </button>
       </p>
 
-      <div className="overview-search" role="search">
-        <input
-          type="search"
-          value={query}
-          placeholder="搜索所有对话…"
-          aria-label="搜索所有对话"
-          onChange={(event) => setQuery(event.target.value)}
-        />
-        {query !== "" && (
-          <button className="text-btn" type="button" onClick={() => setQuery("")}>
-            清除
-          </button>
-        )}
+      <div className="overview-toolbar">
+        <div className="overview-search" role="search">
+          <input
+            type="search"
+            value={query}
+            placeholder="搜索所有对话…"
+            aria-label="搜索所有对话"
+            onChange={(event) => setQuery(event.target.value)}
+          />
+          {query !== "" && (
+            <button className="text-btn" type="button" onClick={() => setQuery("")}>
+              清除
+            </button>
+          )}
+        </div>
+        <div className="overview-groupby" role="group" aria-label="分组方式">
+          {OVERVIEW_GROUP_OPTIONS.map((option) => (
+            <button
+              key={option.value}
+              type="button"
+              className="overview-groupby-option"
+              data-on={groupBy === option.value}
+              aria-pressed={groupBy === option.value}
+              title={option.hint}
+              onClick={() => setGroupBy(option.value)}
+            >{option.label}</button>
+          ))}
+        </div>
       </div>
 
       <ConnectionBanner status={status} onRetry={reconnect} />
@@ -563,13 +580,13 @@ export function OverviewPage({ go, children }: Props) {
 
       {groups.map((group, groupIndex) => {
         if (group.items.length === 0) return null;
-        const expanded = expandedGroups[group.title] === true;
+        const expanded = expandedGroups[group.key] === true;
         const items = expanded ? group.items : group.items.slice(0, GROUP_PREVIEW);
         const hidden = group.items.length - items.length;
         /* 组顺序固定，id 在整页生命周期内稳定，供 aria-controls 引用。 */
         const listId = `overview-group-${groupIndex}-list`;
         return (
-          <section key={group.title} className="overview-group" aria-label={group.title}>
+          <section key={group.key} className="overview-group" aria-label={group.title}>
             <h2 className="overview-group-title">
               {group.title}
               <span className="overview-count">
@@ -585,12 +602,13 @@ export function OverviewPage({ go, children }: Props) {
                 const rowTime = sessionRowTime(session);
                 return (
                   <div key={session.id} className="overview-item">
-                    <div className="overview-row" data-phase={session.phase}>
+                    <div className="overview-row">
                       <button
                         className="overview-row-main"
                         type="button"
                         onClick={() => go(`/sessions/${session.id}`)}
                       >
+                        <PhaseMark phase={session.phase} />
                         <span
                           className={`overview-pin${session.pinned ? " pinned" : ""}`}
                           aria-hidden={!session.pinned}
@@ -687,7 +705,7 @@ export function OverviewPage({ go, children }: Props) {
                   type="button"
                   aria-expanded={expanded}
                   aria-controls={listId}
-                  onClick={() => toggleGroup(group.title)}
+                  onClick={() => toggleGroup(group.key)}
                 >
                   {expanded ? "收起" : `显示更多（${hidden}）`}
                 </button>
