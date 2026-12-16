@@ -130,10 +130,8 @@ function OptionalSettings({
   disabled: boolean;
   onUpdate: (patch: Partial<DeployForm>) => void;
 }) {
-  /** 用户是否动过密码框；没动过时以密文回显已保存的密码。 */
-  const [lanPasswordDirty, setLanPasswordDirty] = useState(false);
-  const lanPasswordDisplay = form.lanAuthPassword
-    || (lanPasswordDirty ? "" : (form.lanAuthPasswordCurrent ?? ""));
+  // 已保存的密码不再回传；输入框只显示本次新输入的值，留空表示沿用。
+  const lanPasswordDisplay = form.lanAuthPassword;
   return (
     <section className="wizard-optional" aria-labelledby="wizard-optional-title">
       <h3 id="wizard-optional-title">访问与运行</h3>
@@ -196,7 +194,6 @@ function OptionalSettings({
                 autoComplete="off"
                 disabled={disabled}
                 onChange={(event) => {
-                  setLanPasswordDirty(true);
                   onUpdate({ lanAuthPassword: event.target.value });
                 }}
               />

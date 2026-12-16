@@ -193,7 +193,8 @@ function cliToDraft(cli: EditableCliConfig): ProviderCliConfig {
     command: cli.command.trim(),
     args: cli.argsText.split("\n").map((line) => line.trim()).filter(Boolean),
     ...(cwd ? { cwd } : {}),
-    ...(Object.keys(env).length > 0 ? { env } : {}),
+    // 始终发送 env（包括空对象）：删除全部变量时服务端才能区分“清空”与“未提交”。
+    env,
     outputFormat: cli.outputFormat,
     preset: cli.preset,
   };
@@ -1424,14 +1425,14 @@ export function SettingsPage() {
           aria-labelledby="settings-tab-models"
           hidden={tab !== "models"}
         >
-        <p className="muted">每套配置选择协议类型（Anthropic 兼容、本地模型、本地模型池或 Gemini），填地址、密钥和多个模型名。本地模型可以填 127.0.0.1 或局域网地址，API key 可留空；本地模型池会在池内的 local 接口之间自动调度。密钥只保存在这台开发机上；已保存的密钥默认只显示前 4 位和后 4 位，点右侧眼睛可查看或隐藏完整明文，已配置时留空表示不修改。出站代理由机器或部署环境的 HTTP(S)_PROXY 等环境变量统一决定，这里不单独配置。</p>
+        <p className="muted">每套配置选择协议类型（Anthropic 兼容、本地模型、本地模型池或 Gemini），填地址、密钥和多个模型名。本地模型可以填 127.0.0.1 或局域网地址，API key 可留空；本地模型池会在池内的 local 接口之间自动调度。密钥只保存在这台开发机上，读取接口不再回传明文：已配置时留空表示不修改，重新输入可替换（新输入的密钥可用眼睛按钮查看）。出站代理由机器或部署环境的 HTTP(S)_PROXY 等环境变量统一决定，这里不单独配置。</p>
         {providers.map((provider, index) => {
           const result = testResults[provider.key];
           const balanceResult = balanceResults[provider.key];
           const hasKey = provider.hasApiKey || provider.apiKey.trim().length > 0;
-          // 已配置或刚输入密钥时眼睛按钮常驻；未显示的密钥按首尾 4 位密文呈现。
+          // 已保存的密钥不回传，只有本次新输入的密钥可以眼睛切换查看。
           const revealed = Boolean(revealedKeys[provider.key]);
-          const showReveal = hasKey;
+          const showReveal = provider.apiKey.trim().length > 0;
           const maskedKey = maskApiKey(provider.apiKey);
           const displayValue = revealed ? provider.apiKey : maskedKey;
           return (
@@ -1754,8 +1755,8 @@ export function SettingsPage() {
                     添加环境变量
                   </button>
                   <p className="muted">
-                    变量名含 KEY / TOKEN / SECRET / PASSWORD 等字样时默认掩码显示；
-                    点「显示」可查看明文。变量名留空的条目保存时丢弃。
+                    已保存的值不再回传，列表里以掩码显示；保留掩码表示不修改，
+                    重新输入可替换，整行移除会删除该变量。变量名留空的条目保存时丢弃。
                   </p>
                 </div>
                 <label className="field">

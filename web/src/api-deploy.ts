@@ -50,10 +50,8 @@ export interface DeployForm {
   lanAuthPassword: string;
   /** 仅提交时用于校验两次输入一致；GET 不返回。 */
   lanAuthPasswordConfirm?: string;
-  /** 服务端是否已有密码（GET 用）。 */
+  /** 服务端是否已有密码（GET 用）；明文不会回传，留空表示沿用。 */
   lanAuthPasswordSet?: boolean;
-  /** 已保存的密码明文（GET 用）；页面以密文回显，点眼睛看明文，提交时忽略。 */
-  lanAuthPasswordCurrent?: string;
   archiveDir: string;
   archiveRetentionDays: number;
   nodeBin: string;

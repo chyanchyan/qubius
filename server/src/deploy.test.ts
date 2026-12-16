@@ -1772,7 +1772,7 @@ test("applyDeploy 一次性返回登录密码，后续只保留已设置状态",
   assert.equal(derived.form.lanEnabled, true);
   assert.equal(derived.form.lanAuthPassword, "");
   assert.equal(derived.form.lanAuthPasswordSet, true);
-  assert.equal(derived.form.lanAuthPasswordCurrent, "secret-pass-123");
+  assert.equal("lanAuthPasswordCurrent" in derived.form, false);
 });
 
 test("applyDeploy 的局域网访问地址优先采用 env 文件里的 LAN_PROXY_HOST", () => {

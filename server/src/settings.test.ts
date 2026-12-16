@@ -3,7 +3,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { applySettingsPatch, loadSettings, publicSettings, saveSettings, type StoredSettings } from "./settings.js";
+import {
+  CLI_ENV_MASK,
+  applySettingsPatch,
+  loadSettings,
+  publicSettings,
+  saveSettings,
+  type StoredSettings,
+} from "./settings.js";
 
 const secret = "sk-ant-secret-value";
 
@@ -30,10 +37,10 @@ function sample(): StoredSettings {
   };
 }
 
-test("对外设置回发 API key 明文，供设置页密文展示和眼睛切换", () => {
+test("对外设置不回传 API key 明文，只标记是否已配置", () => {
   const view = publicSettings(sample());
   assert.equal(view.providers[0]?.hasApiKey, true);
-  assert.equal(view.providers[0]?.apiKey, secret);
+  assert.equal(view.providers[0]?.apiKey, "");
   assert.deepEqual(view.providers[0]?.models, ["sonnet", "opus"]);
 });
 
@@ -57,7 +64,7 @@ test("保存过密钥后，不带 apiKey 的保存不会清空密钥", () => {
     assert.equal(loaded.providers[0]?.apiKey, secret);
     assert.equal(loaded.providers[0]?.name, "官方-改名");
     assert.equal(publicSettings(loaded).providers[0]?.hasApiKey, true);
-    assert.equal(publicSettings(loaded).providers[0]?.apiKey, secret);
+    assert.equal(publicSettings(loaded).providers[0]?.apiKey, "");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -297,7 +304,7 @@ test("保存和重新加载会保留价格，0 也保留", () => {
     cacheRead: 0.3,
     cacheWrite: 0,
   });
-  assert.equal(view.providers[0]?.apiKey, secret);
+  assert.equal(view.providers[0]?.apiKey, "");
   assert.equal(view.providers[0]?.hasApiKey, true);
 });
 
@@ -649,7 +656,7 @@ test("旧的单密钥文件会变成一套接口配置", () => {
   assert.equal(again.providers[0]?.id, loaded.providers[0]?.id);
   const raw = JSON.parse(fs.readFileSync(path.join(dir, "settings.json"), "utf8")) as Record<string, unknown>;
   assert.equal("apiKey" in raw, false);
-  assert.equal(publicSettings(again).providers[0]?.apiKey, "sk-legacy-secret");
+  assert.equal(publicSettings(again).providers[0]?.apiKey, "");
   assert.equal(publicSettings(again).providers[0]?.hasApiKey, true);
 });
 
@@ -1178,10 +1185,74 @@ test("通用 CLI 接口：保存/读取可执行文件、参数模板、环境�
     });
     const view = publicSettings(loaded).providers[0];
     assert.equal(view?.hasApiKey, false);
-    assert.deepEqual(view?.cli?.env, { OPENAI_API_KEY: "sk-cli", CODEX_HOME: "/tmp/codex-home" });
+    // 读取接口只回传掩码，不回传 CLI 环境变量的明文。
+    assert.deepEqual(view?.cli?.env, {
+      OPENAI_API_KEY: CLI_ENV_MASK,
+      CODEX_HOME: CLI_ENV_MASK,
+    });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("CLI 环境变量提交掩码时沿用旧值，显式清空时删除", () => {
+  const base: StoredSettings = {
+    ...sample(),
+    providers: [{
+      id: "c1",
+      name: "Codex",
+      kind: "cli",
+      baseUrl: "",
+      apiKey: "",
+      models: ["gpt-5-codex"],
+      cli: {
+        preset: "generic",
+        command: "codex",
+        args: [],
+        env: { OPENAI_API_KEY: "sk-cli", CODEX_HOME: "/tmp/codex-home" },
+        outputFormat: "text",
+      },
+    }],
+  };
+  assert.deepEqual(publicSettings(base).providers[0]?.cli?.env, {
+    OPENAI_API_KEY: CLI_ENV_MASK,
+    CODEX_HOME: CLI_ENV_MASK,
+  });
+  const kept = applySettingsPatch(base, {
+    providers: [{
+      id: "c1",
+      name: "Codex",
+      kind: "cli",
+      baseUrl: "",
+      models: ["gpt-5-codex"],
+      cli: {
+        preset: "generic",
+        command: "codex",
+        args: [],
+        env: { OPENAI_API_KEY: CLI_ENV_MASK, CODEX_HOME: "/tmp/codex-home" },
+        outputFormat: "text",
+      },
+    }],
+  });
+  assert.equal(kept.providers[0]?.cli?.env?.OPENAI_API_KEY, "sk-cli");
+  assert.equal(kept.providers[0]?.cli?.env?.CODEX_HOME, "/tmp/codex-home");
+  const cleared = applySettingsPatch(base, {
+    providers: [{
+      id: "c1",
+      name: "Codex",
+      kind: "cli",
+      baseUrl: "",
+      models: ["gpt-5-codex"],
+      cli: {
+        preset: "generic",
+        command: "codex",
+        args: [],
+        env: {},
+        outputFormat: "text",
+      },
+    }],
+  });
+  assert.equal(cleared.providers[0]?.cli?.env, undefined);
 });
 
 test("通用 CLI 接口：缺执行配置或非法环境变量名时拒绝保存", () => {

@@ -381,15 +381,15 @@ export function publicSettings(stored: StoredSettings): PublicSettingsView {
         name: provider.name,
         kind,
         baseUrl: provider.baseUrl,
-        // 设置读取接口在通过鉴权的请求中回发明文，供设置页以「前 4 位 + 后 4 位」
-        // 的密文展示和眼睛按钮切换；留空保存仍表示沿用旧密钥。
-        apiKey: provider.apiKey,
+        // 不在读取接口回传明文：只告诉页面是否已配置；留空保存表示沿用旧密钥。
+        apiKey: "",
         hasApiKey: provider.apiKey.trim().length > 0,
         models: [...provider.models],
         ...(pricing ? { pricing } : {}),
-        // 环境变量里的密钥由设置页按变量名掩码展示，和 API key 一样在鉴权后的
-        // 读取接口里回发明文，才能支持编辑和查看。
-        ...(kind === "cli" && provider.cli ? { cli: cleanCliConfig(provider.cli) } : {}),
+        // CLI 环境变量同理：值用占位符回传，提交占位符表示沿用已保存的值。
+        ...(kind === "cli" && provider.cli
+          ? { cli: maskCliConfig(cleanCliConfig(provider.cli)) }
+          : {}),
       };
     }),
   };
@@ -925,7 +925,7 @@ function readProviderList(value: unknown, current: ProviderConfig[]): ProviderCo
     // cursor 允许显式清除：clearApiKey:true 时无视「留空沿用旧值」直接置空。
     // 其它类型忽略该字段，保持原有语义。
     if (kind === "cursor" && record.clearApiKey === true) apiKey = "";
-    const cli = kind === "cli" ? readCliConfig(record.cli) : undefined;
+    const cli = kind === "cli" ? readCliConfig(record.cli, existing) : undefined;
     const pricing = readPricing(record.pricing);
     const id = existing?.id ?? randomUUID();
     ids.add(id);
@@ -1007,9 +1007,14 @@ const CLI_CWD_MAX = 500;
 const CLI_ENV_MAX = 64;
 const CLI_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const CLI_ENV_VALUE_MAX = 4_000;
+/**
+ * 对外读取 CLI 环境变量时使用的占位符。提交时原样带回表示沿用已保存的值；
+ * 这样 GET /api/settings 不再回传可能包含密钥的明文。
+ */
+export const CLI_ENV_MASK = "••••••";
 
 /** 按预设补默认值；显式填写的字段优先。 */
-export function readCliConfig(value: unknown): ProviderCliConfig {
+export function readCliConfig(value: unknown, existing?: ProviderConfig): ProviderCliConfig {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("CLI 接口缺少执行配置");
   }
@@ -1039,7 +1044,7 @@ export function readCliConfig(value: unknown): ProviderCliConfig {
     return item;
   });
   const cwd = readCliText(record.cwd, "CLI 工作目录", CLI_CWD_MAX) || undefined;
-  const env = readCliEnv(record.env);
+  const env = mergeCliEnv(record.env, existing);
   return {
     command,
     args,
@@ -1079,6 +1084,36 @@ function readCliEnv(value: unknown): Record<string, string> | undefined {
     env[name] = raw;
   }
   return Object.keys(env).length > 0 ? env : undefined;
+}
+
+/**
+ * 合并提交的 CLI 环境变量：占位符沿用已保存的值；字段缺省表示不修改，
+ * 显式空对象表示清空（页面删除全部变量时发送）。
+ */
+function mergeCliEnv(
+  value: unknown,
+  existing?: ProviderConfig,
+): Record<string, string> | undefined {
+  if (value === undefined) {
+    return existing?.cli?.env ? { ...existing.cli.env } : undefined;
+  }
+  const parsed = readCliEnv(value);
+  if (!parsed) return undefined;
+  if (!existing?.cli?.env) return parsed;
+  const merged: Record<string, string> = {};
+  for (const [name, raw] of Object.entries(parsed)) {
+    merged[name] = raw === CLI_ENV_MASK ? (existing.cli.env[name] ?? "") : raw;
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+/** 对外读取时把 CLI 环境变量的值全部替换为占位符。 */
+function maskCliConfig(cli: ProviderCliConfig): ProviderCliConfig {
+  if (!cli.env) return cli;
+  return {
+    ...cli,
+    env: Object.fromEntries(Object.keys(cli.env).map((name) => [name, CLI_ENV_MASK])),
+  };
 }
 
 /** 写盘/对外展示前统一清洗：去空白、丢掉空变量名。 */

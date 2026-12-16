@@ -84,11 +84,6 @@ export interface DeployForm {
   lanAuthPasswordConfirm?: string;
   /** 服务端是否已有登录密码（GET 用，提交时忽略）。 */
   lanAuthPasswordSet?: boolean;
-  /**
-   * 已保存的登录密码（GET 用，提交时忽略）。
-   * 页面把它以密文回显在密码框里，点眼睛可查看明文；真实修改仍走 lanAuthPassword。
-   */
-  lanAuthPasswordCurrent?: string;
   archiveDir: string;
   archiveRetentionDays: number;
   nodeBin: string;
@@ -683,8 +678,8 @@ export function deriveDeployForm(
     },
     lanEnabled,
     lanAuthPassword: "",
+    // 只回传“是否已设置”，不回传明文；页面留空表示沿用已保存的密码。
     lanAuthPasswordSet: Boolean(lanStored?.password),
-    lanAuthPasswordCurrent: lanStored?.password ?? "",
     archiveDir: archiveDirRaw ? resolveDir(configDir, archiveDirRaw) : "",
     archiveRetentionDays: parseIntOr(pick("QUBIUS_ARCHIVE_RETENTION_DAYS", "30"), 30),
     nodeBin: pick("QUBIUS_NODE_BIN", ""),
