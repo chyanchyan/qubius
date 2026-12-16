@@ -45,6 +45,7 @@ export const SHARED_CONFIG_FILES: readonly SharedConfigFile[] = [
   { name: "project-context.json", label: "项目上下文", note: "注入每个项目提示词的持久上下文" },
   { name: "project-permissions.json", label: "项目权限", note: "每个项目的权限级别覆盖" },
   { name: "project-swarm.json", label: "Swarm 上限", note: "每个项目的拆解单元并发上限" },
+  { name: "project-order.json", label: "项目顺序", note: "「管理项目」里调整的项目排列顺序" },
 ];
 
 /** settings 文件的角色后缀：主实例用 settings.json，副实例用 settings-secondary.json。 */

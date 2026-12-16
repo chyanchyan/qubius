@@ -40,6 +40,7 @@ export const CONFIG_FILE_NAMES = [
   "project-context.json",
   "project-permissions.json",
   "project-swarm.json",
+  "project-order.json",
 ];
 
 const EXCLUDED_DIR_NAMES = new Set(["node_modules", "dist", ".git"]);

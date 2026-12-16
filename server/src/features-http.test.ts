@@ -1084,6 +1084,49 @@ test("项目级 swarm 单元上限：默认 8，可保存并回显；非法值 4
   }
 });
 
+test("项目顺序：可调整并持久化，内置项目固定最前，非法请求 400", async () => {
+  const harness = await startHarness({
+    projects: [
+      { id: "p1", name: "隔离", path: path.join(os.tmpdir(), "p1"), permission: "acceptEdits", isolated: true },
+      { id: "p2", name: "Git", path: path.join(os.tmpdir(), "p2"), permission: "acceptEdits", isolated: false },
+      { id: "chat", name: "普通对话", path: path.join(os.tmpdir(), "chat"), permission: "acceptEdits", isolated: true, builtin: true },
+    ],
+  });
+  try {
+    type ProjectsBody = { projects: Array<{ id: string }> };
+    const initial = await call<ProjectsBody>(harness, "GET", "/api/projects");
+    assert.deepEqual(initial.data.projects.map((project) => project.id), ["chat", "p1", "p2"]);
+
+    const saved = await call<ProjectsBody>(harness, "PUT", "/api/projects/order", {
+      order: ["p2", "chat", "p1"],
+    });
+    assert.equal(saved.status, 200);
+    // 内置项目即使被放到中间也固定最前。
+    assert.deepEqual(saved.data.projects.map((project) => project.id), ["chat", "p2", "p1"]);
+    assert.deepEqual(
+      JSON.parse(fs.readFileSync(path.join(harness.base, "project-order.json"), "utf8")),
+      ["chat", "p2", "p1"],
+    );
+
+    const after = await call<ProjectsBody>(harness, "GET", "/api/projects");
+    assert.deepEqual(after.data.projects.map((project) => project.id), ["chat", "p2", "p1"]);
+
+    // 未列出的项目追加在末尾。
+    const partial = await call<ProjectsBody>(harness, "PUT", "/api/projects/order", {
+      order: ["p1"],
+    });
+    assert.equal(partial.status, 200);
+    assert.deepEqual(partial.data.projects.map((project) => project.id), ["chat", "p1", "p2"]);
+
+    const invalid = await call(harness, "PUT", "/api/projects/order", { order: "p1" });
+    assert.equal(invalid.status, 400);
+    const unknown = await call(harness, "PUT", "/api/projects/order", { order: ["nope"] });
+    assert.equal(unknown.status, 400);
+  } finally {
+    await harness.close();
+  }
+});
+
 test("运行期添加仓库：目录不存在时自动创建并初始化 git 仓库", async () => {
   await withGitIdentity(async () => {
     const harness = await startHarness();

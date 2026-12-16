@@ -54,7 +54,7 @@
 ├── settings.json / settings-secondary.json  运行设置（并发、超时、归档、接口与 API key，0600）
 ├── agents.json / skills.json / mcp-servers.json
 ├── multi-model-groups.json / project-context.json
-├── project-permissions.json / project-swarm.json
+├── project-permissions.json / project-swarm.json / project-order.json
 ├── backups/                              所有自动备份（*.bak.<时间戳>、迁移前备份）
 ├── systemd/ · logrotate.d/               install.sh 生成的模板
 ├── deploy.json / deploy.log · edge*.json / edge.log · ops.*   运行状态（自动生成）

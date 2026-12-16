@@ -7,6 +7,7 @@ import {
   getProjects,
   PERMISSION_LABEL,
   projectRootSuggestion,
+  saveProjectOrder,
   saveProjectSwarmMaxUnits,
   type Project,
 } from "../api";
@@ -349,6 +350,8 @@ export function ProjectManager({
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [removingId, setRemovingId] = useState<string | null>(null);
+  /** 调整顺序请求进行中：禁用上移/下移，避免并发保存覆盖另一条顺序。 */
+  const [ordering, setOrdering] = useState(false);
   // 一次只展开一个项目的上下文编辑，避免同时拉多份请求、也省纵向空间。
   // 初始值可以是列表里还没有的项目 id：渲染时只有匹配的项目才会展开。
   const [contextId, setContextId] = useState<string | null>(initialContextId || null);
@@ -529,10 +532,39 @@ export function ProjectManager({
     }
   }
 
-  // 内置「普通对话」放最前面，和项目列表页保持一致的顺序。
+  // 内置「普通对话」放最前面，和项目列表页保持一致的顺序；其余项目按服务端返回的顺序。
   const ordered = projects
     ? [...projects].sort((a, b) => Number(b.builtin) - Number(a.builtin))
     : null;
+
+  /** 上移/下移一个项目并保存整个列表的新顺序；内置项目固定在最前，不参与移动。 */
+  async function moveProject(project: Project, delta: -1 | 1) {
+    if (!ordered || ordering || project.builtin) return;
+    const from = ordered.findIndex((item) => item.id === project.id);
+    const to = from + delta;
+    if (from < 0 || to < 0 || to >= ordered.length) return;
+    if (ordered[to]?.builtin) return;
+    const next = [...ordered];
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
+    const previous = projects;
+    setProjects(next);
+    setOrdering(true);
+    setError("");
+    setNotice("");
+    try {
+      const saved = await saveProjectOrder(next.map((item) => item.id));
+      setProjects(saved.projects);
+      setNotice(`已调整「${moved.name}」的顺序。`);
+      onChange?.();
+    } catch (reason) {
+      setProjects(previous);
+      setError(errorText(reason, "调整顺序失败，请检查服务器状态"));
+    } finally {
+      setOrdering(false);
+    }
+  }
+
   const addDisabled = addBusy || !draft.path.trim();
   const createDisabled = createBusy || !createDraft.name.trim() || !createDraft.parent.trim();
 
@@ -540,6 +572,7 @@ export function ProjectManager({
     <div className="project-manage">
       <p className="project-manage-lead">
         每个项目可以配置长期上下文和资料，保存后每次新开的对话都会注入；展开列表里的「上下文」编辑。
+        列表里的项目可以用「上移 / 下移」调整顺序，内置项目固定在最前。
         config.yaml 里定义的项目和内置项目需要改配置后重启。
       </p>
       {notice && <Notice tone="success" onDismiss={() => setNotice("")}>{notice}</Notice>}
@@ -718,7 +751,14 @@ export function ProjectManager({
           <p className="muted">还没有项目。</p>
         ) : (
           <ul className="project-manage-list">
-            {ordered.map((project) => {
+            {ordered.map((project, index) => {
+              const canMoveUp = !ordering
+                && !project.builtin
+                && index > 0
+                && !ordered[index - 1]?.builtin;
+              const canMoveDown = !ordering
+                && !project.builtin
+                && index < ordered.length - 1;
               const source = project.builtin
                 ? "内置"
                 : project.removable
@@ -759,6 +799,26 @@ export function ProjectManager({
                     <button
                       type="button"
                       className="text-btn"
+                      disabled={!canMoveUp}
+                      title={project.builtin ? "内置项目固定在最前" : "上移"}
+                      aria-label={`上移「${project.name}」`}
+                      onClick={() => void moveProject(project, -1)}
+                    >
+                      上移
+                    </button>
+                    <button
+                      type="button"
+                      className="text-btn"
+                      disabled={!canMoveDown}
+                      title={project.builtin ? "内置项目固定在最前" : "下移"}
+                      aria-label={`下移「${project.name}」`}
+                      onClick={() => void moveProject(project, 1)}
+                    >
+                      下移
+                    </button>
+                    <button
+                      type="button"
+                      className="text-btn"
                       aria-expanded={contextOpen}
                       title="编辑每次对话注入的项目上下文"
                       onClick={() => void toggleContext(project.id)}
@@ -768,7 +828,7 @@ export function ProjectManager({
                     <button
                       type="button"
                       className="text-btn danger"
-                      disabled={!project.removable || removingId !== null}
+                      disabled={!project.removable || removingId !== null || ordering}
                       title={removeHint}
                       onClick={() => void onRemove(project)}
                     >

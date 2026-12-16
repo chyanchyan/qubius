@@ -1417,6 +1417,17 @@ export function deleteProject(id: string, signal?: AbortSignal): Promise<{ ok: b
   return request(`/api/projects/${id}`, { method: "DELETE" }, signal);
 }
 
+/**
+ * 保存项目顺序（完整的项目 id 列表）；内置项目固定在最前，
+ * 未列出的项目由服务端追加在末尾。返回按新顺序排列的项目列表。
+ */
+export function saveProjectOrder(
+  order: string[],
+  signal?: AbortSignal,
+): Promise<{ projects: Project[] }> {
+  return request("/api/projects/order", { method: "PUT", body: JSON.stringify({ order }) }, signal);
+}
+
 export function getSettings(signal?: AbortSignal): Promise<Settings> {
   return request("/api/settings", undefined, signal);
 }

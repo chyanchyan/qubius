@@ -25,7 +25,7 @@ make start
 
 | 来源 | 内容 |
 |---|---|
-| 配置目录 | `config.yaml`、`config-secondary.yaml`、`projects.yaml`、`lan-proxy.credentials`、`settings.json` / `settings-secondary.json`，以及 `agents.json`、`skills.json`、`mcp-servers.json`、`multi-model-groups.json`、`project-context.json`、`project-permissions.json`、`project-swarm.json`（存在才备份） |
+| 配置目录 | `config.yaml`、`config-secondary.yaml`、`projects.yaml`、`lan-proxy.credentials`、`settings.json` / `settings-secondary.json`，以及 `agents.json`、`skills.json`、`mcp-servers.json`、`multi-model-groups.json`、`project-context.json`、`project-permissions.json`、`project-swarm.json`、`project-order.json`（存在才备份） |
 | env 文件 | 实际被读取的 env 文件（`<configDir>/env`、旧布局 `<repo>/deploy/env` 或显式 `QUBIUS_ENV`），快照内统一存为 `config/env` |
 | 数据目录 | `sessions/`、`secrets/`、`push/`、`skills/`、`images/`、项目文件和其他运行期数据（旧版本留下的 `auth-token`、`secrets.json` 若存在也会一并备份） |
 | 归档目录 | 设置文件 `settings.json` 的 `archiveDir`（设置页保存后为准；旧版本读 `dataDir/secrets.json`）；旧版本没有该字段时用配置文件的 `archive.dir` / `QUBIUS_ARCHIVE_DIR`。默认包含，`--without-archive` 排除 |

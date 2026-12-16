@@ -19,6 +19,7 @@ export const SHARED_CONFIG_FILES = [
   ["project-context.json", "项目上下文", "注入每个项目提示词的持久上下文"],
   ["project-permissions.json", "项目权限", "每个项目的权限级别覆盖"],
   ["project-swarm.json", "Swarm 上限", "每个项目的拆解单元并发上限"],
+  ["project-order.json", "项目顺序", "「管理项目」里调整的项目排列顺序"],
 ];
 
 const KINDS = [

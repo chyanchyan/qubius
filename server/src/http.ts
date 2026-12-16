@@ -78,6 +78,7 @@ import {
 import { createAuthThrottle, isLoopbackAddress } from "./auth-throttle.js";
 import { isInside, isPermission, type PermissionLevel } from "./permissions.js";
 import { browseProjectDirs, BrowseError } from "./project-browse.js";
+import { loadProjectOrder, orderProjects, saveProjectOrder } from "./project-order.js";
 import { resolvePermission, saveProjectPermissions } from "./project-permissions.js";
 import {
   isValidSwarmMaxUnits,
@@ -2041,7 +2042,45 @@ export function createAppServer(options: {
     }
     if (url.pathname === "/api/projects" && method === "GET") {
       const removable = removableProjectIds(config);
-      const projects = await Promise.all(config.projects.map((project) => (
+      const ordered = orderProjects(config.projects, loadProjectOrder(config.configDir));
+      const projects = await Promise.all(ordered.map((project) => (
+        projectView(
+          project,
+          ctx.permissions.current,
+          removable.has(project.id),
+          ctx.swarmLimits?.current,
+        )
+      )));
+      sendJson(res, 200, { projects });
+      return;
+    }
+    if (url.pathname === "/api/projects/order" && method === "PUT") {
+      // 「管理项目」里调整项目顺序：order 是完整的项目 id 列表；未列出的项目
+      // （例如并发新增的）保持现有顺序追加在末尾，内置项目固定在最前。
+      const body = asRecord(await readJson(req));
+      if (
+        !Array.isArray(body.order)
+        || body.order.some((id) => typeof id !== "string" || !id.trim())
+      ) {
+        throw new HttpError(400, "order 必须是项目 id 数组");
+      }
+      const currentIds = new Set(config.projects.map((project) => project.id));
+      const order: string[] = [];
+      const seen = new Set<string>();
+      for (const raw of body.order as string[]) {
+        const id = raw.trim();
+        if (!currentIds.has(id)) throw new HttpError(400, `项目不存在：${id}`);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        order.push(id);
+      }
+      for (const project of config.projects) {
+        if (!seen.has(project.id)) order.push(project.id);
+      }
+      const removable = removableProjectIds(config);
+      const ordered = orderProjects(config.projects, order);
+      saveProjectOrder(config.configDir, ordered.map((project) => project.id));
+      const projects = await Promise.all(ordered.map((project) => (
         projectView(
           project,
           ctx.permissions.current,
