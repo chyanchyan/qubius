@@ -1616,6 +1616,18 @@ button.chat-sub-cwd:hover:not(:disabled) {
   min-width: 0;
 }
 
+/* 步骤说明（thinking 摘要 / 工具摘要）：跟在工具行或活动组摘要后，
+   空间不足时省略，不挤占工具名和徽标。 */
+.tool-caption {
+  color: var(--muted);
+  font-size: 0.85em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
 /* Diff 栏的落地状态胶囊：提交 / 合入 main / 推送 / 部署。放在文件统计前面，
    窄屏放不下时优先裁掉后面的统计，状态始终可见。 */
 .landing-pills {

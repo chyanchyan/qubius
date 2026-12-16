@@ -1044,6 +1044,102 @@ test("思考之后的并行工具调用不产生重复条目", () => {
   assert.equal(state.messages.some((item) => item.partial || item.streaming), false);
 });
 
+test("正文块按原始顺序落在其后的工具调用之前", () => {
+  const at = "2026-02-03T06:07:08.900Z";
+  const origin = { providerId: "p1", providerName: "官方", effort: "high" as const };
+  let state = blank();
+  state = applySdkMessage(state, {
+    type: "assistant",
+    uuid: "a1",
+    timestamp: at,
+    parent_tool_use_id: null,
+    message: {
+      model: "model-x",
+      usage: { input_tokens: 10, output_tokens: 20 },
+      content: [
+        { type: "text", text: "先看目录。" },
+        { type: "tool_use", id: "toolu_1", name: "Bash", input: { command: "ls" } },
+        { type: "tool_use", id: "toolu_2", name: "Read", input: { file_path: "a" } },
+        { type: "text", text: "再看内容。" },
+      ],
+    },
+  }, undefined, "model-x", origin);
+  assert.deepEqual(
+    state.messages.map((item) => item.role === "tool" ? `tool:${item.toolUseId}` : `text:${item.text}`),
+    ["text:先看目录。", "tool:toolu_1", "tool:toolu_2", "text:再看内容。"],
+  );
+  const texts = state.messages.filter((item) => item.role === "assistant");
+  assert.equal(texts.length, 2);
+  // 同一条消息拆成的多段正文 id 唯一；第一段沿用消息 uuid。
+  assert.equal(texts[0]?.id, "a1");
+  assert.equal(new Set(state.messages.map((item) => item.id)).size, state.messages.length);
+  for (const item of state.messages) {
+    assert.equal(item.model, "model-x");
+    assert.equal(item.providerId, "p1");
+    assert.equal(item.providerName, "官方");
+    assert.equal(item.effort, "high");
+    assert.equal(item.at, at);
+  }
+  // 用量挂在最后一段正文上，思考/工具/更早正文不重复带用量。
+  assert.equal(texts[0]?.usage, undefined);
+  assert.deepEqual(texts[1]?.usage, { input: 10, output: 20, cacheRead: 0, cacheWrite: 0 });
+  assert.equal(state.summary, "先看目录。 再看内容。");
+});
+
+test("连续文本块合并，流式片段接管后按块顺序落记录", () => {
+  let state = blank();
+  state = applySdkMessage(state, {
+    type: "stream_event",
+    uuid: "t1",
+    parent_tool_use_id: null,
+    event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "先想一下。" } },
+  });
+  state = applySdkMessage(state, {
+    type: "stream_event",
+    uuid: "t2",
+    parent_tool_use_id: null,
+    event: { type: "content_block_delta", delta: { type: "text_delta", text: "先看目录。" } },
+  });
+  state = applySdkMessage(state, {
+    type: "stream_event",
+    uuid: "t3",
+    parent_tool_use_id: null,
+    event: { type: "content_block_start", content_block: { type: "tool_use", id: "toolu_1", name: "Bash" } },
+  });
+  state = applySdkMessage(state, {
+    type: "stream_event",
+    uuid: "t4",
+    parent_tool_use_id: null,
+    event: { type: "content_block_delta", delta: { type: "input_json_delta", partial_json: "{\"command\":\"ls\"}" } },
+  });
+  state = applySdkMessage(state, {
+    type: "assistant",
+    uuid: "a1",
+    parent_tool_use_id: null,
+    message: {
+      usage: { input_tokens: 1, output_tokens: 2 },
+      content: [
+        { type: "thinking", thinking: "先想一下。" },
+        { type: "text", text: "先看目录，" },
+        { type: "text", text: "再执行。" },
+        { type: "tool_use", id: "toolu_1", name: "Bash", input: { command: "ls" } },
+      ],
+    },
+  }, undefined, "model-s", { providerId: "p-s", providerName: "接口 S" });
+  assert.deepEqual(
+    state.messages.map((item) => item.kind ?? item.role),
+    ["thinking", "assistant", "tool"],
+  );
+  assert.equal(state.messages[1]?.text, "先看目录，\n再执行。");
+  assert.equal(state.messages.some((item) => item.partial || item.streaming), false);
+  assert.equal(state.messages.filter((item) => item.kind === "thinking").length, 1);
+  assert.equal(state.messages[0]?.text, "先想一下。");
+  assert.equal(state.messages.every((item) => item.model === "model-s"), true);
+  assert.equal(state.messages.every((item) => item.providerId === "p-s"), true);
+  assert.deepEqual(state.messages[1]?.usage, { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 });
+  assert.equal(state.messages[2]?.toolUseId, "toolu_1");
+});
+
 test("已落定的思考不会被后续消息合并", () => {
   let state = blank();
   state = applySdkMessage(state, {

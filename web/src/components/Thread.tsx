@@ -45,6 +45,11 @@ import {
 } from "../edit-diff";
 import { estimateTokens, formatThinkingDuration } from "../thinking";
 import { formatToolDuration, summarizeTool, toolDisplayName } from "../tool-summary";
+import {
+  deriveStepCaptions,
+  toolRowCaption,
+  type StepCaption,
+} from "../step-captions";
 import { reviewSummary, reviewVerdictLabel, reviewVerdictTone } from "../review-meta";
 import {
   activeDiscussionModel,
@@ -310,6 +315,12 @@ export function Thread({
      “最后一个是 live tail、其余是历史”拆分：分组只在 tail 边界上变化，历史组
      的 item 引用稳定，因此可以像以前一样缓存它们渲染出的 React element 数组。 */
   const groups = useMemo(() => groupTranscript(visibleMessages), [visibleMessages]);
+  /* 步骤说明从完整可见记录推导（工具前的 assistant 正文在活动组之外），
+     每次渲染重算纯函数结果；历史缓存失效条件已包含 item 引用和 cwd。 */
+  const captions = useMemo(
+    () => deriveStepCaptions(visibleMessages, session.cwd),
+    [visibleMessages, session.cwd],
+  );
   const historyGroups = groups.length > 0 ? groups.slice(0, -1) : EMPTY_GROUPS;
   const liveGroup = groups.length > 0 ? groups[groups.length - 1] : undefined;
 
@@ -332,6 +343,7 @@ export function Thread({
     stopBeforeAction,
     stopHint,
     canRewindFiles: session.canRewindFiles === true,
+    captions,
     messageBusy,
     sending,
     continuing,
@@ -589,6 +601,8 @@ interface RowContext {
   stopHint?: string;
   /** 当前能否回滚文件，决定操作面板里的勾选项是否可用。 */
   canRewindFiles: boolean;
+  /** 每个工具条目的步骤说明（按条目 id 索引）。 */
+  captions: ReadonlyMap<string, StepCaption>;
   messageBusy: boolean;
   sending: boolean;
   continuing: boolean;
@@ -695,6 +709,7 @@ function renderRow(item: Transcript, ctx: RowContext): ReactElement | null {
         toolUseId={item.toolUseId}
         partial={item.partial}
         variant={variant}
+        caption={toolRowCaption(ctx.captions.get(item.id))}
       />
     );
   }
@@ -820,7 +835,7 @@ export function groupChangeSummary(group: ActivityGroup, cwd: string): ChangeSum
  * 不再只有原始 JSON。详细密度平铺、简要密度走改动卡。
  */
 function ActivityGroupRow({ group, ctx }: { group: ActivityGroup; ctx: RowContext }) {
-  const summary = summarizeActivity(group);
+  const summary = summarizeActivity(group, ctx.captions);
   const changes = useMemo(
     () => groupChangeSummary(group, ctx.cwd),
     [group, ctx.cwd],
@@ -838,6 +853,9 @@ function ActivityGroupRow({ group, ctx }: { group: ActivityGroup; ctx: RowContex
       <summary>
         <span className="tool-name tool-badge">{summary.title}</span>
         {summary.meta && <span className="tool-extra">{summary.meta}</span>}
+        {summary.caption && (
+          <span className="tool-caption" title={summary.caption}>{summary.caption}</span>
+        )}
         {changes && (
           <span
             className="diff-stats group-changes"
@@ -2051,12 +2069,15 @@ const ToolRow = memo(function ToolRow({
   toolUseId,
   partial,
   variant,
+  caption,
 }: {
   name: string;
   /** data-kind：普通工具 / Diff / 子任务，保持三类行原有的展开行为。 */
   kind?: "tool" | "diff" | "subagent";
   /** 显式摘要（Diff/子任务用）；不传时用 summarizeTool 生成人话摘要。 */
   extra?: ReactNode;
+  /** 步骤说明（仅 thinking 摘要来源需要显示；正文/工具摘要已由现有区域展示）。 */
+  caption?: string;
   /** 摘要前的小胶囊（Diff 栏的落地状态）；不参与省略，容器放不下时裁掉统计。 */
   badges?: ReactNode;
   text: string;
@@ -2140,6 +2161,7 @@ const ToolRow = memo(function ToolRow({
         <span className="tool-name tool-badge">{toolDisplayName(name)}</span>
         {badges}
         {extra && <span className="tool-extra">{extra}</span>}
+        {caption && <span className="tool-caption" title={caption}>{caption}</span>}
         {duration && <span className="tool-duration">{duration}</span>}
         {canBackground && (
           <button

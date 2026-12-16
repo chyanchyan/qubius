@@ -1198,9 +1198,32 @@ function noteAssistant(
     item.streaming = undefined;
     state.messages.push(item);
   }
+  // 按 content block 的原始顺序落记录：text 块落在其后的 tool_use 之前，
+  // 这样「工具前说明」和工具调用的先后顺序不会错位。连续文本块合并成一条正文，
+  // 被工具/思考隔开时拆成多条（第一条沿用消息 uuid，保持旧记录 id 兼容）。
   const texts: string[] = [];
+  let pendingTexts: string[] = [];
+  let textSegments = 0;
+  let lastTextItem: TranscriptItem | undefined;
+  const flushText = () => {
+    if (pendingTexts.length === 0) return;
+    const raw = pendingTexts.join("\n");
+    pendingTexts = [];
+    const text = capMessageText(raw.trim());
+    if (!text) return;
+    const id = message.uuid
+      ? (textSegments === 0 ? message.uuid : `${message.uuid}:text:${textSegments}`)
+      : randomId();
+    textSegments += 1;
+    const body: TranscriptItem = { id, role: "assistant", text, at };
+    if (runModel) body.model = runModel;
+    Object.assign(body, originFields(runOrigin));
+    state.messages.push(body);
+    lastTextItem = body;
+  };
   for (const [index, block] of blocks.entries()) {
     if (block.type === "thinking") {
+      flushText();
       // 空正文（包括 redacted_thinking）没有可展示的内容，直接跳过。
       const item = matched.get(index);
       if (item) {
@@ -1218,8 +1241,15 @@ function noteAssistant(
       }
       continue;
     }
-    if (block.type === "text" && block.text) texts.push(block.text);
+    if (block.type === "text") {
+      if (block.text) {
+        texts.push(block.text);
+        pendingTexts.push(block.text);
+      }
+      continue;
+    }
     if (block.type === "tool_use") {
+      flushText();
       state.messages.push({
         id: block.id || randomId(),
         role: "tool",
@@ -1233,14 +1263,12 @@ function noteAssistant(
       });
     }
   }
-  const text = capMessageText(texts.join("\n").trim());
-  if (!text) return;
-  const item: TranscriptItem = { id: message.uuid || randomId(), role: "assistant", text, at };
-  if (usage) item.usage = usage;
-  if (runModel) item.model = runModel;
-  Object.assign(item, originFields(runOrigin));
-  state.messages.push(item);
-  state.summary = clip(text, 160);
+  flushText();
+  const combined = capMessageText(texts.join("\n").trim());
+  if (!combined) return;
+  // 用量属于这次模型调用的 assistant 正文：多段正文时挂在最后一段上。
+  if (usage && lastTextItem) lastTextItem.usage = usage;
+  state.summary = clip(combined, 160);
 }
 
 /**

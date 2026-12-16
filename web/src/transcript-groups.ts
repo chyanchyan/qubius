@@ -1,4 +1,5 @@
 import type { Transcript } from "./api";
+import { summaryCaption, type StepCaption } from "./step-captions";
 import { toolDisplayName } from "./tool-summary";
 
 /**
@@ -61,13 +62,20 @@ export interface ActivitySummary {
   title: string;
   /** 工具名直方图，例如「Bash ×3 · Read ×2 · 思考」。 */
   meta: string;
+  /** 当前/最近一步的说明；没有可展示的说明或正文已在别处渲染时省略。 */
+  caption?: string;
 }
 
 /** 折叠行的摘要：标题按工具/思考二选一，明细按工具名计数降序。 */
-export function summarizeActivity(group: ActivityGroup): ActivitySummary {
+export function summarizeActivity(
+  group: ActivityGroup,
+  captions?: ReadonlyMap<string, StepCaption>,
+): ActivitySummary {
   const counts = new Map<string, number>();
+  let lastTool: Transcript | undefined;
   for (const item of group.items) {
     if (item.role !== "tool") continue;
+    lastTool = item;
     const name = toolDisplayName(item.toolName || "工具");
     counts.set(name, (counts.get(name) ?? 0) + 1);
   }
@@ -80,6 +88,9 @@ export function summarizeActivity(group: ActivityGroup): ActivitySummary {
   if (group.reviewCount > 0) {
     parts.push(group.reviewCount > 1 ? `评审 ×${group.reviewCount}` : "评审");
   }
+  const caption = lastTool && captions
+    ? summaryCaption(captions.get(lastTool.id))
+    : "";
   return {
     title: group.toolCount > 0
       ? `执行 ${group.toolCount} 步`
@@ -87,6 +98,7 @@ export function summarizeActivity(group: ActivityGroup): ActivitySummary {
         ? `思考 ${group.thinkingCount} 段`
         : `评审 ${group.reviewCount} 次`,
     meta: parts.join(" · "),
+    ...(caption ? { caption } : {}),
   };
 }
 
