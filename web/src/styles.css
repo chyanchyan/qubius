@@ -2602,12 +2602,10 @@ h1 { font-size: var(--fs-15); font-weight: 600; margin: calc(4px * var(--control
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .dot[data-tone="run"],
-  .dot[data-busy],
-  .tool[data-tone="run"]::before,
-  .loading-dots i,
   .caret,
   .voice-btn[data-recording="true"] svg { animation: none; }
+  /* 进行中的圆点/项目灯只做轻微透明度呼吸，没有位移或旋转，承担的是状态提示；
+     减弱动态效果时也保留，避免界面看起来卡住不动。 */
   .thinking > summary::after,
   .tool[data-kind="group"]::before { transition: none; }
   .composer-bottom-panel,

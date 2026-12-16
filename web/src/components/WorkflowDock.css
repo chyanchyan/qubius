@@ -401,7 +401,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .wf-dot[data-state="running"],
-  .wf-track-cell[data-state="active"] { animation: none; }
+  /* 运行中的状态点与进度格是纯透明度脉动，保留作为进行中提示。 */
   .wf-chevron { transition: none; }
 }

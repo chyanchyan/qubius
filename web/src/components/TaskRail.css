@@ -251,7 +251,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .task-rail-item[data-status="running"]::before { animation: none; }
+  /* 运行中的圆点只是透明度脉动，保留作为进行中提示。 */
   .task-rail-progress-fill { transition: none; }
   .task-rail-chevron { transition: none; }
 }
