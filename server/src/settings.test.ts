@@ -37,10 +37,10 @@ function sample(): StoredSettings {
   };
 }
 
-test("对外设置不回传 API key 明文，只标记是否已配置", () => {
+test("对外设置回传 API key 明文并标记是否已配置", () => {
   const view = publicSettings(sample());
   assert.equal(view.providers[0]?.hasApiKey, true);
-  assert.equal(view.providers[0]?.apiKey, "");
+  assert.equal(view.providers[0]?.apiKey, secret);
   assert.deepEqual(view.providers[0]?.models, ["sonnet", "opus"]);
 });
 
@@ -64,7 +64,7 @@ test("保存过密钥后，不带 apiKey 的保存不会清空密钥", () => {
     assert.equal(loaded.providers[0]?.apiKey, secret);
     assert.equal(loaded.providers[0]?.name, "官方-改名");
     assert.equal(publicSettings(loaded).providers[0]?.hasApiKey, true);
-    assert.equal(publicSettings(loaded).providers[0]?.apiKey, "");
+    assert.equal(publicSettings(loaded).providers[0]?.apiKey, secret);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -304,7 +304,7 @@ test("保存和重新加载会保留价格，0 也保留", () => {
     cacheRead: 0.3,
     cacheWrite: 0,
   });
-  assert.equal(view.providers[0]?.apiKey, "");
+  assert.equal(view.providers[0]?.apiKey, secret);
   assert.equal(view.providers[0]?.hasApiKey, true);
 });
 
@@ -656,7 +656,7 @@ test("旧的单密钥文件会变成一套接口配置", () => {
   assert.equal(again.providers[0]?.id, loaded.providers[0]?.id);
   const raw = JSON.parse(fs.readFileSync(path.join(dir, "settings.json"), "utf8")) as Record<string, unknown>;
   assert.equal("apiKey" in raw, false);
-  assert.equal(publicSettings(again).providers[0]?.apiKey, "");
+  assert.equal(publicSettings(again).providers[0]?.apiKey, "sk-legacy-secret");
   assert.equal(publicSettings(again).providers[0]?.hasApiKey, true);
 });
 

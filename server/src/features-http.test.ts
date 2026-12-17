@@ -798,7 +798,7 @@ test("PUT /api/settings 保存并发上限，非法值返回 400", async () => {
   }
 });
 
-test("GET/PUT /api/settings 不回传明文密钥，只标记是否已配置", async () => {
+test("GET/PUT /api/settings 回传明文密钥供设置页密文展示和眼睛切换", async () => {
   const harness = await startHarness();
   const secret = "sk-integration-secret";
   try {
@@ -806,11 +806,10 @@ test("GET/PUT /api/settings 不回传明文密钥，只标记是否已配置", a
       providers: Array<{ apiKey: string; hasApiKey: boolean }>;
     }>(harness, "GET", "/api/settings");
     assert.equal(got.status, 200);
-    assert.equal(JSON.stringify(got.data).includes(secret), false);
-    assert.equal(got.data.providers[0]?.apiKey, "");
+    assert.equal(got.data.providers[0]?.apiKey, secret);
     assert.equal(got.data.providers[0]?.hasApiKey, true);
 
-    // 设置页提交时留空表示沿用旧密钥；响应也不回传明文。
+    // 设置页提交时留空表示沿用旧密钥。
     const provider = harness.settings.current.providers[0]!;
     const saved = await call<{
       providers: Array<{ apiKey: string; hasApiKey: boolean; name: string }>;
@@ -824,8 +823,7 @@ test("GET/PUT /api/settings 不回传明文密钥，只标记是否已配置", a
       }],
     });
     assert.equal(saved.status, 200);
-    assert.equal(JSON.stringify(saved.data).includes(secret), false);
-    assert.equal(saved.data.providers[0]?.apiKey, "");
+    assert.equal(saved.data.providers[0]?.apiKey, secret);
     assert.equal(saved.data.providers[0]?.hasApiKey, true);
     assert.equal(saved.data.providers[0]?.name, "测试接口-改名");
     // 内部仍保留旧密钥，供真实请求使用。

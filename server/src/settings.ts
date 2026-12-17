@@ -381,8 +381,9 @@ export function publicSettings(stored: StoredSettings): PublicSettingsView {
         name: provider.name,
         kind,
         baseUrl: provider.baseUrl,
-        // 不在读取接口回传明文：只告诉页面是否已配置；留空保存表示沿用旧密钥。
-        apiKey: "",
+        // 设置读取接口在通过鉴权的请求中回发明文，供设置页以「前 4 位 + 后 4 位」
+        // 的密文展示和眼睛按钮切换；留空保存仍表示沿用旧密钥。
+        apiKey: provider.apiKey,
         hasApiKey: provider.apiKey.trim().length > 0,
         models: [...provider.models],
         ...(pricing ? { pricing } : {}),

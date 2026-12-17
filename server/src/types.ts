@@ -823,7 +823,7 @@ export interface PublicProvider {
   name: string;
   kind: ProviderKind;
   baseUrl: string;
-  /** 服务端不再下发密钥，恒为空串；是否已配置请看 hasApiKey。 */
+  /** 通过鉴权的设置读取接口回发明文，供设置页密文展示和眼睛切换。 */
   apiKey: string;
   hasApiKey: boolean;
   models: string[];
