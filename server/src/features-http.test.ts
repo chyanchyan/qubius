@@ -979,6 +979,29 @@ test("requestBodyBytes 配置生效：超过上限的 JSON 请求返回 413", as
   }
 });
 
+test("修改项目授权级别后立即按新级别重评等待中的确认", async () => {
+  const harness = await startHarness();
+  const calls: string[] = [];
+  const original = harness.runtime.recheckProjectPermissions.bind(harness.runtime);
+  harness.runtime.recheckProjectPermissions = (projectId: string) => {
+    calls.push(projectId);
+    original(projectId);
+  };
+  try {
+    const saved = await call<{ project: { permission: string } }>(
+      harness,
+      "PUT",
+      "/api/projects/p1",
+      { permission: "default" },
+    );
+    assert.equal(saved.status, 200);
+    assert.equal(saved.data.project.permission, "default");
+    assert.deepEqual(calls, ["p1"]);
+  } finally {
+    await harness.close();
+  }
+});
+
 test("运行期添加 git 仓库：立即生效并写入 projects.yaml", async () => {
   const harness = await startHarness();
   try {

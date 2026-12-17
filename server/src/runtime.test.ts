@@ -4215,6 +4215,169 @@ test("确认队列：审批超时只拒绝当时的队首，接棒后重新计�
   }
 });
 
+test("项目授权切到接受编辑后，等待中的文件写入确认自动放行", async () => {
+  const dataDir = tempDir();
+  const cwd = tempDir();
+  let store: Store | undefined;
+  try {
+    const runtimeStore = new Store(dataDir);
+    store = runtimeStore;
+    let permission: "default" | "acceptEdits" = "default";
+    const runtime = new Runtime(runtimeStore, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => permission,
+      secrets: () => [],
+    });
+    runtimeStore.create({ ...createInput("s1"), cwd, projectPath: cwd });
+    const allowTool = allowToolOf(runtime);
+    const signal = new AbortController().signal;
+    const first = allowTool("s1", "Edit", { file_path: path.join(cwd, "a.txt"), old_string: "a", new_string: "b" }, { signal });
+    const second = allowTool("s1", "Write", { file_path: path.join(cwd, "b.txt"), content: "hi" }, { signal });
+    await waitUntil(() => runtimeStore.get("s1")?.pending !== null);
+    assert.ok(runtimeStore.require("s1").pending);
+    assert.equal(waiterRequestIds(runtime, "s1").length, 2);
+
+    permission = "acceptEdits";
+    runtime.recheckProjectPermissions("p1");
+
+    assert.deepEqual(await within(first, 1000), { behavior: "allow" });
+    assert.deepEqual(await within(second, 1000), { behavior: "allow" });
+    assert.equal(runtimeStore.require("s1").pending, null);
+    assert.deepEqual(waiterRequestIds(runtime, "s1"), []);
+
+    await runtimeStore.flush();
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("项目授权切到全部允许后，需要展开的确认也直接放行", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    const runtimeStore = new Store(dataDir);
+    store = runtimeStore;
+    let permission: "default" | "bypassPermissions" = "default";
+    const runtime = new Runtime(runtimeStore, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => permission,
+      secrets: () => [],
+    });
+    runtimeStore.create(createInput("s1"));
+    const allowTool = allowToolOf(runtime);
+    const signal = new AbortController().signal;
+    const pending = allowTool("s1", "Bash", { command: "echo one\necho two" }, { signal });
+    await waitUntil(() => runtimeStore.get("s1")?.pending !== null);
+    assert.equal(runtimeStore.require("s1").pending?.requiresExpand, true);
+
+    permission = "bypassPermissions";
+    runtime.recheckProjectPermissions("p1");
+
+    assert.deepEqual(await within(pending, 1000), { behavior: "allow" });
+    assert.equal(runtimeStore.require("s1").pending, null);
+
+    await runtimeStore.flush();
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("项目授权切到只规划后，等待中的写操作确认自动拒绝", async () => {
+  const dataDir = tempDir();
+  const cwd = tempDir();
+  let store: Store | undefined;
+  try {
+    const runtimeStore = new Store(dataDir);
+    store = runtimeStore;
+    let permission: "default" | "plan" = "default";
+    const runtime = new Runtime(runtimeStore, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => permission,
+      secrets: () => [],
+    });
+    runtimeStore.create({ ...createInput("s1"), cwd, projectPath: cwd });
+    const allowTool = allowToolOf(runtime);
+    const signal = new AbortController().signal;
+    const pending = allowTool("s1", "Edit", { file_path: path.join(cwd, "a.txt"), old_string: "a", new_string: "b" }, { signal });
+    await waitUntil(() => runtimeStore.get("s1")?.pending !== null);
+
+    permission = "plan";
+    runtime.recheckProjectPermissions("p1");
+
+    const result = await within(pending, 1000);
+    assert.equal(result.behavior, "deny");
+    assert.match(result.message ?? "", /只规划/);
+    assert.equal(runtimeStore.require("s1").pending, null);
+
+    await runtimeStore.flush();
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("项目授权变化不会自动处理待回答的 Agent 提问，也不会放行仍需确认的命令", async () => {
+  const dataDir = tempDir();
+  let store: Store | undefined;
+  try {
+    const runtimeStore = new Store(dataDir);
+    store = runtimeStore;
+    let permission: "default" | "acceptEdits" | "bypassPermissions" = "default";
+    const runtime = new Runtime(runtimeStore, {
+      maxConcurrent: 1,
+      fake: true,
+      credential: () => ({ apiKey: "test-key", baseUrl: "http://localhost" }),
+      permission: () => permission,
+      secrets: () => [],
+    });
+    runtimeStore.create(createInput("s1"));
+    const allowTool = allowToolOf(runtime);
+    const signal = new AbortController().signal;
+    const question = allowTool("s1", "AskUserQuestion", {
+      questions: [{ question: "选哪个", header: "选择", options: [{ label: "A" }], multiSelect: false }],
+    }, { signal });
+    await waitUntil(() => runtimeStore.get("s1")?.pending?.kind === "question");
+    const questionId = runtimeStore.require("s1").pending!.requestId;
+
+    permission = "bypassPermissions";
+    runtime.recheckProjectPermissions("p1");
+    assert.equal(runtimeStore.require("s1").pending?.requestId, questionId);
+    runtime.answer("s1", questionId, { behavior: "allow", answers: { "选哪个": "A" } });
+    const answer = await within(question, 1000);
+    assert.equal(answer.behavior, "allow");
+    assert.deepEqual(answer.updatedInput, {
+      questions: [{ question: "选哪个", header: "选择", options: [{ label: "A" }], multiSelect: false }],
+      answers: { "选哪个": "A" },
+    });
+
+    permission = "default";
+    const risky = allowTool("s1", "Bash", { command: "echo $(whoami)" }, { signal });
+    await waitUntil(() => runtimeStore.get("s1")?.pending?.toolName === "Bash");
+    const riskyId = runtimeStore.require("s1").pending!.requestId;
+    permission = "acceptEdits";
+    runtime.recheckProjectPermissions("p1");
+    assert.equal(runtimeStore.require("s1").pending?.requestId, riskyId);
+    runtime.answer("s1", riskyId, { behavior: "deny" });
+    assert.equal((await within(risky, 1000)).behavior, "deny");
+    assert.equal(runtimeStore.require("s1").pending, null);
+
+    await runtimeStore.flush();
+  } finally {
+    await store?.flush().catch(() => undefined);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("确认队列：用排队中的非队首 requestId 回答会被拒绝", async () => {
   const dataDir = tempDir();
   let store: Store | undefined;

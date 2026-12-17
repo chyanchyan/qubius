@@ -74,7 +74,7 @@ import {
   type CliAgentEvent,
   type CliTurnResult,
 } from "./cli-agent.js";
-import { decideTool, denyMessage, type PermissionLevel } from "./permissions.js";
+import { decideTool, denyMessage, type PermissionLevel, type ToolDecision } from "./permissions.js";
 import {
   affectedRoleUnits,
   formatRoleDiff,
@@ -264,6 +264,8 @@ export interface Approval {
   remember?: boolean;
   /** 用户已展开完整输入后再允许；需要展开的确认缺这个标记时服务端拒绝。 */
   approvedFull?: boolean;
+  /** 服务端自动拒绝时的原因（例如切换权限后不再允许）；用户拒绝时省略。 */
+  message?: string;
 }
 
 /** 用户长时间不回应确认请求时自动拒绝，避免这一轮永远挂着。 */
@@ -508,6 +510,8 @@ interface Waiter {
   timer?: ReturnType<typeof setTimeout>;
   signal: AbortSignal;
   onAbort: () => void;
+  /** 按当前项目授权重新判断这次工具调用；问题类确认没有。 */
+  recheck?: () => ToolDecision;
 }
 
 /** 发给 SDK 的一条用户消息。图片用 base64，只在这一轮里用。 */
@@ -6552,9 +6556,32 @@ export class Runtime {
       questions: toolName === "AskUserQuestion" ? parseQuestions(input) : undefined,
       expiresAt: pendingExpiresAt(Date.now(), this.approvalTimeoutMs),
     };
+    // 项目授权级别可能在等待回答期间被修改（例如用户切到「接受编辑」或「全部允许」）：
+    // 记录重新判断所需的信息，recheckProjectPermissions 会按新级别放行或拒绝这次确认。
+    const mcpServer = toolOptions.mcpServer;
+    const recheck = kind === "permission"
+      ? (): ToolDecision => {
+        if (
+          mcpServer
+          && this.deps.mcpServers?.disabled(session.projectId).includes(mcpServer.name)
+        ) {
+          return "deny";
+        }
+        return decideTool({
+          toolName,
+          input,
+          cwd: session.cwd,
+          blockedPath: toolOptions.blockedPath,
+          permission: this.deps.permission(session.projectId),
+          ...(mcpServer ? { mcpServer } : {}),
+        });
+      }
+      : undefined;
     try {
-      const approval = await this.waitApproval(id, pending, toolOptions.signal);
-      if (approval.behavior === "deny") return { behavior: "deny", message: "用户拒绝了这次操作" };
+      const approval = await this.waitApproval(id, pending, toolOptions.signal, recheck);
+      if (approval.behavior === "deny") {
+        return { behavior: "deny", message: approval.message ?? "用户拒绝了这次操作" };
+      }
       if (approval.remember === true && canRemember(toolName)) {
         const tools = this.remembered.get(id) ?? new Set<string>();
         tools.add(rememberKey(toolName, input));
@@ -6577,7 +6604,12 @@ export class Runtime {
    * store.pending 上并从接棒时开始计审批超时；前一个结束（回答、超时或
    * 中止）后下一个自动接棒。新请求绝不拒绝已经排在前面的确认。
    */
-  private waitApproval(id: string, pending: PendingRequest, signal: AbortSignal): Promise<Approval> {
+  private waitApproval(
+    id: string,
+    pending: PendingRequest,
+    signal: AbortSignal,
+    recheck?: () => ToolDecision,
+  ): Promise<Approval> {
     return new Promise((resolve, reject) => {
       const waiter: Waiter = {
         requestId: pending.requestId,
@@ -6586,6 +6618,7 @@ export class Runtime {
         reject,
         settled: false,
         signal,
+        ...(recheck ? { recheck } : {}),
         onAbort: () => {
           // 只撤销自己：并行子 agent 共用一个 query 时，别的工具被中止
           // 不能顺带拒绝这里；整队清理由 rejectWaiter 负责。
@@ -6605,6 +6638,33 @@ export class Runtime {
       // 只有队首才需要展示和计时；排队的等前面结束。
       if (queue[0] === waiter) this.showApprovalHead(id);
     });
+  }
+
+  /**
+   * 项目授权级别变化后，按新级别重新评估该项目所有等待中的工具确认：
+   * 新级别直接允许的操作自动放行，新级别拒绝的操作自动拒绝，避免已经弹出的
+   * 确认把后续操作卡在旧级别的判断上。问题类确认（AskUserQuestion）不参与。
+   */
+  recheckProjectPermissions(projectId: string): void {
+    for (const [id, queue] of [...this.waiters]) {
+      const session = this.store.get(id);
+      if (!session || session.projectId !== projectId) continue;
+      // 从队尾往队首处理：移除队首时才会让下一个接棒，全部处理完只写一次 pending，
+      // 避免多个排队确认自动放行时中间的确认在界面上闪一下。
+      for (const waiter of [...queue].reverse()) {
+        if (waiter.settled || !waiter.recheck) continue;
+        const decision = waiter.recheck();
+        if (decision === "ask") continue;
+        this.detachWaiter(id, waiter);
+        if (decision === "allow") waiter.resolve({ behavior: "allow" });
+        else {
+          waiter.resolve({
+            behavior: "deny",
+            message: denyMessage(this.deps.permission(session.projectId)),
+          });
+        }
+      }
+    }
   }
 
   /** 让当前队首成为 store 展示的确认，并从现在开始计审批超时。 */

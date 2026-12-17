@@ -2312,6 +2312,11 @@ export function createAppServer(options: {
       requireAdminForBypass(req, body.permission);
       ctx.permissions.current = { ...ctx.permissions.current, [project.id]: body.permission };
       saveProjectPermissions(config.configDir, ctx.permissions.current);
+      // 正在等待确认的工具调用按新级别重新判断：切到「接受编辑」/「全部允许」后
+      // 已经弹出的确认直接放行，切到「只规划」等拒绝级别时直接拒绝。
+      if (typeof ctx.runtime.recheckProjectPermissions === "function") {
+        ctx.runtime.recheckProjectPermissions(project.id);
+      }
       sendJson(res, 200, {
         project: await projectView(
           project,
